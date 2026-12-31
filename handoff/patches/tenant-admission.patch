@@ -1,0 +1,368 @@
+diff --git a/docs/transport.md b/docs/transport.md
+index 6046fb0454e846dc58f507914a9d0ca473e9bf69..de8f3b0c392d693970da2611d09ecbaeec171594 100644
+--- a/docs/transport.md
++++ b/docs/transport.md
+@@ -125,10 +125,12 @@ Setup ends after peer verification, a complete single HTTP request and identific
+ 
+ The [scheduler](../transport/admission/schedule.blood) grants a free worker immediately when a client has room. On release it takes the earliest eligible client, preferring a different client from the last grant. It keeps each client's order and moves the winner's other requests behind waiting competitors. An independent client can use spare workers while a busy client waits. With one worker, a ready second client gets the next turn ahead of another request from the running client. An eligible client's first request waits at most `ready + 1` grants while eligible. Elapsed time depends on the running handlers. A command already running may finish after the connection deadline.
+ 
++One home tenant can occupy at most `ready - 1` waiting places across all its actors and roles. This leaves room for another tenant to join the rotation. Owners share the home `*` and provider operators share `_provider` regardless of the customer they select. Guest and metrics requests retain their own limits. With four workers and the default queue, a single tenant can use all four workers but can queue only seven requests, even when nobody else needs the eighth place. Other tenants or guests can take the last place, so a mixed queue can still fill. An expired waiting request keeps its place until its lane is released and is skipped when selecting the next grant.
++
+ ### Recover from capacity limits
+ 
+ - A full setup queue closes the new socket before TLS. Wait before reconnecting. A client that already sent a command must still reconcile an uncertain outcome.
+-- The client and shared queue limits apply only when a request must wait. A full client queue returns 429 even if the shared queue is also full. Otherwise, a full shared queue returns 503. An unavailable identity store can return 503 before scheduling. A plain-text reply beginning `Request not started.` with the header `Retry-After: 1` confirms the gateway did not dispatch the command. Wait at least one second before resubmitting the same input, including the original key if supplied.
++- Waiting limits apply only when a request needs to queue. A full client queue returns 429 even if the shared queue is full. Otherwise, a full shared queue returns 503. If one place remains and every waiting request belongs to the caller's home tenant, the gateway returns 429 to that caller. An unavailable identity store can return 503 before scheduling. A plain-text reply beginning `Request not started.` with the header `Retry-After: 1` confirms the gateway did not dispatch the command. Wait at least one second before resubmitting the same input, including the original key if supplied.
+ - The `request` CLI reports these plain-text refusals as `409 aborted` with `unexpected gateway response`. Other replies can produce the same error. This message alone cannot tell you whether a write started. Follow the [retry policy](commands.md#retry-a-command) for an uncertain outcome.
+ - A structured `503 store_busy` means the database transaction could not complete. Pause before resending the same request with its original key if supplied.
+ - While a request waits, the gateway checks for a socket hangup or error at least once per 50 ms of scheduled waiting and checks again before dispatch. A lost network path may remain undetectable until the deadline or a failed write. Closing a client cannot undo a transaction that has started.
+diff --git a/docs/verification/core.md b/docs/verification/core.md
+index 5ae3cc86871d8fed86dfcbe2e89b953ef13bc126..995808ca7ad99029e3c234fa13dda1a4ca2cdc50 100644
+--- a/docs/verification/core.md
++++ b/docs/verification/core.md
+@@ -48,6 +48,7 @@ blood test tests/state/receipt_modes.blood --engine native
+ | Model | Finite scope and invariant | Outside this proof |
+ | --- | --- | --- |
+ | [Gateway progress](../../tests/state/gateway_progress.blood) | 56 states and 560 edges check one or three workers with a paused setup, repeated arrivals, tenant and role separation, full queues, expiry, withdrawal, a racing grant, shutdown and reuse. [Gate requests](../../tests/transport/admission_gate.blood) cover retry headers and a native waiter. | OS task scheduling, peer latency and time to commit an in-flight transaction |
++| [Gateway waiting places](../../tests/state/gateway_tenant_turn.blood) | 120 states and 1,680 edges select one or four workers, four incumbent pairs (acme actors, acme roles, Owner actors and ProviderOperator actors), five independent clients and a live wait, exact expiry or withdrawal. Each trace checks refusal of a single home tenant's refill, same-home and different-home entrants, full queue precedence, each successive grant through drain and release of every permit. [Native tests](../../tests/transport/tenant_turn.blood) check the HTTP 429 reply, lane reuse, all 63 earlier tickets at maximum capacity and shared Owner and ProviderOperator waiting limits. | Other arrival orders, guaranteed admission under mixed traffic, expired incumbents that retain their place until release, custom principal_queued or principal_running profiles and elapsed time. The metrics identity and second peer are synthetic scheduler inputs. |
+ | [Gateway deadlines](../../tests/state/gateway.blood) | Three budgets and five delays give 15 states and 12 edges across gateway queueing, endpoint setup and the remaining connect time. Check the last live nanosecond, expiry and overflow. [Native probes](../../tests/transport/endpoint_time.blood) inspect the connect timeout after credential reads. | OS scheduling and duration of an application transaction |
+ | [Credential configuration](../../tests/state/credentials.blood) | Five principal bindings and six credential shapes give 30 states and 25 edges through the configuration decoder and bearer checks. | Actual randomness and custody of keys |
+ | [Cursor scope](../../tests/state/sync_cursor.blood) | 56 states and 896 edges. Two roles, continued or lost visibility, and fourteen cursor and access conditions cover duplicate input, actor, role, epoch, journal divergence and suspension. | External identity providers and arbitrary database restoration |
+diff --git a/tests/state/gateway_tenant_turn.blood b/tests/state/gateway_tenant_turn.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..65c37a55e856e473dd53bced50da6fd90fbe796a
+--- /dev/null
++++ b/tests/state/gateway_tenant_turn.blood
+@@ -0,0 +1,187 @@
++namespace openmsp.transport
++
++@derive(Copy)
++priv struct TenantTurnModel {}
++
++@derive(Copy,Eq,Hash,Show,std.Enum)
++priv enum OtherClient { West, Owner, Provider, Guest, Metrics }
++
++@derive(Copy,Eq,Hash,Show,std.Enum)
++priv enum Incumbent { Actors, Roles, Owners, Providers }
++
++@derive(Copy,Eq,Hash,Show,std.Enum)
++priv enum WaitOutcome { Live, Cutoff, Withdraw }
++
++@derive(Copy,Eq,Hash,Show)
++priv struct TenantTurn {
++    priv four: bool = false
++    priv incumbent: Incumbent = .Actors
++    priv other: OtherClient = .West
++    priv outcome: WaitOutcome = .Live
++}
++
++@derive(Copy,Eq,Hash,Show)
++priv enum TenantTurnStep { Four(bool), Incumbent(Incumbent), Visit(OtherClient), Finish(WaitOutcome) }
++
++priv fn incumbent_clients(which: Incumbent) -> Vec<Client> {
++    let clients = Vec.new<Client>()
++    match which {
++        .Actors => {
++            clients.push(turn_client("acme"))
++            clients.push(Client.Principal { tenant:"acme",actor:"bea",role:"operator" })
++        }
++        .Roles => {
++            clients.push(turn_client("acme"))
++            clients.push(turn_client("acme","requester"))
++        }
++        .Owners => {
++            clients.push(Client.Principal { tenant:"*",actor:"ada",role:"owner" })
++            clients.push(Client.Principal { tenant:"*",actor:"bea",role:"owner" })
++        }
++        .Providers => {
++            clients.push(Client.Principal { tenant:"_provider",actor:"ada",role:"provider_operator" })
++            clients.push(Client.Principal { tenant:"_provider",actor:"bea",role:"provider_operator" })
++        }
++    }
++    clients
++}
++
++priv fn other_client(other: OtherClient) -> Client {
++    match other {
++        .West => Client.Principal { tenant:"west",actor:"cara",role:"operator" }
++        .Owner => Client.Principal { tenant:"*",actor:"cara",role:"owner" }
++        .Provider => Client.Principal { tenant:"_provider",actor:"cara",role:"provider_operator" }
++        .Guest => .Guest
++        .Metrics => .Metrics
++    }
++}
++
++priv fn shares_home(incumbent: Incumbent, other: OtherClient) -> bool {
++    match (incumbent, other) {
++        (.Owners,.Owner) => true
++        (.Providers,.Provider) => true
++        _ => false
++    }
++}
++
++priv fn tenant_turn(s: TenantTurn) -> bool fails { Problem } {
++    provide { std.sim.SimClockStore,std.sim.SimClock } {
++        let workers = if s.four { 4u64 } else { 1u64 }
++        let policy = checked_limits(Admission {},workers)?
++        let pool = new_pool("client.test",policy)
++        defer close_pool(move pool)
++        let until = deadline_at(std.sys.Clock.now(),1000)?
++        let cutoff = deadline_at(std.sys.Clock.now(),100)?
++        let clients = incumbent_clients(s.incumbent)
++        let last = workers+policy.ready-1
++        let extra = last+1
++        let paused = extra+1
++        // All but one setup lane stay occupied while complete requests compete.
++        for _ in paused..lanes(policy) { if !pool.setup.try_acquire_one() { return false } }
++        for id in 0..workers {
++            let client = if id < 2 { 0u64 } else { 1u64 }
++            if !arrive(pool,id,clients[client],until,.Run,id+1,0) { return false }
++        }
++        for id in workers..last {
++            let client = if s.four && id < 8 { 0u64 } else { 1u64 }
++            if !arrive(pool,id,clients[client],until,.Wait,workers,id-workers+1) { return false }
++        }
++        let refill = if s.four { 1u64 } else { 0u64 }
++        let full = 1u64-refill
++        if !arrive(pool,last,clients[refill],until,.ClientFull,workers,policy.ready-1) { return false }
++        if shares_home(s.incumbent,s.other) {
++            if !arrive(pool,last,other_client(s.other),cutoff,.ClientFull,workers,policy.ready-1) { return false }
++            if !arrive(pool,last,other_client(.West),cutoff,.Wait,workers,policy.ready) { return false }
++        } else {
++            if !arrive(pool,last,other_client(s.other),cutoff,.Wait,workers,policy.ready) { return false }
++        }
++        if !arrive(pool,extra,clients[refill],until,.PeerFull,workers,policy.ready) { return false }
++        if !arrive(pool,extra,clients[full],until,.ClientFull,workers,policy.ready) { return false }
++        if s.outcome == .Withdraw { release_lane(pool,last) }
++        if s.outcome == .Cutoff { std.sim.ClockCtrl.advance(100000000) }
++        release_lane(pool,workers-1)
++        if s.four {
++            // A is at its running cap and B just ran. B's first waiter is the fallback.
++            let winner = if s.outcome == .Live { last } else { 8u64 }
++            if !next_is(pool,winner) { return false }
++            if s.outcome == .Live {
++                release_lane(pool,0)
++                if !next_is(pool,4) { return false }
++                release_lane(pool,1)
++                if !next_is(pool,8) { return false }
++                release_lane(pool,2)
++                if !next_is(pool,5) { return false }
++                release_lane(pool,last)
++                if !next_is(pool,9) { return false }
++                release_lane(pool,4)
++                if !next_is(pool,6) { return false }
++                release_lane(pool,5)
++                if !next_is(pool,7) { return false }
++                release_lane(pool,8)
++                if !next_is(pool,10) { return false }
++                for id in [6u64,7,9,10] { release_lane(pool,id) }
++            } else {
++                release_lane(pool,0)
++                if !next_is(pool,4) { return false }
++                release_lane(pool,1)
++                if !next_is(pool,5) { return false }
++                release_lane(pool,2)
++                if !next_is(pool,9) { return false }
++                release_lane(pool,8)
++                if !next_is(pool,10) { return false }
++                release_lane(pool,4)
++                if !next_is(pool,6) { return false }
++                release_lane(pool,5)
++                if !next_is(pool,7) { return false }
++                if s.outcome != .Withdraw { release_lane(pool,last) }
++                for id in [9u64,10,6,7] { release_lane(pool,id) }
++            }
++        } else {
++            if !next_is(pool,1) { return false }
++            let waiting = if s.outcome == .Withdraw { 1u64 } else { 2u64 }
++            if !arrive(pool,0,clients[0],until,.Wait,1,waiting) { return false }
++            release_lane(pool,1)
++            let winner = if s.outcome == .Live { last } else { 0u64 }
++            if !next_is(pool,winner) { return false }
++            if s.outcome != .Withdraw { release_lane(pool,last) }
++            if !next_is(pool,0) { return false }
++            release_lane(pool,0)
++        }
++        for id in paused..lanes(policy) { release_lane(pool,id) }
++        drained(pool)
++    }
++}
++
++impl verify.Named<TenantTurnStep> for TenantTurnModel {
++    fn action_name(_m: Self,a: TenantTurnStep) -> str { std.text.show(a) }
++}
++
++impl verify.Model<TenantTurn,TenantTurnStep> for TenantTurnModel {
++    fn init(_m: Self,mut out: Vec<TenantTurn>) { out.push(TenantTurn {}) }
++    fn actions(_m: Self,_s: TenantTurn,mut out: Vec<TenantTurnStep>) {
++        for flag in [false,true] { out.push(.Four(flag)) }
++        for which in Incumbent.values() { out.push(.Incumbent(which)) }
++        for who in OtherClient.values() { out.push(.Visit(who)) }
++        for event in WaitOutcome.values() { out.push(.Finish(event)) }
++    }
++    fn step(_m: Self,s: TenantTurn,a: TenantTurnStep) -> Option<TenantTurn> {
++        let next = s
++        match a {
++            .Four(value) => next.four = value
++            .Incumbent(value) => next.incumbent = value
++            .Visit(value) => next.other = value
++            .Finish(value) => next.outcome = value
++        }
++        .Some(next)
++    }
++    fn check(_m: Self,s: TenantTurn,mut errors: Vec<verify.FailureId>) {
++        if !(tenant_turn(s) ?? false) { errors.push(verify.FailureId.invariant("TenantTurn",.Custom(std.text.show(s)))) }
++    }
++}
++
++test "model: a single home tenant leaves room for an independent live request" {
++    let spec = verify.spec<TenantTurnModel,TenantTurn,TenantTurnStep>(TenantTurnModel {})
++    let run = spec.try_explore(.{ name:"TenantTurn",deadlock:true })
++    run.verdict.assert_proved()
++    assert run.space.states_len() == 120 && run.space.generated_edges() == 1680
++}
+diff --git a/tests/transport/tenant_turn.blood b/tests/transport/tenant_turn.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe1c750ca22f9a241f9de08433d220fe19739294
+--- /dev/null
++++ b/tests/transport/tenant_turn.blood
+@@ -0,0 +1,110 @@
++namespace openmsp.transport
++
++priv fn special_home_client(home: u64, actor: str) -> Client {
++    if home == 0 {
++        Client.Principal { tenant:"*",actor:actor.clone(),role:"owner" }
++    } else {
++        Client.Principal { tenant:"_provider",actor:actor.clone(),role:"provider_operator" }
++    }
++}
++
++priv fn special_entrant(home: u64, kind: u64) -> Client {
++    if kind == 0 { special_home_client(home,"cara") }
++    else if kind == 1 { special_home_client(1-home,"cara") }
++    else if kind == 2 { Client.Principal { tenant:"west",actor:"cara",role:"operator" } }
++    else if kind == 3 { .Guest }
++    else { .Metrics }
++}
++
++priv layer AcmeColleague: ClientSource {
++    fn capacity_client(_request: http.Request) -> Option<Client> {
++        .Some(.Principal { tenant:"acme",actor:"cam",role:"operator" })
++    }
++}
++
++test "one company cannot refill the last waiting place ahead of another company's first request" {
++    provide { std.sim.SimClockStore,std.sim.SimClock,Mirror,SyntheticLink(true) } {
++        let pool = active_pool()?
++        defer close_pool(move pool)
++        let until = deadline_at(std.sys.Clock.now(),1000)?
++        let first = turn_client("acme")
++        let second = Client.Principal { tenant:"acme",actor:"bea",role:"operator" }
++        assert arrive(pool,0,first,until,.Run,1,0)
++        assert arrive(pool,1,second,until,.Wait,1,1)
++        let before = schedule_view(pool)
++        // A mistaken Wait must end without blocking on the simulated clock.
++        let refused = provide { AcmeColleague,SyntheticLink(false) } { gate_request(pool,2,until) }
++        assert refused.status == 429 && refused.header("Retry-After") == .Some("1")
++        assert refused.header("Cache-Control") == .Some("no-store")
++        assert refused.body_text()? == "Request not started. Retry after one second using the same request key.\n"
++        assert accounted(pool,1,1) && pool.setup.available_permits() == 1
++        let after = schedule_view(pool)
++        assert after.last == before.last && after.active[0].lane == 0 && after.waiting[0].lane == 1
++        assert after.waiting[0].audience.client == second && after.waiting[0].until == until
++        for i in 0..pool.turns.len() { assert pool.turns[i].available_permits() == 0 }
++
++        assert arrive(pool,2,turn_client("west"),until,.Wait,1,2)
++        release_lane(pool,0)
++        assert next_is(pool,1) && await_turn(pool,1,until)
++        assert arrive(pool,0,first,until,.Wait,1,2)
++        release_lane(pool,1)
++        assert next_is(pool,2) && await_turn(pool,2,until)
++        release_lane(pool,2)
++        assert next_is(pool,0) && await_turn(pool,0,until)
++        release_lane(pool,0)
++        assert drained(pool)
++    }
++}
++
++test "the last place checks the entire waiting list at maximum capacity" {
++    let limits = checked_limits(Admission { ready:.Some(64) },1)?
++    let middle = [
++        Audience { peer:"first.test",client:turn_client("acme") },
++        Audience { peer:"other.test",client:turn_client("acme") },
++        Audience { peer:"first.test",client:turn_client("west") },
++        Audience { peer:"first.test",client:.Guest },
++        Audience { peer:"first.test",client:.Metrics }
++    ]
++    for index in 0..middle.len() {
++        let q = Schedule {}
++        for id in 0..64 {
++            let audience = if id == 32 { middle[index].clone() } else {
++                let client = Client.Principal { tenant:"acme",actor:"staff-$id",role:"operator" }
++                Audience { peer:"first.test",client }
++            }
++            let expected = if id == 0 { Decision.Run } else { Decision.Wait }
++            assert admit(mut q,limits,Ticket { lane:id,until:1000,audience },0) == expected
++        }
++        let last = Audience { peer:"first.test",client:turn_client("acme") }
++        let job = Ticket { lane:64,until:1000,audience:last }
++        let decision = admit(mut q,limits,move job,0)
++        if index != 0 { assert decision == .Wait && q.waiting.len() == 64 }
++        else { assert decision == .ClientFull && q.waiting.len() == 63 }
++        for i in 0..63 { assert q.waiting[i].lane == i+1 }
++    }
++}
++
++test "owner and provider operator homes share one waiting limit" {
++    let limits = checked_limits(Admission { ready:.Some(64) },1)?
++    for home in 0..2 {
++        for kind in 0..5 {
++            let q = Schedule {}
++            for id in 0..64 {
++                let actor = if id % 2 == 0 { "ada" } else { "bea" }
++                let client = special_home_client(home,actor)
++                let audience = Audience { peer:"first.test",client }
++                let expected = if id == 0 { Decision.Run } else { Decision.Wait }
++                assert admit(mut q,limits,Ticket { lane:id,until:1000,audience },0) == expected
++            }
++            let job = Ticket {
++                lane:64,
++                until:1000,
++                audience:Audience { peer:"first.test",client:special_entrant(home,kind) }
++            }
++            let decision = admit(mut q,limits,move job,0)
++            if kind == 0 { assert decision == .ClientFull && q.waiting.len() == 63 }
++            else { assert decision == .Wait && q.waiting.len() == 64 }
++            for i in 0..63 { assert q.waiting[i].lane == i+1 }
++        }
++    }
++}
+diff --git a/transport/admission/schedule.blood b/transport/admission/schedule.blood
+index 86f9689d33dfdc74cacdf6b20e49a46b760adeee..cb626b8479c3e3d5e7694aead19b4f631ccf0da2 100644
+--- a/transport/admission/schedule.blood
++++ b/transport/admission/schedule.blood
+@@ -30,6 +30,15 @@ priv fn client_load(items: Vec<Ticket>,who: Audience) -> u64 {
+     count
+ }
+ 
++priv fn all_from_home(items: Vec<Ticket>,who: Audience) -> bool {
++    let .Principal { tenant:home,.. } = who.client else { return false }
++    for item in items {
++        let .Principal { tenant,.. } = item.audience.client else { return false }
++        if item.audience.peer != who.peer || tenant != home { return false }
++    }
++    true
++}
++
+ /// At the end of every transition either all workers are busy or every
+ /// waiting client is at its own running limit. An independent client may
+ /// take an idle worker even if the waiting list is full.
+@@ -42,6 +51,8 @@ priv fn admit(mut q: Schedule,limits: Limits,move job: Ticket,now: u64) -> Decis
+     }
+     if client_load(q.waiting,job.audience) >= limits.client_queue { return .ClientFull }
+     if q.waiting.len() >= limits.ready { return .PeerFull }
++    // Rotation cannot help a second tenant if the first can refill every place.
++    if q.waiting.len()+1 == limits.ready && all_from_home(q.waiting,job.audience) { return .ClientFull }
+     q.waiting.push(move job)
+     .Wait
+ }

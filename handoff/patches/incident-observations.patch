@@ -1,0 +1,1252 @@
+diff --git a/adapters/qualification/incident_latency.blood b/adapters/qualification/incident_latency.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c147777a877e9b01c55f573bd66b8207ce24312
+--- /dev/null
++++ b/adapters/qualification/incident_latency.blood
+@@ -0,0 +1,270 @@
++namespace openmsp
++
++/// Shared latency accounting for #554 and the concurrent qualification harness.
++/// Keep one ledger here: deterministic tests, the route smoke and the future
++/// benchmark run use the same outcome partition, offered denominator and
++/// nearest-rank formula as the historical qualification summary at F.
++pub const LATENCY_BUDGET_US: u64 = 200000
++pub const MAX_LATENCY_ATTEMPTS: u64 = 20000
++
++@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
++pub enum IncidentOperation { Queue, Detail, Reply }
++
++@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
++pub enum NeighborLoad { Quiet, OneNeighbor, Concurrent }
++
++@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
++pub enum ObservationBoundary { InProcessRoute, ClientHttp, Command, Unsupported }
++
++@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
++pub enum DeadlineOrigin { IntervalStart, Scheduled, Send }
++
++@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
++pub enum AttemptOutcome { Answered, Failed, Refused, Timeout, LostReply, Pending, Missing }
++
++/// One offered operation. Retries belong to the same offer through `attempts`
++/// and never add another offered row. `accepted` counts admitted offers.
++@derive(Copy,Eq,Hash,Show)
++pub struct LatencyAttempt {
++    pub operation: IncidentOperation
++    pub load: NeighborLoad
++    pub boundary: ObservationBoundary
++    pub elapsed_us: Option<u64>
++    pub outcome: AttemptOutcome
++    pub verified: bool
++    pub accepted: bool = true
++    pub attempts: u64 = 1
++    pub clock_valid: bool = true
++    pub deadline_origin: DeadlineOrigin = .IntervalStart
++    pub budget_us: u64 = LATENCY_BUDGET_US
++}
++
++@derive(Copy,Eq,Hash,Show)
++priv struct NeighborObservation {
++    priv load: NeighborLoad
++    priv completed: bool
++}
++
++pub struct LatencyLedger {
++    priv attempts: Vec<LatencyAttempt> = []
++    priv neighbors: Vec<NeighborObservation> = []
++}
++
++pub struct LatencyMetadata {
++    pub revision: str
++    pub toolchain: str
++    pub seed: u64
++    pub warmup: u64
++    pub run_attempts: u64
++    pub concurrency: u64
++    pub store: str
++    pub host: str
++}
++
++@derive(Copy,Eq,Show,std.Json)
++pub struct LatencyQuantiles {
++    pub n: u64 = 0
++    pub finite: u64 = 0
++    pub p50: Option<u64> = .None
++    pub p95: Option<u64> = .None
++    pub p99: Option<u64> = .None
++}
++
++/// Disjoint outcome classes. `offered` is their sum and `completed` is
++/// `on_time + late`. A failure, refusal, timeout, lost reply, pending offer,
++/// missing reply, unverified reply, unmeasured reply or invalid clock stays
++/// in the offered denominator and can never become a fast success.
++@derive(Copy,Eq,Show,std.Json)
++pub struct LatencySummary {
++    pub offered: u64 = 0
++    pub accepted: u64 = 0
++    pub attempts: u64 = 0
++    pub retries: u64 = 0
++    pub completed: u64 = 0
++    pub on_time: u64 = 0
++    pub late: u64 = 0
++    pub failed: u64 = 0
++    pub refused: u64 = 0
++    pub timeout: u64 = 0
++    pub lost_reply: u64 = 0
++    pub pending: u64 = 0
++    pub missing: u64 = 0
++    pub unverified: u64 = 0
++    pub unmeasured: u64 = 0
++    pub clock_invalid: u64 = 0
++    pub neighbor_offered: u64 = 0
++    pub neighbor_completed: u64 = 0
++    pub neighbor_failed: u64 = 0
++    pub completed_us: LatencyQuantiles = LatencyQuantiles {}
++    pub offered_us: LatencyQuantiles = LatencyQuantiles {}
++    pub budget_us: u64 = LATENCY_BUDGET_US
++    pub deadline_origin: DeadlineOrigin = .IntervalStart
++}
++
++pub fn latency_ledger() -> LatencyLedger { LatencyLedger {} }
++
++pub fn latency_attempt_count(ledger: LatencyLedger) -> u64 { ledger.attempts.len() }
++
++pub fn latency_append(mut ledger: LatencyLedger, attempt: LatencyAttempt) fails { Fault } {
++    if ledger.attempts.len() >= MAX_LATENCY_ATTEMPTS { fail conflict("Incident ledger limit reached.") }
++    if attempt.budget_us == 0 { fail invalid("Use a positive latency budget.") }
++    if attempt.boundary == .Unsupported { fail invalid("Unsupported observation boundary.") }
++    if attempt.attempts == 0 || attempt.attempts > 3 {
++        fail invalid("Record one to three attempts for an offered operation.")
++    }
++    if attempt.outcome == .Answered && !attempt.accepted {
++        fail invalid("An answered operation must have been accepted.")
++    }
++    if attempt.outcome == .Refused && attempt.accepted {
++        fail invalid("A refused operation cannot be accepted.")
++    }
++    match attempt.outcome {
++        .Missing => {
++            if attempt.elapsed_us is .Some(_) || attempt.verified {
++                fail invalid("A missing attempt cannot have a measured verified reply.")
++            }
++        }
++        .Failed | .Refused | .Timeout | .LostReply | .Pending => {
++            if attempt.verified { fail invalid("A non-answer cannot be verified.") }
++        }
++        .Answered => {}
++    }
++    ledger.attempts.push(attempt)
++}
++
++pub fn latency_record_neighbor(mut ledger: LatencyLedger, load: NeighborLoad, completed: bool) fails { Fault } {
++    if ledger.neighbors.len() >= MAX_LATENCY_ATTEMPTS { fail conflict("Neighbor ledger limit reached.") }
++    ledger.neighbors.push(NeighborObservation { load,completed })
++}
++
++/// Nearest rank over the offered denominator: ceil(n*percent/100). Completed
++/// finite durations occupy the lowest ranks; omitted, failed and otherwise
++/// incomplete offers stay above them, so a rank beyond the finite values is
++/// absent instead of borrowing a faster sample.
++priv fn latency_rank(sorted: Vec<u64>,n: u64,percent: u64) -> Option<u64> {
++    let k = (n*percent+99)/100
++    if k == 0 || k > sorted.len() { return .None }
++    .Some(sorted[k-1])
++}
++
++priv fn latency_quantiles(sorted: Vec<u64>,n: u64) -> LatencyQuantiles {
++    LatencyQuantiles {
++        n,finite:sorted.len(),p50:latency_rank(sorted,n,50),p95:latency_rank(sorted,n,95),p99:latency_rank(sorted,n,99)
++    }
++}
++
++pub fn latency_summary(ledger: LatencyLedger,operation: IncidentOperation,load: NeighborLoad,
++    boundary: ObservationBoundary) -> LatencySummary fails { Fault } {
++    let summary = LatencySummary {}
++    let latencies: Vec<u64> = []
++    let budget = 0u64
++    let selected = false
++    let origin_selected = false
++    let origin: DeadlineOrigin = .IntervalStart
++    for attempt in ledger.attempts {
++        if attempt.operation != operation || attempt.load != load || attempt.boundary != boundary { continue }
++        if !selected {
++            budget = attempt.budget_us
++            selected = true
++        } else if attempt.budget_us != budget {
++            fail invalid("Use one latency budget per selection.")
++        }
++        if !origin_selected {
++            origin = attempt.deadline_origin
++            origin_selected = true
++        } else if attempt.deadline_origin != origin {
++            fail invalid("Use one deadline origin per selection.")
++        }
++        summary.offered += 1
++        if attempt.accepted { summary.accepted += 1 }
++        summary.attempts += attempt.attempts
++        if attempt.attempts > 1 { summary.retries += attempt.attempts-1 }
++        if !attempt.clock_valid {
++            summary.clock_invalid += 1
++            continue
++        }
++        match attempt.outcome {
++            .Missing => {
++                summary.missing += 1
++                continue
++            }
++            .Failed => {
++                summary.failed += 1
++                continue
++            }
++            .Refused => {
++                summary.refused += 1
++                continue
++            }
++            .Timeout => {
++                summary.timeout += 1
++                continue
++            }
++            .LostReply => {
++                summary.lost_reply += 1
++                continue
++            }
++            .Pending => {
++                summary.pending += 1
++                continue
++            }
++            .Answered => {
++                if !attempt.verified {
++                    summary.unverified += 1
++                    continue
++                }
++                let .Some(us) = attempt.elapsed_us else {
++                    summary.unmeasured += 1
++                    continue
++                }
++                summary.completed += 1
++                latencies.push(us)
++                if us <= budget { summary.on_time += 1 } else { summary.late += 1 }
++            }
++        }
++    }
++    if !selected { fail invalid("Select at least one recorded attempt.") }
++    for neighbor in ledger.neighbors {
++        if neighbor.load != load { continue }
++        summary.neighbor_offered += 1
++        if neighbor.completed { summary.neighbor_completed += 1 } else { summary.neighbor_failed += 1 }
++    }
++    latencies.sort()
++    summary.completed_us = latency_quantiles(latencies.clone(),summary.completed)
++    summary.offered_us = latency_quantiles(latencies,summary.offered)
++    summary.budget_us = budget
++    summary.deadline_origin = origin
++    summary
++}
++
++pub fn latency_p95_within_target(summary: LatencySummary) -> bool {
++    if summary.offered == 0 || summary.completed != summary.offered { return false }
++    if summary.failed != 0 || summary.refused != 0 || summary.timeout != 0 ||
++        summary.lost_reply != 0 || summary.pending != 0 || summary.missing != 0 ||
++        summary.unverified != 0 || summary.unmeasured != 0 || summary.clock_invalid != 0 {
++        return false
++    }
++    if summary.offered_us.p95 is .Some(us) { return us <= summary.budget_us }
++    false
++}
++
++pub fn latency_report(ledger: LatencyLedger,operation: IncidentOperation,load: NeighborLoad,
++    boundary: ObservationBoundary,metadata: LatencyMetadata) -> Doc fails { Fault } {
++    let summary = latency_summary(ledger,operation,load,boundary)?
++    let report = Doc {}
++    report.set("revision",metadata.revision.to_owned())
++    report.set("toolchain",metadata.toolchain.to_owned())
++    report.number("seed",metadata.seed)
++    report.number("warmup",metadata.warmup)
++    report.number("run_attempts",metadata.run_attempts)
++    report.number("concurrency",metadata.concurrency)
++    report.set("store",metadata.store.to_owned())
++    report.set("host",metadata.host.to_owned())
++    report.put("operation",operation)
++    report.put("load",load)
++    report.put("boundary",boundary)
++    report.put("deadline_origin",summary.deadline_origin)
++    report.put("summary",summary)
++    report.toggle("target_met",latency_p95_within_target(summary))
++    report
++}
+diff --git a/docs/verification/workspace.md b/docs/verification/workspace.md
+index 20709123acac927ba5b32c4ecc7f95bd2874a546..432a1886937ae5523b87da03bda15e97e945ca7c 100644
+--- a/docs/verification/workspace.md
++++ b/docs/verification/workspace.md
+@@ -26,6 +26,22 @@ blood test tests/state/session.blood --engine native
+ 
+ The sign-in budget model runs ten histories with two issued handles, a missing handle or an unissued handle, two verification outcomes and waits of one or seven seconds. It allows two slots, three failures and three idle seconds. Each state offers 16 actions. Checks include the instant before a deadline, recovery at equality, restart and a browser count that outlives a shorter process-wide wait.
+ 
++## Measure incident workspace routes
++
++| Model | Finite scope and invariant | Outside this proof |
++| --- | --- | --- |
++| [Incident workspace latency](../../tests/state/incident_latency.blood) | 307 states and 613 edges place up to two observations from 17 probes through the [shared accounting module](../../adapters/qualification/incident_latency.blood). Probes cover all eleven disjoint outcome classes (on time, late, failed, refused, timeout, lost reply, pending, missing, unverified, unmeasured and invalid clock), retries, quiet queue and detail reads, a mixed budget, a client boundary and a second deadline origin. A third probe is refused rather than looping; zero budget, unsupported boundary, verified failure, measured or verified missing reply, unaccepted answer, accepted refusal and attempt-count bounds are rejected without changing the ledger. Summaries require disjoint classes that sum to offered, completed equal on time plus late, one budget and one deadline origin per operation, load and boundary selection, exact nearest-rank p50/p95/p99 presence over completed and offered denominators, and the 200 ms target only with no incomplete outcome and a nonempty p95 at or below budget. | Network transport, browser rendering, concurrent threads or processes, sustained throughput, CPU, memory, disk growth, database contention and qualification of the 200 ms hypothesis. The finite model proves accounting and rejection rules only, not route authorization or store transactions; neighbor recording and load selection are checked by deterministic tests. |
++| [Native route smoke and accounting checks](../../tests/workspace/incident_latency.blood) | Deterministic accounting checks pin exact nearest rank at 3, 19, 20, 21, 99 and 100 offers with omitted or failed denominators, disjoint outcomes, the exact 200 ms boundary (200,000 us passes; 200,001 us fails), rejection without ledger growth, the 20,000-attempt limit, boundary and deadline-origin separation, load-keyed neighbor counts, and report serialization including deadline origin. The route smoke signs in synthetic responders and requesters, opens the real queue and detail routes and posts replies through the comment form against an isolated v25 store in quiet and deterministic one-neighbor modes. It records exact unmeasured ledgers with no wall-clock interval or target assertion, and checks complete redirect receipts (303 status, exact Location, canonical `See Other\n` body bytes, fixed Date, `Content-Type: text/plain`, `Content-Length: 10` and hardened headers), stored timeline authors and bodies, requester readback, hidden internal notes, unchanged state after a missing token, foreign tenant or duplicate form keys, replay, conflict, and tenant separation. | No wall-time latency, p50/p95/p99 observation, throughput or 200 ms result is collected here. The smoke's in-process request boundary is not browser, client or service latency; a separate concurrent benchmark run must measure client send-to-full-response time or command time with the shared ledger and its own metadata. Warm-up, sustained concurrency, fault injection, resources and sizing remain unmeasured. |
++
++The shared ledger separates observation boundaries so a later benchmark run cannot mix them. `InProcessRoute` covers one authenticated in-process HTTP/1.1 request including `TestReq` construction and per-call router compilation, HTTP framing, the workspace handler, command boundary and v25 store; it excludes form preparation, readback, reconciliation, browser and network transport. `ClientHttp` means client send-to-full-response-body; `Command` means one command interval including current authorization and encrypted store access. The deterministic smoke records no elapsed value and does not time these boundaries; a separate benchmark run must collect them with metadata, warm-up and concurrency.
++
++Run the finite model, accounting checks and bounded route smoke from the checkout root.
++
++```sh
++blood test tests/state/incident_latency.blood --engine native
++blood test tests/workspace/incident_latency.blood
++```
++
+ ## Send files and browse records
+ 
+ | Model | Finite scope and invariant | Outside this proof |
+diff --git a/tests/state/incident_latency.blood b/tests/state/incident_latency.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..c789c3fef03f4e77ee9d8e84ffdb21bacb76d2e9
+--- /dev/null
++++ b/tests/state/incident_latency.blood
+@@ -0,0 +1,244 @@
++namespace openmsp
++
++@derive(Copy)
++priv struct IncidentLatencyModel {}
++
++/// Seventeen probes bind the model to the shared accounting module: every
++/// disjoint outcome class, a retry count, both quiet operations, a second
++/// budget, a client boundary and a second deadline origin. Two probes fit
++/// one selection at a time.
++@derive(Copy,Eq,Hash,Show,std.Enum)
++priv enum IncidentProbe {
++    OnTime, Late, Failed, Refused, Timeout, LostReply, Pending, Missing,
++    Unverified, Unmeasured, ClockInvalid, Retried, QueueQuiet, DetailQuiet,
++    OtherBudget, ClientHttp, OtherOrigin
++}
++
++@derive(Copy,Eq,Hash,Show)
++priv struct IncidentPrefix {
++    priv first: Option<IncidentProbe> = .None
++    priv second: Option<IncidentProbe> = .None
++}
++
++@derive(Copy,Eq,Hash,Show)
++priv enum IncidentProbeAction { Submit(IncidentProbe), Restart }
++
++impl verify.Named<IncidentProbeAction> for IncidentLatencyModel {
++    fn action_name(_m: Self,a: IncidentProbeAction) -> str { std.text.show(a) }
++}
++
++priv fn incident_probe_attempt(probe: IncidentProbe) -> LatencyAttempt {
++    let base = LatencyAttempt {
++        operation:.Reply,load:.OneNeighbor,boundary:.InProcessRoute,elapsed_us:.Some(100u64),
++        outcome:.Answered,verified:true,accepted:true,attempts:1,clock_valid:true,
++        deadline_origin:.IntervalStart,budget_us:LATENCY_BUDGET_US
++    }
++    match probe {
++        .OnTime => base,
++        .Late => { let a = base; a.elapsed_us = .Some(LATENCY_BUDGET_US+1); a },
++        .Failed => { let a = base; a.outcome = .Failed; a.verified = false; a.elapsed_us = .Some(50u64); a },
++        .Refused => { let a = base; a.outcome = .Refused; a.accepted = false; a.verified = false; a.elapsed_us = .Some(5u64); a },
++        .Timeout => { let a = base; a.outcome = .Timeout; a.verified = false; a.elapsed_us = .None; a },
++        .LostReply => { let a = base; a.outcome = .LostReply; a.verified = false; a.elapsed_us = .None; a },
++        .Pending => { let a = base; a.outcome = .Pending; a.verified = false; a.elapsed_us = .None; a },
++        .Missing => { let a = base; a.outcome = .Missing; a.verified = false; a.elapsed_us = .None; a },
++        .Unverified => { let a = base; a.verified = false; a.elapsed_us = .Some(10u64); a },
++        .Unmeasured => { let a = base; a.elapsed_us = .None; a },
++        .ClockInvalid => { let a = base; a.clock_valid = false; a },
++        .Retried => { let a = base; a.attempts = 2u64; a },
++        .QueueQuiet => { let a = base; a.operation = .Queue; a.load = .Quiet; a },
++        .DetailQuiet => { let a = base; a.operation = .Detail; a.load = .Quiet; a },
++        .OtherBudget => { let a = base; a.budget_us = 100000u64; a },
++        .ClientHttp => { let a = base; a.boundary = .ClientHttp; a.deadline_origin = .Send; a },
++        .OtherOrigin => { let a = base; a.deadline_origin = .Scheduled; a },
++    }
++}
++
++priv fn incident_prefix_valid(s: IncidentPrefix) -> bool fails { Fault } {
++    let probes: Vec<IncidentProbe> = []
++    if s.first is .Some(first) { probes.push(first) }
++    if s.second is .Some(second) { probes.push(second) }
++    let ledger = latency_ledger()
++    for probe in probes {
++        latency_append(mut ledger,incident_probe_attempt(probe))?
++    }
++    for operation in IncidentOperation.values() {
++        for load in NeighborLoad.values() {
++            for boundary in ObservationBoundary.values() {
++                let offered = 0u64
++                let accepted = 0u64
++                let attempts_total = 0u64
++                let retries_total = 0u64
++                let on_time = 0u64
++                let late = 0u64
++                let failed = 0u64
++                let refused = 0u64
++                let timeout = 0u64
++                let lost_reply = 0u64
++                let pending = 0u64
++                let missing = 0u64
++                let unverified = 0u64
++                let unmeasured = 0u64
++                let clock_invalid = 0u64
++                let first_budget = false
++                let budget = 0u64
++                let mixed = false
++                let first_origin = false
++                let expected_origin: DeadlineOrigin = .IntervalStart
++                let mixed_origin = false
++                for probe in probes {
++                    let attempt = incident_probe_attempt(probe)
++                    if attempt.operation != operation || attempt.load != load || attempt.boundary != boundary { continue }
++                    offered += 1
++                    if attempt.accepted { accepted += 1 }
++                    attempts_total += attempt.attempts
++                    if attempt.attempts > 1 { retries_total += attempt.attempts-1 }
++                    if !first_budget {
++                        budget = attempt.budget_us
++                        first_budget = true
++                    } else if attempt.budget_us != budget {
++                        mixed = true
++                    }
++                    if !first_origin {
++                        expected_origin = attempt.deadline_origin
++                        first_origin = true
++                    } else if attempt.deadline_origin != expected_origin {
++                        mixed_origin = true
++                    }
++                    match probe {
++                        .OnTime | .OtherBudget | .OtherOrigin | .QueueQuiet | .DetailQuiet | .Retried | .ClientHttp => { on_time += 1 }
++                        .Late => { late += 1 }
++                        .Failed => { failed += 1 }
++                        .Refused => { refused += 1 }
++                        .Timeout => { timeout += 1 }
++                        .LostReply => { lost_reply += 1 }
++                        .Pending => { pending += 1 }
++                        .Missing => { missing += 1 }
++                        .Unverified => { unverified += 1 }
++                        .Unmeasured => { unmeasured += 1 }
++                        .ClockInvalid => { clock_invalid += 1 }
++                    }
++                }
++                if offered == 0 {
++                    if (try latency_summary(ledger,operation,load,boundary)).is_ok() { return false }
++                    continue
++                }
++                if mixed || mixed_origin {
++                    if (try latency_summary(ledger,operation,load,boundary)).is_ok() { return false }
++                    continue
++                }
++                let summary = latency_summary(ledger,operation,load,boundary)?
++                let completed = on_time+late
++                let bad = failed+refused+timeout+lost_reply+pending+missing+unverified+unmeasured+clock_invalid
++                let r50 = (offered*50+99)/100
++                let r95 = (offered*95+99)/100
++                let r99 = (offered*99+99)/100
++                let c50 = (completed*50+99)/100
++                let c95 = (completed*95+99)/100
++                let c99 = (completed*99+99)/100
++                let has_c50 = c50 > 0 && completed >= c50
++                let has_c95 = c95 > 0 && completed >= c95
++                let has_c99 = c99 > 0 && completed >= c99
++                let has_r50 = r50 > 0 && completed >= r50
++                let has_r95 = r95 > 0 && completed >= r95
++                let has_r99 = r99 > 0 && completed >= r99
++                let target = false
++                if bad == 0 && completed == offered {
++                    if summary.offered_us.p95 is .Some(us) && us <= budget { target = true }
++                }
++                if summary.offered != offered || summary.accepted != accepted ||
++                    summary.attempts != attempts_total || summary.retries != retries_total ||
++                    summary.completed != completed || summary.on_time != on_time || summary.late != late ||
++                    summary.failed != failed || summary.refused != refused || summary.timeout != timeout ||
++                    summary.lost_reply != lost_reply || summary.pending != pending || summary.missing != missing ||
++                    summary.unverified != unverified || summary.unmeasured != unmeasured ||
++                    summary.clock_invalid != clock_invalid || summary.neighbor_offered != 0 ||
++                    summary.neighbor_completed != 0 || summary.neighbor_failed != 0 ||
++                    summary.budget_us != budget || summary.deadline_origin != expected_origin ||
++                    bad+completed != offered ||
++                    summary.completed_us.n != completed || summary.completed_us.finite != completed ||
++                    summary.completed_us.p50.is_some() != has_c50 ||
++                    summary.completed_us.p95.is_some() != has_c95 ||
++                    summary.completed_us.p99.is_some() != has_c99 ||
++                    summary.offered_us.n != offered || summary.offered_us.finite != completed ||
++                    summary.offered_us.p50.is_some() != has_r50 ||
++                    summary.offered_us.p95.is_some() != has_r95 ||
++                    summary.offered_us.p99.is_some() != has_r99 ||
++                    latency_p95_within_target(summary) != target {
++                    return false
++                }
++            }
++        }
++    }
++    let before = latency_attempt_count(ledger)
++    let base = incident_probe_attempt(.OnTime)
++    let zero_budget = base
++    zero_budget.budget_us = 0u64
++    if (try latency_append(mut ledger,zero_budget)).is_ok() || latency_attempt_count(ledger) != before { return false }
++    let bad_boundary = base
++    bad_boundary.boundary = .Unsupported
++    if (try latency_append(mut ledger,bad_boundary)).is_ok() || latency_attempt_count(ledger) != before { return false }
++    let failed_verified = base
++    failed_verified.outcome = .Failed
++    failed_verified.verified = true
++    failed_verified.elapsed_us = .Some(50u64)
++    if (try latency_append(mut ledger,failed_verified)).is_ok() || latency_attempt_count(ledger) != before { return false }
++    let missing_measured = base
++    missing_measured.outcome = .Missing
++    missing_measured.verified = false
++    missing_measured.elapsed_us = .Some(1u64)
++    if (try latency_append(mut ledger,missing_measured)).is_ok() || latency_attempt_count(ledger) != before { return false }
++    let missing_verified = base
++    missing_verified.outcome = .Missing
++    missing_verified.verified = true
++    missing_verified.elapsed_us = .None
++    if (try latency_append(mut ledger,missing_verified)).is_ok() || latency_attempt_count(ledger) != before { return false }
++    let answered_unaccepted = base
++    answered_unaccepted.accepted = false
++    if (try latency_append(mut ledger,answered_unaccepted)).is_ok() || latency_attempt_count(ledger) != before { return false }
++    let refused_accepted = base
++    refused_accepted.outcome = .Refused
++    refused_accepted.accepted = true
++    refused_accepted.verified = false
++    refused_accepted.elapsed_us = .Some(1u64)
++    if (try latency_append(mut ledger,refused_accepted)).is_ok() || latency_attempt_count(ledger) != before { return false }
++    let zero_attempts = base
++    zero_attempts.attempts = 0u64
++    if (try latency_append(mut ledger,zero_attempts)).is_ok() || latency_attempt_count(ledger) != before { return false }
++    let too_many_attempts = base
++    too_many_attempts.attempts = 4u64
++    if (try latency_append(mut ledger,too_many_attempts)).is_ok() || latency_attempt_count(ledger) != before { return false }
++    true
++}
++
++impl verify.Model<IncidentPrefix,IncidentProbeAction> for IncidentLatencyModel {
++    fn init(_m: Self,mut out: Vec<IncidentPrefix>) { out.push(IncidentPrefix {}) }
++    fn actions(_m: Self,_s: IncidentPrefix,mut out: Vec<IncidentProbeAction>) {
++        out.push(.Restart)
++        for probe in IncidentProbe.values() { out.push(.Submit(probe)) }
++    }
++    fn step(_m: Self,s: IncidentPrefix,a: IncidentProbeAction) -> Option<IncidentPrefix> {
++        let next = s
++        match a {
++            .Restart => { next = IncidentPrefix {} }
++            .Submit(probe) => {
++                if s.first.is_none() { next.first = .Some(probe) }
++                else if s.second.is_none() { next.second = .Some(probe) }
++                else { return .None }
++            }
++        }
++        .Some(next)
++    }
++    fn check(_m: Self,s: IncidentPrefix,mut errors: Vec<verify.FailureId>) {
++        if !(incident_prefix_valid(s) ?? false) {
++            errors.push(verify.FailureId.invariant("IncidentLatency",.Custom(std.text.show(s))))
++        }
++    }
++}
++
++test "model: shared incident latency accounting keeps every outcome disjoint over offered and completed denominators" {
++    let spec = verify.spec<IncidentLatencyModel,IncidentPrefix,IncidentProbeAction>(IncidentLatencyModel {})
++    let run = spec.try_explore(.{ name:"IncidentLatency",deadlock:true })
++    run.verdict.assert_proved()
++    assert run.space.states_len() == 307 && run.space.generated_edges() == 613
++}
+diff --git a/tests/workspace/incident_latency.blood b/tests/workspace/incident_latency.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..50ceb108aa2efa5a0c4ea02872b525ebd1a75c40
+--- /dev/null
++++ b/tests/workspace/incident_latency.blood
+@@ -0,0 +1,693 @@
++namespace openmsp
++
++// Bounded in-process route smoke for the incident workspace. This file is
++// deterministic: it records synthetic observations without a wall-clock
++// interval and makes no latency or target claim. A separate benchmark run
++// (Stage 1) must use the shared ledger with an explicit boundary: either a
++// client send-to-full-response interval or a command interval, never mixed.
++priv const INCIDENT_SMOKE_SAMPLES: u64 = 3
++priv const INCIDENT_NEIGHBOR_BURST: u64 = 1
++
++priv fn incident_login(key: str) -> str needs { http.App } fails { Fault } {
++    form_cookie(http.call_req(form_request("/login","key=$key")))?
++}
++
++priv fn incident_workspace_fixture(path: str) -> Server
++    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
++    let s = transport_fixture(path)?
++    let owner = Principal { actor:"tester",role:.Owner,tenant:"*" }
++    let neighbor = field("slug","neighbor")
++    neighbor.set("display_name","Neighbor")
++    let _ = run_command(s.path,s.secret,owner,.CreateTenant,neighbor)?
++    s.keys.insert("responder",Principal { actor:"responder",tenant:"acme",role:.Operator })
++    s.keys.insert("neighbor-responder",Principal { actor:"neighbor-responder",tenant:"neighbor",role:.Operator })
++    s.keys.insert("neighbor-client",Principal { actor:"neighbor-client",tenant:"neighbor",role:.Requester })
++    let quiet = field("kind","TROUBLE_TICKET")
++    quiet.set("title","Quiet incident")
++    quiet.set("requester_pseudonym_id","client")
++    quiet.set("tenant_id","acme")
++    let _ = run_command(s.path,s.secret,owner,.CreateWorkItem,quiet)?
++    let busy = field("kind","TROUBLE_TICKET")
++    busy.set("title","Neighbor incident")
++    busy.set("requester_pseudonym_id","neighbor-client")
++    busy.set("tenant_id","neighbor")
++    let _ = run_command(s.path,s.secret,owner,.CreateWorkItem,busy)?
++    move s
++}
++
++priv fn incident_owner_entries(s: Server,tenant: str,key: str) -> Vec<Doc>
++    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
++    let owner = Principal { actor:"tester",role:.Owner,tenant:"*" }
++    let q = field("work_item_id",key)
++    q.set("tenant_id",tenant)
++    run_command(s.path,s.secret,owner,.ListTimelineEntries,q)?.items("entries")
++}
++
++priv fn incident_owner_note(s: Server,body: str,visibility: str) -> Doc
++    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
++    let owner = Principal { actor:"tester",role:.Owner,tenant:"*" }
++    let q = field("work_item_id","INC-1")
++    q.set("tenant_id","acme")
++    q.set("body_md",body)
++    q.set("visibility",visibility)
++    run_command(s.path,s.secret,owner,.AppendTimelineEntry,q)?
++}
++
++priv fn incident_comment_form_values(page: str) -> Doc fails { Fault } {
++    for item in page.split("<form") {
++        let fragment = item.split("</form>")[0].clone()
++        if !fragment.contains("name='action' value='comment'") { continue }
++        let values = Doc {}
++        for key in ["tenant","csrf","action_key","action","id"] {
++            values.set(key,hidden_value(fragment,key)?)
++        }
++        return values
++    }
++    fail missing("comment form")
++}
++
++priv fn incident_comment_body(values: Doc,visibility: str,marker: str) -> str fails { Fault } {
++    let body = "tenant=${values.require("tenant")?}&csrf=${values.require("csrf")?}&action_key=${values.require("action_key")?}&action=${values.require("action")?}&id=${values.require("id")?}&visibility=$visibility&body_md="
++    std.url.encode_component(mut body,marker)
++    body
++}
++
++priv fn incident_queue_page_ok(body: str) -> bool {
++    body.contains("aria-label=\"Work items\"") &&
++        body.contains("<code>INC-1 · Incident</code><strong>Quiet incident</strong>") &&
++        !body.contains("Neighbor incident")
++}
++
++priv fn incident_detail_page_ok(body: str) -> bool {
++    body.contains("<h1>Quiet incident</h1>") && body.contains("INC-1") &&
++        body.contains("Reply to requester") && body.contains("Add an update") &&
++        !body.contains("Neighbor incident")
++}
++
++// Pin the complete redirect receipt against the pinned http.Response.status
++// implementation: 303 status, exact Location, canonical "See Other\n" body
++// bytes, fixed testkit Date, Content-Type text/plain, Content-Length 10 and
++// every hardened workspace header, with no extra headers.
++priv fn incident_redirect_exact(response: http.TestRes,location: str) -> bool {
++    if response.error.is_some() || response.saw_continue || response.closed || response.status != 303 {
++        return false
++    }
++    if response.body.view_of() != b"See Other\n" { return false }
++    let expected: Vec<(str,str)> = [
++        ("Date","Mon, 02 Nov 2026 23:15:04 GMT"),
++        ("Location",location.to_owned()),
++        ("Cache-Control","no-store"),
++        ("X-Content-Type-Options","nosniff"),
++        ("Content-Security-Policy","default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
++        ("Referrer-Policy","same-origin"),
++        ("Permissions-Policy","camera=(), microphone=(), geolocation=()"),
++        ("Content-Type","text/plain"),
++        ("Content-Length","10")
++    ]
++    response.headers == expected
++}
++
++priv fn incident_reply_verified(s: Server,cookie: str,location: str,marker: str,author: str,tenant: str,key: str)
++    -> bool needs { http.App,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
++    let response = visit(location,cookie)
++    if response.status != 200 { return false }
++    let body = response.body_text()?
++    if !body.contains(marker) || body.contains("Neighbor update") { return false }
++    let entries = incident_owner_entries(s,tenant,key)?
++    if entries.is_empty() { return false }
++    let latest = entries[0]
++    latest.text("body_tokenized_md") == marker && latest.text("visibility") == "PUBLIC_REQUESTER" &&
++        latest.text("author_pseudonym_id") == author && latest.text("work_item_id") == key &&
++        latest.text("tenant_id") == tenant
++}
++
++priv fn incident_observe_queue(mut ledger: LatencyLedger,mode: NeighborLoad,cookie: str,path: str)
++    needs { http.App } fails { Fault,std.Malformed } {
++    let response = visit(path,cookie)
++    let verified = if response.status == 200 { incident_queue_page_ok(response.body_text()?) } else { false }
++    let outcome: AttemptOutcome = if response.status == 200 { .Answered } else { .Failed }
++    latency_append(mut ledger,LatencyAttempt {
++        operation:.Queue,load:mode,boundary:.InProcessRoute,elapsed_us:.None,outcome,verified,
++        accepted:true,attempts:1,clock_valid:true,deadline_origin:.IntervalStart,
++        budget_us:LATENCY_BUDGET_US
++    })?
++}
++
++priv fn incident_observe_detail(mut ledger: LatencyLedger,mode: NeighborLoad,cookie: str,path: str)
++    needs { http.App } fails { Fault,std.Malformed } {
++    let response = visit(path,cookie)
++    let verified = if response.status == 200 { incident_detail_page_ok(response.body_text()?) } else { false }
++    let outcome: AttemptOutcome = if response.status == 200 { .Answered } else { .Failed }
++    latency_append(mut ledger,LatencyAttempt {
++        operation:.Detail,load:mode,boundary:.InProcessRoute,elapsed_us:.None,outcome,verified,
++        accepted:true,attempts:1,clock_valid:true,deadline_origin:.IntervalStart,
++        budget_us:LATENCY_BUDGET_US
++    })?
++}
++
++priv fn incident_observe_reply(s: Server,mut ledger: LatencyLedger,mode: NeighborLoad,cookie: str,
++    detail_path: str,marker: str) needs { http.App,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
++    // Preparation fetches the signed form outside the measured interval.
++    let prepared = visit(detail_path,cookie)
++    if prepared.status != 200 { fail conflict("detail preparation failed") }
++    let values = incident_comment_form_values(prepared.body_text()?)?
++    let body = incident_comment_body(values,"PUBLIC_REQUESTER",marker)?
++    let response = http.call_req(form_request("/app/item",body,cookie))
++    let receipt = incident_redirect_exact(response,detail_path)
++    let verified = if receipt {
++        incident_reply_verified(s,cookie,detail_path,marker,"responder","acme","INC-1")?
++    } else { false }
++    let outcome: AttemptOutcome = if response.status == 303 { .Answered } else { .Failed }
++    latency_append(mut ledger,LatencyAttempt {
++        operation:.Reply,load:mode,boundary:.InProcessRoute,elapsed_us:.None,outcome,verified,
++        accepted:true,attempts:1,clock_valid:true,deadline_origin:.IntervalStart,
++        budget_us:LATENCY_BUDGET_US
++    })?
++}
++
++priv fn incident_neighbor_write(cookie: str,detail_path: str,marker: str)
++    needs { http.App } fails { Fault,std.Malformed } {
++    let prepared = visit(detail_path,cookie)
++    if prepared.status != 200 { return false }
++    let values = incident_comment_form_values(prepared.body_text()?)?
++    let body = incident_comment_body(values,"PUBLIC_REQUESTER",marker)?
++    let response = http.call_req(form_request("/app/item",body,cookie))
++    incident_redirect_exact(response,detail_path)
++}
++
++priv fn incident_mode_smoke(mode: NeighborLoad,path: str) needs { std.test.Asserts } fails { Fault,std.Malformed } {
++    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
++        std.sim.TapeCtrl.seed(554)
++        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
++        let s = incident_workspace_fixture(path)?
++        assert inspect_store(s.path,s.secret,"")?.format == "openmsp/v25/aes-256-gcm"
++        let ledger = latency_ledger()
++        provide { Web(s.clone()) } {
++            let cookie = incident_login("responder")?
++            let neighbor_cookie = incident_login("neighbor-responder")?
++            let queue_path = "/app/queue?tenant=acme"
++            let detail_path = "/app/item?tenant=acme&id=INC-1"
++            let neighbor_detail = "/app/item?tenant=neighbor&id=INC-1"
++            let neighbor_counter = 0u64
++            let reply_counter = 0u64
++            for _ in 0..INCIDENT_SMOKE_SAMPLES {
++                if mode == .OneNeighbor {
++                    for _ in 0..INCIDENT_NEIGHBOR_BURST {
++                        neighbor_counter += 1
++                        let written = incident_neighbor_write(neighbor_cookie,neighbor_detail,"Neighbor update $neighbor_counter")?
++                        latency_record_neighbor(mut ledger,mode,written)?
++                        if !written { fail conflict("neighbor update failed") }
++                    }
++                }
++                incident_observe_queue(mut ledger,mode,cookie,queue_path)?
++                if mode == .OneNeighbor {
++                    for _ in 0..INCIDENT_NEIGHBOR_BURST {
++                        neighbor_counter += 1
++                        let written = incident_neighbor_write(neighbor_cookie,neighbor_detail,"Neighbor update $neighbor_counter")?
++                        latency_record_neighbor(mut ledger,mode,written)?
++                        if !written { fail conflict("neighbor update failed") }
++                    }
++                }
++                incident_observe_detail(mut ledger,mode,cookie,detail_path)?
++                if mode == .OneNeighbor {
++                    for _ in 0..INCIDENT_NEIGHBOR_BURST {
++                        neighbor_counter += 1
++                        let written = incident_neighbor_write(neighbor_cookie,neighbor_detail,"Neighbor update $neighbor_counter")?
++                        latency_record_neighbor(mut ledger,mode,written)?
++                        if !written { fail conflict("neighbor update failed") }
++                    }
++                }
++                reply_counter += 1
++                incident_observe_reply(s,mut ledger,mode,cookie,detail_path,"Incident reply $reply_counter")?
++            }
++            let expected_neighbors = if mode == .OneNeighbor {
++                INCIDENT_SMOKE_SAMPLES*3*INCIDENT_NEIGHBOR_BURST
++            } else { 0u64 }
++            assert latency_attempt_count(ledger) == INCIDENT_SMOKE_SAMPLES*3
++            for operation in IncidentOperation.values() {
++                let summary = latency_summary(ledger,operation,mode,.InProcessRoute)?
++                assert summary.offered == INCIDENT_SMOKE_SAMPLES && summary.accepted == INCIDENT_SMOKE_SAMPLES
++                assert summary.attempts == INCIDENT_SMOKE_SAMPLES && summary.retries == 0
++                assert summary.completed == 0 && summary.on_time == 0 && summary.late == 0
++                assert summary.failed == 0 && summary.refused == 0 && summary.timeout == 0 &&
++                    summary.lost_reply == 0 && summary.pending == 0
++                assert summary.missing == 0 && summary.unverified == 0 &&
++                    summary.unmeasured == INCIDENT_SMOKE_SAMPLES && summary.clock_invalid == 0
++                assert summary.completed_us.n == 0 && summary.completed_us.finite == 0
++                assert summary.completed_us.p50.is_none() && summary.completed_us.p95.is_none() && summary.completed_us.p99.is_none()
++                assert summary.offered_us.n == INCIDENT_SMOKE_SAMPLES && summary.offered_us.finite == 0
++                assert summary.offered_us.p50.is_none() && summary.offered_us.p95.is_none() && summary.offered_us.p99.is_none()
++                assert summary.budget_us == LATENCY_BUDGET_US && !latency_p95_within_target(summary)
++                assert summary.neighbor_offered == expected_neighbors &&
++                    summary.neighbor_completed == expected_neighbors && summary.neighbor_failed == 0
++            }
++            let entries = incident_owner_entries(s,"acme","INC-1")?
++            assert entries.len() == INCIDENT_SMOKE_SAMPLES
++            for i in 0..entries.len() {
++                assert entries[i].text("body_tokenized_md") == "Incident reply ${INCIDENT_SMOKE_SAMPLES-i}"
++                assert entries[i].text("visibility") == "PUBLIC_REQUESTER"
++                assert entries[i].text("author_pseudonym_id") == "responder"
++                assert entries[i].text("work_item_id") == "INC-1"
++                assert entries[i].text("tenant_id") == "acme"
++            }
++            let neighbor_entries = incident_owner_entries(s,"neighbor","INC-1")?
++            assert neighbor_entries.len() == expected_neighbors
++            for i in 0..neighbor_entries.len() {
++                assert neighbor_entries[i].text("body_tokenized_md") == "Neighbor update ${neighbor_entries.len()-i}"
++                assert neighbor_entries[i].text("author_pseudonym_id") == "neighbor-responder"
++                assert neighbor_entries[i].text("tenant_id") == "neighbor"
++            }
++            let target_page = visit(detail_path,cookie).body_text()?
++            assert !target_page.contains("Neighbor update")
++            let neighbor_page = visit(neighbor_detail,neighbor_cookie).body_text()?
++            assert !neighbor_page.contains("Incident reply")
++        }
++    }
++}
++
++priv fn incident_rejection_control() needs { std.test.Asserts } fails { Fault,std.Malformed } {
++    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
++        std.sim.TapeCtrl.seed(554)
++        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
++        let s = incident_workspace_fixture("/incident-latency/reject.db")?
++        assert inspect_store(s.path,s.secret,"")?.format == "openmsp/v25/aes-256-gcm"
++        provide { Web(s.clone()) } {
++            let cookie = incident_login("responder")?
++            let requester = incident_login(TEST_CLIENT)?
++            let neighbor_cookie = incident_login("neighbor-responder")?
++            let neighbor_requester = incident_login("neighbor-client")?
++            let detail_path = "/app/item?tenant=acme&id=INC-1"
++            let neighbor_detail = "/app/item?tenant=neighbor&id=INC-1"
++            assert visit(neighbor_detail,cookie).status == 403
++            assert visit(detail_path,neighbor_cookie).status == 403
++            assert visit(neighbor_detail,requester).status == 403
++            let detail = visit(detail_path,cookie)
++            assert detail.status == 200
++            let values = incident_comment_form_values(detail.body_text()?)?
++            let marker = "Confirmed dry"
++            let valid = incident_comment_body(values,"PUBLIC_REQUESTER",marker)?
++            let csrf = values.require("csrf")?
++            let action_key = values.require("action_key")?
++            let missing = valid.replace("&csrf=$csrf","")
++            assert missing != valid
++            let before = inspect_store(s.path,s.secret,"")?
++            let rejected = http.call_req(form_request("/app/item",missing,cookie))
++            assert rejected.status == 403
++            let foreign = valid.replace("tenant=acme","tenant=neighbor")
++            assert foreign != valid
++            let crossed = http.call_req(form_request("/app/item",foreign,cookie))
++            assert crossed.status == 403
++            let duplicate_tenant = valid.replace("tenant=acme","tenant=acme&tenant=acme")
++            assert duplicate_tenant != valid
++            assert http.call_req(form_request("/app/item",duplicate_tenant,cookie)).status == 400
++            let duplicate_csrf = valid.replace("csrf=$csrf","csrf=$csrf&csrf=$csrf")
++            assert duplicate_csrf != valid
++            assert http.call_req(form_request("/app/item",duplicate_csrf,cookie)).status == 400
++            let duplicate_key = valid.replace("action_key=$action_key","action_key=$action_key&action_key=$action_key")
++            assert duplicate_key != valid
++            assert http.call_req(form_request("/app/item",duplicate_key,cookie)).status == 400
++            let duplicate_body = valid.replace("body_md=","body_md=Other&body_md=")
++            assert duplicate_body != valid
++            assert http.call_req(form_request("/app/item",duplicate_body,cookie)).status == 400
++            let after = inspect_store(s.path,s.secret,"")?
++            assert after.snapshot_id == before.snapshot_id && after.rows == before.rows && after.receipts == before.receipts
++            assert incident_owner_entries(s,"acme","INC-1")?.is_empty()
++            let sent = http.call_req(form_request("/app/item",valid,cookie))
++            assert incident_redirect_exact(sent,detail_path)
++            let saved = inspect_store(s.path,s.secret,"")?
++            assert saved.snapshot_id != before.snapshot_id && saved.receipts == before.receipts+1
++            assert incident_reply_verified(s,cookie,detail_path,marker,"responder","acme","INC-1")?
++            let requester_detail = visit(detail_path,requester)
++            assert requester_detail.status == 200
++            assert requester_detail.body_text()?.contains(marker)
++            let replay = http.call_req(form_request("/app/item",valid,cookie))
++            assert incident_redirect_exact(replay,detail_path)
++            let conflict = http.call_req(form_request("/app/item",incident_comment_body(values,"PUBLIC_REQUESTER","Different answer")?,cookie))
++            assert conflict.status == 409
++            let unchanged = inspect_store(s.path,s.secret,"")?
++            assert unchanged.snapshot_id == saved.snapshot_id
++            let entries = incident_owner_entries(s,"acme","INC-1")?
++            assert entries.len() == 1 && entries[0].text("body_tokenized_md") == marker
++            assert entries[0].text("author_pseudonym_id") == "responder" && entries[0].text("visibility") == "PUBLIC_REQUESTER"
++            let _ = incident_owner_note(s,"Tenant staff note","TENANT_INTERNAL")?
++            let _ = incident_owner_note(s,"Provider staff note","MSP_INTERNAL")?
++            let operator_html = visit(detail_path,cookie).body_text()?
++            assert operator_html.contains(marker) && operator_html.contains("Tenant staff note") &&
++                operator_html.contains("Provider staff note")
++            let requester_html = visit(detail_path,requester).body_text()?
++            assert requester_html.contains(marker) && !requester_html.contains("Tenant staff note") &&
++                !requester_html.contains("Provider staff note")
++            assert incident_owner_entries(s,"acme","INC-1")?.len() == 3
++            let neighbor_html = visit(neighbor_detail,neighbor_requester).body_text()?
++            assert neighbor_html.contains("Neighbor incident") && !neighbor_html.contains(marker)
++            assert visit(detail_path,neighbor_requester).status == 403
++        }
++    }
++}
++
++priv fn incident_base_attempt() -> LatencyAttempt {
++    LatencyAttempt {
++        operation:.Reply,load:.Quiet,boundary:.InProcessRoute,elapsed_us:.Some(100u64),
++        outcome:.Answered,verified:true,accepted:true,attempts:1,clock_valid:true,
++        deadline_origin:.IntervalStart,budget_us:LATENCY_BUDGET_US
++    }
++}
++
++priv fn incident_counted_ledger(completed: u64,failed: u64) -> LatencyLedger fails { Fault } {
++    let ledger = latency_ledger()
++    for i in 0..completed {
++        let attempt = incident_base_attempt()
++        attempt.elapsed_us = .Some(i+1)
++        latency_append(mut ledger,attempt)?
++    }
++    for _ in 0..failed {
++        let attempt = incident_base_attempt()
++        attempt.outcome = .Failed
++        attempt.verified = false
++        attempt.elapsed_us = .Some(1u64)
++        latency_append(mut ledger,attempt)?
++    }
++    ledger
++}
++
++test "incident nearest rank is exact at 19, 20, 21, 99 and 100 offers and keeps omitted offers in the denominator" {
++    let one = incident_counted_ledger(1,2)?
++    let one_summary = latency_summary(one,.Reply,.Quiet,.InProcessRoute)?
++    assert one_summary.offered == 3 && one_summary.completed == 1
++    assert one_summary.completed_us.p50 == .Some(1) && one_summary.completed_us.p95 == .Some(1) && one_summary.completed_us.p99 == .Some(1)
++    assert one_summary.offered_us.p50.is_none() && one_summary.offered_us.p95.is_none() && one_summary.offered_us.p99.is_none()
++    let two = incident_counted_ledger(2,1)?
++    let two_summary = latency_summary(two,.Reply,.Quiet,.InProcessRoute)?
++    assert two_summary.offered == 3 && two_summary.completed == 2
++    assert two_summary.completed_us.p50 == .Some(1) && two_summary.completed_us.p95 == .Some(2)
++    assert two_summary.offered_us.p50 == .Some(2) && two_summary.offered_us.p95.is_none()
++    let omitted = incident_counted_ledger(1,0)?
++    for _ in 0..2 {
++        let attempt = incident_base_attempt()
++        attempt.outcome = .Missing
++        attempt.verified = false
++        attempt.elapsed_us = .None
++        latency_append(mut omitted,attempt)?
++    }
++    let omitted_summary = latency_summary(omitted,.Reply,.Quiet,.InProcessRoute)?
++    assert omitted_summary.offered == 3 && omitted_summary.completed == 1 && omitted_summary.missing == 2
++    assert omitted_summary.offered_us.p50.is_none()
++
++    let nineteen_short = latency_summary(incident_counted_ledger(18,1)?,.Reply,.Quiet,.InProcessRoute)?
++    assert nineteen_short.offered == 19 && nineteen_short.completed == 18
++    assert nineteen_short.offered_us.p95.is_none() && nineteen_short.completed_us.p95 == .Some(18)
++    let nineteen_full = latency_summary(incident_counted_ledger(19,0)?,.Reply,.Quiet,.InProcessRoute)?
++    assert nineteen_full.offered_us.p95 == .Some(19) && nineteen_full.offered_us.p99 == .Some(19)
++    let twenty_short = latency_summary(incident_counted_ledger(18,2)?,.Reply,.Quiet,.InProcessRoute)?
++    assert twenty_short.offered == 20 && twenty_short.offered_us.p95.is_none()
++    let twenty_exact = latency_summary(incident_counted_ledger(19,1)?,.Reply,.Quiet,.InProcessRoute)?
++    assert twenty_exact.offered_us.p95 == .Some(19) && twenty_exact.offered_us.p99.is_none()
++    assert twenty_exact.completed_us.p99 == .Some(19)
++    let twenty_one_short = latency_summary(incident_counted_ledger(19,2)?,.Reply,.Quiet,.InProcessRoute)?
++    assert twenty_one_short.offered == 21 && twenty_one_short.offered_us.p95.is_none()
++    let twenty_one_exact = latency_summary(incident_counted_ledger(20,1)?,.Reply,.Quiet,.InProcessRoute)?
++    assert twenty_one_exact.offered_us.p95 == .Some(20) && twenty_one_exact.offered_us.p99.is_none()
++
++    let ninety_nine_short = latency_summary(incident_counted_ledger(98,1)?,.Reply,.Quiet,.InProcessRoute)?
++    assert ninety_nine_short.offered == 99 && ninety_nine_short.offered_us.p99.is_none()
++    assert ninety_nine_short.offered_us.p95 == .Some(95) && ninety_nine_short.offered_us.p50 == .Some(50)
++    let ninety_nine_full = latency_summary(incident_counted_ledger(99,0)?,.Reply,.Quiet,.InProcessRoute)?
++    assert ninety_nine_full.offered_us.p99 == .Some(99) && ninety_nine_full.offered_us.p95 == .Some(95)
++    assert ninety_nine_full.offered_us.p50 == .Some(50)
++    let hundred_short = latency_summary(incident_counted_ledger(98,2)?,.Reply,.Quiet,.InProcessRoute)?
++    assert hundred_short.offered == 100 && hundred_short.offered_us.p99.is_none()
++    assert hundred_short.offered_us.p95 == .Some(95)
++    let hundred_exact = latency_summary(incident_counted_ledger(99,1)?,.Reply,.Quiet,.InProcessRoute)?
++    assert hundred_exact.offered_us.p99 == .Some(99) && hundred_exact.offered_us.p95 == .Some(95)
++    assert hundred_exact.offered_us.p50 == .Some(50)
++    let hundred_full = latency_summary(incident_counted_ledger(100,0)?,.Reply,.Quiet,.InProcessRoute)?
++    assert hundred_full.offered_us.p99 == .Some(99) && hundred_full.offered_us.p95 == .Some(95)
++    assert hundred_full.offered_us.p50 == .Some(50)
++}
++
++test "incident outcome classes are disjoint and the 200 ms target has exact deterministic boundaries" {
++    let ledger = latency_ledger()
++    let on_time = incident_base_attempt()
++    latency_append(mut ledger,on_time)?
++    let late = incident_base_attempt()
++    late.elapsed_us = .Some(LATENCY_BUDGET_US+1)
++    latency_append(mut ledger,late)?
++    let failed = incident_base_attempt()
++    failed.outcome = .Failed
++    failed.verified = false
++    failed.elapsed_us = .Some(50u64)
++    latency_append(mut ledger,failed)?
++    let refused = incident_base_attempt()
++    refused.outcome = .Refused
++    refused.accepted = false
++    refused.verified = false
++    refused.elapsed_us = .Some(5u64)
++    latency_append(mut ledger,refused)?
++    let timeout = incident_base_attempt()
++    timeout.outcome = .Timeout
++    timeout.verified = false
++    timeout.elapsed_us = .None
++    latency_append(mut ledger,timeout)?
++    let lost_reply = incident_base_attempt()
++    lost_reply.outcome = .LostReply
++    lost_reply.verified = false
++    lost_reply.elapsed_us = .None
++    latency_append(mut ledger,lost_reply)?
++    let pending = incident_base_attempt()
++    pending.outcome = .Pending
++    pending.verified = false
++    pending.elapsed_us = .None
++    latency_append(mut ledger,pending)?
++    let missing = incident_base_attempt()
++    missing.outcome = .Missing
++    missing.verified = false
++    missing.elapsed_us = .None
++    latency_append(mut ledger,missing)?
++    let unverified = incident_base_attempt()
++    unverified.verified = false
++    unverified.elapsed_us = .Some(10u64)
++    latency_append(mut ledger,unverified)?
++    let unmeasured = incident_base_attempt()
++    unmeasured.elapsed_us = .None
++    latency_append(mut ledger,unmeasured)?
++    let clock_invalid = incident_base_attempt()
++    clock_invalid.clock_valid = false
++    latency_append(mut ledger,clock_invalid)?
++    let summary = latency_summary(ledger,.Reply,.Quiet,.InProcessRoute)?
++    assert summary.offered == 11 && summary.accepted == 10 && summary.attempts == 11 && summary.retries == 0
++    assert summary.completed == 2 && summary.on_time == 1 && summary.late == 1
++    assert summary.failed == 1 && summary.refused == 1 && summary.timeout == 1 && summary.lost_reply == 1
++    assert summary.pending == 1 && summary.missing == 1 && summary.unverified == 1 && summary.unmeasured == 1
++    assert summary.clock_invalid == 1
++    assert summary.failed+summary.refused+summary.timeout+summary.lost_reply+summary.pending+
++        summary.missing+summary.unverified+summary.unmeasured+summary.clock_invalid+summary.completed == summary.offered
++    assert summary.completed_us.n == 2 && summary.completed_us.finite == 2
++    assert summary.completed_us.p50 == .Some(100) && summary.completed_us.p95 == .Some(LATENCY_BUDGET_US+1)
++    assert summary.offered_us.n == 11 && summary.offered_us.finite == 2
++    assert summary.offered_us.p50.is_none() && summary.offered_us.p95.is_none() && summary.offered_us.p99.is_none()
++    assert !latency_p95_within_target(summary)
++
++    let boundary = latency_ledger()
++    let exact = incident_base_attempt()
++    exact.elapsed_us = .Some(LATENCY_BUDGET_US)
++    latency_append(mut boundary,exact)?
++    let exact_summary = latency_summary(boundary,.Reply,.Quiet,.InProcessRoute)?
++    assert exact_summary.on_time == 1 && exact_summary.late == 0 && exact_summary.offered_us.p95 == .Some(LATENCY_BUDGET_US)
++    assert latency_p95_within_target(exact_summary)
++    let over = latency_ledger()
++    let over_attempt = incident_base_attempt()
++    over_attempt.elapsed_us = .Some(LATENCY_BUDGET_US+1)
++    latency_append(mut over,over_attempt)?
++    let over_summary = latency_summary(over,.Reply,.Quiet,.InProcessRoute)?
++    assert over_summary.on_time == 0 && over_summary.late == 1 && over_summary.offered_us.p95 == .Some(LATENCY_BUDGET_US+1)
++    assert !latency_p95_within_target(over_summary)
++
++    let percentile_ok = latency_ledger()
++    for _ in 0..19 {
++        let fast = incident_base_attempt()
++        fast.elapsed_us = .Some(LATENCY_BUDGET_US)
++        latency_append(mut percentile_ok,fast)?
++    }
++    latency_append(mut percentile_ok,over_attempt)?
++    let ok_summary = latency_summary(percentile_ok,.Reply,.Quiet,.InProcessRoute)?
++    assert ok_summary.offered == 20 && ok_summary.offered_us.p95 == .Some(LATENCY_BUDGET_US)
++    assert latency_p95_within_target(ok_summary)
++    let percentile_bad = latency_ledger()
++    for _ in 0..18 {
++        let fast = incident_base_attempt()
++        fast.elapsed_us = .Some(LATENCY_BUDGET_US)
++        latency_append(mut percentile_bad,fast)?
++    }
++    latency_append(mut percentile_bad,over_attempt)?
++    latency_append(mut percentile_bad,over_attempt)?
++    let bad_summary = latency_summary(percentile_bad,.Reply,.Quiet,.InProcessRoute)?
++    assert bad_summary.offered == 20 && bad_summary.offered_us.p95 == .Some(LATENCY_BUDGET_US+1)
++    assert !latency_p95_within_target(bad_summary)
++}
++
++test "incident ledger rejects contradictory observations, mixed budgets, unsupported selections and the 20,000 limit" {
++    let empty = latency_ledger()
++    assert (try latency_summary(empty,.Reply,.Quiet,.InProcessRoute)).is_err()
++    let ledger = latency_ledger()
++    latency_append(mut ledger,incident_base_attempt())?
++    let before = latency_attempt_count(ledger)
++    let zero_budget = incident_base_attempt()
++    zero_budget.budget_us = 0u64
++    if (try latency_append(mut ledger,zero_budget)).is_ok() || latency_attempt_count(ledger) != before {
++        fail conflict("zero budget was accepted or changed the ledger")
++    }
++    let bad_boundary = incident_base_attempt()
++    bad_boundary.boundary = .Unsupported
++    if (try latency_append(mut ledger,bad_boundary)).is_ok() || latency_attempt_count(ledger) != before {
++        fail conflict("unsupported boundary was accepted or changed the ledger")
++    }
++    let failed_verified = incident_base_attempt()
++    failed_verified.outcome = .Failed
++    failed_verified.verified = true
++    failed_verified.elapsed_us = .Some(50u64)
++    if (try latency_append(mut ledger,failed_verified)).is_ok() || latency_attempt_count(ledger) != before {
++        fail conflict("verified failure was accepted or changed the ledger")
++    }
++    let missing_measured = incident_base_attempt()
++    missing_measured.outcome = .Missing
++    missing_measured.verified = false
++    missing_measured.elapsed_us = .Some(1u64)
++    if (try latency_append(mut ledger,missing_measured)).is_ok() || latency_attempt_count(ledger) != before {
++        fail conflict("measured missing reply was accepted or changed the ledger")
++    }
++    let missing_verified = incident_base_attempt()
++    missing_verified.outcome = .Missing
++    missing_verified.verified = true
++    missing_verified.elapsed_us = .None
++    if (try latency_append(mut ledger,missing_verified)).is_ok() || latency_attempt_count(ledger) != before {
++        fail conflict("verified missing reply was accepted or changed the ledger")
++    }
++    let answered_unaccepted = incident_base_attempt()
++    answered_unaccepted.accepted = false
++    if (try latency_append(mut ledger,answered_unaccepted)).is_ok() || latency_attempt_count(ledger) != before {
++        fail conflict("unaccepted answer was accepted or changed the ledger")
++    }
++    let refused_accepted = incident_base_attempt()
++    refused_accepted.outcome = .Refused
++    refused_accepted.accepted = true
++    refused_accepted.verified = false
++    refused_accepted.elapsed_us = .Some(1u64)
++    if (try latency_append(mut ledger,refused_accepted)).is_ok() || latency_attempt_count(ledger) != before {
++        fail conflict("accepted refusal was accepted or changed the ledger")
++    }
++    let zero_attempts = incident_base_attempt()
++    zero_attempts.attempts = 0u64
++    if (try latency_append(mut ledger,zero_attempts)).is_ok() || latency_attempt_count(ledger) != before {
++        fail conflict("zero attempt count was accepted or changed the ledger")
++    }
++    let too_many_attempts = incident_base_attempt()
++    too_many_attempts.attempts = 4u64
++    if (try latency_append(mut ledger,too_many_attempts)).is_ok() || latency_attempt_count(ledger) != before {
++        fail conflict("four attempts were accepted or changed the ledger")
++    }
++    assert latency_summary(ledger,.Reply,.Quiet,.InProcessRoute)?.offered == 1
++    assert (try latency_summary(ledger,.Reply,.OneNeighbor,.InProcessRoute)).is_err()
++    assert (try latency_summary(ledger,.Reply,.Quiet,.ClientHttp)).is_err()
++    let mixed = latency_ledger()
++    latency_append(mut mixed,incident_base_attempt())?
++    let other_budget = incident_base_attempt()
++    other_budget.budget_us = 100000u64
++    latency_append(mut mixed,other_budget)?
++    assert (try latency_summary(mixed,.Reply,.Quiet,.InProcessRoute)).is_err()
++    let client = latency_ledger()
++    let client_attempt = incident_base_attempt()
++    client_attempt.boundary = .ClientHttp
++    client_attempt.deadline_origin = .Send
++    latency_append(mut client,client_attempt)?
++    assert (try latency_summary(client,.Reply,.Quiet,.InProcessRoute)).is_err()
++    let client_summary = latency_summary(client,.Reply,.Quiet,.ClientHttp)?
++    assert client_summary.offered == 1 && client_summary.on_time == 1
++    assert client_summary.deadline_origin == .Send
++    assert (try latency_summary(client,.Reply,.Quiet,.Command)).is_err()
++    latency_record_neighbor(mut client,.Quiet,true)?
++    latency_record_neighbor(mut client,.Quiet,false)?
++    let neighbor_summary = latency_summary(client,.Reply,.Quiet,.ClientHttp)?
++    assert neighbor_summary.neighbor_offered == 2 && neighbor_summary.neighbor_completed == 1 &&
++        neighbor_summary.neighbor_failed == 1
++    let mixed_origin = latency_ledger()
++    let send_origin = incident_base_attempt()
++    send_origin.boundary = .ClientHttp
++    send_origin.deadline_origin = .Send
++    latency_append(mut mixed_origin,send_origin)?
++    let interval_origin = incident_base_attempt()
++    interval_origin.boundary = .ClientHttp
++    interval_origin.deadline_origin = .IntervalStart
++    latency_append(mut mixed_origin,interval_origin)?
++    assert (try latency_summary(mixed_origin,.Reply,.Quiet,.ClientHttp)).is_err()
++    let scheduled_ledger = latency_ledger()
++    let scheduled_attempt = incident_base_attempt()
++    scheduled_attempt.deadline_origin = .Scheduled
++    latency_append(mut scheduled_ledger,scheduled_attempt)?
++    assert latency_summary(scheduled_ledger,.Reply,.Quiet,.InProcessRoute)?.deadline_origin == .Scheduled
++    let shared = latency_ledger()
++    let quiet_attempt = incident_base_attempt()
++    quiet_attempt.operation = .Queue
++    latency_append(mut shared,quiet_attempt)?
++    let busy_attempt = incident_base_attempt()
++    busy_attempt.operation = .Queue
++    busy_attempt.load = .OneNeighbor
++    latency_append(mut shared,busy_attempt)?
++    latency_record_neighbor(mut shared,.OneNeighbor,true)?
++    latency_record_neighbor(mut shared,.Concurrent,false)?
++    let shared_quiet = latency_summary(shared,.Queue,.Quiet,.InProcessRoute)?
++    assert shared_quiet.neighbor_offered == 0 && shared_quiet.neighbor_completed == 0 &&
++        shared_quiet.neighbor_failed == 0
++    let shared_busy = latency_summary(shared,.Queue,.OneNeighbor,.InProcessRoute)?
++    assert shared_busy.neighbor_offered == 1 && shared_busy.neighbor_completed == 1 &&
++        shared_busy.neighbor_failed == 0
++    let bounded = latency_ledger()
++    for _ in 0..MAX_LATENCY_ATTEMPTS {
++        latency_append(mut bounded,incident_base_attempt())?
++    }
++    assert latency_attempt_count(bounded) == MAX_LATENCY_ATTEMPTS
++    if (try latency_append(mut bounded,incident_base_attempt())).is_ok() ||
++        latency_attempt_count(bounded) != MAX_LATENCY_ATTEMPTS {
++        fail conflict("ledger limit was exceeded or changed the ledger")
++    }
++}
++
++test "incident report serializes metadata, retries, boundary selection and neighbor counts" {
++    let ledger = latency_ledger()
++    let attempt = incident_base_attempt()
++    attempt.operation = .Queue
++    attempt.boundary = .ClientHttp
++    attempt.deadline_origin = .Send
++    attempt.elapsed_us = .Some(150000u64)
++    attempt.attempts = 2u64
++    latency_append(mut ledger,attempt)?
++    latency_record_neighbor(mut ledger,.Quiet,true)?
++    latency_record_neighbor(mut ledger,.Quiet,false)?
++    let metadata = LatencyMetadata {
++        revision:"rev-a",toolchain:"blood-0.0.23",seed:554u64,warmup:1u64,
++        run_attempts:2u64,concurrency:4u64,store:"/synthetic/quiet.db",host:"synthetic-host"
++    }
++    let report = latency_report(ledger,.Queue,.Quiet,.ClientHttp,metadata)?
++    assert report.text("revision") == "rev-a" && report.text("toolchain") == "blood-0.0.23"
++    assert report.num("seed") == 554 && report.num("warmup") == 1 && report.num("run_attempts") == 2 &&
++        report.num("concurrency") == 4
++    assert report.text("store") == "/synthetic/quiet.db" && report.text("host") == "synthetic-host"
++    assert report.flag("target_met")
++    let summary = report.child("summary")
++    assert summary.num("offered") == 1 && summary.num("accepted") == 1 && summary.num("attempts") == 2 &&
++        summary.num("retries") == 1 && summary.num("on_time") == 1 && summary.num("failed") == 0
++    assert summary.num("neighbor_offered") == 2 && summary.num("neighbor_completed") == 1 &&
++        summary.num("neighbor_failed") == 1
++    assert report.has("operation") && report.has("load") && report.has("boundary") &&
++        report.has("deadline_origin") && summary.has("deadline_origin")
++    let decoded: LatencySummary = report.read<LatencySummary>("summary")?
++    assert decoded.deadline_origin == .Send && decoded.neighbor_offered == 2
++}
++
++test "incident workspace reply rejects missing token, foreign tenant and duplicate form keys without changing the v25 store" {
++    incident_rejection_control()?
++}
++
++test "bounded incident workspace route smoke records exact unmeasured ledgers for quiet and one-neighbor modes" {
++    incident_mode_smoke(.Quiet,"/incident-latency/quiet.db")?
++    incident_mode_smoke(.OneNeighbor,"/incident-latency/neighbor.db")?
++}

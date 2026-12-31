@@ -1,0 +1,1171 @@
+diff --git a/adapters/qualification/memory.blood b/adapters/qualification/memory.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..cac7b2bd162fa1c208a3feb172994d0ee37bbaa3
+--- /dev/null
++++ b/adapters/qualification/memory.blood
+@@ -0,0 +1,456 @@
++namespace openmsp
++
++// Private opt-in RSS diagnostic for the disposable mixed pilot. It reuses
++// the same workload, setup, dispatch and reconciliation operations as
++// mixed.blood, but samples std.perf only at phase boundaries. It never
++// replaces the validated outcome report emitted by openmsp.mixed.main.
++
++@derive(Copy,Eq,Show,std.Json)
++priv struct MemorySample {
++    priv rss_bytes: Option<u64>
++    priv peak_rss_bytes: Option<u64>
++}
++
++// peak_rss_bytes() is a process-lifetime high-water mark. A phase can claim
++// an exact peak only when that lifetime high-water rises during the phase.
++// Otherwise the boundary RSS maximum is a lower bound and the unchanged
++// lifetime high-water is an upper bound, never a phase-local peak.
++@derive(Copy,Eq,Show,std.Json)
++priv struct MemoryPhase {
++    priv rss_start_bytes: u64
++    priv rss_end_bytes: u64
++    priv peak_start_bytes: u64
++    priv peak_end_bytes: u64
++    priv peak_rise_bytes: u64
++    priv phase_peak_lower_bound_bytes: u64
++    priv phase_peak_exact_bytes: Option<u64>
++}
++
++@derive(Eq,Show,std.Json)
++priv struct MemoryPhases {
++    priv initialization: MemoryPhase
++    priv authority: MemoryPhase
++    priv history: MemoryPhase
++    priv equipment: MemoryPhase
++    priv commerce_swarm_delivery: MemoryPhase
++    priv sessions: MemoryPhase
++    priv dispatch: MemoryPhase
++    priv reconciliation: MemoryPhase
++    priv cleanup: MemoryPhase
++    priv output: MemoryPhase
++}
++
++@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
++@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
++priv enum MemoryStop { None, Preparation, Dispatch, Evidence, Reconciliation, Cleanup }
++
++priv fn memory_stop(stop: PilotStop) -> MemoryStop {
++    match stop {
++        .None => .None
++        .Preparation => .Preparation
++        .Dispatch => .Dispatch
++        .Evidence => .Evidence
++        .Reconciliation => .Reconciliation
++        .Cleanup => .Cleanup
++    }
++}
++
++priv fn memory_stop_label(stop: MemoryStop) -> str {
++    match stop {
++        .None => "NONE"
++        .Preparation => "PREPARATION"
++        .Dispatch => "DISPATCH"
++        .Evidence => "EVIDENCE"
++        .Reconciliation => "RECONCILIATION"
++        .Cleanup => "CLEANUP"
++    }
++}
++
++@derive(Copy,Eq,Show,std.Enum)
++priv enum MemoryCleanup { Clean, Uncertain }
++
++priv fn memory_cleanup_status(cleaned: bool) -> MemoryCleanup {
++    if cleaned { .Clean } else { .Uncertain }
++}
++
++priv fn memory_cleanup_cleaned(cleanup: MemoryCleanup) -> bool {
++    match cleanup {
++        .Clean => true
++        .Uncertain => false
++    }
++}
++
++priv fn memory_settle(stop: PilotStop,complete: bool,cleaned: bool) -> (PilotStop,bool) {
++    let settled = if !cleaned && complete { PilotStop.Cleanup } else { stop }
++    (settled,complete && cleaned)
++}
++
++@derive(Eq,Show,std.Json)
++priv struct MemoryDiagnostic {
++    priv schema: str
++    priv tier: str
++    priv placement: str
++    priv seconds: u64
++    priv seed: u64
++    priv workers: u64
++    priv stop: MemoryStop
++    priv complete: bool
++    priv cleaned: bool
++    priv outcome_json_bytes: u64
++    priv phases: MemoryPhases
++}
++
++priv fn memory_sample() -> MemorySample {
++    MemorySample { rss_bytes:std.perf.rss_bytes(),peak_rss_bytes:std.perf.peak_rss_bytes() }
++}
++
++priv fn memory_sample_values(sample: MemorySample) -> Result<(u64,u64),Fault> {
++    let .Some(rss) = sample.rss_bytes else { return .Err(conflict("RSS probe unavailable.")) }
++    let .Some(peak) = sample.peak_rss_bytes else { return .Err(conflict("Peak RSS probe unavailable.")) }
++    if peak < rss { return .Err(conflict("RSS sample peak is below current resident bytes.")) }
++    .Ok((rss,peak))
++}
++
++priv fn memory_phase(start: MemorySample,end: MemorySample) -> MemoryPhase fails { Fault } {
++    let (rss_start,peak_start) = memory_sample_values(start)?
++    let (rss_end,peak_end) = memory_sample_values(end)?
++    if peak_end < peak_start { fail conflict("Peak RSS moved backwards between phase boundaries.") }
++    let rise = peak_end-peak_start
++    let boundary_high = std.num.max(rss_start,rss_end)
++    let lower = if rise > 0u64 { peak_end } else { boundary_high }
++    MemoryPhase {
++        rss_start_bytes:rss_start,
++        rss_end_bytes:rss_end,
++        peak_start_bytes:peak_start,
++        peak_end_bytes:peak_end,
++        peak_rise_bytes:rise,
++        phase_peak_lower_bound_bytes:lower,
++        phase_peak_exact_bytes:if rise > 0u64 { .Some(peak_end) } else { .None },
++    }
++}
++
++priv struct MemorySetup {
++    priv previous: MemorySample
++    priv marks: SetupMarks = SetupMarks {}
++    priv initialization: Option<MemoryPhase> = .None
++    priv authority: Option<MemoryPhase> = .None
++    priv history: Option<MemoryPhase> = .None
++    priv equipment: Option<MemoryPhase> = .None
++    priv commerce_swarm_delivery: Option<MemoryPhase> = .None
++    priv sessions: Option<MemoryPhase> = .None
++}
++
++priv fn memory_record_phase(mut setup: MemorySetup) -> MemoryPhase fails { Fault } {
++    let end = memory_sample()
++    let phase = memory_phase(setup.previous,end)?
++    setup.previous = end
++    phase
++}
++
++// Mirror prepare_trial_dataset exactly while taking one RSS sample at each
++// existing setup boundary. No per-record or per-command probes are added.
++priv fn memory_prepare_dataset(path: str,secret: str,p: WorkloadPlan,start: u64,mut setup: MemorySetup)
++    -> Vec<TrialCompany>
++    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sim.ClockCtrl } fails { Fault } {
++    let layout = trial_layout(p,start)?
++    if std.sys.Clock.wall().ns != ((start-90*86400)*1000000000).to_i64() {
++        fail conflict("Start the trial clock exactly 90 days before demand.")
++    }
++    let runs: Vec<TicketRun> = []
++    for customer in 0..p.shape.customers {
++        install_workload_company(path,secret,p,customer,start)?
++        runs.push(ticket_run(p,customer,start)?)
++    }
++    setup.marks.authorized = .Some(std.perf.now_ns())
++    let authority = memory_record_phase(mut setup)?
++    setup.authority = .Some(authority)
++    for _ in 0..(layout.tickets*5) { seed_trial_round(path,secret,p,mut runs)? }
++    if runs.len() != p.shape.customers { fail conflict("Missing trial history.") }
++    if trial_round_time(p,runs)?.is_some() { fail conflict("Unfinished trial history.") }
++    setup.marks.history = .Some(std.perf.now_ns())
++    let history = memory_record_phase(mut setup)?
++    setup.history = .Some(history)
++    advance_trial_clock(layout.baseline)?
++    let baselines: Vec<(TicketRun,TrialEquipment)> = []
++    for tickets in move runs {
++        let customer = baselines.len()
++        let equipment = install_trial_equipment(path,secret,p,customer,layout)?
++        baselines.push((move tickets,move equipment))
++    }
++    setup.marks.equipment = .Some(std.perf.now_ns())
++    let equipment = memory_record_phase(mut setup)?
++    setup.equipment = .Some(equipment)
++
++    // The baseline can be in the prior UTC month. Prepare the commercial
++    // book at the epoch so the first trial allowance is already current.
++    advance_trial_clock(start)?
++    let companies: Vec<TrialCompany> = []
++    for baseline in move baselines {
++        let (tickets,installed) = move baseline
++        let TrialEquipment { sites,teams,monitors } = move installed
++        let customer = companies.len()
++        if tickets.customer != customer { fail conflict("Wrong trial history.") }
++        let commerce = install_workload_commerce(path,secret,p,customer,start)?
++        let swarm = install_workload_swarm(path,secret,p,customer)?
++        let route = install_workload_delivery(path,secret,p,customer)?
++        companies.push(TrialCompany { customer,tickets,sites,teams,monitors,route,commerce,swarm })
++    }
++    if companies.len() != p.shape.customers || std.sys.Clock.wall().ns != (start*1000000000).to_i64() {
++        fail conflict("Incomplete trial installation.")
++    }
++    companies
++}
++
++priv struct MemoryProgress {
++    priv stop: Option<MemoryStop> = .None
++}
++
++priv struct MemoryTrial {
++    priv tier: str
++    priv placement: str
++    priv seconds: u64
++    priv seed: u64
++    priv workers: u64
++    priv stop: PilotStop
++    priv initialization: MemoryPhase
++    priv authority: MemoryPhase
++    priv history: MemoryPhase
++    priv equipment: MemoryPhase
++    priv commerce_swarm_delivery: MemoryPhase
++    priv sessions: MemoryPhase
++    priv dispatch: MemoryPhase
++    priv reconciliation: MemoryPhase
++    priv result: Doc
++}
++
++priv fn memory_trial(path: str,secret: str,request: PilotRequest,mut progress: MemoryProgress)
++    -> MemoryTrial needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.tasks.Tasks } fails { Fault } {
++    let started = std.perf.now_ns()
++    let start_sample = memory_sample()
++    let p: view WorkloadPlan = request.plan
++    let report = trial_report(p,request.seconds)?
++    initialize_store(path,secret)?
++    let initialized = std.perf.now_ns()
++    let after_initialization = memory_sample()
++    let initialization = memory_phase(start_sample,after_initialization)?
++    let setup = MemorySetup {
++        previous:after_initialization,
++        marks:SetupMarks { initialized:.Some(initialized) },
++        initialization:.Some(initialization),
++    }
++    let companies = provide { std.sim.SimClockStore,std.sim.SimClock } {
++        std.sim.ClockCtrl.set_wall_base(((PILOT_START-90*86400)*1000000000).to_i64())
++        memory_prepare_dataset(path,secret,p,PILOT_START,mut setup)?
++    }
++    setup.marks.companies = .Some(std.perf.now_ns())
++    let commerce_swarm_delivery = memory_record_phase(mut setup)?
++    setup.commerce_swarm_delivery = .Some(commerce_swarm_delivery)
++    let sessions: Vec<Option<PilotSession>> = []
++    for company in move companies { sessions.push(.Some(PilotSession { company })) }
++    let stats = PilotConcurrency { workers:request.workers,pool_width:std.tasks.Tasks.width() }
++    let initial_bytes = pilot_store_size(path)?
++    setup.marks.sessions = .Some(std.perf.now_ns())
++    let sessions_phase = memory_record_phase(mut setup)?
++    setup.sessions = .Some(sessions_phase)
++    let setup_timings = pilot_setup_timings(started,setup.marks)?
++    let initialization_phase = setup.initialization ?? fail conflict("Missing initialization memory phase.")
++    let authority_phase = setup.authority ?? fail conflict("Missing authority memory phase.")
++    let history_phase = setup.history ?? fail conflict("Missing history memory phase.")
++    let equipment_phase = setup.equipment ?? fail conflict("Missing equipment memory phase.")
++    let commerce_phase = setup.commerce_swarm_delivery ?? fail conflict("Missing commerce memory phase.")
++    let sessions_memory = setup.sessions ?? fail conflict("Missing sessions memory phase.")
++    let origin = std.sys.Clock.now()
++    let dispatch_start = setup.previous
++    let stop = provide { TrialWall(origin) } {
++        pilot_dispatch(path,secret,mut report,mut sessions,origin,mut stats)?
++    }
++    // A later sampling or reconciliation failure must not discard a known stop.
++    progress.stop = .Some(memory_stop(stop))
++    let elapsed_us = if stop == .None { pilot_release(origin,request.seconds*1000000)? }
++        else { pilot_elapsed_us(origin)? }
++    let dispatch_end = memory_sample()
++    let dispatch = memory_phase(dispatch_start,dispatch_end)?
++    let owners: Vec<TrialCompany> = []
++    let queues: Vec<PilotQueue> = []
++    for entry in move sessions {
++        let .Some(session) = entry else { fail conflict("A trial company is still in use.") }
++        let PilotSession { company,queue } = move session
++        owners.push(move company)
++        queues.push(move queue)
++    }
++    // Account for the rest of the scheduled interval even after a failure.
++    if stop != .None { drop_pending_offers(mut report)? }
++    let result = finish_trial_report(report)?
++    let backlog = provide { TrialWall(origin) } { try pilot_queue_summary(path,secret,p,owners,queues) }
++    if backlog is .Ok(counts) { result.put("delivery",counts) }
++    else if stop == .None {
++        stop = .Reconciliation
++        progress.stop = .Some(MemoryStop.Reconciliation)
++    }
++    result.put("timings",pilot_timings(queues))
++    result.set("tier",request.tier.clone())
++    result.set("placement",std.text.show(p.placement))
++    result.set("engine",if request.workers == 1 { "v25_serial" } else { "v25_parallel" })
++    result.put("concurrency",stats)
++    result.set("seed","${p.seed}")
++    result.number("epoch",PILOT_START)
++    result.number("companies",p.shape.customers)
++    result.number("inventory_per_company",p.shape.records)
++    result.number("historical_tickets_per_company",ticket_population(p)?)
++    result.number("swarm_tickets_per_company",3)
++    result.number("monitors_per_company",p.shape.monitors)
++    result.number("interactive_per_second",p.shape.rate)
++    result.merge(setup_timings,"setup_us setup_phases_us")
++    result.number("elapsed_us",elapsed_us)
++    result.number("initial_bytes",initial_bytes)
++    if (try pilot_store_size(path)) is .Ok(n) { result.number("final_bytes",n) }
++    else if stop == .None {
++        stop = .Reconciliation
++        progress.stop = .Some(MemoryStop.Reconciliation)
++    }
++    result.set("stop",std.text.show(stop))
++    result.toggle("complete",stop == .None)
++    let reconciliation_end = memory_sample()
++    let reconciliation = memory_phase(dispatch_end,reconciliation_end)?
++    MemoryTrial {
++        tier:request.tier.clone(),
++        placement:std.text.show(p.placement),
++        seconds:request.seconds,
++        seed:p.seed,
++        workers:request.workers,
++        stop,
++        initialization:initialization_phase,
++        authority:authority_phase,
++        history:history_phase,
++        equipment:equipment_phase,
++        commerce_swarm_delivery:commerce_phase,
++        sessions:sessions_memory,
++        dispatch,
++        reconciliation,
++        result,
++    }
++}
++
++priv fn disposable_memory_trial(dir: std.r#test.TempDir,request: PilotRequest,mut progress: MemoryProgress)
++    -> MemoryTrial needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.tasks.Tasks } fails { Fault } {
++    let path = dir.join("check.db") ?? fail conflict("Missing trial store path.")
++    let bytes = std.sys.Random.bytes(32) ?? fail conflict("Missing trial entropy.")
++    defer bytes.zeroize()
++    let secret = std.enc.hex_str(bytes)
++    defer std.text.zeroize(mut secret)
++    memory_trial(path,secret,request,mut progress)?
++}
++
++priv fn memory_diagnostic_error(e: Fault,cleanup: MemoryCleanup,stop: Option<MemoryStop>) -> u8 needs { std.sys.Stdio } {
++    std.sys.Stdio.eprintln("Pilot memory diagnostic failed (${e.status}, ${e.code}). Check the plan, RSS probe and temporary directory.")
++    if stop is .Some(value) {
++        if value != MemoryStop.None {
++            std.sys.Stdio.eprintln("Pilot memory diagnostic stopped: ${memory_stop_label(value)}.")
++        }
++    }
++    if cleanup is .Uncertain {
++        std.sys.Stdio.eprintln("Pilot memory cleanup unconfirmed. Verify the trial directory's identity, ownership and contents before removing anything.")
++    }
++    1
++}
++
++priv fn memory_emit_diagnostic(tier: str,placement: str,seconds: u64,seed: u64,workers: u64,
++    stop: MemoryStop,complete: bool,cleanup: MemoryCleanup,outcome_json_bytes: u64,phases: MemoryPhases)
++    -> u8 needs { std.sys.Stdio } {
++    let diagnostic = MemoryDiagnostic {
++        schema:"pilot-memory/2",
++        tier:tier.clone(),placement:placement.clone(),seconds,seed,workers,
++        stop,complete,cleaned:memory_cleanup_cleaned(cleanup),
++        outcome_json_bytes,phases:phases.clone(),
++    }
++    let status = output(std.json.encode(diagnostic))
++    if complete { status } else { 1 }
++}
++
++priv fn memory_finish_probe_failure(e: Fault,cleanup: MemoryCleanup,settled_stop: PilotStop)
++    -> u8 needs { std.sys.Stdio } {
++    memory_diagnostic_error(e,cleanup,.Some(memory_stop(settled_stop)))
++}
++
++priv fn memory_finish(move trial: MemoryTrial,cleanup: MemoryCleanup,cleanup_phase: MemoryPhase) -> u8 needs { std.sys.Stdio } {
++    let MemoryTrial {
++        tier,placement,seconds,seed,workers,stop,
++        initialization,authority,history,equipment,commerce_swarm_delivery,sessions,dispatch,reconciliation,result
++    } = move trial
++    let cleaned = memory_cleanup_cleaned(cleanup)
++    let initial_complete = result.flag("complete")
++    let (settled_stop,complete) = memory_settle(stop,initial_complete,cleaned)
++    result.toggle("cleaned",cleaned)
++    if !cleaned {
++        if initial_complete { result.set("stop",std.text.show(PilotStop.Cleanup)) }
++        result.toggle("complete",false)
++    }
++    // Capture final outcome report serialization as its own phase. Diagnostic
++    // encoding and stdout write remain outside phase metrics; the external
++    // /usr/bin/time max RSS is the upper bound for those fixed-size operations.
++    let output_start = memory_sample()
++    let outcome_json_bytes = std.json.encode(result).len()
++    let output_end = memory_sample()
++    let output_phase = match try memory_phase(output_start,output_end) {
++        .Ok(phase) => phase
++        .Err(e) => return memory_finish_probe_failure(e,cleanup,settled_stop)
++    }
++    memory_emit_diagnostic(tier,placement,seconds,seed,workers,memory_stop(settled_stop),
++        complete,cleanup,outcome_json_bytes,
++        MemoryPhases {
++            initialization,authority,history,equipment,commerce_swarm_delivery,
++            sessions,dispatch,reconciliation,cleanup:cleanup_phase,output:output_phase,
++        })
++}
++
++priv fn memory_finish_cleanup(move trial: MemoryTrial,cleanup: MemoryCleanup,cleanup_phase: Result<MemoryPhase,Fault>)
++    -> u8 needs { std.sys.Stdio } {
++    match cleanup_phase {
++        .Ok(phase) => memory_finish(move trial,cleanup,phase)
++        .Err(e) => {
++            let cleaned = memory_cleanup_cleaned(cleanup)
++            let (settled_stop,_) = memory_settle(trial.stop,trial.result.flag("complete"),cleaned)
++            memory_finish_probe_failure(e,cleanup,settled_stop)
++        }
++    }
++}
++
++priv fn memory_finish_trial(move result: Result<MemoryTrial,Fault>,cleanup: MemoryCleanup,
++    cleanup_phase: Result<MemoryPhase,Fault>,known_stop: Option<MemoryStop>) -> u8 needs { std.sys.Stdio } {
++    match move result {
++        .Ok(trial) => memory_finish_cleanup(move trial,cleanup,cleanup_phase)
++        .Err(e) => memory_diagnostic_error(e,cleanup,known_stop)
++    }
++}
++
++priv fn run_memory_pilot(args: Vec<str>)
++    -> u8 needs { std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.tasks.Tasks } fails { Fault } {
++    let request = pilot_request(args)?
++    let base = runtime_base() ?? fail conflict("A private local temporary directory is required.")
++    let dir = std.r#test.TempDir.new_in(base,"openmsp-trial") ?? {
++        // Construction can fail after tempdir_make and tempdir_adopt, with no
++        // handle returned to remove or verify the directory.
++        return memory_diagnostic_error(conflict("Could not create trial directory."),.Uncertain,.None)
++    }
++    let original = runtime_directory(dir.path())
++    if original.is_none() || !((try std.sys.Fs.list(dir.path())) is .Ok(entries) && entries.is_empty()) {
++        let _ = dir.keep()
++        return memory_diagnostic_error(conflict("Trial directory is not private and empty."),.Uncertain,.None)
++    }
++    let progress = MemoryProgress {}
++    let result = try disposable_memory_trial(dir,request,mut progress)
++    let cleanup_start = memory_sample()
++    let cleaned = finish_runtime(move dir,original)
++    let cleanup_end = memory_sample()
++    let cleanup = memory_cleanup_status(cleaned)
++    let cleanup_phase = try memory_phase(cleanup_start,cleanup_end)
++    memory_finish_trial(move result,cleanup,cleanup_phase,progress.stop)
++}
++
++pub fn memory_pilot(args: Vec<str>)
++    -> u8 needs { std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.tasks.Tasks } {
++    match try run_memory_pilot(args) {
++        .Ok(status) => status
++        .Err(e) => memory_diagnostic_error(e,.Clean,.None)
++    }
++}
+diff --git a/adapters/qualification/memory_main.blood b/adapters/qualification/memory_main.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..28ee299564d0506ab1225ab848f66c3875d93c13
+--- /dev/null
++++ b/adapters/qualification/memory_main.blood
+@@ -0,0 +1,9 @@
++namespace openmsp.memory
++
++/// Run the private phase-boundary RSS diagnostic. The unmodified
++/// openmsp.mixed.main entry remains the source of validated outcome JSON.
++pub fn main() -> u8 needs { std.sys.Host } {
++    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
++        openmsp.memory_pilot(std.os.args())
++    }
++}
+diff --git a/tests/qualification/memory.blood b/tests/qualification/memory.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f58c223bbb008bc939d167fb4d683a29ef76279
+--- /dev/null
++++ b/tests/qualification/memory.blood
+@@ -0,0 +1,479 @@
++namespace openmsp
++
++test "phase memory reports boundary highs and attributes only a new lifetime peak" {
++    let unchanged = memory_phase(
++        MemorySample { rss_bytes:.Some(100),peak_rss_bytes:.Some(200) },
++        MemorySample { rss_bytes:.Some(150),peak_rss_bytes:.Some(200) }
++    )?
++    assert unchanged.rss_start_bytes == 100 && unchanged.rss_end_bytes == 150
++    assert unchanged.peak_start_bytes == 200 && unchanged.peak_end_bytes == 200
++    assert unchanged.peak_rise_bytes == 0 && unchanged.phase_peak_lower_bound_bytes == 150
++    assert unchanged.phase_peak_exact_bytes.is_none()
++
++    let dropped = memory_phase(
++        MemorySample { rss_bytes:.Some(300),peak_rss_bytes:.Some(500) },
++        MemorySample { rss_bytes:.Some(100),peak_rss_bytes:.Some(500) }
++    )?
++    assert dropped.peak_rise_bytes == 0 && dropped.phase_peak_lower_bound_bytes == 300
++    assert dropped.phase_peak_exact_bytes.is_none()
++
++    let raised = memory_phase(
++        MemorySample { rss_bytes:.Some(200),peak_rss_bytes:.Some(300) },
++        MemorySample { rss_bytes:.Some(250),peak_rss_bytes:.Some(400) }
++    )?
++    assert raised.peak_rise_bytes == 100 && raised.phase_peak_lower_bound_bytes == 400
++    assert raised.phase_peak_exact_bytes == .Some(400)
++
++    let tied = memory_phase(
++        MemorySample { rss_bytes:.Some(80),peak_rss_bytes:.Some(150) },
++        MemorySample { rss_bytes:.Some(100),peak_rss_bytes:.Some(200) }
++    )?
++    assert tied.peak_rise_bytes == 50 && tied.phase_peak_lower_bound_bytes == 200
++    assert tied.phase_peak_exact_bytes == .Some(200)
++
++    let equal = memory_phase(
++        MemorySample { rss_bytes:.Some(200),peak_rss_bytes:.Some(200) },
++        MemorySample { rss_bytes:.Some(200),peak_rss_bytes:.Some(200) }
++    )?
++    assert equal.peak_rise_bytes == 0 && equal.phase_peak_lower_bound_bytes == 200
++    assert equal.phase_peak_exact_bytes.is_none()
++}
++
++test "phase memory rejects unavailable, inconsistent and reversed samples" {
++    let valid = MemorySample { rss_bytes:.Some(100),peak_rss_bytes:.Some(200) }
++    let missing_rss = MemorySample { rss_bytes:.None,peak_rss_bytes:.Some(200) }
++    let missing_peak = MemorySample { rss_bytes:.Some(100),peak_rss_bytes:.None }
++    let below = MemorySample { rss_bytes:.Some(210),peak_rss_bytes:.Some(200) }
++    let reversed = MemorySample { rss_bytes:.Some(100),peak_rss_bytes:.Some(150) }
++    assert (try memory_phase(missing_rss,valid)) is .Err(e) && e.status == 409
++    assert (try memory_phase(valid,missing_peak)) is .Err(e) && e.status == 409
++    assert (try memory_phase(valid,below)) is .Err(e) && e.status == 409
++    assert (try memory_phase(valid,reversed)) is .Err(e) && e.status == 409
++    assert (try memory_phase(valid,MemorySample { rss_bytes:.Some(100),peak_rss_bytes:.Some(100) })) is .Err(e) && e.status == 409
++}
++
++test "phase memory JSON keeps raw boundaries, lower bound and optional exact peak" {
++    let phase = memory_phase(
++        MemorySample { rss_bytes:.Some(300),peak_rss_bytes:.Some(500) },
++        MemorySample { rss_bytes:.Some(100),peak_rss_bytes:.Some(500) }
++    )?
++    let doc = parse(std.json.encode(phase))?
++    assert doc.num("rss_start_bytes") == 300 && doc.num("rss_end_bytes") == 100
++    assert doc.num("peak_start_bytes") == 500 && doc.num("peak_end_bytes") == 500
++    assert doc.num("peak_rise_bytes") == 0 && doc.num("phase_peak_lower_bound_bytes") == 300
++    assert doc.has("phase_peak_exact_bytes") && doc.value("phase_peak_exact_bytes").is_null()
++    let raised = memory_phase(
++        MemorySample { rss_bytes:.Some(100),peak_rss_bytes:.Some(100) },
++        MemorySample { rss_bytes:.Some(120),peak_rss_bytes:.Some(140) }
++    )?
++    let out = parse(std.json.encode(raised))?
++    assert out.num("peak_rise_bytes") == 40 && out.num("phase_peak_lower_bound_bytes") == 140
++    assert out.num("phase_peak_exact_bytes") == 140
++}
++
++priv fn memory_test_phase_qual(value: u64) -> MemoryPhase {
++    MemoryPhase {
++        rss_start_bytes:value,rss_end_bytes:value,peak_start_bytes:value,peak_end_bytes:value,
++        peak_rise_bytes:0u64,phase_peak_lower_bound_bytes:value,phase_peak_exact_bytes:.None
++    }
++}
++
++priv fn memory_test_phases_qual() -> MemoryPhases {
++    let base = memory_test_phase_qual(1u64)
++    MemoryPhases {
++        initialization:base,authority:base,history:base,equipment:base,commerce_swarm_delivery:base,
++        sessions:base,dispatch:base,reconciliation:base,cleanup:memory_test_phase_qual(10u64),
++        output:memory_test_phase_qual(20u64)
++    }
++}
++
++priv fn memory_test_trial_qual(stop: PilotStop,complete: bool) -> MemoryTrial {
++    let result = field("stop",std.text.show(stop))
++    result.toggle("complete",complete)
++    result.number("offered",5u64)
++    let phase = memory_test_phase_qual(1u64)
++    MemoryTrial {
++        tier:"small",placement:"WorkloadPlacement.Distributed",seconds:60u64,seed:41u64,workers:1u64,
++        stop,
++        initialization:phase,authority:phase,history:phase,equipment:phase,
++        commerce_swarm_delivery:phase,sessions:phase,dispatch:phase,reconciliation:phase,
++        result
++    }
++}
++
++priv fn memory_source_order(source: str,markers: Vec<str>) -> bool {
++    let at = 0u64
++    for marker in markers {
++        let next = std.text.find_from(source,marker,at) ?? return false
++        at = next + marker.len()
++    }
++    true
++}
++
++@derive(Copy,Eq)
++priv enum MemoryScratch { Refuse, Empty, Retained }
++
++// Fail before the store opens. The flag distinguishes admission from the
++// second directory check when a failed trial tries to remove its files.
++priv layer MemoryTrialEntropy(started: std.sync.Atomic<u64>): std.sys.Random {
++    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
++        started.store(1,.Relaxed)
++        fail std.os.Errno { code:std.os.EIO }
++    }
++}
++
++priv layer MemoryScratchFiles(move root: str,kind: MemoryScratch,started: std.sync.Atomic<u64>): std.sys.Fs
++    needs { std.sys.Fs } {
++    fn resolve(path: str) -> str fails { std.sys.IoError } {
++        if path == "/tmp" { return root.clone() }
++        // TempDir.new_in fails after creating the directory when adoption refuses
++        // its identity. The failed constructor returns no handle to clean it up.
++        if kind == .Refuse && path.contains(".openmsp-trial.blood-tmp-") {
++            fail std.sys.io(std.sys.IoKind.Denied,path)
++        }
++        std.sys.Fs.resolve(path)?
++    }
++    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
++        let flavor = std.path.host_flavor()
++        if !std.path.is_under_in(flavor,dir,root) { fail std.sys.io(.Denied,dir) }
++        if kind == .Retained && started.load(.Relaxed) == 1 {
++            std.sys.write_text(std.path.join_in(flavor,dir,"unrelated"),"keep")?
++        }
++        std.sys.Fs.list(dir)?
++    }
++    ..
++}
++
++priv fn probe_memory_pilot(root: str,kind: MemoryScratch,started: std.sync.Atomic<u64>) -> u8
++    needs { std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks } {
++    provide { MemoryTrialEntropy(started),MemoryScratchFiles(root.clone(),kind,started) } {
++        memory_pilot(["small","distributed","60","41"])
++    }
++}
++
++test "memory cleanup probe failure preserves the unconfirmed cleanup warning" {
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_finish_cleanup(memory_test_trial_qual(.Dispatch,false),.Uncertain,
++            .Err(conflict("private cleanup probe detail")))
++        assert status == 1
++        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
++        let error = std.sys.Stdio.Capture.stderr_text()?
++        assert error == "Pilot memory diagnostic failed (409, aborted). Check the plan, RSS probe and temporary directory.\nPilot memory diagnostic stopped: DISPATCH.\nPilot memory cleanup unconfirmed. Verify the trial directory's identity, ownership and contents before removing anything.\n"
++        assert !error.contains("private cleanup probe detail")
++    }
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_finish_cleanup(memory_test_trial_qual(.Dispatch,false),.Clean,
++            .Err(conflict("private cleanup probe detail")))
++        assert status == 1
++        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
++        assert std.sys.Stdio.Capture.stderr_text()? ==
++            "Pilot memory diagnostic failed (409, aborted). Check the plan, RSS probe and temporary directory.\nPilot memory diagnostic stopped: DISPATCH.\n"
++    }
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_finish_cleanup(memory_test_trial_qual(.None,true),.Uncertain,
++            .Err(conflict("private cleanup probe detail")))
++        assert status == 1
++        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
++        let error = std.sys.Stdio.Capture.stderr_text()?
++        assert error == "Pilot memory diagnostic failed (409, aborted). Check the plan, RSS probe and temporary directory.\nPilot memory diagnostic stopped: CLEANUP.\nPilot memory cleanup unconfirmed. Verify the trial directory's identity, ownership and contents before removing anything.\n"
++    }
++}
++
++test "memory output probe failure suppresses NONE and preserves redacted stop and warning" {
++    let failure = "Pilot memory diagnostic failed (409, aborted). Check the plan, RSS probe and temporary directory.\n"
++    let warning = "Pilot memory cleanup unconfirmed. Verify the trial directory's identity, ownership and contents before removing anything.\n"
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_finish_probe_failure(conflict("private output probe detail"),.Clean,.None)
++        assert status == 1
++        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
++        let error = std.sys.Stdio.Capture.stderr_text()?
++        assert error == failure && !error.contains("private output probe detail") && !error.contains("stopped: NONE")
++    }
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_finish_probe_failure(conflict("private output probe detail"),.Uncertain,.Dispatch)
++        assert status == 1
++        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
++        let error = std.sys.Stdio.Capture.stderr_text()?
++        assert error == "${failure}Pilot memory diagnostic stopped: DISPATCH.\n${warning}"
++        assert !error.contains("private output probe detail")
++    }
++}
++
++test "failed trial wrapper reports real cleanup uncertainty without a known stop" {
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_finish_trial(.Err(conflict("private trial detail")),.Uncertain,
++            .Ok(memory_test_phase_qual(1u64)),.None)
++        assert status == 1
++        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
++        let error = std.sys.Stdio.Capture.stderr_text()?
++        assert error == "Pilot memory diagnostic failed (409, aborted). Check the plan, RSS probe and temporary directory.\nPilot memory cleanup unconfirmed. Verify the trial directory's identity, ownership and contents before removing anything.\n"
++        assert !error.contains("private trial detail")
++    }
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_finish_trial(.Err(conflict("private trial detail")),.Clean,
++            .Err(conflict("private cleanup probe detail")),.None)
++        assert status == 1
++        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
++        let error = std.sys.Stdio.Capture.stderr_text()?
++        assert error == "Pilot memory diagnostic failed (409, aborted). Check the plan, RSS probe and temporary directory.\n"
++        assert !error.contains("private trial detail") && !error.contains("private cleanup probe detail")
++    }
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_finish_trial(.Err(conflict("private trial detail")),.Uncertain,
++            .Ok(memory_test_phase_qual(1u64)),.Some(MemoryStop.Reconciliation))
++        assert status == 1
++        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
++        let error = std.sys.Stdio.Capture.stderr_text()?
++        assert error == "Pilot memory diagnostic failed (409, aborted). Check the plan, RSS probe and temporary directory.\nPilot memory diagnostic stopped: RECONCILIATION.\nPilot memory cleanup unconfirmed. Verify the trial directory's identity, ownership and contents before removing anything.\n"
++        assert !error.contains("private trial detail")
++    }
++}
++
++test "memory finalization emits complete and stopped synthetic trials through the wrapper" {
++    let failure = "Pilot memory diagnostic failed (409, aborted). Check the plan, RSS probe and temporary directory.\n"
++    let warning = "Pilot memory cleanup unconfirmed. Verify the trial directory's identity, ownership and contents before removing anything.\n"
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_finish_trial(.Ok(memory_test_trial_qual(.None,true)),.Clean,
++            .Ok(memory_test_phase_qual(10u64)),.None)
++        assert status == 0
++        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
++        let doc = parse(std.sys.Stdio.Capture.stdout_text()?)?
++        let phases = doc.child("phases")
++        assert doc.text("schema") == "pilot-memory/2"
++        assert doc.text("stop") == "NONE" && doc.flag("complete") && doc.flag("cleaned")
++        assert doc.num("outcome_json_bytes") > 0u64
++        assert phases.child("cleanup").num("rss_start_bytes") == 10u64
++        assert phases.child("output").has("rss_start_bytes")
++    }
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_finish_trial(.Ok(memory_test_trial_qual(.Dispatch,false)),.Clean,
++            .Ok(memory_test_phase_qual(10u64)),.None)
++        assert status == 1
++        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
++        let doc = parse(std.sys.Stdio.Capture.stdout_text()?)?
++        assert doc.text("stop") == "DISPATCH" && !doc.flag("complete") && doc.flag("cleaned")
++        assert doc.num("outcome_json_bytes") > 0u64
++        assert doc.child("phases").child("cleanup").num("rss_start_bytes") == 10u64
++    }
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_finish_trial(.Ok(memory_test_trial_qual(.None,true)),.Uncertain,
++            .Ok(memory_test_phase_qual(10u64)),.None)
++        assert status == 1
++        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
++        let doc = parse(std.sys.Stdio.Capture.stdout_text()?)?
++        assert doc.text("stop") == "CLEANUP" && !doc.flag("complete") && !doc.flag("cleaned")
++    }
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_finish_trial(.Ok(memory_test_trial_qual(.Dispatch,false)),.Uncertain,
++            .Err(conflict("private cleanup probe detail")),.None)
++        assert status == 1
++        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
++        let error = std.sys.Stdio.Capture.stderr_text()?
++        assert error == "${failure}Pilot memory diagnostic stopped: DISPATCH.\n${warning}"
++        assert !error.contains("private cleanup probe detail")
++    }
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_finish_trial(.Ok(memory_test_trial_qual(.None,true)),.Clean,
++            .Err(conflict("private cleanup probe detail")),.None)
++        assert status == 1
++        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
++        assert std.sys.Stdio.Capture.stderr_text()? == failure
++    }
++}
++
++test "memory_pilot public path reports construction refusal and both cleanup polarities" {
++    let failure = "Pilot memory diagnostic failed (409, aborted). Check the plan, RSS probe and temporary directory.\n"
++    let warning = "Pilot memory cleanup unconfirmed. Verify the trial directory's identity, ownership and contents before removing anything.\n"
++    let diagnostics: Vec<str> = []
++    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
++        for kind in [MemoryScratch.Refuse,.Empty,.Retained] {
++            let root = std.r#test.TempDir.with_prefix("memory-wrapper")?
++            defer root.close_quiet()
++            let started = std.sync.Atomic.new(0u64)
++            defer { let _ = std.sync.Atomic.into_inner(move started) }
++            provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
++                if std.os.windows() { std.sys.Env.Test.set("TEMP",root.path()) }
++                assert probe_memory_pilot(root.path(),kind,started) == 1
++                assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
++                diagnostics.push(std.sys.Stdio.Capture.stderr_text()?)
++            }
++            assert (started.load(.Relaxed) == 1) == (kind != .Refuse)
++            let entries = std.sys.Fs.list(root.path())?
++            match kind {
++                .Refuse => {
++                    assert entries.len() == 1
++                    let dir = root.join(entries[0].name)?
++                    assert std.sys.Fs.list(dir)?.is_empty()
++                }
++                .Empty => assert entries.is_empty()
++                .Retained => {
++                    assert entries.len() == 1
++                    let dir = root.join(entries[0].name)?
++                    assert std.sys.Fs.read_text(std.path.join_in(std.path.host_flavor(),dir,"unrelated"))? == "keep"
++                }
++            }
++        }
++    }
++    assert diagnostics == ["${failure}${warning}","$failure","${failure}${warning}"]
++}
++
++test "memory_pilot keeps parse and base failures clean before directory construction" {
++    let failure = "Pilot memory diagnostic failed (400, invalid_argument). Check the plan, RSS probe and temporary directory.\n"
++    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
++        provide { std.sys.Stdio.Capture } {
++            assert memory_pilot(["small"]) == 1
++            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
++            assert std.sys.Stdio.Capture.stderr_text()? == failure
++        }
++        if std.os.windows() {
++            provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
++                std.sys.Env.Test.set("TEMP","relative")
++                assert memory_pilot(["small","distributed","60","41"]) == 1
++                assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
++                assert std.sys.Stdio.Capture.stderr_text()? ==
++                    "Pilot memory diagnostic failed (409, aborted). Check the plan, RSS probe and temporary directory.\n"
++            }
++        }
++    }
++}
++
++test "memory diagnostic publishes typed stops and separates output phase bytes" {
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_emit_diagnostic("small","WorkloadPlacement.Distributed",60u64,41u64,1u64,
++            MemoryStop.Dispatch,false,.Clean,123u64,memory_test_phases_qual())
++        assert status == 1
++        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
++        let doc = parse(std.sys.Stdio.Capture.stdout_text()?)?
++        assert doc.text("schema") == "pilot-memory/2"
++        assert doc.text("stop") == "DISPATCH" && !doc.flag("complete") && doc.flag("cleaned")
++        assert doc.num("outcome_json_bytes") == 123
++        let recorded = doc.child("phases")
++        assert recorded.child("cleanup").num("rss_start_bytes") == 10
++        assert recorded.child("output").num("rss_start_bytes") == 20
++    }
++    provide { std.sys.Stdio.Capture } {
++        let status = memory_emit_diagnostic("small","WorkloadPlacement.Distributed",60u64,41u64,1u64,
++            MemoryStop.None,true,.Clean,123u64,memory_test_phases_qual())
++        assert status == 0
++        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
++        let doc = parse(std.sys.Stdio.Capture.stdout_text()?)?
++        assert doc.text("stop") == "NONE" && doc.flag("complete") && doc.flag("cleaned")
++    }
++}
++
++test "memory settle maps every pilot stop and cleanup to a typed redacted stop" {
++    assert memory_stop(.None) == MemoryStop.None
++    assert memory_stop(.Preparation) == MemoryStop.Preparation
++    assert memory_stop(.Dispatch) == MemoryStop.Dispatch
++    assert memory_stop(.Evidence) == MemoryStop.Evidence
++    assert memory_stop(.Reconciliation) == MemoryStop.Reconciliation
++    assert memory_stop(.Cleanup) == MemoryStop.Cleanup
++    let (none_stop,none_complete) = memory_settle(.None,true,true)
++    assert none_stop == .None && none_complete
++    let (cleanup_stop,cleanup_complete) = memory_settle(.None,true,false)
++    assert cleanup_stop == .Cleanup && !cleanup_complete
++    let (dispatch_stop,dispatch_complete) = memory_settle(.Dispatch,false,true)
++    assert dispatch_stop == .Dispatch && !dispatch_complete
++    let (unclean_stop,unclean_complete) = memory_settle(.Dispatch,false,false)
++    assert unclean_stop == .Dispatch && !unclean_complete
++}
++
++test "memory exit stop and cleanup rules match the baseline outcome" {
++    let cases = [
++        (PilotStop.None,true,true,MemoryStop.None,true,"PilotStop.None","NONE"),
++        (PilotStop.None,true,false,MemoryStop.Cleanup,false,"PilotStop.Cleanup","CLEANUP"),
++        (PilotStop.Dispatch,false,true,MemoryStop.Dispatch,false,"PilotStop.Dispatch","DISPATCH"),
++        (PilotStop.Dispatch,false,false,MemoryStop.Dispatch,false,"PilotStop.Dispatch","DISPATCH"),
++    ]
++    for (stop,complete,cleaned,expected_stop,expected_complete,baseline_stop,diagnostic_stop) in cases {
++        let (settled,final_complete) = memory_settle(stop,complete,cleaned)
++        assert memory_stop(settled) == expected_stop && final_complete == expected_complete
++        provide { std.sys.Stdio.Capture } {
++            let report = field("stop",std.text.show(stop))
++            report.toggle("complete",complete)
++            report.number("offered",5u64)
++            let baseline_status = finish_pilot(.Ok(report.clone()),cleaned)
++            let baseline = parse(std.sys.Stdio.Capture.stdout_text()?)?
++            assert baseline.flag("complete") == expected_complete && baseline.flag("cleaned") == cleaned
++            assert baseline.text("stop") == baseline_stop
++            assert (baseline_status == 0) == expected_complete
++            std.sys.Stdio.Capture.clear_stdout()
++            let memory_status = memory_emit_diagnostic("small","WorkloadPlacement.Distributed",60u64,41u64,1u64,
++                memory_stop(settled),expected_complete,memory_cleanup_status(cleaned),5u64,memory_test_phases_qual())
++            let memory = parse(std.sys.Stdio.Capture.stdout_text()?)?
++            assert memory.flag("complete") == expected_complete && memory.flag("cleaned") == cleaned
++            assert memory.text("stop") == diagnostic_stop
++            let phases = memory.child("phases")
++            assert phases.child("cleanup").num("rss_start_bytes") == 10
++            assert phases.child("output").num("rss_start_bytes") == 20
++            assert (memory_status == 0) == expected_complete
++        }
++    }
++}
++
++test "memory diagnostic binds ordered workload calls and result wiring to the baseline" {
++    provide { std.sys.Host } {
++        let memory = std.sys.Fs.read_text("adapters/qualification/memory.blood")?
++        let dataset = std.sys.Fs.read_text("adapters/qualification/dataset.blood")?
++        let mixed = std.sys.Fs.read_text("adapters/qualification/mixed.blood")?
++        let setup_markers: Vec<str> = [
++            "install_workload_company(path,secret,p,customer,start)?",
++            "ticket_run(p,customer,start)?",
++            "seed_trial_round(path,secret,p,mut runs)?",
++            "trial_round_time(p,runs)?",
++            "install_trial_equipment(path,secret,p,customer,layout)?",
++            "install_workload_commerce(path,secret,p,customer,start)?",
++            "install_workload_swarm(path,secret,p,customer)?",
++            "install_workload_delivery(path,secret,p,customer)?"
++        ]
++        assert memory_source_order(memory,setup_markers) && memory_source_order(dataset,setup_markers)
++        let trial_markers: Vec<str> = [
++            "trial_report(p,request.seconds)?",
++            "initialize_store(path,secret)?",
++            "pilot_store_size(path)?",
++            "pilot_setup_timings(started,",
++            "pilot_dispatch(path,secret,mut report,mut sessions,origin,mut stats)?",
++            "pilot_release(origin,request.seconds*1000000)?",
++            "drop_pending_offers(mut report)?",
++            "finish_trial_report(report)?",
++            "pilot_queue_summary(path,secret,p,owners,queues)",
++            "result.put(\"delivery\",counts)",
++            "result.put(\"timings\",pilot_timings(queues))",
++            "result.set(\"tier\",",
++            "result.set(\"placement\",std.text.show(p.placement))",
++            "result.set(\"engine\",if request.workers == 1 { \"v25_serial\" } else { \"v25_parallel\" })",
++            "result.put(\"concurrency\",stats)",
++            "result.set(\"seed\",",
++            "result.number(\"epoch\",PILOT_START)",
++            "result.number(\"companies\",p.shape.customers)",
++            "result.number(\"inventory_per_company\",p.shape.records)",
++            "result.number(\"historical_tickets_per_company\",ticket_population(p)?)",
++            "result.number(\"swarm_tickets_per_company\",3)",
++            "result.number(\"monitors_per_company\",p.shape.monitors)",
++            "result.number(\"interactive_per_second\",p.shape.rate)",
++            "result.merge(setup",
++            "setup_us setup_phases_us",
++            "result.number(\"elapsed_us\",elapsed_us)",
++            "result.number(\"initial_bytes\",initial_bytes)",
++            "if (try pilot_store_size(path)) is .Ok(n) { result.number(\"final_bytes\",n) }",
++            "result.set(\"stop\",std.text.show(stop))",
++            "result.toggle(\"complete\",stop == .None)"
++        ]
++        assert memory_source_order(memory,trial_markers) && memory_source_order(mixed,trial_markers)
++        let ordering_markers: Vec<str> = [
++            "pilot_dispatch(path,secret,mut report,mut sessions,origin,mut stats)?",
++            "progress.stop = .Some(memory_stop(stop))",
++            "let elapsed_us = if stop == .None",
++            "result.put(\"delivery\",counts)",
++            "progress.stop = .Some(MemoryStop.Reconciliation)",
++            "result.put(\"timings\",pilot_timings(queues))",
++            "result.number(\"initial_bytes\",initial_bytes)",
++            "if (try pilot_store_size(path)) is .Ok(n) { result.number(\"final_bytes\",n) }",
++            "progress.stop = .Some(MemoryStop.Reconciliation)",
++            "result.set(\"stop\",std.text.show(stop))"
++        ]
++        assert memory_source_order(memory,ordering_markers)
++        assert memory.contains("output:output_phase") && memory.contains("std.json.encode(result).len()") &&
++            memory.contains(".Err(e) => return memory_finish_probe_failure(e,cleanup,settled_stop)")
++    }
++}
+diff --git a/tests/state/qualification/memory.blood b/tests/state/qualification/memory.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9a4c00a69db533580ed684e41b8ed38a27a932a
+--- /dev/null
++++ b/tests/state/qualification/memory.blood
+@@ -0,0 +1,203 @@
++namespace openmsp
++
++@derive(Copy)
++priv struct PilotMemoryModel {}
++
++@derive(Copy,Eq,Hash,Show,std.Enum)
++priv enum MemoryReading { Base, LowerRss, HigherRss, PeakRise, PeakFall, MissingRss, MissingPeak, PeakBelowRss }
++
++@derive(Copy,Eq,Hash,Show)
++priv struct MemoryProbe {
++    priv start: MemoryReading = .Base
++    priv end: MemoryReading = .Base
++}
++
++@derive(Copy,Eq,Hash,Show)
++priv enum MemoryEdit { Start(MemoryReading), End(MemoryReading) }
++
++priv fn memory_reading_sample(reading: MemoryReading) -> MemorySample {
++    match reading {
++        .Base => MemorySample { rss_bytes:.Some(100),peak_rss_bytes:.Some(200) }
++        .LowerRss => MemorySample { rss_bytes:.Some(80),peak_rss_bytes:.Some(200) }
++        .HigherRss => MemorySample { rss_bytes:.Some(120),peak_rss_bytes:.Some(200) }
++        .PeakRise => MemorySample { rss_bytes:.Some(150),peak_rss_bytes:.Some(260) }
++        .PeakFall => MemorySample { rss_bytes:.Some(80),peak_rss_bytes:.Some(150) }
++        .MissingRss => MemorySample { rss_bytes:.None,peak_rss_bytes:.Some(200) }
++        .MissingPeak => MemorySample { rss_bytes:.Some(100),peak_rss_bytes:.None }
++        .PeakBelowRss => MemorySample { rss_bytes:.Some(210),peak_rss_bytes:.Some(200) }
++    }
++}
++
++priv fn memory_probe_matches(s: MemoryProbe) -> bool fails { Fault } {
++    let start = memory_reading_sample(s.start)
++    let end = memory_reading_sample(s.end)
++    let valid = (s.start is .Base | .LowerRss | .HigherRss | .PeakRise | .PeakFall) &&
++        (s.end is .Base | .LowerRss | .HigherRss | .PeakRise | .PeakFall)
++    let result = try memory_phase(start,end)
++    if !valid { return result is .Err(e) && e.status == 409 }
++    let (sr,sp) = match (start.rss_bytes,start.peak_rss_bytes) {
++        (.Some(r),.Some(p)) => (r,p)
++        _ => return false
++    }
++    let (er,ep) = match (end.rss_bytes,end.peak_rss_bytes) {
++        (.Some(r),.Some(p)) => (r,p)
++        _ => return false
++    }
++    if ep < sp { return result is .Err(e) && e.status == 409 }
++    let .Ok(phase) = result else { return false }
++    let rise = ep-sp
++    let lower = if rise > 0u64 { ep } else { std.num.max(sr,er) }
++    let exact: Option<u64> = if rise > 0u64 { .Some(ep) } else { .None }
++    phase.rss_start_bytes == sr && phase.rss_end_bytes == er &&
++        phase.peak_start_bytes == sp && phase.peak_end_bytes == ep &&
++        phase.peak_rise_bytes == rise && phase.phase_peak_lower_bound_bytes == lower &&
++        phase.phase_peak_exact_bytes == exact
++}
++
++impl verify.Named<MemoryEdit> for PilotMemoryModel {
++    fn action_name(_m: Self,a: MemoryEdit) -> str { std.text.show(a) }
++}
++
++impl verify.Model<MemoryProbe,MemoryEdit> for PilotMemoryModel {
++    fn init(_m: Self,mut out: Vec<MemoryProbe>) { out.push(MemoryProbe {}) }
++    fn actions(_m: Self,_s: MemoryProbe,mut out: Vec<MemoryEdit>) {
++        for reading in MemoryReading.values() {
++            out.push(.Start(reading))
++            out.push(.End(reading))
++        }
++    }
++    fn step(_m: Self,s: MemoryProbe,a: MemoryEdit) -> Option<MemoryProbe> {
++        let next = s
++        match a {
++            .Start(reading) => next.start = reading
++            .End(reading) => next.end = reading
++        }
++        .Some(next)
++    }
++    fn check(_m: Self,s: MemoryProbe,mut errors: Vec<verify.FailureId>) {
++        if !(memory_probe_matches(s) ?? false) {
++            errors.push(verify.FailureId.invariant("Pilot memory phase",.Custom(std.text.show(s))))
++        }
++    }
++}
++
++test "model: phase samples reject missing, inconsistent and reversed peak readings" {
++    let spec = verify.spec<PilotMemoryModel,MemoryProbe,MemoryEdit>(PilotMemoryModel {})
++    let run = spec.try_explore(.{ name:"pilot memory",deadlock:true,max_states:.Some(64) })
++    run.verdict.assert_proved()
++    assert run.space.states_len() == 64 && run.space.generated_edges() == 1024
++}
++
++@derive(Copy)
++priv struct PilotMemoryExitModel {}
++
++@derive(Copy,Eq,Hash,Show,std.Enum)
++priv enum MemoryExitCase { Missing, Complete, Preparation, Dispatch, Evidence, Reconciliation }
++
++@derive(Copy,Eq,Hash,Show)
++priv struct MemoryExit {
++    priv report: MemoryExitCase
++    priv cleaned: bool
++}
++
++priv fn memory_exit_phase_model(value: u64) -> MemoryPhase {
++    MemoryPhase {
++        rss_start_bytes:value,rss_end_bytes:value,peak_start_bytes:value,peak_end_bytes:value,
++        peak_rise_bytes:0u64,phase_peak_lower_bound_bytes:value,phase_peak_exact_bytes:.None
++    }
++}
++
++priv fn memory_exit_trial_model(stop: PilotStop,complete: bool) -> MemoryTrial {
++    let result = field("stop",std.text.show(stop))
++    result.toggle("complete",complete)
++    result.number("offered",5u64)
++    let phase = memory_exit_phase_model(1u64)
++    MemoryTrial {
++        tier:"small",placement:"WorkloadPlacement.Distributed",seconds:60u64,seed:41u64,workers:1u64,
++        stop,
++        initialization:phase,authority:phase,history:phase,equipment:phase,
++        commerce_swarm_delivery:phase,sessions:phase,dispatch:phase,reconciliation:phase,
++        result
++    }
++}
++
++priv fn memory_exit_case_stop(report: MemoryExitCase) -> PilotStop {
++    match report {
++        .Complete | .Missing => PilotStop.None
++        .Preparation => PilotStop.Preparation
++        .Dispatch => PilotStop.Dispatch
++        .Evidence => PilotStop.Evidence
++        .Reconciliation => PilotStop.Reconciliation
++    }
++}
++
++priv fn memory_stop_wire(stop: MemoryStop) -> str {
++    match stop {
++        .None => "NONE"
++        .Preparation => "PREPARATION"
++        .Dispatch => "DISPATCH"
++        .Evidence => "EVIDENCE"
++        .Reconciliation => "RECONCILIATION"
++        .Cleanup => "CLEANUP"
++    }
++}
++
++priv fn memory_exit_matches(s: MemoryExit) -> bool fails { Fault } {
++    let complete = s.report == .Complete
++    let stop = memory_exit_case_stop(s.report)
++    provide { std.sys.Stdio.Capture } {
++        if s.report == .Missing {
++            let status = memory_finish_trial(.Err(conflict("private trial detail")),
++                memory_cleanup_status(s.cleaned),
++                .Err(conflict("private cleanup probe detail")),.None)
++            let error = std.sys.Stdio.Capture.stderr_text() ?? return false
++            return status == 1 && std.sys.Stdio.Capture.stdout_bytes().is_empty() &&
++                error.starts_with("Pilot memory diagnostic failed (409, aborted).") &&
++                !error.contains("stopped:") &&
++                !error.contains("private trial detail") && !error.contains("private cleanup probe detail") &&
++                error.contains("cleanup unconfirmed") == !s.cleaned
++        }
++        let (settled,expected_complete) = memory_settle(stop,complete,s.cleaned)
++        let status = memory_finish_trial(.Ok(memory_exit_trial_model(stop,complete)),
++            memory_cleanup_status(s.cleaned),
++            .Ok(memory_exit_phase_model(10u64)),.None)
++        let line = std.sys.Stdio.Capture.stdout_text() ?? return false
++        let error = std.sys.Stdio.Capture.stderr_bytes()
++        if !error.is_empty() { return false }
++        let doc = parse(line)?
++        let phases = doc.child("phases")
++        status == (if expected_complete { 0u8 } else { 1u8 }) &&
++            doc.text("schema") == "pilot-memory/2" &&
++            doc.flag("cleaned") == s.cleaned && doc.flag("complete") == expected_complete &&
++            doc.text("stop") == memory_stop_wire(memory_stop(settled)) &&
++            doc.num("outcome_json_bytes") > 0u64 &&
++            phases.child("cleanup").num("rss_start_bytes") == 10u64 &&
++            phases.child("output").has("rss_start_bytes")
++    }
++}
++
++impl verify.Named<MemoryExit> for PilotMemoryExitModel {
++    fn action_name(_m: Self,a: MemoryExit) -> str { std.text.show(a) }
++}
++
++impl verify.Model<MemoryExit,MemoryExit> for PilotMemoryExitModel {
++    fn init(_m: Self,mut out: Vec<MemoryExit>) { out.push(MemoryExit { report:.Missing,cleaned:false }) }
++    fn actions(_m: Self,_s: MemoryExit,mut out: Vec<MemoryExit>) {
++        for report in MemoryExitCase.values() {
++            for cleaned in [false,true] { out.push(MemoryExit { report,cleaned }) }
++        }
++    }
++    fn step(_m: Self,_s: MemoryExit,a: MemoryExit) -> Option<MemoryExit> { .Some(a) }
++    fn check(_m: Self,s: MemoryExit,mut errors: Vec<verify.FailureId>) {
++        if !(memory_exit_matches(s) ?? false) {
++            errors.push(verify.FailureId.invariant("PilotMemoryExit",.Custom(std.text.show(s))))
++        }
++    }
++}
++
++test "model: memory exit reports typed stops, output bytes and unconfirmed cleanup" {
++    let spec = verify.spec<PilotMemoryExitModel,MemoryExit,MemoryExit>(PilotMemoryExitModel {})
++    let run = spec.try_explore(.{ name:"PilotMemoryExit",deadlock:true,max_states:.Some(12) })
++    run.verdict.assert_proved()
++    assert run.space.states_len() == 12 && run.space.generated_edges() == 144
++}

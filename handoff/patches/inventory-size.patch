@@ -1,0 +1,571 @@
+diff --git a/adapters/qualification/inventory_size.blood b/adapters/qualification/inventory_size.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..08cd750813270e2cd7ad07c7efcbca528a26dd5d
+--- /dev/null
++++ b/adapters/qualification/inventory_size.blood
+@@ -0,0 +1,233 @@
++namespace openmsp
++
++/// Private size trial bounds. The v25 writer stores one Base64 envelope per
++/// company partition in a BSQLite TEXT value capped at 64 MiB. These limits
++/// leave a wide margin below both the envelope and binding limits.
++priv const INVENTORY_SIZE_SOFT_LIMIT: u64 = 4 * 1024 * 1024
++priv const INVENTORY_SIZE_HARD_LIMIT: u64 = 8 * 1024 * 1024
++priv const INVENTORY_SIZE_SITE_LIMIT: u64 = 5
++priv const INVENTORY_SIZE_MAX_SITES: u64 = 30
++priv const INVENTORY_SIZE_MAX_ARCHIVED_SEGMENTS: u64 = INVENTORY_SIZE_MAX_SITES * 1024 / JOURNAL_SEGMENT_SIZE
++priv const INVENTORY_SIZE_MAX_RECEIPT_PAGES: u64 = 256
++priv const INVENTORY_SIZE_EVIDENCE_VERSION: u64 = 1
++priv const INVENTORY_SIZE_EVIDENCE_MARKER: str = "OPENMSP_INVENTORY_VALUE="
++
++@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
++@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
++priv enum SizeDecision { Continue, StopSoft, Refuse }
++
++@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
++@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
++priv enum SizeStop { SiteLimit, SoftLimit }
++
++@derive(Copy,Eq,std.Json)
++priv struct PartitionSize {
++    priv active_envelope_bytes: u64
++    priv active_partition_bytes: u64
++    priv journal_segment_bytes: u64
++    priv journal_segment_count: u64
++    priv receipt_page_bytes: u64
++    priv receipt_page_count: u64
++    priv restored_partition_bytes: u64
++    priv active_journal_entries: u64
++    priv archived_journal_entries: u64
++    priv restored_journal_entries: u64
++}
++
++@derive(Copy,Eq,std.Json)
++priv struct SizeReading {
++    priv sites: u64
++    priv assets: u64
++    priv nodes: u64
++    priv edges: u64
++    priv partition: PartitionSize
++}
++
++@derive(std.Json)
++priv struct InventorySizeTrial {
++    priv evidence_version: u64
++    priv readings: Vec<SizeReading>
++    priv stop: SizeStop
++    priv site_limit: u64
++    priv soft_limit: u64
++    priv hard_limit: u64
++    priv visibility_checks: u64
++    priv consistency_checks: u64
++}
++
++priv fn inventory_size_limits_valid(site_limit: u64,soft: u64,hard: u64) -> bool {
++    site_limit > 0 && site_limit <= INVENTORY_SIZE_MAX_SITES &&
++        soft > 0 && soft < hard && hard <= INVENTORY_SIZE_HARD_LIMIT
++}
++
++priv fn inventory_size_decision(bytes: u64,soft: u64,hard: u64) -> SizeDecision {
++    if soft == 0 || soft >= hard || hard > INVENTORY_SIZE_HARD_LIMIT { return .Refuse }
++    if bytes >= hard { return .Refuse }
++    if bytes >= soft { return .StopSoft }
++    .Continue
++}
++
++priv fn stored_journal_segment_bytes(mut db: bsqlite.Database,id: str,start: u64) -> u64
++    needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
++    let key = "$id/$start"
++    let rows = db.query_params("SELECT LENGTH(state) FROM journal_segments WHERE id=?", [bsqlite.OwnedVal.text(key)])?
++    let .Some(.Int(length)) = rows.cell(0,0) else { fail conflict("missing journal segment") }
++    if length < 0 { fail conflict("invalid journal segment length") }
++    length.to_u64()
++}
++
++priv fn stored_receipt_page_bytes(mut db: bsqlite.Database,tenant: str,slot: str) -> u64
++    needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
++    let key = "$tenant/$slot"
++    let rows = db.query_params("SELECT LENGTH(state) FROM receipt_pages WHERE id=?", [bsqlite.OwnedVal.text(key)])?
++    let .Some(.Int(length)) = rows.cell(0,0) else { fail conflict("missing receipt page") }
++    if length < 0 { fail conflict("invalid receipt page length") }
++    length.to_u64()
++}
++
++priv fn read_inventory_partition_size(path: str,secret: str,id: str) -> PartitionSize
++    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
++    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
++    let db = bsqlite.Database.open_with_key(path,key)?
++    defer bsqlite.Database.close(move db)
++    begin_partition_access(mut db,false)?
++    let sealed = partition_text(mut db,id)? ?? fail conflict("missing stored partition")
++    let active_envelope_bytes = sealed.len()
++    let active = open_partition(mut db,secret,id,.Current,sealed.clone())?
++    let receipt_page_count = active.receipt_pages.len()
++    let archived_journal_entries = active.archived.count
++    let journal_segment_count = archived_journal_entries / JOURNAL_SEGMENT_SIZE
++    if receipt_page_count > INVENTORY_SIZE_MAX_RECEIPT_PAGES ||
++        archived_journal_entries % JOURNAL_SEGMENT_SIZE != 0 ||
++        journal_segment_count > INVENTORY_SIZE_MAX_ARCHIVED_SEGMENTS {
++        fail conflict("inventory measurement exceeds bounded archive scope")
++    }
++    let active_partition_bytes = std.json.encode(active.clone()).len()
++    let active_journal_entries = active.journal.len()
++    let journal_segment_bytes = 0u64
++    for segment in 0..journal_segment_count {
++        let start = segment * JOURNAL_SEGMENT_SIZE
++        journal_segment_bytes += stored_journal_segment_bytes(mut db,id,start)?
++    }
++    let receipt_page_bytes = 0u64
++    for slot in active.receipt_pages.keys() {
++        receipt_page_bytes += stored_receipt_page_bytes(mut db,id,slot)?
++    }
++    let restored = open_partition(mut db,secret,id,.Complete,sealed)?
++    let restored_partition_bytes = std.json.encode(restored.clone()).len()
++    let restored_journal_entries = restored.journal.len()
++    let _ = db.exec("COMMIT")?
++    PartitionSize {
++        active_envelope_bytes,active_partition_bytes,journal_segment_bytes,journal_segment_count,
++        receipt_page_bytes,receipt_page_count,restored_partition_bytes,active_journal_entries,
++        archived_journal_entries,restored_journal_entries
++    }
++}
++
++priv fn inventory_partition_size(path: str,secret: str,id: str) -> PartitionSize
++    needs { std.sys.Fs,std.sys.Random } fails { Fault } {
++    read_inventory_partition_size(path,secret,id) catch {
++        bsqlite.Error.Busy => fail conflict("database busy while measuring inventory")
++        Fault { status,code,message } => fail Fault { status,code,message }
++        _ => fail conflict("could not measure the stored inventory")
++    }
++}
++
++priv fn inventory_tenant_visible(path: str,secret: str,p: WorkloadPlan,customer: u64) -> bool
++    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
++    let tenant = workload_tenant(customer)
++    let provider = workload_principal(p,customer,.ProviderOperator)?
++    let reply = run_command(path,secret,provider,.GetTenant,field("tenant_id",tenant))?
++    let summary = reply.read<Doc>("tenant")?
++    let position = reply.read<Doc>("consistency")?
++    summary.text("id") == tenant && summary.text("slug") == tenant && summary.text("status") == "ACTIVE" &&
++        digest_text(position.require("store_epoch_id")?) && position.read<u64>("jetstream_seq")? > 0
++}
++
++priv fn inventory_site_visible(path: str,secret: str,p: WorkloadPlan,customer: u64,site_row: Doc) -> bool
++    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
++    let tenant = workload_tenant(customer)
++    let operator = workload_principal(p,customer,.Operator)?
++    let id = service_id_field(site_row,"id")?
++    let q = field("tenant_id",tenant)
++    q.set("site_id",id)
++    let reply = run_command(path,secret,operator,.GetSite,q)?
++    let row = reply.read<Doc>("site")?
++    let position = reply.read<Doc>("consistency")?
++    row.text("id") == id && row.text("tenant_id") == tenant && row.read<SiteStatus>("status")? == .Active &&
++        digest_text(position.require("store_epoch_id")?) && position.read<u64>("jetstream_seq")? > 0
++}
++
++/// Install complete valid inventory sites through the production command
++/// paths on one fresh encrypted offline store. Stop before the next site at
++/// the soft byte bound, or after the configured site count, well below the
++/// BSQLite per-value limit. Only synthetic counts and byte lengths are kept.
++priv fn inventory_size_trial(path: str,secret: str,p: WorkloadPlan,customer: u64,start: u64,
++    site_limit: u64 = INVENTORY_SIZE_SITE_LIMIT,soft_limit: u64 = INVENTORY_SIZE_SOFT_LIMIT,
++    hard_limit: u64 = INVENTORY_SIZE_HARD_LIMIT)
++    -> InventorySizeTrial needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
++    if !inventory_size_limits_valid(site_limit,soft_limit,hard_limit) {
++        fail invalid("Choose positive bounded inventory size limits.")
++    }
++    if customer >= p.shape.customers { fail invalid("Customer is outside the scheduled population.") }
++    let per_customer = inventory_census(p).sites_per_customer
++    if site_limit > per_customer { fail invalid("Site limit exceeds the company inventory.") }
++    if wall_seconds() != start { fail conflict("Set the simulated clock to the inventory trial epoch.") }
++    let tenant = workload_tenant(customer)
++    initialize_store(path,secret)?
++    install_workload_company(path,secret,p,customer,start)?
++    let visible = inventory_tenant_visible(path,secret,p,customer)?
++    if !visible {
++        fail conflict("Installed tenant is not visible with consistent state.")
++    }
++    let baseline = inventory_partition_size(path,secret,tenant)?
++    let readings: Vec<SizeReading> = [SizeReading {
++        sites:0,assets:0,nodes:0,edges:0,partition:baseline
++    }]
++    let visibility_checks = 1u64
++    let consistency_checks = 1u64
++    match inventory_size_decision(baseline.active_envelope_bytes,soft_limit,hard_limit) {
++        .Refuse => fail conflict("Inventory size trial reached its hard byte bound.")
++        .StopSoft => {
++            return InventorySizeTrial {
++                evidence_version:INVENTORY_SIZE_EVIDENCE_VERSION,
++                readings,stop:.SoftLimit,site_limit:site_limit,soft_limit:soft_limit,hard_limit:hard_limit,
++                visibility_checks:visibility_checks,consistency_checks:consistency_checks
++            }
++        }
++        .Continue => {}
++    }
++    for site in 0..site_limit {
++        let generated = inventory_site(p,customer,site) ?? fail missing("inventory site")
++        let installed = install_workload_site(path,secret,p,customer,site)?
++        let tenant_ok = inventory_tenant_visible(path,secret,p,customer)?
++        let site_ok = inventory_site_visible(path,secret,p,customer,installed.site_row)?
++        if !tenant_ok || !site_ok {
++            fail conflict("Installed inventory is not visible with consistent state.")
++        }
++        visibility_checks += 2
++        consistency_checks += 2
++        let sizes = inventory_partition_size(path,secret,tenant)?
++        let previous = readings[readings.len()-1]
++        readings.push(SizeReading {
++            sites:site+1,assets:previous.assets+20,nodes:previous.nodes+80,
++            edges:previous.edges+generated.edge_count,partition:sizes
++        })
++        match inventory_size_decision(sizes.active_envelope_bytes,soft_limit,hard_limit) {
++            .Refuse => fail conflict("Inventory size trial reached its hard byte bound after a site.")
++            .StopSoft => {
++                return InventorySizeTrial {
++                    evidence_version:INVENTORY_SIZE_EVIDENCE_VERSION,
++                    readings,stop:.SoftLimit,site_limit:site_limit,soft_limit:soft_limit,hard_limit:hard_limit,
++                    visibility_checks:visibility_checks,consistency_checks:consistency_checks
++                }
++            }
++            .Continue => {}
++        }
++    }
++    InventorySizeTrial {
++        evidence_version:INVENTORY_SIZE_EVIDENCE_VERSION,
++        readings,stop:.SiteLimit,site_limit:site_limit,soft_limit:soft_limit,hard_limit:hard_limit,
++        visibility_checks:visibility_checks,consistency_checks:consistency_checks
++    }
++}
+diff --git a/tests/qualification/inventory_size.blood b/tests/qualification/inventory_size.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb6f422bb7db78272f144ac01e00696dcd182b7e
+--- /dev/null
++++ b/tests/qualification/inventory_size.blood
+@@ -0,0 +1,212 @@
++namespace openmsp
++
++priv fn inventory_value_archive_fixture() -> Partition {
++    let t = trial_tx()
++    let first = t.seq()
++    for i in first..(JOURNAL_SEGMENT_SIZE*2+7) {
++        let _ = t.save("gauge","freezer",field("celsius",i))
++    }
++    t.data.receipts.insert(digest("receipt-key"),Receipt {
++        fingerprint:digest("receipt"),result:field("n",1u64)
++    })
++    let Tx { data,.. } = move t
++    data
++}
++
++priv fn inventory_value_flush(path: str,data: Partition)
++    needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
++    let db = bsqlite.Database.open_rw(path)?
++    defer bsqlite.Database.close(move db)
++    let _ = db.exec("BEGIN IMMEDIATE")?
++    write_partition(mut db,STORE_TEST_KEY,"acme",data)?
++    let _ = db.exec("COMMIT")?
++}
++
++priv fn inventory_value_reopen(path: str,mode: JournalRead) -> Partition
++    needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
++    let db = bsqlite.Database.open(path)?
++    defer bsqlite.Database.close(move db)
++    let _ = db.exec("BEGIN")?
++    let data = read_partition(mut db,STORE_TEST_KEY,"acme",mode)?
++    let _ = db.exec("COMMIT")?
++    data
++}
++
++// Test-only negative control: reproduce the old .Complete measurement so the
++// deterministic archive check exposes its invalid stored-versus-serialized
++// comparison. The trial itself never calls this helper.
++priv fn inventory_value_legacy_measurement(path: str,secret: str,id: str) -> (u64,u64)
++    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
++    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
++    let db = bsqlite.Database.open_with_key(path,key)?
++    defer bsqlite.Database.close(move db)
++    begin_partition_access(mut db,false)?
++    let sealed = partition_text(mut db,id)? ?? fail conflict("missing stored partition")
++    let stored = sealed.len()
++    let data = open_partition(mut db,secret,id,.Complete,sealed)?
++    let _ = db.exec("COMMIT")?
++    let serialized = std.json.encode(data).len()
++    (serialized,stored)
++}
++
++priv fn inventory_value_reading_valid(reading: SizeReading) -> bool {
++    let p = reading.partition
++    p.active_journal_entries < JOURNAL_SEGMENT_SIZE &&
++        p.archived_journal_entries % JOURNAL_SEGMENT_SIZE == 0 &&
++        p.restored_journal_entries == p.active_journal_entries+p.archived_journal_entries &&
++        p.journal_segment_count == p.archived_journal_entries/JOURNAL_SEGMENT_SIZE &&
++        p.journal_segment_count <= INVENTORY_SIZE_MAX_ARCHIVED_SEGMENTS &&
++        p.receipt_page_count <= INVENTORY_SIZE_MAX_RECEIPT_PAGES &&
++        p.active_envelope_bytes > p.active_partition_bytes &&
++        p.restored_partition_bytes >= p.active_partition_bytes &&
++        (p.journal_segment_count == 0) == (p.journal_segment_bytes == 0) &&
++        (p.receipt_page_count == 0) == (p.receipt_page_bytes == 0)
++}
++
++test "archived journal and receipt values stay separate from the active partition" {
++    provide { std.sys.Host } {
++        let dir = std.r#test.TempDir.with_prefix("inventory-value-archive")?
++        defer dir.close_quiet()
++        let path = dir.join("archive.db")?
++        initialize_store(path,STORE_TEST_KEY)?
++        inventory_value_flush(path,inventory_value_archive_fixture())?
++        let sizes = inventory_partition_size(path,STORE_TEST_KEY,"acme")?
++        let current = inventory_value_reopen(path,.Current)?
++        let complete = inventory_value_reopen(path,.Complete)?
++        assert current.archived.count == JOURNAL_SEGMENT_SIZE*2
++        assert current.journal.len() == 7 && current.receipt_pages.len() == 1 && current.receipts.is_empty()
++        assert complete.archived.count == 0 && complete.journal.len() == JOURNAL_SEGMENT_SIZE*2+7
++        assert complete.receipt_pages.len() == 1 && complete.receipts.is_empty()
++        assert sizes.active_journal_entries == 7
++        assert sizes.archived_journal_entries == JOURNAL_SEGMENT_SIZE*2
++        assert sizes.restored_journal_entries == JOURNAL_SEGMENT_SIZE*2+7
++        assert sizes.journal_segment_count == 2 && sizes.receipt_page_count == 1
++        assert sizes.journal_segment_bytes > 0 && sizes.receipt_page_bytes > 0
++        assert sizes.active_envelope_bytes == stored_text(path,"acme")?.len()
++        assert sizes.active_partition_bytes == std.json.encode(current).len()
++        assert sizes.restored_partition_bytes == std.json.encode(complete).len()
++        assert sizes.active_envelope_bytes > sizes.active_partition_bytes
++        assert sizes.restored_partition_bytes > sizes.active_partition_bytes
++        assert sizes.active_envelope_bytes < sizes.restored_partition_bytes
++        let (legacy_serialized,legacy_stored) = inventory_value_legacy_measurement(path,STORE_TEST_KEY,"acme")?
++        assert legacy_serialized == sizes.restored_partition_bytes
++        assert legacy_stored == sizes.active_envelope_bytes
++        assert !(legacy_stored > legacy_serialized)
++    }
++}
++
++test "inventory size trial validates bounds before writing and stops at its small selection" {
++    provide { std.sys.Host } {
++        let dir = std.r#test.TempDir.with_prefix("inventory-size")?
++        defer dir.close_quiet()
++        let invalid = dir.join("invalid.db")?
++        let existing = dir.join("existing.db")?
++        let small = dir.join("small.db")?
++        let limited = dir.join("limited.db")?
++        provide { std.sim.SimClockStore,std.sim.SimClock } {
++            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
++            let p = workload_plan(.Small,.Distributed,1,42)?
++            for (sites,soft,hard) in [
++                (0u64,INVENTORY_SIZE_SOFT_LIMIT,INVENTORY_SIZE_HARD_LIMIT),
++                (INVENTORY_SIZE_MAX_SITES+1,INVENTORY_SIZE_SOFT_LIMIT,INVENTORY_SIZE_HARD_LIMIT),
++                (INVENTORY_SIZE_SITE_LIMIT,0u64,INVENTORY_SIZE_HARD_LIMIT),
++                (INVENTORY_SIZE_SITE_LIMIT,INVENTORY_SIZE_HARD_LIMIT,INVENTORY_SIZE_HARD_LIMIT),
++                (INVENTORY_SIZE_SITE_LIMIT,INVENTORY_SIZE_HARD_LIMIT,INVENTORY_SIZE_SOFT_LIMIT),
++                (INVENTORY_SIZE_SITE_LIMIT,INVENTORY_SIZE_SOFT_LIMIT,0u64),
++                (INVENTORY_SIZE_SITE_LIMIT,INVENTORY_SIZE_SOFT_LIMIT,INVENTORY_SIZE_HARD_LIMIT+1)
++            ] {
++                let refused = try inventory_size_trial(invalid,STORE_TEST_KEY,p,0,1800000000,sites,soft,hard)
++                assert refused is .Err(e) && e.status == 400
++                assert !std.sys.Fs.exists(invalid)?
++            }
++            initialize_store(existing,STORE_TEST_KEY)?
++            let before = std.sys.Fs.read(existing)?
++            let wrong_clock = try inventory_size_trial(existing,STORE_TEST_KEY,p,0,1800000001)
++            assert wrong_clock is .Err(e) && e.status == 409
++            assert std.sys.Fs.read(existing)? == before
++            let bad_limit = try inventory_size_trial(existing,STORE_TEST_KEY,p,0,1800000000,0)
++            assert bad_limit is .Err(e) && e.status == 400
++            assert std.sys.Fs.read(existing)? == before
++
++            let report = inventory_size_trial(small,STORE_TEST_KEY,p,0,1800000000)?
++            assert report.evidence_version == INVENTORY_SIZE_EVIDENCE_VERSION
++            assert report.stop == .SiteLimit && report.site_limit == INVENTORY_SIZE_SITE_LIMIT
++            assert report.readings.len() == INVENTORY_SIZE_SITE_LIMIT+1
++            assert report.visibility_checks == 1+2*INVENTORY_SIZE_SITE_LIMIT
++            assert report.consistency_checks == report.visibility_checks
++            for i in 0..report.readings.len() {
++                assert inventory_value_reading_valid(report.readings[i])
++            }
++            let first = report.readings[0]
++            let last = report.readings[INVENTORY_SIZE_SITE_LIMIT]
++            assert first.sites == 0 && first.assets == 0 && first.nodes == 0 && first.edges == 0
++            assert first.partition.archived_journal_entries == 0 &&
++                first.partition.active_journal_entries == 2 && first.partition.restored_journal_entries == 2
++            assert last.sites == INVENTORY_SIZE_SITE_LIMIT && last.assets == 20*INVENTORY_SIZE_SITE_LIMIT
++            assert last.nodes == 80*INVENTORY_SIZE_SITE_LIMIT && last.edges == 200*INVENTORY_SIZE_SITE_LIMIT
++            assert last.partition.active_envelope_bytes > first.partition.active_envelope_bytes
++            assert last.partition.active_partition_bytes > first.partition.active_partition_bytes
++            assert last.partition.journal_segment_count == 12 &&
++                last.partition.archived_journal_entries == JOURNAL_SEGMENT_SIZE*12
++            assert last.partition.active_journal_entries == 86
++            assert last.partition.restored_journal_entries == 2+324*INVENTORY_SIZE_SITE_LIMIT
++            assert last.partition.journal_segment_bytes > 0 && last.partition.receipt_page_count > 0 &&
++                last.partition.receipt_page_bytes > 0
++            assert last.partition.active_envelope_bytes > last.partition.active_partition_bytes
++            assert last.partition.restored_partition_bytes > last.partition.active_partition_bytes
++            assert last.partition.active_envelope_bytes < report.soft_limit &&
++                last.partition.active_envelope_bytes < report.hard_limit
++            let measured = inventory_partition_size(small,STORE_TEST_KEY,"tenant-000")?
++            assert measured == last.partition
++            let saved = std.sys.Fs.read(small)?
++            let reused = try inventory_size_trial(small,STORE_TEST_KEY,p,0,1800000000,1)
++            assert reused is .Err(e) && e.status == 409
++            assert std.sys.Fs.read(small)? == saved
++
++            let stopped = inventory_size_trial(limited,STORE_TEST_KEY,p,0,1800000000,INVENTORY_SIZE_SITE_LIMIT,1)?
++            assert stopped.stop == .SoftLimit && stopped.readings.len() == 1
++            let baseline = stopped.readings[0]
++            assert baseline.sites == 0 && baseline.partition.active_envelope_bytes >= 1
++            assert inventory_value_reading_valid(baseline)
++            let stable = std.sys.Fs.read(limited)?
++            let admin = workload_principal(p,0,.Admin)?
++            let listing = run_command(limited,STORE_TEST_KEY,admin,.ListSites,field("tenant_id","tenant-000"))?
++            assert listing.items("sites").is_empty()
++            assert std.sys.Fs.read(limited)? == stable
++            let after_stop = inventory_partition_size(limited,STORE_TEST_KEY,"tenant-000")?
++            assert after_stop == baseline.partition
++
++            let crossed = dir.join("soft-crossed.db")?
++            let soft_after_site = baseline.partition.active_envelope_bytes+1
++            let after_site = inventory_size_trial(crossed,STORE_TEST_KEY,p,0,1800000000,
++                INVENTORY_SIZE_SITE_LIMIT,soft_after_site)?
++            assert after_site.stop == .SoftLimit && after_site.readings.len() == 2
++            assert after_site.readings[1].sites == 1 && after_site.readings[1].assets == 20
++            assert after_site.readings[1].partition.active_envelope_bytes >= soft_after_site
++            assert after_site.readings[1].partition.active_envelope_bytes < after_site.hard_limit
++            assert inventory_value_reading_valid(after_site.readings[0])
++            assert inventory_value_reading_valid(after_site.readings[1])
++            let crossed_sites = run_command(crossed,STORE_TEST_KEY,admin,.ListSites,field("tenant_id","tenant-000"))?
++            assert crossed_sites.items("sites").len() == 1
++
++            let hard_before = dir.join("hard-before.db")?
++            let baseline_bytes = baseline.partition.active_envelope_bytes
++            let hard_baseline = try inventory_size_trial(hard_before,STORE_TEST_KEY,p,0,1800000000,
++                INVENTORY_SIZE_SITE_LIMIT,1,baseline_bytes)
++            assert hard_baseline is .Err(e) && e.status == 409
++            let no_sites = run_command(hard_before,STORE_TEST_KEY,admin,.ListSites,field("tenant_id","tenant-000"))?
++            assert no_sites.items("sites").is_empty()
++
++            let hard_after = dir.join("hard-after.db")?
++            let hard_after_result = try inventory_size_trial(hard_after,STORE_TEST_KEY,p,0,1800000000,
++                INVENTORY_SIZE_SITE_LIMIT,baseline_bytes+1,baseline_bytes+2)
++            assert hard_after_result is .Err(e) && e.status == 409
++            let saved_after = std.sys.Fs.read(hard_after)?
++            let one_site = run_command(hard_after,STORE_TEST_KEY,admin,.ListSites,field("tenant_id","tenant-000"))?
++            assert one_site.items("sites").len() == 1
++            assert std.sys.Fs.read(hard_after)? == saved_after
++
++            assert output("${INVENTORY_SIZE_EVIDENCE_MARKER}${std.json.encode(report)}") == 0
++        }
++    }
++}
+diff --git a/tests/state/qualification/inventory_size.blood b/tests/state/qualification/inventory_size.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..bee83bc46ba6d737a98a4db2ebf6d2a0b3de7df0
+--- /dev/null
++++ b/tests/state/qualification/inventory_size.blood
+@@ -0,0 +1,108 @@
++namespace openmsp
++
++@derive(Copy)
++priv struct InventorySizeModel {}
++
++@derive(Copy,Eq,Hash,Show,std.Enum)
++priv enum SizeBand { Zero, BelowSoft, AtSoft, AboveSoft, AtHard, AboveHard }
++
++@derive(Copy,Eq,Hash,Show,std.Enum)
++priv enum SizeLimitCase {
++    Safe, MaxSites, MinimumSoft, ZeroSites, TooManySites,
++    ZeroSoft, SoftNotBelowHard, SoftAboveHard, ZeroHard, HardAboveSafe
++}
++
++@derive(Copy,Eq,Hash,Show)
++priv struct InventorySizeState {
++    priv band: SizeBand = .Zero
++    priv limits: SizeLimitCase = .Safe
++}
++
++@derive(Copy,Eq,Hash,Show,std.Enum)
++priv enum InventorySizeStep { Band(SizeBand), Limits(SizeLimitCase) }
++
++impl verify.Named<InventorySizeStep> for InventorySizeModel {
++    fn action_name(_m: Self,a: InventorySizeStep) -> str { std.text.show(a) }
++}
++
++priv fn size_band_bytes(band: SizeBand) -> u64 {
++    match band {
++        .Zero => 0u64
++        .BelowSoft => 1u64
++        .AtSoft => INVENTORY_SIZE_SOFT_LIMIT
++        .AboveSoft => INVENTORY_SIZE_SOFT_LIMIT+1
++        .AtHard => INVENTORY_SIZE_HARD_LIMIT
++        .AboveHard => INVENTORY_SIZE_HARD_LIMIT+1
++    }
++}
++
++priv fn size_limit_values(limits: SizeLimitCase) -> (u64,u64,u64) {
++    match limits {
++        .Safe => (INVENTORY_SIZE_SITE_LIMIT,INVENTORY_SIZE_SOFT_LIMIT,INVENTORY_SIZE_HARD_LIMIT)
++        .MaxSites => (INVENTORY_SIZE_MAX_SITES,INVENTORY_SIZE_SOFT_LIMIT,INVENTORY_SIZE_HARD_LIMIT)
++        .MinimumSoft => (INVENTORY_SIZE_SITE_LIMIT,1u64,INVENTORY_SIZE_HARD_LIMIT)
++        .ZeroSites => (0u64,INVENTORY_SIZE_SOFT_LIMIT,INVENTORY_SIZE_HARD_LIMIT)
++        .TooManySites => (INVENTORY_SIZE_MAX_SITES+1,INVENTORY_SIZE_SOFT_LIMIT,INVENTORY_SIZE_HARD_LIMIT)
++        .ZeroSoft => (INVENTORY_SIZE_SITE_LIMIT,0u64,INVENTORY_SIZE_HARD_LIMIT)
++        .SoftNotBelowHard => (INVENTORY_SIZE_SITE_LIMIT,INVENTORY_SIZE_HARD_LIMIT,INVENTORY_SIZE_HARD_LIMIT)
++        .SoftAboveHard => (INVENTORY_SIZE_SITE_LIMIT,INVENTORY_SIZE_HARD_LIMIT,INVENTORY_SIZE_SOFT_LIMIT)
++        .ZeroHard => (INVENTORY_SIZE_SITE_LIMIT,INVENTORY_SIZE_SOFT_LIMIT,0u64)
++        .HardAboveSafe => (INVENTORY_SIZE_SITE_LIMIT,INVENTORY_SIZE_SOFT_LIMIT,INVENTORY_SIZE_HARD_LIMIT+1)
++    }
++}
++
++priv fn size_limit_case_valid(limits: SizeLimitCase) -> bool {
++    match limits {
++        .Safe | .MaxSites | .MinimumSoft => true
++        _ => false
++    }
++}
++
++priv fn size_expected_decision(band: SizeBand,limits: SizeLimitCase) -> SizeDecision {
++    let (_,soft,hard) = size_limit_values(limits)
++    if soft == 0 || soft >= hard || hard > INVENTORY_SIZE_HARD_LIMIT { return .Refuse }
++    let bytes = size_band_bytes(band)
++    if bytes >= hard { return .Refuse }
++    if bytes >= soft { return .StopSoft }
++    .Continue
++}
++
++priv fn inventory_size_state_agrees(s: InventorySizeState) -> bool {
++    let (site_limit,soft,hard) = size_limit_values(s.limits)
++    let valid = inventory_size_limits_valid(site_limit,soft,hard)
++    let decision = inventory_size_decision(size_band_bytes(s.band),soft,hard)
++    valid == size_limit_case_valid(s.limits) && decision == size_expected_decision(s.band,s.limits)
++}
++
++impl verify.Model<InventorySizeState,InventorySizeStep> for InventorySizeModel {
++    fn init(_m: Self,mut out: Vec<InventorySizeState>) { out.push(InventorySizeState {}) }
++    fn actions(_m: Self,_s: InventorySizeState,mut out: Vec<InventorySizeStep>) {
++        for band in SizeBand.values() { out.push(.Band(band)) }
++        for limits in SizeLimitCase.values() { out.push(.Limits(limits)) }
++    }
++    fn step(_m: Self,s: InventorySizeState,a: InventorySizeStep) -> Option<InventorySizeState> {
++        let next = s
++        match a {
++            .Band(band) => next.band = band
++            .Limits(limits) => next.limits = limits
++        }
++        .Some(next)
++    }
++    fn check(_m: Self,s: InventorySizeState,mut errors: Vec<verify.FailureId>) {
++        if !inventory_size_state_agrees(s) {
++            errors.push(verify.FailureId.invariant("InventorySize",.Custom(std.text.show(s))))
++        }
++    }
++}
++
++test "model: inventory size limits stop at the soft bound and refuse unsafe configurations" {
++    let spec = verify.spec<InventorySizeModel,InventorySizeState,InventorySizeStep>(InventorySizeModel {})
++    let run = spec.try_explore(.{ name:"InventorySize",deadlock:true })
++    run.verdict.assert_proved()
++    assert run.space.states_len() == 60 && run.space.generated_edges() == 960
++    assert inventory_size_limits_valid(INVENTORY_SIZE_MAX_SITES,INVENTORY_SIZE_SOFT_LIMIT,INVENTORY_SIZE_HARD_LIMIT)
++    assert inventory_size_limits_valid(INVENTORY_SIZE_SITE_LIMIT,1,INVENTORY_SIZE_HARD_LIMIT)
++    assert !inventory_size_limits_valid(INVENTORY_SIZE_MAX_SITES+1,INVENTORY_SIZE_SOFT_LIMIT,INVENTORY_SIZE_HARD_LIMIT)
++    assert inventory_size_decision(INVENTORY_SIZE_SOFT_LIMIT,INVENTORY_SIZE_SOFT_LIMIT,INVENTORY_SIZE_HARD_LIMIT) == .StopSoft
++    assert inventory_size_decision(INVENTORY_SIZE_HARD_LIMIT,INVENTORY_SIZE_SOFT_LIMIT,INVENTORY_SIZE_HARD_LIMIT) == .Refuse
++}
