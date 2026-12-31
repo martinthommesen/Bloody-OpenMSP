@@ -15,6 +15,46 @@ pub struct ToolReceipt {
     pub summary: str = ""
 }
 
+@derive(Copy, Eq, Show)
+priv enum EvidenceConflict { Clear, Reused, HistoricalRedaction }
+
+priv struct PriorEvidence {
+    priv action_id: str
+    priv reference: str
+    priv signature: str = ""
+}
+
+/// Compare independent observations with a private, tenant/action-bound
+/// signature so later directory changes cannot alter equality. Stored
+/// receipts without a signature are legacy tokenized or exact text.
+priv fn historical_redacted(value: str) -> bool {
+    value.contains("[redacted]") || value.contains("[subject:")
+}
+
+priv fn evidence_signature(t: Tx, action_id: str, reference: str) -> str {
+    let key = evidence_key(reference)
+    if key.is_empty() { return "" }
+    t.sign("action-evidence-v1",encode_parts([action_id.clone(),key]))
+}
+
+priv fn evidence_conflict(t: Tx, reference: str, previous: Vec<PriorEvidence>) -> EvidenceConflict {
+    let key = evidence_key(reference)
+    if key.is_empty() || historical_redacted(key) { return .Reused }
+    let contact = reference.contains("@")
+    let ambiguous = false
+    for earlier in previous {
+        if evidence_key(earlier.reference) == key { return .Reused }
+        if !earlier.signature.is_empty() {
+            let candidate = evidence_signature(t,earlier.action_id.clone(),reference)
+            if std.crypto.ct_eq(candidate,earlier.signature) { return .Reused }
+            continue
+        }
+        if contact && historical_redacted(earlier.reference) { ambiguous = true }
+    }
+    if ambiguous { return .HistoricalRedaction }
+    .Clear
+}
+
 priv fn proven_receipt(receipt: ToolReceipt, id: str) -> bool {
     receipt.agent_action_id == id && receipt.outcome != .Unknown &&
         receipt.evidence_reference.len() <= 512 && receipt.summary.len() <= 4096 &&
@@ -29,7 +69,13 @@ priv fn finish_action(mut t: Tx, mut a: Doc, receipt: ToolReceipt) -> Doc fails 
         fail invalid("Check the tool result and enter a visible evidence reference on one line of up to 512 bytes.")
     }
     if result.outcome == .Unknown && (result.evidence_reference.len() > 512 || result.summary.len() > 4096) { fail invalid("receipt too large") }
+    let tool = a.read<AgentTool>("mcp_tool_name")?
     verify_profile_result(a,mut result,t.op == .ReconcileAgentAction)?
+    if tool == .ChangeProfile && result.outcome != .Unknown &&
+        (t.op == .ReconcileAgentAction || a.has("compensation")) {
+        supplier_verdict(t,a,result)?
+    }
+    let signature = evidence_signature(t,id,result.evidence_reference)
     let phase: ActionStatus = match result.outcome {
         .Succeeded => .Succeeded
         .Failed => .Failed
@@ -40,6 +86,7 @@ priv fn finish_action(mut t: Tx, mut a: Doc, receipt: ToolReceipt) -> Doc fails 
     result.evidence_reference = tokenize(t,result.evidence_reference)
     a.put("status",phase)
     a.put("receipt",result)
+    if signature.is_empty() { a.remove("receipt_evidence_key") } else { a.set("receipt_evidence_key",signature) }
     a.remove("lease_hash")
     a.set("recorded_by",t.who.actor)
     a.set("recorded_at",stamp(t.now))
@@ -83,23 +130,62 @@ priv fn action_observation(mut t: Tx, q: Doc, edge_worker: bool) -> Doc fails { 
     finish_action(mut t,mut a,q.read<ToolReceipt>("receipt")?)?
 }
 
+priv fn action_observations(a: Doc) -> Vec<PriorEvidence> fails { Fault } {
+    let id = a.require("id")?
+    let earlier: Vec<PriorEvidence> = []
+    if a.has("receipt") {
+        earlier.push(PriorEvidence {
+            action_id:id.clone(),
+            reference:a.read<ToolReceipt>("receipt")?.evidence_reference.clone(),
+            signature:a.text("receipt_evidence_key").clone()
+        })
+    }
+    if a.has("initial_receipt") {
+        earlier.push(PriorEvidence {
+            action_id:id.clone(),
+            reference:a.read<ToolReceipt>("initial_receipt")?.evidence_reference.clone(),
+            signature:a.text("initial_evidence_key").clone()
+        })
+    }
+    if a.has("delayed_receipt") {
+        earlier.push(PriorEvidence {
+            action_id:id.clone(),
+            reference:a.read<DelayedSupplierReceipt>("delayed_receipt")?.receipt.evidence_reference.clone(),
+            signature:a.text("delayed_evidence_key").clone()
+        })
+    }
+    earlier
+}
+
 priv fn reconcile_action(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     let a = t.review("action",q.require("agent_action_id")?,q)?
     if q.has("mcp_tool_name") && a.read<AgentTool>("mcp_tool_name")? != q.read<AgentTool>("mcp_tool_name")? {
         fail conflict("the action uses a different tool")
     }
     if action_status(a,t.now)? != .Review { fail conflict("action is not awaiting evidence") }
-    if a.text("worker") == t.who.actor || a.text("requester_pseudonym_id") == t.who.actor { fail denied() }
-    if (a.has("recovery") || a.read<AgentTool>("mcp_tool_name")? == .ChangeProfile) &&
-        !independent_verifier(t.who,a) { fail denied() }
+    if !independent_verifier(t.who,a) { fail denied() }
     let receipt = q.read<ToolReceipt>("receipt")?
     if !proven_receipt(receipt,a.text("id")) {
         fail invalid("Check the action ID and result. Record a definitive outcome and a visible reference on one line of up to 512 bytes.")
     }
     let reason = required_explanation(q)?
     if reason.len() > 1000 { fail invalid("Use at most 1,000 UTF-8 bytes for the verification reason.") }
-    if a.read<AgentTool>("mcp_tool_name")? == .ChangeProfile { supplier_verdict(a,receipt)? }
-    if a.has("receipt") { a.put("initial_receipt",a.read<ToolReceipt>("receipt")?) }
+    let tool = a.read<AgentTool>("mcp_tool_name")?
+    if tool != .ChangeProfile {
+        let earlier = action_observations(a)?
+        match evidence_conflict(t,receipt.evidence_reference,earlier) {
+            .Clear => {}
+            .Reused => fail invalid("Use a separate evidence reference from your independent check.")
+            .HistoricalRedaction => fail invalid("Use a fresh reference without contact details because an earlier observation was redacted.")
+        }
+    }
+    if a.has("receipt") {
+        a.put("initial_receipt",a.read<ToolReceipt>("receipt")?)
+        if a.has("receipt_evidence_key") {
+            let key = a.text("receipt_evidence_key").clone()
+            a.set("initial_evidence_key",key)
+        } else { a.remove("initial_evidence_key") }
+    }
     a.set("reconciliation_reason",tokenize(t,reason))
     finish_action(mut t,mut a,receipt)?
 }

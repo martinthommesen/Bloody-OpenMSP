@@ -51,6 +51,8 @@ Staff can write `runbook`, `known_error`, `faq` and `postmortem` entries. The li
 | `TENANT_INTERNAL` | Client staff, operators, administrators and the owner |
 | `MSP_INTERNAL` | Operators, administrators and the owner |
 
+For `PUBLIC_REQUESTER` and `TENANT_INTERNAL` articles, OpenMSP replaces each word containing `@`, `[subject:`, `{{subject:`, `[pii:` or `{{pii:` with `[redacted]`. Matching ignores case. ASCII controls and Unicode whitespace separate words and keep their original spacing. The same rule applies to earlier entries when read. Keep personal details in private notes and check the remaining text before sharing.
+
 To detach a source ticket, include `"source_work_item_id": null` with the article ID, current `expected_version` and edited content. The editor must still be able to read the linked ticket. Omitting the field preserves the link. An empty string is invalid. Replace the link with another visible ticket ID or clear the service list separately with `"related_cfs_uris": []`. A stale edit leaves the article unchanged.
 
 ## Share a reviewed copy
@@ -60,7 +62,7 @@ In **Knowledge**, open a local runbook or postmortem as the owner. Choose **Revi
 To perform the review through the API, follow these steps.
 
 1. As the owner, use `GetKnowledgeEntry` on a local runbook or postmortem. Inspect `provider_draft` alongside the source. It replaces some lines containing private references with `[redacted]`.
-2. Manually remove customer names, infrastructure details, identifiers and secrets. The guard recognizes some markers such as `@`, `[subject:`, `{{pii:` and bearer tokens. A passing guard cannot establish that the text is safe.
+2. Manually remove customer names, infrastructure details, identifiers and secrets. The guard checks the markers above, bearer tokens and JWT-like strings. A passing guard cannot establish that the text is safe.
 3. Send `PromoteKnowledgeEntry` with the source `tenant_id`, `knowledge_entry_id`, `expected_source_version`, reviewed `sanitized_title` and `sanitized_body_markdown`, and a fresh `idempotency_key`. A changed source version requires a new review.
 
 The provider receives an independent `provider_shared_runbook` marked `approved_for_sharing` and visible only to the `MSP_INTERNAL` audience. The source tenant keeps the promotion record. The shared body has no automatic link to the local work item or services. Editing or deleting the source leaves this copy in place. Existing copies without the approval marker stay hidden.

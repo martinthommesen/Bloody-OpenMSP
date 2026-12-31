@@ -20,13 +20,13 @@ Read a page of `entries` by most recent update. Optional `entry_kind` selects a 
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Send `knowledge_entry_id` for `entry`. A link to source work is hidden if the caller cannot read that work. An owner reading a shareable local article also receives an editable `provider_draft`.
+Send `knowledge_entry_id` for `entry`. A link to source work is hidden if the caller cannot read that work. An owner reading a shareable local article also receives an editable `provider_draft`. Customer-facing titles and bodies are projected without raw addresses or directory subject links, including stored rows and approved provider copies.
 
 ## UpsertKnowledgeEntry
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Pass `entry_kind` (`runbook`, `known_error`, `faq` or `postmortem`), `title` and `body_markdown`. New entries default to `TENANT_INTERNAL`. Include `knowledge_entry_id` and `expected_version` for an edit. Omitting `source_work_item_id` keeps the existing link. Send JSON `null` to remove it. Clear service links separately with `related_cfs_uris` set to `[]`. The title and body are tokenized. Returns `knowledge_entry_id` and `version`.
+Pass `entry_kind` (`runbook`, `known_error`, `faq` or `postmortem`), `title` and `body_markdown`. New entries default to `TENANT_INTERNAL`. Include `knowledge_entry_id` and `expected_version` for an edit. Omitting `source_work_item_id` keeps the existing link. Send JSON `null` to remove it. Clear service links separately with `related_cfs_uris` set to `[]`. `PUBLIC_REQUESTER` and `TENANT_INTERNAL` titles and bodies are customer-facing: before saving, each token delimited by ASCII controls (bytes 0–32) or Unicode White_Space and containing `@` or a case-insensitive marker from `[subject:`, `{{subject:`, `[pii:` or `{{pii:` is replaced with `[redacted]`, independent of the directory; the original delimiter bytes and ordinary punctuation or multibyte text outside those tokens are preserved. `MSP_INTERNAL` content may still link a registered contact as `[subject:<id>]`. Returns `knowledge_entry_id` and `version`.
 
 ## DeleteKnowledgeEntry
 

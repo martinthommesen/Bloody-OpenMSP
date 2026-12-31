@@ -94,4 +94,4 @@ Supply `review_id`. Returns the full `review` including the original differences
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-After fresh evidence verifies every expected position, supply the open `review_id`, `expected_version`, `expected_sequence` from the latest reconciliation, a one-line `reason` and `evidence_reference`. Returns the resolved `review` with the reviewer and verifying sequence. This cannot change the expected or purchased equipment.
+After fresh evidence verifies every expected position, supply the open `review_id`, `expected_version`, numeric `expected_sequence` from the latest reconciliation, a one-line `reason` and `evidence_reference`. Malformed `expected_sequence` returns 400 before consistency guards and receipt lookup; a well-formed different sequence returns 409. Returns the resolved `review` with the reviewer and verifying sequence. This cannot change the expected or purchased equipment.
