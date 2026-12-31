@@ -29,6 +29,20 @@ The default has no metrics listener. To enable one on `serve` or `gateway`, bind
 3. Start the application. A missing token, a malformed profile, reuse of a store or application key, or a shared port stops startup. If either server exits, OpenMSP cancels its sibling and waits for both listeners to return. Check both listeners after a restart.
 4. Have the authenticated collector send `GET /metrics` with `Authorization: Bearer <runtime token>` and the metrics host. Leave the query and body empty. Expect Prometheus text format 0.0.4 with `Cache-Control: no-store`. Missing or invalid authorization returns 401. Fix the client configuration before retrying.
 
+## Check each launch
+
+| Command | Checks before serving | Check in deployment |
+| --- | --- | --- |
+| `serve` with runtime metrics | Different ports; valid metrics TLS profile and matched private key; dedicated bearer checked against the store key, application key map, and any client and company bearer in the environment. | Compare the metrics port, names, keys, trust roots and bearer against other processes and any upstream TLS terminator. |
+| `gateway` with runtime metrics | All `serve` checks plus both TLS profiles, separate server and peer names, separate file paths, and distinct root and leaf public keys across listeners. This also detects copied certificates and keys used in reissued certificates. | Check the remote collectors' keys, independently launched endpoints and deployment secrets. |
+| `metrics-gateway` | Valid local TLS profile and key pair. The company bearer must differ from the store key and any visible `OPENMSP_TOKEN` and `OPENMSP_RUNTIME_TOKEN`. If `OPENMSP_RUNTIME_PROFILE` is supplied, the port, names, paths and public keys must be distinct from that profile. | Compare all application bindings and other listeners separately. This process never loads the application key map. |
+
+All three modes reject a busy address. Paired starts join both tasks on failure. Confirm that each expected address can be bound again after stopping the process that occupied it. Check the [company reader](operations-metrics.md#serve-a-private-endpoint) separately.
+
+Before starting, compare the deployment's complete listener inventory and secret references in the protected configuration system. Check for aliases by comparing public keys in certificate files, including CA keys, and comparing actual bearer values privately. Do not print the values or include them in monitoring labels. Keep the profile and DER files in an immutable, access-controlled directory for the lifetime of the process. A launch can only check the files and environment it can see.
+
+To rotate, issue a fresh metrics CA, service and collector keys and certificates with their dedicated names, and a new bearer. Stage them privately at both ends. Drain the affected collector, stop the listener pair or company reader, switch the file set and secret together, then restart. Verify the intended collector gets 200, an old bearer gets 401 with the new TLS profile, and an old certificate cannot connect. Verify the command port still rejects `/metrics`. Retire the old material and resume collection. A paired restart resets the process counters.
+
 ## Interpret a scrape
 
 | Series | Unit and scope |
