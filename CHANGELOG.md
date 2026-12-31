@@ -196,6 +196,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Security
 
+- [External contributions](CONTRIBUTING.md#review-external-changes-safely) now have a static review route, isolation requirements for checks and an approval step for contributed examples. ([#520](https://github.com/martinthommesen/Bloody-OpenMSP/issues/520), [#521](https://github.com/martinthommesen/Bloody-OpenMSP/issues/521))
 - **Sealed records.** New record protection binds content to the tenant, schema, collection, key and revision. Existing v25 reads and data stay unchanged. (2026-12-31: [#619](https://github.com/martinthommesen/Bloody-OpenMSP/pull/619))
 - **PostgreSQL sessions.** Qualification requires row security and rejects a connection carrying tenant or directory scope from a previous session. (2026-12-30: [#584](https://github.com/martinthommesen/Bloody-OpenMSP/pull/584))
 - **Authentication.** Private sign-in shares a retry limit across browsers. The gateway accepts case variations of the Bearer scheme while preserving the token bytes. (2026-12-30: [#530](https://github.com/martinthommesen/Bloody-OpenMSP/pull/530), [#531](https://github.com/martinthommesen/Bloody-OpenMSP/pull/531))
