@@ -1,19 +1,14 @@
 # Verify a change
 
-Use [Blood 0.0.23](toolchain.md) from the package root with the [prerequisites for your operating system](development.md). The compiler checks ownership and effects as well as types. Read the [pinned verification library](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/verify) for the distinction between a proof, a bounded walk and samples. A clean checkout needs a normal `blood check` before commands that assume a frozen compiler store.
+After [setting up Blood 0.0.23](development.md), run the application checks from the checkout root:
 
 ```sh
-blood pkg fetch
-blood check
-git diff --exit-code -- package.lock
-blood lint
-blood test tests/state --engine native
-blood test
+blood run .agents/skills/check.blood -- app
 ```
 
-The first test command runs the state suite and its companion checks with the native engine. The full suite also covers public behavior, persistence, HTTP and generated cases. Let Blood choose the engine for that run. A test that takes a `std.Tape` parameter needs the VM. A native test can still call `verify.property` with its own seed, as in the [runbook scenarios](../tests/workspace/handover/runbook_revisions.blood).
+The runner checks [module boundaries](architecture.md#module-boundaries) and [proof calls](../.agents/skills/review-architecture/proofs.blood). It lists the required native tests and checks their IDs, names, engines and completed results in one full run of the same revision. This includes public behavior, persistence, HTTP and generated cases. A test that takes a `std.Tape` parameter needs the VM. A native test can still call `verify.property` with its own seed, as in the [runbook scenarios](../tests/workspace/handover/runbook_revisions.blood).
 
-Inspect the picked, executed, cached, skipped and refused counts. Keep the evidence needed to reproduce a failure.
+The [suite runner](../.agents/skills/suite.blood) checks the test counts. To replay a failure:
 
 - For a test with a seed parameter, run `blood test --replay TOKEN` with the runner’s token before renaming the test.
 - For `verify.property`, add `replay: "TOKEN"` to the property options. Keep the property name unchanged and rerun its test. Remove `replay` afterward to restore the full set of trials.
@@ -74,6 +69,4 @@ The contributor package’s [changelog model](../.agents/skills/tests/guides/cha
 
 ## Adding a state check
 
-Choose a finite set of representative inputs or a transition system with a clear end to exploration. Specify allowed outcomes independently. Reuse a production decision or check implementation conformance, including refusal and recovery. When observing side effects, compare a typed protocol to the actual adapter in an isolated test. Include states that reach the interesting action. Check counts or a reachability condition to guard against a vacuous pass.
-
-Place application models in `tests/state` so the native command above runs them. Keep VM-only generated properties in separate scenario files. Run `verify.spec(...).try_explore(...)` in a native test and call `verdict.assert_proved()`. Bounds should allow a complete walk of the declared model. A budget stop fails this gate. Keep model assumptions, exclusions and recovery actions beside the check. Update the matching [proof guide](#what-the-proofs-cover) with the tested behavior, source link and current bounds. Link each file in `tests/state`, including shared fixtures, or link its immediate suite directory. The [guide tests](../.agents/skills/tests/guides/) flag missing references. Check the stated counts against the model when editing a proof. Add a separate generated test where input variation extends beyond that finite space.
+The [work filter example](../tests/state/work_filters.blood) compares expected results with actual command responses and checks both partitions after a retry. Its [index entry](verification/collection.md) gives the finite scope and exclusions. The [proof check](../.agents/skills/review-architecture/proofs.blood) reports missing calls in an exploration; only executing the model tests its assertions.

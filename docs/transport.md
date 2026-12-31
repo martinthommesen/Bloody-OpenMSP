@@ -16,7 +16,7 @@ Web → principal → command → tenant transaction
 
 Choose a [native development host](development.md). Use Blood 0.0.23, Clang 16 or newer and a threaded build of OpenSSL 3.5 or newer in the 3.x series with the default provider, CLI and development libraries. Build and run with the same supported library. The Blood package links `libssl` and `libcrypto`. Treat the native libraries, provider configuration, system clock and host account as trusted. The CLI is also required for fresh certificates in tests. Confirm your installation with `openssl version -a` and `blood test tests/transport --engine native`.
 
-The pinned Blood TLS library lacks the required algorithms. [The binding](../transport/abi.blood) allows only explicitly listed OpenSSL symbols. Blood owns configuration, checks, socket I/O and the HTTP codec. OpenSSL handles TLS and certificate verification. Each connection handler has its own context and each connection has a single owner. Follow [OpenSSL's threading rules](https://docs.openssl.org/3.5/man7/openssl-threads/) when changing the binding.
+The pinned Blood TLS library lacks the required algorithms. [The binding](../transport/abi.blood) allows only explicitly listed OpenSSL symbols. Blood owns configuration, checks, socket I/O and the HTTP codec. OpenSSL handles TLS and certificate verification. Each connection handler has its own [OpenSSL context](https://docs.openssl.org/3.5/man7/openssl-threads/) and each connection has a single owner.
 
 ## Provision identities
 
@@ -133,11 +133,3 @@ The [scheduler](../transport/admission/schedule.blood) grants a free worker imme
 - A structured `503 store_busy` means the database transaction could not complete. Pause before resending the same request with its original key if supplied.
 - While a request waits, the gateway checks for a socket hangup or error at least once per 50 ms of scheduled waiting and checks again before dispatch. A lost network path may remain undetectable until the deadline or a failed write. Closing a client cannot undo a transaction that has started.
 - One [absolute deadline](../transport/policy/deadline.blood) runs from acceptance through setup, both queues and the response. An expired request cannot start. A timeout or missing reply after dispatch leaves the outcome uncertain. On shutdown the gateway stops accepting connections, drops unstarted work and waits for active handlers to finish. It never retries a mutation for the client.
-
-## Add an HTTP endpoint
-
-For a new RPC, [add a command](commands.md). The router already accepts its name. When a protocol needs a distinct method or path, add a variant to [WebEndpoint](../adapters/endpoints.blood). Set its verb, path and handler in `web_route`. The [router](../gateway/http.blood) assigns a process-local ID and compiles the method and path together. Keep that number out of storage, client requests and metric labels.
-
-Choose `Bearer` for an authenticated API and check permissions again at the command boundary. A workspace POST must check origin and, after sign-in, the session's CSRF token. Review the [body policy](../gateway/http.blood), [capacity source](../gateway/capacity.blood) and [metric label](../gateway/metrics.blood). The file upload is the only route with a custom HTTP body limit.
-
-Run `blood test tests/state/http_endpoints.blood tests/http.blood tests/gateway_identity.blood tests/observability/http.blood --engine native`. Add a client test that sends a real request and checks the response and stored outcome.

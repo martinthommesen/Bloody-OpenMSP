@@ -1,0 +1,172 @@
+namespace suite
+
+// One inventory for the focused host check and the mandatory native part of
+// an application run. All other generated tests can still use the VM.
+priv fn native_targets(all_state: bool) -> Vec<str> {
+    let files = ["tests/transport","tests/zones.blood","tests/database_snapshot.blood",
+        "tests/database/contention.blood","tests/readiness.blood"]
+    if all_state { files.push("tests/state") }
+    else {
+        for file in ["tls","toolchain","native_selection","native_archives","windows_artifact",
+            "portable_zones","database_snapshot"] {
+            files.push("tests/state/$file.blood")
+        }
+    }
+    files
+}
+
+@derive(std.Json)
+priv struct Observation {
+    priv engine: str
+    priv stop: str
+    priv detail: str
+}
+
+@derive(std.Json)
+priv struct Choice {
+    priv id: str
+    priv name: str
+    priv engine: str
+    priv refusal: str
+    priv observation: Option<Observation>
+}
+
+@derive(std.Json)
+priv struct Exclusion { priv why: str }
+
+@derive(std.Json)
+priv struct Receipt {
+    priv head: str
+    priv scope: str
+    priv listing: bool
+    priv choices: Vec<Choice>
+    priv exclusions: Vec<Exclusion>
+    priv listed: u64
+    priv picked: u64
+    priv executed: u64
+    priv cached: u64
+    priv passed: u64
+    priv failed: u64
+    priv skipped: u64
+    priv refused: u64
+    priv omitted: u64
+    priv ok: bool
+}
+
+priv fn accounted(r: Receipt,linux: bool) -> bool {
+    if !r.ok || r.picked == 0 || r.picked != r.choices.len() || r.failed != 0 ||
+        r.omitted != 0 || r.refused != 0 || r.skipped != r.exclusions.len() { return false }
+    for skip in r.exclusions {
+        if linux || skip.why != "target os mismatch (requires linux)" { return false }
+    }
+    true
+}
+
+priv fn covered(required: Receipt,run: Receipt,linux: bool) -> bool {
+    if !accounted(required,linux) || !required.listing || required.listed != required.picked ||
+        required.head.is_empty() || required.head != run.head || !accounted(run,linux) ||
+        run.listing || run.scope != "Workspace" || run.listed != 0 || run.passed != run.picked ||
+        run.executed > run.picked || run.cached != run.picked-run.executed { return false }
+    let native = Map.new<str,str>()
+    let seen = Set.new<str>()
+    for item in run.choices {
+        let observed = item.observation ?? return false
+        if !seen.insert(item.id.clone()) || !item.refusal.is_empty() || observed.stop != "Complete" ||
+            observed.engine != item.engine { return false }
+        if observed.engine == "native" { native.insert(item.id.clone(),item.name.clone()) }
+    }
+    for item in required.choices {
+        if item.engine != "native" || native.remove(item.id) != .Some(item.name.clone()) { return false }
+    }
+    true
+}
+
+priv fn receipt(compiler: str,listing: bool) -> Option<Receipt> needs { std.sys.Process,std.sys.Stdio } {
+    let cmd = std.sys.command(compiler)
+    for arg in ["test","--format=json","--no-color"] { std.sys.arg(mut cmd,arg) }
+    if listing {
+        std.sys.arg(mut cmd,"--list")
+        for file in native_targets(true) { std.sys.arg(mut cmd,file) }
+    }
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd) ?? return .None
+    let report = std.json.decode<Receipt>(result.stdout) ?? {
+        std.sys.Stdio.eprintln("Cannot read the Blood test receipt. Run blood test for diagnostics.")
+        return .None
+    }
+    if !(result.status is .Code { code:0 }) || !report.ok {
+        std.sys.Stdio.eprintln("Blood: ${report.failed} failed, ${report.refused} refused, ${report.omitted} omitted.")
+        for item in report.choices {
+            if !item.refusal.is_empty() { std.sys.Stdio.eprintln("${item.name}: ${item.refusal}") }
+            if item.observation is .Some(obs) && obs.stop != "Complete" {
+                std.sys.Stdio.eprintln("${item.name}: ${obs.stop} ${obs.detail}")
+            }
+        }
+        return .None
+    }
+    .Some(report)
+}
+
+priv fn application(compiler: str) -> u8 needs { std.sys.Process,std.sys.Stdio } {
+    let selected = receipt(compiler,true) ?? return 1
+    let run = receipt(compiler,false) ?? return 1
+    if !covered(selected,run,std.os.target() == .Linux) {
+        std.sys.Stdio.eprintln("Incomplete workspace results. Check exclusions and run tests/state and the host selection with --engine native.")
+        return 1
+    }
+    std.sys.Stdio.write_out("ok picked=${run.picked} executed=${run.executed} passed=${run.passed} cached=${run.cached} skipped=${run.skipped} refused=0 required_native=${selected.picked}\n") ?? return 1
+    0
+}
+
+priv fn count(field: str,prefix: str) -> Option<u64> {
+    let number = field.strip_prefix(prefix) ?? return .None
+    .Some(std.num.parse_u64(number) ?? return .None)
+}
+
+// Blood 0.0.23 exits successfully when every selected test was skipped.
+// Use the compact receipt from this child, including any reused verdicts.
+priv fn complete(output: str,linux: bool) -> bool {
+    let lines = output.trim().split("\n")
+    if lines.is_empty() { return false }
+    let excluded = 0u64
+    for line in lines {
+        if !line.starts_with("skipped ") { continue }
+        if linux || !line.trim().ends_with(": target os mismatch (requires linux)") { return false }
+        excluded += 1
+    }
+    let parts = lines[lines.len()-1].split(" ")
+    if parts.len() != 8 && parts.len() != 9 { return false }
+    if parts[0] != "ok" || parts[1] != "listed=0" || parts[5] != "failed=0" ||
+        parts[6] != "skipped=$excluded" || parts[7] != "refused=0" { return false }
+    let picked = count(parts[2],"picked=") ?? return false
+    let executed = count(parts[3],"executed=") ?? return false
+    let passed = count(parts[4],"passed=") ?? return false
+    let cached = if parts.len() == 9 { count(parts[8],"cached=") ?? return false } else { 0u64 }
+    picked > 0 && passed == picked && executed <= picked && cached == picked-executed
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let name = if std.os.windows() { "blood.exe" } else { "blood" }
+    let compiler = std.sys.which(name,.BinaryOnly) ?? return 2
+    let args = std.os.args()
+    if args == ["--application"] { return application(compiler) }
+    let cmd = std.sys.command(compiler)
+    for arg in ["test","--format=compact","--no-color"] { std.sys.arg(mut cmd,arg) }
+    if args == ["--host"] {
+        for file in native_targets(false) { std.sys.arg(mut cmd,file) }
+        std.sys.arg(mut cmd,"--engine")
+        std.sys.arg(mut cmd,"native")
+    } else {
+        for arg in args { std.sys.arg(mut cmd,arg) }
+    }
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd) ?? {
+        std.sys.Stdio.eprintln("Cannot run blood test.")
+        return 1
+    }
+    std.sys.Stdio.write_out(result.stdout) ?? return 1
+    if !(result.status is .Code { code:0 }) { return 1 }
+    if complete(result.stdout,std.os.target() == .Linux) { return 0 }
+    std.sys.Stdio.eprintln("Expected a nonempty Blood run with no missing, unexpectedly skipped or refused tests.")
+    1
+}

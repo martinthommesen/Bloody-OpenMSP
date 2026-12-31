@@ -1,6 +1,6 @@
 # Develop OpenMSP on your computer
 
-Use a personal checkout, a private scratch directory and synthetic data. Keep the repository on a local disk. Git applies [LF line endings](../.gitattributes) on every platform. Editors with [EditorConfig](../.editorconfig) use UTF-8, four spaces for Blood and two for YAML. The [CI jobs](../.github/workflows/blood.yml) use the same compiler and run the same application and skill suites.
+Use a personal checkout on a local disk, a private scratch directory and synthetic data. The [CI jobs](../.github/workflows/blood.yml) use the same compiler for the application and contributor tools.
 
 Put Git on `PATH` so the contributor tests can create temporary checkouts. Check `git --version` in your build shell. All three hosts require a [threaded build](transport.md#dependencies) of OpenSSL 3.5 or later in the 3.x series. Use the default provider, CLI and matching development libraries.
 
@@ -64,16 +64,9 @@ openssl version
 
 ### macOS OpenSSL in CI
 
-Homebrew is for local setup only; CI does not use Homebrew. The [macOS job](../.github/workflows/blood.yml) uses the GitHub runner’s trusted Apple system tools under `/usr/bin:/bin:/usr/sbin:/sbin` (including `/usr/bin/clang`, `/usr/bin/make`, `/usr/bin/perl`, `/usr/bin/otool`, `/usr/bin/curl`, `/usr/bin/tar`, `/usr/bin/gzip` and `/usr/bin/shasum`) plus private Blood and OpenSSL paths. It invokes `/usr/bin/clang` explicitly for the probe; the runner’s Apple toolchain version remains a trusted-runner assumption. The job builds [OpenSSL 3.5.10](https://github.com/openssl/openssl/releases/tag/openssl-3.5.10) from the 1 December 2026 release archive in a private directory. It checks the compressed bytes against SHA-256 `809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03` before extraction. A failed check stops the job.
+The [macOS job](../.github/workflows/blood.yml) builds [OpenSSL 3.5.10](https://github.com/openssl/openssl/releases/tag/openssl-3.5.10) from a pinned release archive using Apple’s system tools. If transport tests fail locally, compare `command -v openssl` and `openssl version` with the installation selected by `LIBRARY_PATH`. `otool -L ./openmsp` shows which libraries the executable links. CI also checks the libraries loaded at runtime.
 
-Before running Blood, CI selects the private CLI on `PATH` and only that installation’s `lib` directory on `LIBRARY_PATH`. It checks the configuration file, both library links and the exact CLI and runtime versions. A Clang probe imports a symbol from each library. The probe, `libssl` and the CLI must name the same private `libssl.3.dylib` and `libcrypto.3.dylib` in `otool -L`. The setup step rejects all 13 OpenSSL and dyld override variables before Blood runs: `OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`, `OPENSSL_MODULES`, `OPENSSL_ENGINES`, `DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`, `DYLD_FRAMEWORK_PATH`, `DYLD_ROOT_PATH`, `DYLD_VERSIONED_LIBRARY_PATH`, `DYLD_VERSIONED_FRAMEWORK_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_IMAGE_SUFFIX` and `DYLD_FALLBACK_FRAMEWORK_PATH`. Before the CLI smoke test, CI repeats the same 13-variable guard, checks the built `openmsp` executable with `otool -L`, then runs `./openmsp methods --json` under `env -i` with `DYLD_PRINT_LIBRARIES=1`. It canonicalizes expected and observed directories, preserves whole paths including spaces, and requires the loaded `libssl.3.dylib` and `libcrypto.3.dylib` to be exactly those private paths. From the loader log it selects every `libssl.*` and `libcrypto.*` path, ignores only the exact Apple system transitive paths `/usr/lib/libssl.48.dylib` and `/usr/lib/libcrypto.46.dylib`, and refuses any other additional SSL/crypto path, including matching Apple basenames elsewhere, other versions and unversioned names. On failure, the final step writes a fixed label for the failing check to stderr and exits 1; loader-log read failure, missing or unrecognized selection, incomplete selection and excess selection have distinct fixed labels. It never prints paths, environment values, tool stderr or log contents.
-
-To refresh the pin in a pull request, take these steps.
-
-1. Choose a supported 3.5 LTS patch on the [OpenSSL downloads page](https://openssl-library.org/source/). Review its release notes and immutable release assets. Verify the signature of the named release tarball with a trusted OpenSSL signing key. Compare the output of `shasum -a 256` on the tarball with both the published SHA-256 and the GitHub release asset digest. The automatically generated source snapshots have different digests.
-2. Update the version, release date and digest in the job and this guide. Check that the archive fits the 64 MiB download and 512 MiB expansion limits. Review the Darwin build options, default configuration and library names. Keep the expected checksum in the workflow.
-3. Review the actual setup and final checks before updating the [fixture](../tests/state/macos_openssl.blood). Its two normalized digests cover the setup section beginning at `ssl="$root/openssl"` and the final application section, with ten spaces of YAML indentation removed and no trailing newline. Update the sample release data and the reviewed digests together. Run the focused `blood test tests/state/macos_openssl.blood --engine native`; before CI also run `blood test tests/state/macos_openssl.blood tests/state/native_archives.blood tests/state/native_selection.blood --engine native`.
-4. Require a nonempty exhaustive `Proved` result on Linux or macOS. The fixture unsets all 13 OpenSSL and dyld override variables plus `LD_LIBRARY_PATH` before each synthetic case; the `.Inherited` cases export inert values inside the child before that clean-up. Across 19 states and 361 transitions only the complete matching installation passes. A setup model across 15 states and 225 transitions rejects every one of the 13 overrides before Blood, and a runtime model across 38 states and 1,444 transitions validates exact exit status, empty stdout and fixed diagnostics for every case: it rejects wrong `LIBRARY_PATH`, missing expected or linked paths, link query failure, malformed, missing, extra or duplicate link and loaded selections, canonicalization failures, mismatched loaded images, failing CLI observation and every override, accepting only exact, canonical alias and clean inherited output with empty stderr. Accepted observations cover private-only images and the exact Apple system LibreSSL pair; matching Apple basenames elsewhere, foreign other-version libraries and unversioned extras are refused. The test uses a tiny local archive, inert files and simulated version, load-path and loader output. Windows checks the reviewed scripts only. Confirm the actual source build, transport tests and final loader observation on the Apple Silicon runner and check all three CI jobs.
+For a new pin, verify the signature on the [named release tarball](https://openssl-library.org/source/) with a trusted OpenSSL signing key. Compare `shasum -a 256` with both the published checksum and the GitHub release asset digest. The automatically generated source snapshots have different digests. The [fixture](../tests/state/macos_openssl.blood) pins the reviewed setup and runtime checks. Its [simulated cases](verification/setup.md) cannot establish which libraries a real runner loads.
 
 ## Windows
 
@@ -183,7 +176,7 @@ After selecting Blood, run the same [check command](../.agents/skills/check.bloo
 blood run .agents/skills/check.blood
 ```
 
-A successful run prints the native state results, the full suite results and the contributor tool results. Each summary should show zero failed, refused and skipped tests. The full suite includes generated tests that use the VM. A failed command stops the run. Follow the last printed package path and command to reproduce it, then run the check again. If a lockfile changed, inspect the diff first.
+The application suite runs once. `required_native` counts the state and host tests whose native results the runner verified in that suite. Generated tests can use the VM. On macOS and Windows only Linux-specific exclusions are allowed. The contributor tests run separately. Follow the last printed package path and command to reproduce a failure.
 
 | To check | Run from the checkout root |
 | --- | --- |
@@ -215,7 +208,7 @@ The first command lists the model without running it. Blood 0.0.23 rejects `--li
 
 Run `blood test --last` in the same package to read the previous report. After a fix, `blood test --failed` reruns just those failures. Save the failing command and any [replay token](verification.md) before starting another selection.
 
-Pointing `blood test` at an implementation file can select many callers. If Blood refuses a selection over 500 tests, choose a test file or directory. To inspect the wider set first, run `blood test domains/orders/decision.blood --all-reaching --list`. Use the [verification guide](verification.md#what-the-proofs-cover) for other areas. Run [both packages](#build-and-test) before submitting.
+Pointing `blood test` at an implementation file can select many callers. If Blood refuses a selection over 500 tests, choose a test file or directory. To inspect the wider set first, run `blood test domains/orders/decision.blood --all-reaching --list`. Use the [verification guide](verification.md#what-the-proofs-cover) for other areas.
 
 ## Verify the local binary
 
@@ -305,13 +298,15 @@ This verifies layout and bytes only. Before claiming installation support, verif
 
 ## What CI verifies
 
-macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 64 states and 644 transitions. Simulated process failures test when the sequence stops. The [store model](../.agents/skills/guide-setup/store_model.blood) runs the nine stages with simulated processes across 36 states and 144 transitions. At each step it checks success, empty output, a wrong result and a failed command. All three CI jobs exercise real processes after the build.
+The Linux `plan` job checks contributor sources and, on pull requests, the [title and non-merge subjects](../.agents/skills/subjects.blood) and [Unreleased entry](../CONTRIBUTING.md#update-the-changelog). Its summary identifies the tree and selected checks. New PR revisions supersede earlier runs. Each `main` push has an independent run.
 
-The [host selection model](../tests/state/native_selection.blood) exercises the macOS setup in Bash on Linux and macOS. Five cases cover the architecture and account checks. On Windows it exercises PowerShell against eight synthetic OpenSSL layouts, including a missing custom path and static libraries split across folders. It never runs a fixture executable.
+| Selection | Checks |
+| --- | --- |
+| `full` | Application and contributor suites, builds and CLI exercises on Linux, macOS and Windows. Linux also checks the PostgreSQL peer and [source build](toolchain.md#ci-postgresql-source-build). |
+| `guides` | Linux contributor checks, including links, examples, decision numbering and proof index. Only regular-file additions and edits to [eligible Markdown](../.agents/skills/ci.blood) qualify. Guides used by application tests, deletions and unknown paths keep the full run. |
+| `verified` | A `main` merge or PR edit reuses full PR test results. Linux repeats contributor checks, application type, lint and architecture checks, the PostgreSQL peer exercise, application build and disposable store check. PR edits still require valid metadata. |
 
-The [release model](../tests/state/native_archives.blood) runs the reviewed archive checks with a disposable tar file on macOS and Linux and a ZIP file on Windows. Seven states and 49 transitions cover the accepted tree, a wrong digest, excessive expansion, a missing tool or store and a directory in place of the compiler. The [Linux model](../tests/state/toolchain.blood) also checks twelve ownership and mode scenarios over 144 transitions. Both models require a nonempty exhaustive result. The real release and the ABI are exercised separately by each build job.
-
-For a pull request, Linux checks the [Unreleased entry](../CONTRIBUTING.md#update-the-changelog) against the base of the proposed merge. A new commit on a pull request supersedes that request’s earlier Blood run. Each push to `main` has an independent run.
+Reuse requires the same repository, PR head, base and tree, and successful results for all five jobs on the first attempt of the latest matching prior PR run within 24 hours. For a push, the first parent must be the previous `main` and the second the tested PR head. The summary links that run. Missing evidence leaves the normal checks in place. To force `full`, rerun **all jobs** or set the Actions repository variable `BLOOD_CI_FULL=true`.
 
 ## Verify a guide
 
@@ -323,15 +318,15 @@ blood pkg fetch
 blood test tests/guides --engine native
 ```
 
-The [reader test](../.agents/skills/tests/guides/checkout.blood) follows local Markdown links from [the README](../README.md). Link a new page under `docs/` from a guide that readers can already find. Recheck links to a renamed file or heading. A path must match the on-disk spelling, even on a case-insensitive volume. A failed JSON check names the page and counts its `json` blocks starting at one.
+The [reader test](../.agents/skills/tests/guides/checkout.blood) follows local Markdown links from [the README](../README.md). `Unlinked` identifies a page under `docs/` with no route from there. Paths are case-sensitive. A failed JSON check names the page and counts its `json` blocks starting at one.
 
-A `MissingTestPath` finding names a path in a `blood test` example. Check spelling, capitalization and the package directory. Show a switch to the contributor package with `cd .agents/skills` in the same block. The [command check](../.agents/skills/tests/guides/selections.blood) reads literal paths before the first option in code spans and shell blocks. It stops at shell expressions and quoted paths and skips the rest of a block after an unrecognized directory change. Run the example yourself to verify which tests Blood selects.
+A `MissingTestPath` finding names a path in a `blood test` example. Check spelling, capitalization and the package directory. The [command check](../.agents/skills/tests/guides/selections.blood) recognizes `cd .agents/skills` in the same block. It checks literal paths before the first option.
 
-An `UndocumentedState` finding means a file under `tests/state/` has no link from the [verification guides](verification.md). Add the link where the guide explains the behavior. A link to the immediate suite directory can cover a related group. The [index model](../.agents/skills/tests/guides/proof_index.blood) checks these choices across 28 states and 196 transitions.
+An `UndocumentedState` finding means the [verification guides](verification.md) lack a link to a file under `tests/state/` or its immediate suite directory.
 
-The check reads Markdown in the working tree, including unstaged edits. It skips symbolic links, `bin` and hidden directories except the top-level `.agents` and `.github`. It uses [Blood's Markdown parser](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/md) for paragraphs, headings, tables, images and references. The [model](../.agents/skills/tests/guides/model.blood) covers 88 states and 2,112 transitions, including a page that links only to itself.
+The check reads Markdown in the working tree, including unstaged edits. It skips symbolic links, `bin` and hidden directories except the top-level `.agents` and `.github`. The [guide model](verification/setup.md) covers moves, broken links, isolated pages and numbering conflicts in `docs/adr/`.
 
-Inspect unusual heading punctuation and raw HTML in the rendered page. The check uses letters, numbers, spaces, hyphens and underscores to derive anchors. It skips remote destinations and never runs example commands. Verify those separately with disposable inputs. For a command change, also run the [command reference test](../tests/state/reference.blood).
+The check skips remote destinations and never runs example commands. Raw HTML and unusual heading punctuation can render differently in a browser.
 
 ## Manage the build cache
 

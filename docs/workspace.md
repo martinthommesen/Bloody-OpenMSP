@@ -229,15 +229,7 @@ Open **Directory** to set the portal name and color, change approval rules, orga
 
 The [screen handler](../workspace/http/screens.blood) keeps submissions, attachments and report downloads separate from rendering. Only a page read can redirect a responder to **Support access** after the server confirms that the company requires a ticket. A failed download or update keeps its error.
 
-To change this behavior, run `blood test tests/state/workspace.blood tests/state/screen_policy.blood --engine native` and `blood test tests/workspace.blood tests/workspace/ticket_access.blood` from the repository root. The [finite models](verification.md) include typed role checks and the real HTTP router. Add a new transition case before changing a rule. Use [Blood's restricted HTML element builder](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/html) for options inside a select. The [Choice renderer](../workspace/components/elements.blood) keeps the option values and labels escaped.
-
-The [help workflow](../workspace/help/protocol.blood) submits questions by POST. It asks `RouteConversationalIntent` for a suggestion, then sends the chosen ID, revision digest and explicit field values for review. [Article links](../workspace/components/help/views.blood) carry the cited version. [Order review](../workspace/components/help/review.blood) displays typed inputs and sends their original strings to the ordinary catalog form. Tickets use the existing new-work form. Keep both final writes on these authorized paths so a retry keeps its original intent.
-
-The [guided HTTP scenarios](../tests/workspace/guided.blood) exercise both roles, article updates, stale service choices and personal settings. To verify a change, run the [state models](verification.md) with the HTTP cases.
-
-```sh
-blood test tests/workspace/guided.blood tests/state/guided tests/state/workspace.blood tests/catalog/forms.blood tests/state/catalog_choices.blood --engine native
-```
+The [help workflow](../workspace/help/protocol.blood) submits questions by POST. It asks `RouteConversationalIntent` for a suggestion, then sends the chosen ID, revision digest and explicit field values for review. [Article links](../workspace/components/help/views.blood) carry the cited version. [Order review](../workspace/components/help/review.blood) sends the original strings to the catalog form. Tickets use the new-work form. The [HTTP scenarios](../tests/workspace/guided.blood) cover stale choices, draft edits and retries.
 
 ## Operating limits
 

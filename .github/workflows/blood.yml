@@ -2,6 +2,7 @@ name: Blood
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 permissions:
@@ -13,17 +14,67 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  verify:
+  plan:
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
-    env:
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      scope: ${{ steps.select.outputs.scope }}
+      tree: ${{ steps.select.outputs.tree }}
+      base: ${{ steps.select.outputs.base }}
+    env: &linux-env
       BLOOD_VERSION: "0.0.23"
       BLOOD_TOOLCHAIN_AUTO: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2 # Include the PR merge commit's base parent.
+          # A shallow range can misclassify older base commits as PR commits.
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '2' }}
+      - name: Check contributor sources
+        working-directory: .agents/skills
+        run: |
+          extra=$(git ls-files -- . ':(exclude)*.blood' ':(exclude)package.lock' ':(exclude)*.md')
+          if [[ -n "$extra" ]]; then
+            printf 'Contributor tools must be Blood source. Check these files:\n%s\n' "$extra" >&2
+            exit 1
+          fi
+      - name: Find full PR results for this merge or PR edit
+        id: prior
+        if: >-
+          vars.BLOOD_CI_FULL != 'true' &&
+          (github.event_name == 'push' ||
+           (github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository))
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          read -r base head extra <<< "$(git show -s --format=%P HEAD)"
+          [[ $base == "$BEFORE" && -n $head && -z $extra ]] || exit 0
+          tree=$(git rev-parse 'HEAD^{tree}')
+          repo="repos/$GITHUB_REPOSITORY/actions"
+          # Older runs, partial reruns and unavailable metadata keep full coverage.
+          run=$(timeout 15s gh api "$repo/workflows/blood.yml/runs?event=pull_request&head_sha=$head&per_page=2" |
+            jq -er --arg head "$head" --arg repo "$GITHUB_REPOSITORY" --argjson current "$GITHUB_RUN_ID" '
+              first(.workflow_runs[] | select(.id != $current)) |
+              select(.head_sha == $head and .head_repository.full_name == $repo
+                and .event == "pull_request" and .path == ".github/workflows/blood.yml"
+                and .status == "completed" and .conclusion == "success" and .run_attempt == 1
+                and (now - (.created_at | fromdateiso8601) | . >= 0 and . <= 86400)) | .id') || exit 0
+          [[ $run =~ ^[0-9]+$ ]] || exit 0
+          timeout 15s gh api "$repo/runs/$run/attempts/1/jobs" |
+            jq -e --arg stamp "Tree $tree from $base" '
+              .total_count == 5 and (.jobs | length) == 5 and
+              all(.jobs[]; .conclusion == "success") and
+              ([.jobs[].name] | sort) == (["plan","verify","PostgreSQL 18.7 source qualification",
+                "Native on macos-15","Native on windows-2025"] | sort) and
+              any(.jobs[]; .name == "verify" and any(.steps[]; .name == $stamp and .conclusion == "success"))
+            ' >/dev/null || exit 0
+          echo "run=$run" >> "$GITHUB_OUTPUT"
       - &linux-pinned-blood
         name: Install pinned Blood
         shell: bash
@@ -94,19 +145,73 @@ jobs:
           trap - EXIT HUP INT TERM
           echo "$tools" >> "$GITHUB_PATH"
           echo "OPENMSP_TOOLS=$tools" >> "$GITHUB_ENV"
-      - name: Require an Unreleased changelog entry
+      - name: Check PR title, commit subjects and Unreleased entry
         if: github.event_name == 'pull_request'
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
+          test "$(git rev-parse HEAD^2)" = "$HEAD_SHA"
+          git log --no-merges --format='%s' "$BASE_SHA..$HEAD_SHA" |
+            blood run .agents/skills/subjects.blood -- "$PR_TITLE"
           existing=$(git ls-tree --name-only "$BASE_SHA" -- CHANGELOG.md)
           if [[ -n "$existing" ]]; then
             git show "$BASE_SHA:CHANGELOG.md"
           fi | blood run .agents/skills/changelog.blood
+      - name: Select checks for the tested tree
+        id: select
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PRIOR: ${{ steps.prior.outputs.run }}
+          FORCE: ${{ vars.BLOOD_CI_FULL == 'true' }}
+        run: |
+          set -euo pipefail
+          scope=full
+          tree=$(git rev-parse 'HEAD^{tree}')
+          if [[ $FORCE != true && $GITHUB_RUN_ATTEMPT == 1 ]]; then
+            if [[ $PRIOR =~ ^[0-9]+$ ]]; then
+              scope=verified
+              echo "Full PR checks: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$PRIOR" >> "$GITHUB_STEP_SUMMARY"
+            elif [[ $BASE =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+              scope=$(git diff --no-ext-diff --no-renames --raw --no-abbrev -z "$BASE" HEAD -- |
+                blood run .agents/skills/ci.blood) || scope=full
+            fi
+          fi
+          case "$scope" in full|guides|verified) ;; *) scope=full ;; esac
+          printf 'scope=%s\ntree=%s\nbase=%s\n' "$scope" "$tree" "$BASE" >> "$GITHUB_OUTPUT"
+          echo "Blood: **$scope** for tree \`$tree\` against \`$BASE\`." >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    needs: plan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env: *linux-env
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tree ${{ needs.plan.outputs.tree }} from ${{ needs.plan.outputs.base }}
+        env:
+          TREE: ${{ needs.plan.outputs.tree }}
+        run: test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+      - *linux-pinned-blood
+      - name: Verify contributor tools, guides and workflow models
+        working-directory: .agents/skills
+        run: |
+          blood pkg fetch
+          blood check
+          git diff --exit-code -- package.lock
+          blood run review-architecture/proofs.blood
+          blood lint
+          blood run suite.blood -- --engine native
+          blood build --dev -o "$RUNNER_TEMP/workflows"
       - name: Select PostgreSQL 18 and a matching libpq for the build and tests
+        if: needs.plan.outputs.scope != 'guides'
         shell: bash
         run: |
           set -euo pipefail
@@ -138,6 +243,7 @@ jobs:
           echo "LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
       - name: Check the dependency lock and native types
+        if: needs.plan.outputs.scope != 'guides'
         run: |
           test "$LIBRARY_PATH" = "$LD_LIBRARY_PATH"
           test -f "$LIBRARY_PATH/libpq.so" && test "$LIBRARY_PATH/libpq.so" -ef "$LD_LIBRARY_PATH/libpq.so.5"
@@ -155,13 +261,16 @@ jobs:
           blood check
           git diff --exit-code -- package.lock
           blood lint
-      - name: Check module boundaries
-        run: blood run .agents/skills/review-architecture/layers.blood
-      - name: Explore finite state models
-        run: blood test tests/state --engine native
-      - name: Run full Blood suite including VM-only properties
-        run: blood test
+      - name: Check module boundaries, effects and proof callers
+        if: needs.plan.outputs.scope != 'guides'
+        run: |
+          blood run .agents/skills/review-architecture/layers.blood
+          blood run .agents/skills/review-architecture/proofs.blood
+      - name: Run the workspace and verify native state and host results
+        if: &full-checks needs.plan.outputs.scope != 'guides' && needs.plan.outputs.scope != 'verified'
+        run: blood run .agents/skills/suite.blood -- --application
       - name: Verify the native client against a disposable PostgreSQL peer
+        if: needs.plan.outputs.scope != 'guides'
         shell: bash
         run: |
           set -euo pipefail
@@ -218,25 +327,18 @@ jobs:
           test ! -s "$lab/err"
           printf 'PostgreSQL peer and read-only transaction verified.\n' | cmp - "$lab/out"
       - name: Build the executable and verify a disposable store
+        if: needs.plan.outputs.scope != 'guides'
         run: |
           blood build --dev -o openmsp
           blood run .agents/skills/guide-setup/try_store.blood
-      - name: Verify native agent tools and workflow models
-        working-directory: .agents/skills
-        run: |
-          blood pkg fetch
-          blood check
-          git diff --exit-code -- package.lock
-          blood lint
-          blood test --engine native
-          blood build --dev -o "$RUNNER_TEMP/workflows"
+
   postgres-source:
     name: PostgreSQL 18.7 source qualification
+    needs: plan
+    if: *full-checks
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    env:
-      BLOOD_VERSION: "0.0.23"
-      BLOOD_TOOLCHAIN_AUTO: "0"
+    env: *linux-env
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -882,6 +984,8 @@ jobs:
 
   native:
     name: Native on ${{ matrix.os }}
+    needs: plan
+    if: *full-checks
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -1048,7 +1152,6 @@ jobs:
           "OPENMSP_TOOLS=$tools\bin" >> $env:GITHUB_ENV
           "OPENMSP_SSL=$ssl\bin" >> $env:GITHUB_ENV
       - name: Check native prerequisites
-        id: prerequisites
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           if ((Split-Path (Get-Command blood).Source) -ne $env:OPENMSP_TOOLS) { throw 'Unexpected Blood path' }
@@ -1059,18 +1162,12 @@ jobs:
           clang --version
           openssl version -a
           blood run .agents/skills/guide-setup/doctor.blood
-      - name: Verify the native host and local storage
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          blood run .agents/skills/check.blood -- host
-          git diff --exit-code -- package.lock
       - name: Verify contributor tools
-        if: ${{ !cancelled() && steps.prerequisites.outcome == 'success' }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           blood run .agents/skills/check.blood -- skills
           git diff --exit-code -- .agents/skills/package.lock
-      - name: Check types, lint, run state and full suites, then build
+      - name: Check types, lint, run workspace with native host and state tests, then build
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           blood run .agents/skills/check.blood -- app

@@ -77,6 +77,4 @@ printf '%s\n' "$commit" | ./openmsp call ImportMeterUsage -
 
 The receipt stores the SHA-256 of the submitted bytes and a digest of the resulting charge records. Original CSV bytes and filenames stay outside the ledger. A source code labels a report provided by an owner. It does not prove the vendor's identity or verify the physical meter. This workflow creates no payment, remote request or allowance deduction.
 
-## Verify the implementation
-
-Start with [CSV decoding](../domains/finance/meters/csv.blood), [subscription pricing](../domains/subscriptions/charges.blood), [review](../domains/finance/meters/review.blood), [receipts](../domains/finance/meters/receipts.blood) and the [workspace](../workspace/components/finance/meters/). The command transaction validates the entire batch before posting the first charge. Run `blood test tests/finance/meters tests/state/finance/meters tests/workspace/finance/meters.blood --engine native` and `blood test tests/meter_numbers.blood --engine vm`. See the [verification bounds](verification.md).
+The command validates the entire batch before posting the first charge. See the [verification bounds](verification.md).

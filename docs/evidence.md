@@ -23,14 +23,4 @@ The server uses the tenant's local signing context. A successful check authentic
 
 Retry the same submitted form when a response is lost. The saved receipt returns the original result. Loading another form starts a different request. The counts describe usage, without prices. See [monthly measurement rules](usage.md) for seat eligibility, SLA minutes, delayed observations and token attribution.
 
-## Change and verify the implementation
-
-The [workspace handlers](../workspace/evidence/) translate form fields into typed commands. The [journal](../domains/audit.blood) checks `expected_from_seq` inside the write. The [statement handler](../domains/usage.blood) checks `expected_revision` there and applies `billing_period` before list pagination. The general command and receipt boundary owns authorization and exact replay.
-
-```sh
-blood check --all-errors
-blood lint
-blood test tests/workspace/evidence.blood tests/state/evidence.blood tests/state/evidence_usage.blood tests/state/audit.blood tests/usage --engine native
-```
-
 The [proof index](verification.md#what-the-proofs-cover) gives the input bounds and exclusions.

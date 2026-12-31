@@ -41,6 +41,4 @@ Customer pages omit internal runbooks, staff identities, source reports, replace
 
 ## Code and verification
 
-Start in `workspace/handover.blood` for routing and `workspace/handover/` for control parsing, status presentation and decision forms. The [readiness](reference/readiness.md) and [exception](reference/exceptions.md) commands enforce the same rules for other clients.
-
-Run `blood test tests/handover tests/workspace/handover tests/state/handover_ui tests/state/exceptions tests/state/readiness --engine native`. The workspace tests send real forms through an encrypted synthetic store. The bounded checks exercise review identity, exact retries, stale decisions and both full 128-item selections. They do not certify any customer's installation.
+The [readiness](reference/readiness.md) and [exception](reference/exceptions.md) commands apply the same rules to other clients. [Workspace tests](../tests/workspace/handover/) send forms through an encrypted synthetic store. The [models](../tests/state/handover_ui/) exercise review identity, exact retries, stale decisions and both full 128-item selections.
