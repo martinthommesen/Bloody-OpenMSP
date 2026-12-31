@@ -5,9 +5,11 @@ OpenMSP is a service management workspace for providers and enterprise teams. Re
 - **See what changed.** Read the [changelog](CHANGELOG.md) for features, fixes, security changes and breaking changes since the first commit.
 - **Explore the product.** Start with the [company overview](docs/overview.md), [service scenarios](docs/service-platform.md) and [glossary](GLOSSARY.md). [Review an accepted service](docs/service-decisions.md) with a customer, compare a change or renewal, rehearse an exit and check an outcome fee.
 - **Run a workspace.** [Choose a process](docs/runtime.md), [identify what to back up or reconnect](docs/dependencies.md) and [monitor a company](docs/operations-metrics.md).
-- **Make a change.** [Follow a transaction](docs/architecture.md) and [make your first contribution](CONTRIBUTING.md).
+- **Make a change.** [Propose work without repository access](CONTRIBUTING.md#propose-a-change-without-repository-access), [follow a transaction](docs/architecture.md) or [start a contributor branch](CONTRIBUTING.md#start-a-change).
 
 ## Build
+
+Reviewing an external change? [Inspect it and isolate checks](CONTRIBUTING.md#review-external-changes-safely) before setup or commands.
 
 Start with the [Linux, macOS and Windows contributor guide](docs/development.md). Install [Blood](https://github.com/anomalyco/blood) 0.0.23, Clang 16 or newer and a threaded OpenSSL 3.5+ build in the 3.x series with development libraries and CLI. The [manifest](package.blood) and [lockfile](package.lock) pin the language and Blood packages. On Linux install the [libpq development files and private toolchain](docs/toolchain.md) before building. The host provides OpenSSL for [post-quantum connections](docs/transport.md).
 
