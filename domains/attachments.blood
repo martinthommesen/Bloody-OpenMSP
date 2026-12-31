@@ -23,8 +23,73 @@ priv fn check_file_audience(t: Tx,work: Doc,visibility: AttachmentAudience) fail
     check_audience(t,file_audience(visibility))?
 }
 
+priv fn attachment_upload_role(role: Role) -> bool {
+    role is .Owner | .Admin | .Operator | .ProviderOperator | .Client | .Requester
+}
+
+priv fn attachment_expiry(base: u64) -> u64 fails { Fault } {
+    std.u64.checked_add(base,ATTACHMENT_TTL) ?? fail conflict("attachment expiry exceeds the supported range")
+}
+
+/// The stored uploader binding is private authorization state. Public metadata
+/// keeps the v25 shape and the display pseudonym only.
+priv fn public_attachment(row: Doc) -> Doc {
+    let out = row.clone()
+    out.remove("uploaded_by")
+    out
+}
+
+/// Project saved replies, including historical receipts that stored the private
+/// binding in a confirmation or download result.
+priv fn public_attachment_result(result: Doc) -> Doc {
+    let out = result.clone()
+    if out.has("uploaded_by") { out.remove("uploaded_by") }
+    if out.has("attachment") {
+        let attachment = out.child("attachment")
+        if attachment.has("uploaded_by") { out.put("attachment",public_attachment(attachment)) }
+    }
+    if out.has("attachments") {
+        let rows = out.items("attachments")
+        let projected: Vec<Doc> = []
+        let redacted = false
+        for row in rows {
+            if row.has("uploaded_by") { redacted = true }
+            projected.push(public_attachment(row))
+        }
+        if redacted { out.put("attachments",projected) }
+    }
+    out
+}
+
+priv fn attachment_uploader(a: Doc) -> Principal fails { Fault } {
+    let uploader = a.read<Principal>("uploaded_by") ?? fail conflict("invalid stored attachment uploader")
+    if !uploader.valid() || !attachment_upload_role(uploader.role) ||
+        uploader.actor != a.text("uploaded_by_pseudonym_id") ||
+        (uploader.role != .Owner && uploader.role != .ProviderOperator && uploader.tenant != a.text("tenant_id")) {
+        fail conflict("invalid stored attachment uploader")
+    }
+    uploader
+}
+
+priv fn attachment_owner(t: Tx, a: Doc) -> bool fails { Fault } {
+    attachment_uploader(a)? == t.who
+}
+
+priv fn attachment_work(t: Tx, ref: str) -> Doc fails { Fault } {
+    let work = work_by_ref(t,ref)?
+    if work.text("tenant_id") != t.tenant { fail missing("work item") }
+    work
+}
+
+priv fn check_attachment_audience(t: Tx,work: Doc,a: Doc) fails { Fault } {
+    check_audience(t,a.text("visibility"))?
+    let audience = a.read<AttachmentAudience>("visibility")?
+    if !file_fits_work(work,audience) { fail denied() }
+}
+
 priv fn create_attachment(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    let w = work_by_ref(t,q.require("work_item_id")?)?
+    if !t.who.valid() || !attachment_upload_role(t.who.role) { fail denied() }
+    let w = attachment_work(t,q.require("work_item_id")?)?
     let visibility = q.read<AttachmentAudience>("visibility")?
     check_file_audience(t,w,visibility)?
     let filename = q.read<str>("filename")?
@@ -35,6 +100,7 @@ priv fn create_attachment(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     row.set("content_type",file_rule(kind).mime)
     row.set("work_item_id",w.text("id"))
     row.set("uploaded_by_pseudonym_id",t.who.actor)
+    row.put("uploaded_by",t.who.clone())
     let staged = t.op == .CreateAttachmentUploadUrl
     if staged || q.has("byte_size") {
         let size = q.read<u64>("byte_size")?
@@ -47,10 +113,11 @@ priv fn create_attachment(mut t: Tx, q: Doc) -> Doc fails { Fault } {
         row.set("sha256_digest",std.text.lower(expected))
     }
     if staged {
+        let expiry = attachment_expiry(t.now)?
         row.put("upload_status",AttachmentStatus.PendingUpload)
         let a = t.add("attachment",row)
         let out = field("attachment_id",a.text("id"))
-        out.set("upload_expires_at",stamp(t.now+ATTACHMENT_TTL))
+        out.set("upload_expires_at",stamp(expiry))
         return replay_upload(t,a,out)?
     }
     // A browser provides the complete file in one request. Check before publishing either row.
@@ -79,20 +146,22 @@ priv fn verify_attachment(kind: AttachmentFormat, expected: Doc, encoded: str) -
 }
 
 priv fn list_attachments(t: Tx, q: Doc) -> Doc fails { Fault } {
-    let w = work_by_ref(t,q.require("work_item_id")?)?
+    let w = attachment_work(t,q.require("work_item_id")?)?
     let rows: Vec<Doc> = []
     let deletable: Vec<str> = []
     for a in t.all("attachment") {
-        if a.text("work_item_id") != w.text("id") || (try check_audience(t,a.text("visibility"))).is_err() { continue }
-        let owner = a.text("uploaded_by_pseudonym_id") == t.who.actor
-        let row = a.clone()
-        if row.read<AttachmentStatus>("upload_status")? == .Verified {
-            add_download(mut row,t,a)
+        if a.text("tenant_id") != t.tenant || a.text("work_item_id") != w.text("id") ||
+            (try check_attachment_audience(t,w,a)).is_err() { continue }
+        let owner = attachment_owner(t,a)?
+        let status = a.read<AttachmentStatus>("upload_status")?
+        let row = public_attachment(a)
+        if status == .Verified {
+            add_download(mut row,t,a)?
         } else {
             if !owner { continue }
-            row.set("upload_expires_at",stamp(a.time("created_at")?+ATTACHMENT_TTL))
+            row.set("upload_expires_at",stamp(attachment_expiry(a.time("created_at")?)?))
         }
-        if owner || t.internal() { deletable.push(a.text("id")) }
+        if owner || (t.internal() && status == .Verified) { deletable.push(a.text("id")) }
         rows.push(move row)
     }
     let audiences: Vec<AttachmentAudience> = []
@@ -109,13 +178,14 @@ priv fn attachments(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     if t.op == .ListAttachments { return list_attachments(t,q)? }
     let id = q.require("attachment_id")?
     let a = t.get("attachment",id)?
-    let w = work_by_ref(t,a.text("work_item_id"))?
-    check_audience(t,a.text("visibility"))?
-    let owner = a.text("uploaded_by_pseudonym_id") == t.who.actor
+    if a.text("tenant_id") != t.tenant { fail missing("attachment") }
+    let w = attachment_work(t,a.text("work_item_id"))?
+    check_attachment_audience(t,w,a)?
+    let owner = attachment_owner(t,a)?
     let pending = a.read<AttachmentStatus>("upload_status")? == .PendingUpload
     if pending && !owner { fail missing("attachment") }
     if t.op == .DeleteAttachment {
-        if !owner && !t.internal() { fail denied() }
+        if !owner && !(t.internal() && !pending) { fail denied() }
         if q.has("work_item_id") && q.text("work_item_id") != w.text("id") && q.text("work_item_id") != w.text("display_key") {
             fail missing("attachment")
         }
@@ -141,14 +211,14 @@ priv fn attachments(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     }
     if t.op == .ConfirmAttachmentUpload {
         if !owner { fail denied() }
-        if !pending { return field("attachment",a) }
-        if t.now >= a.time("created_at")?+ATTACHMENT_TTL { fail conflict("upload window ended") }
+        if !pending { return field("attachment",public_attachment(a)) }
+        if t.now >= attachment_expiry(a.time("created_at")?)? { fail conflict("upload window ended") }
         if checked_attachment_blob(t,id,a)? is .None { fail missing("blob") }
         a.put("upload_status",AttachmentStatus.Verified)
-        return field("attachment",t.save("attachment",id,a))
+        return field("attachment",public_attachment(t.save("attachment",id,a)))
     }
     if pending { fail conflict("unverified attachment") }
-    let out = field("attachment",a)
-    add_download(mut out,t,a)
+    let out = field("attachment",public_attachment(a))
+    add_download(mut out,t,a)?
     out
 }

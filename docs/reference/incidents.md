@@ -24,7 +24,9 @@ Pass `alarm_id` to read the current `alarm`, including its state and any linked 
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `alarms`. Filter by `work_item_id`, `affected_resource_uri` or a `states` array containing `RAISED`, `UPDATED` or `CLEARED`. An empty array leaves the state unrestricted.
+Returns a page of `alarms`. For `work_item_id`, copy the linked ticket’s `id` exactly. A display key such as `INC-1` does not match. Matching is literal: surrounding whitespace, control characters or nonbreaking spaces are not trimmed or normalized and select no alarms. Omit the field or send an empty string to leave this filter open. A non-string value, including `null`, returns 400.
+
+For `affected_resource_uri`, supply a nonblank string. The command trims surrounding whitespace and resolves resource aliases. Use a `states` array containing `RAISED`, `UPDATED` or `CLEARED`. An empty array leaves the state unrestricted; unknown state names are valid strings and select no alarms. Wrong types, including `null`, return 400 before selection.
 
 ## AcknowledgeAlarm
 
@@ -44,17 +46,21 @@ Write · Access `staff` · Scope `tenant` · Retry `replay`
 
 A page naming an alarm requires `operations` access and remains private. Pass `escalation_policy_id` and exactly one of `work_item_id` or `alarm_id`; `summary` is optional. Add `expected_policy_version` and `expected_team_version` to guard the target. The source must still be active. Returns `page` and sets `reused_active_page` when an existing page applies.
 
+The same source and policy reuse a triggered or acknowledged page. A keyed retry returns its saved response. After exhaustion or resolution, a fresh request starts at the first step. Resolving an incident also ends its alarm pages, even if the alarm was linked to the incident after paging began.
+
 ## ListIncidentPages
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read visible `pages` with their delivery status, newest first. Narrow the result with `team_id`, `work_item_id`, `alarm_id`, `escalation_policy_id`, `statuses` or `only_mine`. Acknowledgement and external delivery have separate states.
+Read visible `pages` with their delivery status, newest first. Set `only_mine` to the JSON boolean `true` to match the page’s recorded responder, even after another person resolves it. Omit it or send `false` to include other responders. Acknowledgement and external delivery have separate states.
+
+Filter by exact `team_id`, `work_item_id`, `alarm_id` or `escalation_policy_id`. Use the [same ID rules as the roster](coverage.md#listoncallschedules) and omit unused IDs. Supply `statuses` as an array of `TRIGGERED`, `ACKNOWLEDGED`, `EXHAUSTED` or `RESOLVED`. An empty array includes every status. The service applies all filters before counting and paging. Malformed IDs, wrong types and unknown statuses return 400 even when no pages are visible.
 
 ## AcknowledgeIncidentPage
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Pass `page_id` and `expected_version` to acknowledge a triggered page. Set `resolve` to true to resolve an open page instead. An optional `note` is tokenized. The returned `page` has no pending escalation deadline.
+Pass `page_id` and `expected_version` to acknowledge a triggered page while its current step deadline is still in the future. An expired step rejects acknowledgement with 409; the next tick advances or exhausts it. Set `resolve` to true to resolve a triggered, acknowledged or exhausted page under the same permission and revision rules. An optional `note` is tokenized. The returned `page` has no pending escalation deadline.
 
 ## PreviewMaintenanceWindow
 

@@ -22,7 +22,11 @@ Supply visible `source_work_item_id` (a problem) and `target_work_item_id` (an i
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-Pass `kind` and `title` for a new item. An incident uses `TROUBLE_TICKET`. Priority defaults to 2, severity to `MINOR` and visibility to `PUBLIC_REQUESTER`. For a [catalog order](../catalog.md), use `catalog_request` instead. Supply selected fields as text in `catalog_request.values`. Leave out unselected fields. The [workspace form](../catalog.md) uses `value_mode` set to `browser_form` for placeholders. Returns `work_item` with an ID, display key and version. Requesters can submit incidents and orders but cannot set assignments or select an SLA policy.
+Pass `kind` and `title` for a new item. An incident uses `TROUBLE_TICKET`. Priority defaults to 2 (an explicit 0 on creation also uses 2), severity to `MINOR` and visibility to `PUBLIC_REQUESTER`. For a [catalog order](../catalog.md), use `catalog_request` instead. Supply selected fields as text in `catalog_request.values`. Leave out unselected fields. The [workspace form](../catalog.md) uses `value_mode` set to `browser_form` for placeholders. Returns `work_item` with an ID, display key and version.
+
+Supply priority as a whole number from 1 through 5. Omit it or send `0` on creation to use the configured default. Use RFC 3339 text or epoch seconds for timestamps, a string array for `impacted_cfs_uris` and strings for text fields, including `blueprint_id` and `requester_pseudonym_id`. Only `change_type`, `risk_level` and `description_md` accept `null` to clear the field. Invalid types return 400 without a write.
+
+Requesters can submit incidents and orders. They always receive their own `requester_pseudonym_id`. Omit assignments, department and SLA policy or send empty strings for those fields. Nonempty strings return 403 and malformed values return 400. Only staff can call `UpdateWorkItem` and `TransitionWorkItem`.
 
 ## GetWorkItem
 
@@ -34,15 +38,19 @@ Pass `id_or_display_key` to read one visible `work_item`. Running timers reflect
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `work_items`. `search_query`, `assigned_team_id`, `assignee_pseudonym_id`, `requester_pseudonym_id` and `impacted_cfs_uri` take strings. An empty string leaves that filter open. `only_sla_breached` takes a Boolean and defaults to `false`. A supplied `null` or wrong type returns `400 invalid_argument` even when no records match.
+Returns a page of visible `work_items`. Use `assigned_team_id`, `assignee_pseudonym_id` or `requester_pseudonym_id` for an exact match. `impacted_cfs_uri` must match a stored service URI. `search_query` searches the display key, title and description without regard to case. Omit any of these string filters or send an empty string to leave it open. The ID and URI filters compare literally: surrounding whitespace, control characters or nonbreaking spaces are not trimmed or normalized and select no rows; a valid exact ID or URI matches its stored value.
 
-Use arrays for `kinds` and `lifecycle_states`. Omission and empty arrays leave that filter open. For queue counts and priority filtering, choose `queue` from `open`, `mine`, `unassigned` and `closed`. Then `sort` accepts `priority` (default), `newest`, `updated` or `deadline`.
+Set `only_sla_breached` to Boolean `true` to show only items with a breach as of this read. It defaults to `false`. Use arrays for `kinds` and `lifecycle_states`. Omission and empty arrays leave that filter open. Supplying the wrong type for these filters, including `null`, returns 400 even on an empty list. Unknown classification names are valid strings and select no rows rather than widening the list.
+
+To filter by `priority`, use a whole number from 1 through 5. Omission and `0` select all priorities. The command validates priority before the other work filters, even on an empty list. For queue counts choose `queue` from `open`, `mine`, `unassigned` and `closed`. Then `sort` accepts `priority` (default), `newest`, `updated` or `deadline`.
 
 ## UpdateWorkItem
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Pass `work_item_id`, `expected_version` and the fields to edit, such as `title`, `description_md`, `priority` or `assigned_team_id`. Set `update_impacted_cfs_uris` to true and provide `replace_impacted_cfs_uris` to replace the service list. Returns the revised `work_item`. Accepted order inputs are immutable.
+Pass `work_item_id`, `expected_version` and the fields to edit, such as `title`, `description_md`, `priority` or `assigned_team_id`. Set `update_impacted_cfs_uris` to Boolean `true` and provide `replace_impacted_cfs_uris` as a string array to replace the service list. The replacement list is validated whenever supplied, even when the flag is omitted or `false`; it is applied only with a `true` flag, which also requires the list. Returns the revised `work_item`. Accepted order inputs are immutable.
+
+Each supplied work field uses the same typed rules as creation and is validated before permissions, version conflicts and storage; malformed `update_impacted_cfs_uris`, missing or wrong-typed replacement lists, malformed `description_md`, mixed valid/invalid edits, and requester-restricted values return 400/403 before any field, revision, journal, notification or delivery changes. Type errors return 400 before requester restrictions or stale-version conflicts. Requester field restrictions apply on edit as well as creation; authorized operator changes and valid requester edits remain allowed. A rejected keyed edit does not consume its key: the corrected request can reuse it once and exact replay returns the saved reply.
 
 ## TransitionWorkItem
 
@@ -91,37 +99,39 @@ Remove one relationship by `link_id`. The operation checks both work items and p
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
+Owners, admins, operators, provider operators, clients and requesters can upload files to work they may access.
+
 Supply `work_item_id`, `filename`, `visibility` and standard base64 `data`. Add `content_type` if known. Use `MSP_INTERNAL` for a provider ticket linked to a service case. The server checks size, file format and any supplied digest before saving. For a `BMC` controller log, send UTF-8 text as `.log` or `.txt`; the service stores it as `text/plain`. Returns `attachment_id` and the verified `upload_status`.
 
 ## CreateAttachmentUploadUrl
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-To stage a file, pass `work_item_id`, `filename`, `visibility`, `byte_size` and the hexadecimal `sha256_digest`. A ticket linked to a service case accepts `MSP_INTERNAL` files only. Returns `attachment_id`, `presigned_put_url` and `upload_expires_at`. Use the same identity to upload raw bytes and confirm before the five-minute window closes.
+To stage a file, pass `work_item_id`, `filename`, `visibility`, `byte_size` and the hexadecimal `sha256_digest`. A ticket linked to a service case accepts `MSP_INTERNAL` files only. Returns `attachment_id`, `presigned_put_url` and `upload_expires_at`. The attachment privately stores the uploader's complete principal binding (tenant, role and actor); use that exact same principal to upload raw bytes, list or remove the pending file and confirm before the five-minute window closes. Another role or tenant with the same actor name is not the uploader. A deadline or grant expiry that would overflow an unsigned 64-bit value is refused with 409 and no state change; an atomic upload has no upload window.
 
 ## PutAttachment
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-The authenticated PUT route supplies `attachment_id`, `expires` and `signature` from the upload URL and encodes the bytes as base64 `data`; the raw HTTP PUT carries no command key, so each raw PUT is a fresh request. A fresh `PutAttachment` returns `stored` after checking the pending file's format, size and digest. Before the deadline, the uploader may send another fresh `PutAttachment` to replace staged bytes with the exact declared bytes; invalid bytes return 400 and leave prior staged bytes unchanged. An invalid or expired grant, an already-verified upload, or a pending upload past its deadline returns 403 `access denied`. A keyed `PutAttachment` replay with the same key and input returns its saved receipt after current attachment, work visibility and audience checks and cannot rewrite bytes; use a fresh PUT or new command key before expiry to correct staged bytes. Confirmation must follow before readers can download it.
+The authenticated PUT route supplies `attachment_id`, `expires` and `signature` from the upload URL and encodes the bytes as base64 `data`; the raw HTTP PUT carries no command key, so each raw PUT is a fresh request. A fresh `PutAttachment` returns `stored` after checking the pending file's format, size and digest. Before the deadline, the uploader may send another fresh `PutAttachment` to replace staged bytes with the exact declared bytes; invalid bytes return 400 and leave prior staged bytes unchanged. An invalid or expired grant, an already-verified upload, or a pending upload past its deadline returns 403 `access denied`. A keyed `PutAttachment` replay with the same key and input returns its saved receipt after current attachment, work visibility, audience and exact uploader checks and cannot rewrite bytes; an expired pending retry returns 409 `upload window ended`. Use a fresh PUT or new command key before expiry to correct staged bytes. Confirmation must follow before readers can download it.
 
 ## ConfirmAttachmentUpload
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-As the uploader, supply `attachment_id` after the PUT finishes. Before the five-minute deadline, the first confirmation of a pending upload verifies the stored file against its declaration and returns the verified `attachment`. Missing bytes return 404 `blob not found`; a mismatch returns 409 `stored file does not match its attachment` and leaves the upload pending for a corrected `PutAttachment` before the deadline. An expired pending upload returns 409 `upload window ended`. An already-verified confirmation returns saved metadata; a keyed retry repeats current attachment lookup, work visibility and audience checks and replays the saved receipt. Neither rechecks the body. Pending uploads are hidden from non-uploaders with 404 `attachment not found`; a verified non-uploader confirmation returns 403 `access denied` after prechecks. See the [remediation matrix](../verification/attachment-evidence.md#rejections-and-remediation).
+As the exact uploader principal (tenant, role and actor), supply `attachment_id` after the PUT finishes. Before the five-minute deadline, the first confirmation of a pending upload verifies the stored file against its declaration and returns the verified `attachment` with public metadata (the display pseudonym only). Missing bytes return 404 `blob not found`; a mismatch returns 409 `stored file does not match its attachment` and leaves the upload pending for a corrected `PutAttachment` before the deadline. An expired pending upload returns 409 `upload window ended`. An already-verified confirmation returns saved public metadata; a keyed retry repeats current attachment lookup, work visibility, audience and exact uploader checks and replays the projected saved receipt. Neither rechecks the body. Pending uploads are hidden from non-uploaders with 404 `attachment not found`; a verified non-uploader confirmation returns 403 `access denied` after prechecks. See the [remediation matrix](../verification/attachment-evidence.md#rejections-and-remediation).
 
 ## ListAttachments
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Pass `work_item_id` to get visible `attachments`, `deletable_attachment_ids`, `upload_visibilities` and `max_upload_bytes`. Only the uploader sees pending files. Verified entries carry short-lived download links.
+Pass `work_item_id` to get visible `attachments`, `deletable_attachment_ids`, `upload_visibilities` and `max_upload_bytes`. Public rows keep the v25 shape: the display pseudonym is in `uploaded_by_pseudonym_id` and the private `uploaded_by` binding is never returned. The stored row still requires the full principal binding; old or partial rows without it fail closed. Only the exact uploader principal (tenant, role and actor) sees pending files; other roles or tenants using the same actor name do not. Verified entries carry short-lived download links and remain visible under the documented work/audience policy, with separate verified-file staff removal permission.
 
 ## CreateAttachmentDownloadUrl
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Pass a verified `attachment_id` for the file metadata, `presigned_get_url` and `expires_at`. Fetch with the same identity. Request a fresh link after five minutes. A pending upload returns 409 `unverified attachment` for its uploader and is hidden from non-uploaders with 404 `attachment not found`.
+Pass a verified `attachment_id` for the public file metadata (display pseudonym only), `presigned_get_url` and `expires_at`. Fetch with the same identity. Request a fresh link after five minutes. A pending upload returns 409 `unverified attachment` for its uploader and is hidden from non-uploaders with 404 `attachment not found`.
 
 ## ReadAttachment
 
@@ -133,7 +143,7 @@ The authenticated GET route passes `attachment_id`, `expires` and `signature` fr
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-Supply `attachment_id` and, optionally, `work_item_id` as a guard. The uploader may remove their file. Provider staff can remove verified files they can see. Removes metadata and bytes together and returns `cleanup_pending` as false.
+Supply `attachment_id` and, optionally, `work_item_id` as a guard. The exact uploader principal may remove their pending or verified file. Other internal staff can remove verified files they can see under the current work and audience policy; pending files remain hidden from them. Removes metadata and bytes together and returns `cleanup_pending` as false. Rows lacking the persisted full uploader principal fail closed instead of inferring ownership from the pseudonym.
 
 ## Tick
 

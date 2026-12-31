@@ -1,5 +1,7 @@
 # Develop OpenMSP on your computer
 
+For external contributions, [inspect the proposed revision and isolate all checks](../CONTRIBUTING.md#review-external-changes-safely) before setup, package fetch or testing. Apply this to the first run and each rerun.
+
 Use a personal checkout on a local disk, a private scratch directory and synthetic data. The [CI jobs](../.github/workflows/blood.yml) use the same compiler for the application and contributor tools.
 
 Put Git on `PATH` so the contributor tests can create temporary checkouts. Check `git --version` in your build shell. All three hosts require a [threaded build](transport.md#dependencies) of OpenSSL 3.5 or later in the 3.x series. Use the default provider, CLI and matching development libraries.
@@ -363,6 +365,8 @@ The [classifier](../.agents/skills/ci.blood) and [selection script](../.github/s
 Reruns, explicit force, first rollout and changed selection inputs also force `full`; force explicitly by rerunning **all jobs** or setting the Actions repository variable `BLOOD_CI_FULL=true`.
 
 ## Verify a guide
+
+For contributed guides and checks, obtain [explicit maintainer approval and isolation](../CONTRIBUTING.md#review-external-changes-safely) before execution. The full suite includes executable checks. Without either prerequisite, read the text in a trusted viewer and report examples unverified.
 
 Run `blood run .agents/skills/check.blood -- skills` from the checkout root. For a shorter edit cycle, use these commands in Bash or PowerShell from a new shell at the root.
 

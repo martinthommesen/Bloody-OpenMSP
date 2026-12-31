@@ -1,0 +1,346 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct PageDeadlineModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PageDeadlineBoundary {
+    FirstBefore, FirstAt, FirstAfter,
+    BackupBefore, BackupAt, BackupAfter,
+    ExhaustedAt, ExhaustedAfter
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PageDeadlineResponse { Acknowledge, Resolve }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PageDeadlineCase {
+    priv boundary: PageDeadlineBoundary = .FirstBefore
+    priv stale: bool = false
+    priv response: PageDeadlineResponse = .Acknowledge
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PageDeadlineStep {
+    Boundary(PageDeadlineBoundary)
+    Stale
+    Response(PageDeadlineResponse)
+}
+
+impl verify.Named<PageDeadlineStep> for PageDeadlineModel {
+    fn action_name(_m: Self,a: PageDeadlineStep) -> str { std.text.show(a) }
+}
+
+priv fn page_deadline_holds(s: PageDeadlineCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let first = pager_fixture(mut t)?
+    let id = first.require("id")?
+    let first_deadline = first.num("deadline")
+    let backup_deadline = first_deadline + 20
+    if s.boundary is .FirstBefore | .FirstAt | .FirstAfter {
+        t.now = if s.boundary == .FirstBefore { first_deadline - 1 }
+            else if s.boundary == .FirstAt { first_deadline }
+            else { first_deadline + 1 }
+    } else if s.boundary is .BackupBefore | .BackupAt | .BackupAfter {
+        t.now = first_deadline
+        let _ = run_deadlines(mut t,0)?
+        if listed_page(mut t,id)?.num("deadline") != backup_deadline { return false }
+        t.now = if s.boundary == .BackupBefore { backup_deadline - 1 }
+            else if s.boundary == .BackupAt { backup_deadline }
+            else { backup_deadline + 1 }
+    } else {
+        t.now = first_deadline
+        let _ = run_deadlines(mut t,0)?
+        if listed_page(mut t,id)?.num("deadline") != backup_deadline { return false }
+        t.now = if s.boundary == .ExhaustedAt { backup_deadline } else { backup_deadline + 1 }
+        let _ = run_deadlines(mut t,0)?
+    }
+    let current = listed_page(mut t,id)?
+    let first_stage = s.boundary is .FirstBefore | .FirstAt | .FirstAfter
+    let backup_stage = s.boundary is .BackupBefore | .BackupAt | .BackupAfter
+    let exhausted_stage = s.boundary is .ExhaustedAt | .ExhaustedAfter
+    let expected_pre_status = if exhausted_stage { "EXHAUSTED" } else { "TRIGGERED" }
+    let expected_pre_version = if first_stage { 1u64 } else if backup_stage { 2u64 } else { 3u64 }
+    let expected_pre_responder = if first_stage { "first" } else { "backup" }
+    if current.text("status") != expected_pre_status ||
+        current.num("version") != expected_pre_version ||
+        current.text("current_responder_pseudonym_id") != expected_pre_responder ||
+        current.has("deadline") == exhausted_stage { return false }
+    if !exhausted_stage {
+        let expected_deadline = if first_stage { first_deadline } else { backup_deadline }
+        if current.num("deadline") != expected_deadline { return false }
+    }
+    let notifications = page_notifications(t,id).len()
+    if notifications != expected_pre_version { return false }
+    let deliveries_before = t.all("delivery").filter { d => d.text("page_id") == id }
+    if deliveries_before.filter({ d => d.text("status") == "cancelled" }).len() != expected_pre_version - 1 ||
+        deliveries_before.filter({ d => d.text("status") == "pending" }).len() != 1 { return false }
+    let q = field("page_id",id)
+    q.number("expected_version",if s.stale { current.num("version") + 1 } else { current.num("version") })
+    q.toggle("resolve",s.response == .Resolve)
+    let before = std.json.encode(t.data)
+    let deliveries = std.json.encode(t.all("delivery"))
+    let accepted = (try commit_test(mut t,.AcknowledgeIncidentPage,q)).is_ok()
+    let allowed = !s.stale && (s.response == .Resolve || (s.boundary is .FirstBefore | .BackupBefore))
+    if accepted != allowed { return false }
+    if !allowed {
+        if std.json.encode(t.data) != before || page_notifications(t,id).len() != notifications ||
+            std.json.encode(t.all("delivery")) != deliveries { return false }
+        let ticked = s.boundary is .FirstAt | .FirstAfter | .BackupAt | .BackupAfter
+        let _ = run_deadlines(mut t,0)?
+        let after_tick = listed_page(mut t,id)?
+        let expected_tick_status = if s.boundary is .FirstAt | .FirstAfter { "TRIGGERED" }
+            else if s.boundary is .BackupAt | .BackupAfter { "EXHAUSTED" }
+            else { expected_pre_status }
+        let expected_tick_version = if ticked { expected_pre_version + 1 } else { expected_pre_version }
+        let expected_tick_responder = if ticked { "backup" } else { expected_pre_responder }
+        let expected_tick_notifications = if ticked { notifications + 1 } else { notifications }
+        if after_tick.text("status") != expected_tick_status ||
+            after_tick.num("version") != expected_tick_version ||
+            after_tick.text("current_responder_pseudonym_id") != expected_tick_responder ||
+            page_notifications(t,id).len() != expected_tick_notifications ||
+            after_tick.has("deadline") != (s.boundary is .FirstBefore | .FirstAt | .FirstAfter | .BackupBefore) {
+            return false
+        }
+        if (s.boundary is .FirstAt | .FirstAfter) && after_tick.num("deadline") != t.now + 20 { return false }
+        let deliveries_after_tick = t.all("delivery").filter { d => d.text("page_id") == id }
+        if deliveries_after_tick.filter({ d => d.text("status") == "cancelled" }).len() != expected_tick_version - 1 ||
+            deliveries_after_tick.filter({ d => d.text("status") == "pending" }).len() != 1 { return false }
+        let settled = std.json.encode(t.data)
+        let _ = run_deadlines(mut t,0)?
+        return std.json.encode(t.data) == settled &&
+            listed_page(mut t,id)?.ordered() == after_tick.ordered() &&
+            page_notifications(t,id).len() == expected_tick_notifications
+    }
+    let saved = listed_page(mut t,id)?
+    let expected_status = if s.response == .Resolve { "RESOLVED" } else { "ACKNOWLEDGED" }
+    if saved.text("status") != expected_status || saved.has("deadline") ||
+        saved.text("current_responder_pseudonym_id") != expected_pre_responder ||
+        saved.num("version") != current.num("version") + 1 { return false }
+    if s.response == .Acknowledge && saved.text("acknowledged_by_pseudonym_id") != "ada" { return false }
+    if s.response == .Resolve && saved.has("acknowledged_by_pseudonym_id") { return false }
+    if page_notifications(t,id).len() != notifications + 1 { return false }
+    let deliveries_after = t.all("delivery").filter { d => d.text("page_id") == id }
+    if deliveries_after.filter({ d => d.text("status") == "cancelled" }).len() != expected_pre_version ||
+        deliveries_after.filter({ d => d.text("status") == "pending" }).len() != 1 { return false }
+    let after = std.json.encode(t.data)
+    let _ = run_deadlines(mut t,100)?
+    let settled = listed_page(mut t,id)?
+    std.json.encode(t.data) == after && settled.ordered() == saved.ordered() &&
+        page_notifications(t,id).len() == notifications + 1
+}
+
+impl verify.Model<PageDeadlineCase,PageDeadlineStep> for PageDeadlineModel {
+    fn init(_m: Self,mut out: Vec<PageDeadlineCase>) { out.push(PageDeadlineCase {}) }
+    fn actions(_m: Self,_s: PageDeadlineCase,mut out: Vec<PageDeadlineStep>) {
+        for boundary in PageDeadlineBoundary.values() { out.push(.Boundary(boundary)) }
+        out.push(.Stale)
+        for response in PageDeadlineResponse.values() { out.push(.Response(response)) }
+    }
+    fn step(_m: Self,s: PageDeadlineCase,a: PageDeadlineStep) -> Option<PageDeadlineCase> {
+        let next = s
+        match a {
+            .Boundary(boundary) => next.boundary = boundary
+            .Stale => next.stale = !s.stale
+            .Response(response) => next.response = response
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PageDeadlineCase,mut errors: Vec<verify.FailureId>) {
+        if !(page_deadline_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("PageDeadline",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: page acknowledgement honors the current step deadline, ticks exhaust once and explicit resolution survives exhaustion" {
+    let spec = verify.spec<PageDeadlineModel,PageDeadlineCase,PageDeadlineStep>(PageDeadlineModel {})
+    let run = spec.try_explore(.{ name:"page deadline",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 352
+}
+
+@derive(Copy)
+priv struct LateAlarmPageModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct LateAlarmPageCase {
+    priv alarm_page: bool = true
+    priv work_page: bool = true
+    priv other_page: bool = true
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LateAlarmPageStep { AlarmPage, WorkPage, OtherPage }
+
+impl verify.Named<LateAlarmPageStep> for LateAlarmPageModel {
+    fn action_name(_m: Self,a: LateAlarmPageStep) -> str { std.text.show(a) }
+}
+
+priv fn late_alarm_page_holds(s: LateAlarmPageCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let team = pager_team(mut t)?
+    let team_id = team.require("id")?
+    let policy = pager_policy(mut t,team_id.clone(),true)?.require("id")?
+    let target_input = field("kind","TROUBLE_TICKET")
+    target_input.set("title","Customer disk incident")
+    target_input.number("priority",4)
+    target_input.set("assigned_team_id",team_id.clone())
+    target_input.set("primary_resource_uri","sid:db")
+    let target_work = commit_test(mut t,.CreateWorkItem,target_input)?.child("work_item")
+    let target_id = target_work.require("id")?
+    if !t.all("page").is_empty() { return false }
+    let other_page_id = ""
+    if s.other_page {
+        let other_input = field("kind","TROUBLE_TICKET")
+        other_input.set("title","Other incident")
+        other_input.number("priority",1)
+        other_input.set("assigned_team_id",team_id)
+        let other_work = commit_test(mut t,.CreateWorkItem,other_input)?.child("work_item")
+        let other_id = other_work.require("id")?
+        let rows = commit_test(mut t,.ListIncidentPages,field("work_item_id",other_id))?.items("pages")
+        if rows.len() != 1 || t.all("page").len() != 1 { return false }
+        let other = rows[0].clone()
+        if other.text("trigger_reason") != "priority_1" ||
+            other.text("escalation_policy_id") != policy { return false }
+        other_page_id = other.require("id")?
+    }
+    let _ = future_window(mut t)?
+    let event = panel_alarm("north","CRITICAL")
+    event.set("affected_resource_uri","sid:db")
+    t.now += 10
+    let first = commit_test(mut t,.IngestAlarm,event)?
+    if !first.flag("suppressed_by_maintenance") || first.child("alarm").has("work_item_id") { return false }
+    let alarm_id = first.child("alarm").require("id")?
+    let alarm_pages_before = commit_test(mut t,.ListIncidentPages,field("alarm_id",alarm_id.clone()))?.items("pages")
+    if !alarm_pages_before.is_empty() { return false }
+    let manual_alarm_page_id = ""
+    if s.alarm_page {
+        let request = field("alarm_id",alarm_id.clone())
+        request.set("escalation_policy_id",policy.clone())
+        request.set("summary","Check the disk")
+        let page = commit_test(mut t,.TriggerIncidentPage,request)?.child("page")
+        manual_alarm_page_id = page.require("id")?
+        let expected_count = 1u64 + (if s.other_page { 1u64 } else { 0 })
+        if page.has("work_item_id") || page.text("alarm_id") != alarm_id ||
+            page.text("escalation_policy_id") != policy ||
+            page.text("trigger_reason") != "manual" ||
+            page.text("visibility") != "MSP_INTERNAL" ||
+            page.text("delivery_status") != "INTERNAL_ONLY" ||
+            page.text("current_responder_pseudonym_id") != "first" ||
+            page.text("status") != "TRIGGERED" || page.num("version") != 1 ||
+            t.all("page").len() != expected_count ||
+            page_notifications(t,manual_alarm_page_id).len() != 1 { return false }
+    }
+    t.now += 10
+    let linked = commit_test(mut t,.IngestAlarm,event)?
+    if linked.flag("suppressed_by_maintenance") || linked.text("correlated_work_item_id") != target_id ||
+        linked.child("alarm").text("work_item_id") != target_id { return false }
+    let alarm_rows = commit_test(mut t,.ListIncidentPages,field("alarm_id",alarm_id.clone()))?.items("pages")
+    if alarm_rows.len() != 1 { return false }
+    let alarm_page = alarm_rows[0].clone()
+    let alarm_page_id = alarm_page.require("id")?
+    let expected_alarm_pages = 1u64 + (if s.other_page { 1u64 } else { 0 })
+    if t.all("page").len() != expected_alarm_pages ||
+        alarm_page.text("alarm_id") != alarm_id ||
+        alarm_page.text("escalation_policy_id") != policy ||
+        alarm_page.text("visibility") != "MSP_INTERNAL" ||
+        alarm_page.text("delivery_status") != "INTERNAL_ONLY" ||
+        alarm_page.text("current_responder_pseudonym_id") != "first" ||
+        alarm_page.text("status") != "TRIGGERED" || alarm_page.num("version") != 1 ||
+        page_notifications(t,alarm_page_id).len() != 1 { return false }
+    if s.alarm_page {
+        if alarm_page_id != manual_alarm_page_id || alarm_page.has("work_item_id") ||
+            alarm_page.text("trigger_reason") != "manual" { return false }
+    } else {
+        if alarm_page.text("work_item_id") != target_id ||
+            alarm_page.text("trigger_reason") != "critical_alarm" { return false }
+    }
+    let work_page_id = ""
+    if s.work_page {
+        let request = field("work_item_id",target_id.clone())
+        request.set("escalation_policy_id",policy.clone())
+        request.set("summary","Customer incident page")
+        let page = commit_test(mut t,.TriggerIncidentPage,request)?.child("page")
+        work_page_id = page.require("id")?
+        let expected_count = 2u64 + (if s.other_page { 1u64 } else { 0 })
+        if work_page_id == alarm_page_id || !page.has("work_item_id") || page.has("alarm_id") ||
+            page.text("escalation_policy_id") != policy ||
+            page.text("delivery_status") != "QUEUED" ||
+            t.all("page").len() != expected_count { return false }
+    }
+    let alarm_before = page_notifications(t,alarm_page_id)
+    let work_before: Vec<Doc> = if s.work_page { page_notifications(t,work_page_id) } else { [] }
+    let other_before: Vec<Doc> = if s.other_page { page_notifications(t,other_page_id) } else { [] }
+    if alarm_before.len() != 1 { return false }
+    if s.work_page && work_before.len() != 1 { return false }
+    if s.other_page && other_before.len() != 1 { return false }
+    let _ = request_move(mut t,target_id.clone(),"RESOLVED","Disk replaced")?
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    let resolved_alarm = listed_page(mut t,alarm_page_id)?
+    let alarm_after = page_notifications(t,alarm_page_id)
+    if resolved_alarm.text("status") != "RESOLVED" || resolved_alarm.num("version") != 2 ||
+        resolved_alarm.text("alarm_id") != alarm_id ||
+        resolved_alarm.text("escalation_policy_id") != policy ||
+        resolved_alarm.text("delivery_status") != "INTERNAL_ONLY" ||
+        resolved_alarm.has("work_item_id") != !s.alarm_page ||
+        resolved_alarm.text("trigger_reason") != (if s.alarm_page { "manual" } else { "critical_alarm" }) ||
+        alarm_after.len() != alarm_before.len() + 1 ||
+        alarm_after[0].ordered() != alarm_before[0].ordered() ||
+        alarm_after[1].num("revision") != 2 { return false }
+    if !s.alarm_page && resolved_alarm.text("work_item_id") != target_id { return false }
+    if s.work_page {
+        let page = listed_page(mut t,work_page_id)?
+        let after = page_notifications(t,work_page_id)
+        let deliveries = t.all("delivery").filter { d => d.text("page_id") == work_page_id }
+        if page.text("status") != "RESOLVED" || page.num("version") != 2 ||
+            page.text("delivery_status") != "QUEUED" || after.len() != work_before.len() + 1 ||
+            after[0].ordered() != work_before[0].ordered() || after[1].num("revision") != 2 ||
+            deliveries.len() != 2 ||
+            deliveries.filter({ d => d.text("status") == "cancelled" }).len() != 1 ||
+            deliveries.filter({ d => d.text("status") == "pending" }).len() != 1 { return false }
+    }
+    if s.other_page {
+        let page = listed_page(mut t,other_page_id)?
+        let after = page_notifications(t,other_page_id)
+        let deliveries = t.all("delivery").filter { d => d.text("page_id") == other_page_id }
+        if page.text("status") != "TRIGGERED" || page.num("version") != 1 ||
+            page.text("delivery_status") != "QUEUED" || after.len() != 1 ||
+            after[0].ordered() != other_before[0].ordered() || deliveries.len() != 1 ||
+            deliveries[0].text("status") != "pending" { return false }
+    }
+    let expected_pages = 1u64 + (if s.work_page { 1u64 } else { 0 }) + (if s.other_page { 1u64 } else { 0 })
+    let expected_notifications = 2u64 + (if s.work_page { 2u64 } else { 0 }) + (if s.other_page { 1u64 } else { 0 })
+    let expected_deliveries = (if s.work_page { 2u64 } else { 0 }) + (if s.other_page { 1u64 } else { 0 })
+    t.all("page").len() == expected_pages &&
+        t.all("notification").len() == expected_notifications &&
+        t.all("delivery").len() == expected_deliveries
+}
+
+impl verify.Model<LateAlarmPageCase,LateAlarmPageStep> for LateAlarmPageModel {
+    fn init(_m: Self,mut out: Vec<LateAlarmPageCase>) { out.push(LateAlarmPageCase {}) }
+    fn actions(_m: Self,_s: LateAlarmPageCase,mut out: Vec<LateAlarmPageStep>) {
+        for step in LateAlarmPageStep.values() { out.push(step) }
+    }
+    fn step(_m: Self,s: LateAlarmPageCase,a: LateAlarmPageStep) -> Option<LateAlarmPageCase> {
+        let next = s
+        match a {
+            .AlarmPage => next.alarm_page = !s.alarm_page
+            .WorkPage => next.work_page = !s.work_page
+            .OtherPage => next.other_page = !s.other_page
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: LateAlarmPageCase,mut errors: Vec<verify.FailureId>) {
+        if !(late_alarm_page_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("LateAlarmPage",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: later alarm correlation resolves manual or automatic alarm pages and preserves unrelated pages and source identities" {
+    let spec = verify.spec<LateAlarmPageModel,LateAlarmPageCase,LateAlarmPageStep>(LateAlarmPageModel {})
+    let run = spec.try_explore(.{ name:"late alarm page",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 8 && run.space.generated_edges() == 24
+}

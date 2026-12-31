@@ -1,0 +1,130 @@
+namespace openmsp
+
+priv fn projection_stage(work: str,key: str) -> Doc {
+    let q = field("tenant_id","acme")
+    q.set("work_item_id",work)
+    q.set("filename","projection.log")
+    q.set("content_type","text/x-log")
+    q.set("visibility","PUBLIC_REQUESTER")
+    q.number("byte_size",3)
+    q.set("sha256_digest",digest("abc"))
+    q.set("idempotency_key",key)
+    q
+}
+
+priv fn projection_upload(work: str,key: str) -> Doc {
+    let q = field("tenant_id","acme")
+    q.set("work_item_id",work)
+    q.set("filename","projection.log")
+    q.set("content_type","text/x-log")
+    q.set("visibility","PUBLIC_REQUESTER")
+    q.set("data","YWJj")
+    q.set("idempotency_key",key)
+    q
+}
+
+priv fn projection_file_request(path: str) -> Doc fails { Fault } {
+    let parts = path.split("/")
+    if parts.len() != 6 || parts[1] != "objects" { fail invalid("expected signed object link") }
+    let q = field("tenant_id",parts[2])
+    q.set("attachment_id",parts[3])
+    q.set("expires",parts[4])
+    q.set("signature",parts[5])
+    q
+}
+
+priv fn projection_private_absent(doc: Doc) -> bool {
+    !doc.has("uploaded_by") && !std.json.encode(doc).contains("\"uploaded_by\":")
+}
+
+test "public attachment responses, receipts and replay expose only the display pseudonym" {
+    let t = trial_tx()
+    let work = commit_test(mut t,.CreateWorkItem,
+        parse(r#"{"kind":"TROUBLE_TICKET","title":"Projection","visibility":"PUBLIC_REQUESTER","requester_pseudonym_id":"pat"}"#)?)?.child("work_item")
+    let work_id = work.require("id")?
+    t.who = Principal { actor:"global-owner",role:.Owner,tenant:"*" }
+    let intent = commit_test(mut t,.CreateAttachmentUploadUrl,projection_stage(work_id.clone(),"projection-stage"))?
+    let id = intent.require("attachment_id")?
+    assert projection_private_absent(intent)
+    let stored_pending = t.get("attachment",id)?
+    assert stored_pending.read<Principal>("uploaded_by")? == Principal { actor:"global-owner",role:.Owner,tenant:"*" }
+    assert stored_pending.text("uploaded_by_pseudonym_id") == "global-owner"
+
+    let list_q = field("tenant_id","acme")
+    list_q.set("work_item_id",work_id.clone())
+    let pending_page = commit_test(mut t,.ListAttachments,list_q.clone())?
+    assert pending_page.items("attachments").len() == 1
+    let pending_row = pending_page.items("attachments")[0]
+    assert projection_private_absent(pending_row) && pending_row.text("uploaded_by_pseudonym_id") == "global-owner"
+
+    let put = projection_file_request(intent.require("presigned_put_url")?)?
+    put.set("data","YWJj")
+    put.set("idempotency_key","projection-put")
+    let stored = commit_test(mut t,.PutAttachment,put)?
+    assert stored.flag("stored") && projection_private_absent(stored)
+
+    let confirm_q = field("tenant_id","acme")
+    confirm_q.set("attachment_id",id.clone())
+    confirm_q.set("idempotency_key","projection-confirm")
+    let confirmed = commit_test(mut t,.ConfirmAttachmentUpload,confirm_q.clone())?
+    assert projection_private_absent(confirmed) &&
+        confirmed.child("attachment").text("uploaded_by_pseudonym_id") == "global-owner"
+    let stored_verified = t.get("attachment",id)?
+    assert stored_verified.read<Principal>("uploaded_by")? == Principal { actor:"global-owner",role:.Owner,tenant:"*" }
+
+    let identity = request_identity(t,confirm_q.clone(),"")? ?? fail missing("projection receipt")
+    let receipt = t.data.receipts.get(identity.key) ?? fail missing("projection receipt")
+    assert projection_private_absent(receipt.result)
+    let before_replay = std.json.encode(t.data)
+    let replayed = commit_test(mut t,.ConfirmAttachmentUpload,confirm_q.clone())?
+    assert projection_private_absent(replayed) && replayed.ordered() == confirmed.ordered()
+    assert std.json.encode(t.data) == before_replay
+
+    let legacy = receipt.result.clone()
+    let legacy_attachment = legacy.child("attachment")
+    legacy_attachment.put("uploaded_by",Principal { actor:"global-owner",role:.Owner,tenant:"*" })
+    legacy.put("attachment",legacy_attachment)
+    t.data.receipts.insert(identity.key.clone(),Receipt { fingerprint:receipt.fingerprint.clone(),result:legacy })
+    let before_legacy = std.json.encode(t.data)
+    let replayed_legacy = commit_test(mut t,.ConfirmAttachmentUpload,confirm_q.clone())?
+    assert projection_private_absent(replayed_legacy) &&
+        replayed_legacy.child("attachment").text("uploaded_by_pseudonym_id") == "global-owner"
+    assert std.json.encode(t.data) == before_legacy
+
+    let download_q = field("tenant_id","acme")
+    download_q.set("attachment_id",id.clone())
+    let download = commit_test(mut t,.CreateAttachmentDownloadUrl,download_q.clone())?
+    assert projection_private_absent(download) &&
+        download.child("attachment").text("uploaded_by_pseudonym_id") == "global-owner"
+    let link = projection_file_request(download.require("presigned_get_url")?)?
+    let read = commit_test(mut t,.ReadAttachment,link)?
+    assert read.text("data") == "YWJj" && projection_private_absent(read)
+
+    let verified_page = commit_test(mut t,.ListAttachments,list_q.clone())?
+    assert verified_page.items("attachments").len() == 1
+    let verified_row = verified_page.items("attachments")[0]
+    assert projection_private_absent(verified_row) && verified_row.text("uploaded_by_pseudonym_id") == "global-owner"
+
+    let sync_q = field("tenant_id","acme")
+    let snapshot = commit_test(mut t,.BootstrapSyncSnapshot,sync_q)?
+    assert projection_private_absent(snapshot)
+    assert !std.json.encode(t.data.journal).contains("\"uploaded_by\":")
+
+    let delete_q = field("tenant_id","acme")
+    delete_q.set("attachment_id",id)
+    let deleted = commit_test(mut t,.DeleteAttachment,delete_q)?
+    assert !deleted.flag("cleanup_pending") && projection_private_absent(deleted)
+}
+
+test "atomic upload remains available when staged expiry would overflow" {
+    let t = trial_tx()
+    let work = commit_test(mut t,.CreateWorkItem,
+        parse(r#"{"kind":"TROUBLE_TICKET","title":"Projection bounds","visibility":"PUBLIC_REQUESTER","requester_pseudonym_id":"pat"}"#)?)?.child("work_item")
+    let work_id = work.require("id")?
+    t.now = std.u64.MAX - 299
+    let upload = projection_upload(work_id,"projection-atomic")
+    let saved = commit_test(mut t,.UploadAttachment,upload)?
+    assert saved.has("attachment_id") && projection_private_absent(saved)
+    let stored = t.get("attachment",saved.require("attachment_id")?)?
+    assert stored.read<Principal>("uploaded_by")? == Principal { actor:"ada",role:.Admin,tenant:"acme" }
+}
