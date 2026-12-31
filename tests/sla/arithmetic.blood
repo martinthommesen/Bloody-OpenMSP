@@ -1,0 +1,279 @@
+namespace openmsp
+
+priv fn timer_arithmetic_setup(target: u64) -> Tx fails { Fault } {
+    let t = trial_tx()
+    let policy = service_target(mut t,"Timer arithmetic",target,"")?
+    let _ = service_ticket(mut t,policy.text("id"))?
+    t
+}
+
+priv fn timer_arithmetic_timer(t: Tx) -> ServiceTimer fails { Fault } {
+    let work = work_by_ref(t,"INC-1")?
+    let timers = work.read<Vec<ServiceTimer>>("sla_timers")?
+    timers[0].clone()
+}
+
+priv fn timer_arithmetic_store(mut t: Tx, timer: ServiceTimer) fails { Fault } {
+    let work = work_by_ref(t,"INC-1")?
+    let id = work.require("id")?
+    let timers: Vec<ServiceTimer> = [timer.clone()]
+    work.put("sla_timers",timers)
+    put_row(mut t.data,"work_item",id,work)
+}
+
+priv fn timer_arithmetic_refused(mut t: Tx) -> bool fails { Fault } {
+    let before = std.json.encode(t.data)
+    let seq = t.seq()
+    t.who.role = .Admin
+    let read = try commit_test(mut t,.GetWorkItem,field("id_or_display_key","INC-1"))
+    if !(read is .Err(e) && e.status == 409 && e.message.contains("SLA timer")) { return false }
+    if std.json.encode(t.data) != before || t.seq() != seq { return false }
+    t.who.role = .Worker
+    let ticked = try commit_test(mut t,.Tick,Doc {})
+    if !(ticked is .Err(e) && e.status == 409 && e.message.contains("SLA timer")) { return false }
+    std.json.encode(t.data) == before && t.seq() == seq
+}
+
+priv fn timer_arithmetic_refuses(timer: ServiceTimer) -> bool fails { Fault } {
+    let t = timer_arithmetic_setup(100)?
+    timer_arithmetic_store(mut t,timer)?
+    timer_arithmetic_refused(mut t)?
+}
+
+test "normal SLA timer arithmetic preserves exact thresholds, maximum target and reopened time" {
+    let t = timer_arithmetic_setup(100)?
+    let start = t.now
+    let before = std.json.encode(t.data)
+    for age in [74u64,75,76,89,90,91,99,100,101] {
+        t.now = start + age
+        let work = commit_test(mut t,.GetWorkItem,field("id_or_display_key","INC-1"))?.child("work_item")
+        let timer = work.read<Vec<ServiceTimer>>("sla_timers")?[0]
+        assert timer.accumulated_active_secs == age
+        assert timer.warned_75_pct == (age >= 75)
+        assert timer.warned_90_pct == (age >= 90)
+        assert timer.breached == (age >= 100)
+        assert std.json.encode(t.data) == before
+    }
+    let maximum = timer_arithmetic_setup(31536000)?
+    let maximum_start = maximum.now
+    let maximum_before = std.json.encode(maximum.data)
+    maximum.now = maximum_start + 31536000
+    let max_work = commit_test(mut maximum,.GetWorkItem,field("id_or_display_key","INC-1"))?.child("work_item")
+    let max_timer = max_work.read<Vec<ServiceTimer>>("sla_timers")?[0]
+    assert max_timer.accumulated_active_secs == 31536000 && max_timer.breached &&
+        max_timer.warned_75_pct && max_timer.warned_90_pct
+    assert std.json.encode(maximum.data) == maximum_before
+    let reopened = timer_arithmetic_setup(100)?
+    let base = reopened.now
+    reopened.now = base + 60
+    let _ = request_move(mut reopened,"INC-1","RESOLVED","Restored")?
+    reopened.now += 3600
+    let _ = request_move(mut reopened,"INC-1","OPEN","Reopened")?
+    reopened.now += 10
+    let work = commit_test(mut reopened,.GetWorkItem,field("id_or_display_key","INC-1"))?.child("work_item")
+    let timer = work.read<Vec<ServiceTimer>>("sla_timers")?[0]
+    assert timer.accumulated_active_secs == 70 && !timer.breached && timer.clock_running
+    let edge = timer_arithmetic_setup(100)?
+    edge.now = 9223372036
+    let edge_timer = timer_arithmetic_timer(edge)?
+    edge_timer.last_resumed_at = stamp(edge.now)
+    edge_timer.clock_running = false
+    timer_arithmetic_store(mut edge,edge_timer)?
+    let _ = request_move(mut edge,"INC-1","RESOLVED","At supported end")?
+    let work = commit_test(mut edge,.GetWorkItem,field("id_or_display_key","INC-1"))?.child("work_item")
+    let timer = work.read<Vec<ServiceTimer>>("sla_timers")?[0]
+    assert timer.completed_at == stamp(9223372036) && timer.months.len() == 1 &&
+        timer.months[0].month_start == 9222422400
+}
+
+test "malformed authenticated timers reject before overflow and discard transaction effects" {
+    let active = timer_arithmetic_setup(100)?
+    let timer = timer_arithmetic_timer(active)?
+    timer.accumulated_active_secs = std.u64.MAX
+    timer.clock_running = true
+    timer.last_resumed_at = stamp(active.now - 1)
+    timer.breached = false
+    timer_arithmetic_store(mut active,timer)?
+    assert timer_arithmetic_refused(mut active)?
+
+    for target in [0u64,31536001,std.u64.MAX/100+1] {
+        let timer = timer_arithmetic_timer(timer_arithmetic_setup(100)?)?
+        timer.target_duration_secs = target
+        timer.accumulated_active_secs = 0
+        timer.clock_running = false
+        timer.last_resumed_at = ""
+        timer.breached = false
+        assert timer_arithmetic_refuses(timer)?
+    }
+
+    let product = timer_arithmetic_timer(timer_arithmetic_setup(100)?)?
+    product.target_duration_secs = 100
+    product.accumulated_active_secs = std.u64.MAX/100 + 1
+    product.clock_running = false
+    product.last_resumed_at = ""
+    product.breached = false
+    assert timer_arithmetic_refuses(product)?
+
+    let month_start = usage_month(1800000000).start
+    let monthly = timer_arithmetic_timer(timer_arithmetic_setup(10)?)?
+    monthly.target_duration_secs = 10
+    monthly.accumulated_active_secs = 10
+    monthly.clock_running = true
+    monthly.last_resumed_at = stamp(1800000000 - 5)
+    monthly.months = [TimerMonth { month_start:month_start,breached:false,excess_seconds:std.u64.MAX - 4 }]
+    assert timer_arithmetic_refuses(monthly)?
+}
+
+test "arithmetic boundaries accept the exact maximum and refuse one step above" {
+    let at_product = timer_arithmetic_setup(100)?
+    let product = timer_arithmetic_timer(at_product)?
+    product.target_duration_secs = 100
+    product.accumulated_active_secs = std.u64.MAX/100
+    product.clock_running = false
+    product.last_resumed_at = ""
+    product.breached = false
+    timer_arithmetic_store(mut at_product,product)?
+    let before = std.json.encode(at_product.data)
+    let work = commit_test(mut at_product,.GetWorkItem,field("id_or_display_key","INC-1"))?.child("work_item")
+    let shown = work.read<Vec<ServiceTimer>>("sla_timers")?[0]
+    assert shown.accumulated_active_secs == std.u64.MAX/100 && shown.breached
+    assert std.json.encode(at_product.data) == before
+
+    let month_start = usage_month(1800000000).start
+    let at_month = timer_arithmetic_setup(10)?
+    let monthly = timer_arithmetic_timer(at_month)?
+    monthly.target_duration_secs = 10
+    monthly.accumulated_active_secs = 10
+    monthly.clock_running = true
+    monthly.last_resumed_at = stamp(1800000000 - 5)
+    monthly.months = [TimerMonth { month_start:month_start,breached:false,excess_seconds:std.u64.MAX - 5 }]
+    timer_arithmetic_store(mut at_month,monthly)?
+    let month_before = std.json.encode(at_month.data)
+    let work = commit_test(mut at_month,.GetWorkItem,field("id_or_display_key","INC-1"))?.child("work_item")
+    let shown = work.read<Vec<ServiceTimer>>("sla_timers")?[0]
+    assert shown.accumulated_active_secs == 15 && shown.months.len() == 1 &&
+        shown.months[0].excess_seconds == std.u64.MAX
+    assert std.json.encode(at_month.data) == month_before
+    at_month.who.role = .Worker
+    let _ = commit_test(mut at_month,.Tick,Doc {})?
+    let stored = timer_arithmetic_timer(at_month)?
+    assert stored.accumulated_active_secs == 15 && stored.months.len() == 1 &&
+        stored.months[0].excess_seconds == std.u64.MAX
+
+    let safe = timer_arithmetic_timer(timer_arithmetic_setup(100)?)?
+    safe.target_duration_secs = 100
+    safe.accumulated_active_secs = std.u64.MAX - 5
+    safe.months = []
+    let accepted = try accrue_timer(mut safe,Calendar { zone:time.TimeZone.utc() },100,105)
+    assert accepted is .Ok(_) && safe.accumulated_active_secs == std.u64.MAX &&
+        safe.months.len() == 1 && safe.months[0].excess_seconds == 5
+    let bad = timer_arithmetic_timer(timer_arithmetic_setup(100)?)?
+    bad.target_duration_secs = 100
+    bad.accumulated_active_secs = std.u64.MAX - 4
+    bad.months = []
+    let refused = try accrue_timer(mut bad,Calendar { zone:time.TimeZone.utc() },100,105)
+    assert refused is .Err(e) && e.status == 409 && e.message.contains("SLA timer") &&
+        bad.accumulated_active_secs == std.u64.MAX - 4 && bad.months.is_empty()
+}
+
+test "missing timers seed from an imported policy target only within the supported year" {
+    let t = timer_arithmetic_setup(60)?
+    let policy_id = work_by_ref(t,"INC-1")?.text("sla_policy_id")
+    let policy = t.get("sla_policy",policy_id)?
+    let rules: Vec<Doc> = [field("resolution_target_secs",31536001u64)]
+    policy.put("target_rules",rules)
+    put_row(mut t.data,"sla_policy",policy_id,policy)
+    let work = work_by_ref(t,"INC-1")?
+    let work_id = work.require("id")?
+    work.remove("sla_timers")
+    put_row(mut t.data,"work_item",work_id,work)
+    let before = std.json.encode(t.data)
+    let seq = t.seq()
+    let q = field("work_item_id","INC-1")
+    q.number("expected_version",work.num("version"))
+    q.set("title","Changed")
+    let refused = try commit_test(mut t,.UpdateWorkItem,q)
+    assert refused is .Err(e) && e.status == 409 && e.message.contains("SLA timer")
+    assert std.json.encode(t.data) == before && t.seq() == seq
+
+    let valid = timer_arithmetic_setup(60)?
+    let valid_policy_id = work_by_ref(valid,"INC-1")?.text("sla_policy_id")
+    let valid_policy = valid.get("sla_policy",valid_policy_id)?
+    let valid_rules: Vec<Doc> = [field("resolution_target_secs",31536000u64)]
+    valid_policy.put("target_rules",valid_rules)
+    put_row(mut valid.data,"sla_policy",valid_policy_id,valid_policy)
+    let valid_work = work_by_ref(valid,"INC-1")?
+    let valid_work_id = valid_work.require("id")?
+    valid_work.remove("sla_timers")
+    put_row(mut valid.data,"work_item",valid_work_id,valid_work)
+    let edit = field("work_item_id","INC-1")
+    edit.number("expected_version",valid_work.num("version"))
+    edit.set("title","Changed")
+    let updated = commit_test(mut valid,.UpdateWorkItem,edit)?
+    let seeded = updated.child("work_item").read<Vec<ServiceTimer>>("sla_timers")?[0]
+    assert seeded.target_duration_secs == 31536000
+}
+
+test "public policy input rejects empty and over-year targets with bad-request faults" {
+    let t = trial_tx()
+    let before = std.json.encode(t.data)
+    let seq = t.seq()
+    for raw in [
+        r#"{"name":"Empty target","target_rules":[{"response_target_secs":0,"resolution_target_secs":0}]}"#,
+        r#"{"name":"Over response","target_rules":[{"response_target_secs":31536001}]}"#,
+        r#"{"name":"Over resolution","target_rules":[{"resolution_target_secs":31536001}]}"#
+    ] {
+        let rejected = try commit_test(mut t,.UpsertSlaPolicy,parse(raw)?)
+        assert rejected is .Err(e) && e.status == 400 && e.message == "target must be within a year"
+        assert std.json.encode(t.data) == before && t.seq() == seq
+    }
+    let accepted = commit_test(mut t,.UpsertSlaPolicy,
+        parse(r#"{"name":"Target edges","target_rules":[{"response_target_secs":1,"resolution_target_secs":31536000}]}"#)?)?
+    let rule = accepted.child("sla_policy").items("target_rules")[0]
+    assert rule.num("response_target_secs") == 1 && rule.num("resolution_target_secs") == 31536000
+}
+
+test "imported zero/zero selected rules reject seeding and timed assignment with conflict" {
+    let untimed = timer_arithmetic_setup(60)?
+    let policy_id = work_by_ref(untimed,"INC-1")?.text("sla_policy_id")
+    let policy = untimed.get("sla_policy",policy_id)?
+    let empty = field("response_target_secs",0u64)
+    empty.number("resolution_target_secs",0)
+    let rules: Vec<Doc> = [empty]
+    policy.put("target_rules",rules)
+    put_row(mut untimed.data,"sla_policy",policy_id,policy)
+    let work = work_by_ref(untimed,"INC-1")?
+    let work_id = work.require("id")?
+    work.remove("sla_timers")
+    put_row(mut untimed.data,"work_item",work_id,work)
+    let before = std.json.encode(untimed.data)
+    let seq = untimed.seq()
+    let edit = field("work_item_id","INC-1")
+    edit.number("expected_version",work.num("version"))
+    edit.set("title","Changed")
+    let refused = try commit_test(mut untimed,.UpdateWorkItem,edit)
+    assert refused is .Err(e) && e.status == 409 && e.message.contains("SLA timer")
+    assert std.json.encode(untimed.data) == before && untimed.seq() == seq
+
+    let timed = timer_arithmetic_setup(60)?
+    let original = work_by_ref(timed,"INC-1")?
+    let other = service_target(mut timed,"Imported empty",60,"")?
+    let imported_id = other.require("id")?
+    let imported = timed.get("sla_policy",imported_id)?
+    let imported_empty = field("response_target_secs",0u64)
+    imported_empty.number("resolution_target_secs",0)
+    let imported_rules: Vec<Doc> = [imported_empty]
+    imported.put("target_rules",imported_rules)
+    put_row(mut timed.data,"sla_policy",imported_id,imported)
+    let timed_before = std.json.encode(timed.data)
+    let timed_seq = timed.seq()
+    let switch = field("work_item_id","INC-1")
+    switch.number("expected_version",original.num("version"))
+    switch.set("sla_policy_id",imported_id)
+    let rejected = try commit_test(mut timed,.UpdateWorkItem,switch)
+    assert rejected is .Err(e) && e.status == 409 && e.message.contains("SLA timer")
+    assert std.json.encode(timed.data) == timed_before && timed.seq() == timed_seq
+    let saved = work_by_ref(timed,"INC-1")?
+    assert saved.text("sla_policy_id") == original.text("sla_policy_id")
+    assert saved.items("sla_timers").len() == 1
+}
