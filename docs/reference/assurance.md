@@ -40,6 +40,10 @@ Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Supply `site_id` and a visible `case_id` from `ListServiceCases`. Requires site view and support. Returns `case`, customer `deadlines` and `messages` newest first. Continue with `page`. Provider staff also see `work_item_id`, `work_version`, eligible `work_states` for staff transitions and any resolution evidence. Resource paths and supplier clocks stay private.
 
+In both case reads, monitoring cases include `initial_impact`, `current_impact` and `impact_assessed_at`. The current value is the last recorded assessment of that episode: `IMPAIRED`, `OUTAGE`, `REDUNDANCY_LOST`, `UNCERTAIN`, `VERIFYING` or `RECOVERED`. `impact_observed_at` is the oldest contributing reading for that assessment and is omitted for `UNCERTAIN`. Both times use Unix seconds. Repeated readings that leave the assessment unchanged retain its evidence time.
+
+Staff also see `opening_priority`, `priority` and `priority_review_required` on the monitoring case and its linked ticket at an active site. The flag calls for review when a confirmed outage or impairment differs from the opening impact. It confers no authority to change priority or notify a customer. The ticket title and opening severity remain on record.
+
 ## ListServiceNotices
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
