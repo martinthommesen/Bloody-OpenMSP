@@ -56,7 +56,9 @@ Pass `team_id`, `name`, `iana_timezone` and nonempty `layers`. Each layer lists 
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read all `schedules` or filter by `team_id`. Use the selected schedule's version for each override change.
+Read all `schedules` or supply an exact `team_id`. Use the selected schedule's version for each override change.
+
+When listing schedules, overrides, responders or escalation policies, omit an ID filter to leave it unrestricted. Supply a nonempty ID on one line, without control characters or surrounding whitespace. This includes nonbreaking spaces. Malformed IDs return 400 even on an empty list. A valid ID with no match returns an empty list.
 
 ## CreateOnCallOverride
 
@@ -68,7 +70,7 @@ Choose `schedule_id` and `responder_pseudonym_id`. Supply `expected_schedule_ver
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Returns `overrides` for a given `schedule_id` or all schedules if omitted. Use `ResolveCurrentOnCall` to check which override applies.
+Supply an [exact `schedule_id`](#listoncallschedules) to read `overrides` for one schedule. Omit it to read overrides across all schedules. Use `ResolveCurrentOnCall` to check which override applies.
 
 ## DeleteOnCallOverride
 
@@ -80,7 +82,7 @@ Pass `override_id` and `expected_schedule_version`. Removes the exception and re
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Returns `responders` for matching schedules at `at_time` or now. Filter by `team_id` or `schedule_id`. Inspect primary, secondary, active override and next handoff fields. Previewing another time never dispatches a page.
+Returns `responders` for matching schedules at `at_time` or now. Supply `team_id`, `schedule_id` or both as [exact IDs](#listoncallschedules). When both are present, the schedule must belong to that team. Inspect primary, secondary, active override and next handoff fields. Previewing another time never dispatches a page.
 
 For a whole-day rotation, the first listed participant takes the shift beginning at the local handoff on the layer's start date. If `effective_from` precedes that handoff, the last participant covers the opening interval. The layer contributes no responder before `effective_from`. Check `shift_ends_at` for the next boundary across layers and overrides. [Coverage rules](../on-call.md#define-coverage) explain skipped and repeated hours, availability and temporary cover.
 
@@ -100,7 +102,7 @@ Supply `team_id`, a unique team-local `name` and 1–100 ordered `steps` with `t
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Returns `policies`, optionally filtered by `team_id`. Pass the selected ID as `escalation_policy_id` when triggering a page.
+Returns all `policies` or those matching an [exact `team_id`](#listoncallschedules). Pass the selected policy ID as `escalation_policy_id` when triggering a page.
 
 ## DeleteEscalationPolicy
 

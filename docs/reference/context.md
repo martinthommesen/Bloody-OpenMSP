@@ -14,7 +14,7 @@ Pass `aliases` with `alias_uri` and `canonical_sid_uri` in each entry. When chan
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `aliases`, optionally limited to one `canonical_sid_uri`. Use the returned revision for the next change.
+Returns a page of `aliases`. Supply `canonical_sid_uri` to match a stored destination exactly. An alias for the destination does not match. Omit the filter or send an empty string to list all aliases. Non-string values return 400. Use the returned revision for the next change.
 
 ## DeleteEntityAlias
 
