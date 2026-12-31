@@ -91,7 +91,7 @@ Missing, ambiguous or inconsistent responses freeze fulfillment for [independent
 
 ## Event contract
 
-Register an event callback through `RegisterHubSubscription` with `tmf_api_code` and `callback_url`. The matching TMF hub accepts `callback`. Both paths validate the [destination](#approve-a-destination) before saving the trimmed address. Include the root path `/` for exact matching with a worker at a bare host. Hostless addresses, URL credentials, explicit port 443, numeric hosts, HTTP and unsafe paths return 400. Registration does not contact the receiver.
+Register an event callback through `RegisterHubSubscription` with `tmf_api_code` and `callback_url`. The matching TMF hub accepts `callback`. Both paths validate the [destination](#approve-a-destination) and save a bare host with the root path `/`. Other explicit paths stay unchanged. Listings and retries return the saved address. Worker approval and dispatch require an exact match with it. Hostless addresses, URL credentials, explicit port 443, numeric hosts, HTTP and unsafe paths return 400. Registration does not contact the receiver.
 
 Use `query_filter` on the command or `query` on the TMF hub. Omit the filter or send an empty string for every event on the chosen API. Otherwise supply a URL-encoded query string with at most one `eventType` and one `contains`. Both tests must match when combined. `eventType` matches the exact wire name, including case. An unknown name receives no events. `contains` compares the serialized event case-insensitively. For instance, `eventType=io.openmsp.v1.work_item.upserted&contains=Print%20%26%20Scan` matches a ticket event containing “Print & Scan”. Objects, arrays, numbers, booleans, null, duplicate names and strings containing only separators return 400. Use the field name for the selected interface. A failed registration creates no subscription or queued delivery.
 
@@ -131,5 +131,7 @@ The delay is the base multiplied by the square of the attempt number, capped at 
 - [Opening each worker transaction](architecture.md#from-caller-to-commit) has a separate wait budget. Configure it in [the local worker profile](#wait-for-other-writers). A persistent worker logs `store_busy` and tries the next cycle. With `--once`, that fault returns 1. Before repeating external work, check the last recorded delivery, claim or receipt. Other fatal errors require a restart.
 
 ## Trace a worker cycle
+
+Follow [delivery attempts](../worker/delivery.blood) from response classification to the [retry and cancellation rules](../domains/deliveries.blood). The [receiver checks](verification/worker-outcomes.md) show how to compare delivery IDs, reported statuses and leases after a restart.
 
 The [worker proofs](verification/actions.md#trace-activity-and-control-usage) cover cycle counts, routing, feed polling, tool dispatch and delivery retries. See [collection checks](verification/collection.md#collect-from-workers-and-peers) for polling leases and network behavior.
