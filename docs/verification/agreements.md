@@ -32,6 +32,8 @@ blood test tests/state/journeys/shared.blood --engine native
 
 ## Support customers and deliver notices
 
+The [support eligibility model](../../tests/state/support/eligibility.blood) covers 24 states and 576 transitions. It checks duty names through publication and intake, the order of access and calendar checks, independent deadlines for two sites, withdrawal and unchanged retry results. The [command scenarios](../../tests/support/eligibility.blood) also compare missing and out-of-site deliveries and reopen saved cases. These fixtures exclude concurrent authorization changes and real supplier systems.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Service case attachments](../../tests/state/support/files.blood) | Three audiences, two upload paths and both case origins; only provider staff can attach files to the internal ticket. | External file handling |
