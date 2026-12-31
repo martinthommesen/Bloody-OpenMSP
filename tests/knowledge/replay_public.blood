@@ -1,0 +1,265 @@
+namespace openmsp
+
+// Public-route replay tests only. Keep this file free of new receipt/evidence
+// types so it compiles on base 1d20e438 and fails behaviorally there.
+
+test "identical knowledge writes replay after reopen without changing state, receipts, journal or events" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("knowledge-replay")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("replay.db")?)?
+        let q = article_input("Replay","Original body.")
+        q.set("idempotency_key","upsert-replay")
+        let first = test_owner(s,.UpsertKnowledgeEntry,q)?
+        let before = std.sys.Fs.read(s.path)?
+        let replay = test_owner(s,.UpsertKnowledgeEntry,q)?
+        assert replay.ordered() == first.ordered()
+        assert std.sys.Fs.read(s.path)? == before
+        let id = first.require("knowledge_entry_id")?
+        let delete = field("knowledge_entry_id",id)
+        delete.number("expected_version",1)
+        delete.set("idempotency_key","delete-replay")
+        let removed = test_owner(s,.DeleteKnowledgeEntry,delete)?
+        let after_delete = std.sys.Fs.read(s.path)?
+        let restored = test_owner(s,.DeleteKnowledgeEntry,delete)?
+        assert restored.ordered() == removed.ordered()
+        assert std.sys.Fs.read(s.path)? == after_delete
+    }
+}
+
+test "upsert replay requires current visibility and source access and rejects changed input" {
+    let t = trial_tx()
+    t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+    let source = create_work(mut t,parse(r#"{"kind":"TROUBLE_TICKET","title":"Source"}"#)?)?.require("id")?
+    let q = article_input("Replay","Original body.")
+    q.set("source_work_item_id",source.clone())
+    q.set("idempotency_key","upsert-current")
+    let first = commit_test(mut t,.UpsertKnowledgeEntry,q)?
+    let id = first.require("knowledge_entry_id")?
+    let before = std.json.encode(t.data)
+    let replay = commit_test(mut t,.UpsertKnowledgeEntry,q)?
+    assert replay.ordered() == first.ordered() && std.json.encode(t.data) == before
+    q.set("body_markdown","Changed body.")
+    assert refused_command(mut t,.UpsertKnowledgeEntry,q,409)
+    q.set("body_markdown","Original body.")
+    let row = t.get("knowledge",id)?
+    row.set("visibility","MSP_INTERNAL")
+    t.data.rows.insert("knowledge/$id",row.clone())
+    let hidden = std.json.encode(t.data)
+    let denied = try commit_test(mut t,.UpsertKnowledgeEntry,q)
+    assert denied is .Err(e) && (e.status == 403 || e.status == 404)
+    assert std.json.encode(t.data) == hidden
+    row.set("visibility","PUBLIC_REQUESTER")
+    t.data.rows.insert("knowledge/$id",row)
+    let work = t.get("work_item",source)?
+    work.set("visibility","MSP_INTERNAL")
+    t.data.rows.insert("work_item/$source",work)
+    let source_before = std.json.encode(t.data)
+    let source_denied = try commit_test(mut t,.UpsertKnowledgeEntry,q)
+    assert source_denied is .Err(e) && (e.status == 403 || e.status == 404)
+    assert std.json.encode(t.data) == source_before
+}
+
+test "delete replay refuses source withdrawal, other principals, other tenants and changed input" {
+    let t = trial_tx()
+    t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+    let source = create_work(mut t,parse(r#"{"kind":"TROUBLE_TICKET","title":"Source"}"#)?)?.require("id")?
+    let article = article_input("Delete","Body.")
+    article.set("source_work_item_id",source.clone())
+    let id = save_article(mut t,article)?
+    let q = field("knowledge_entry_id",id)
+    q.number("expected_version",1)
+    q.set("idempotency_key","delete-current")
+    let first = commit_test(mut t,.DeleteKnowledgeEntry,q)?
+    let before = std.json.encode(t.data)
+    let replay = commit_test(mut t,.DeleteKnowledgeEntry,q)?
+    assert replay.ordered() == first.ordered() && std.json.encode(t.data) == before
+    let work = t.get("work_item",source)?
+    work.set("visibility","MSP_INTERNAL")
+    t.data.rows.insert("work_item/$source",work.clone())
+    let source_before = std.json.encode(t.data)
+    let source_denied = try commit_test(mut t,.DeleteKnowledgeEntry,q)
+    assert source_denied is .Err(e) && (e.status == 403 || e.status == 404)
+    assert std.json.encode(t.data) == source_before
+    work.set("visibility","PUBLIC_REQUESTER")
+    t.data.rows.insert("work_item/$source",work)
+    q.number("expected_version",2)
+    assert refused_command(mut t,.DeleteKnowledgeEntry,q,409)
+    q.number("expected_version",1)
+    t.who.actor = "other"
+    let other = try commit_test(mut t,.DeleteKnowledgeEntry,q)
+    assert other is .Err(e) && e.status == 404 && e.message == "knowledge not found"
+    assert std.json.encode(t.data) == before
+    t.who.actor = "client"
+    let foreign_q = q.clone()
+    foreign_q.set("tenant_id","acme")
+    t.who.tenant = "other"
+    t.tenant = "other"
+    let foreign = try commit_test(mut t,.DeleteKnowledgeEntry,foreign_q)
+    assert foreign is .Err(e) && e.status == 403
+    assert std.json.encode(t.data) == before
+    t.who.tenant = "acme"
+    t.tenant = "acme"
+}
+
+test "delete replay refuses a recreated child article" {
+    let t = trial_tx()
+    t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+    let id = save_article(mut t,article_input("Delete","Body."))?
+    let original = t.get("knowledge",id)?
+    let q = field("knowledge_entry_id",id)
+    q.number("expected_version",1)
+    q.set("idempotency_key","delete-recreated")
+    let _ = commit_test(mut t,.DeleteKnowledgeEntry,q)?
+    t.data.rows.insert("knowledge/$id",original)
+    let before = std.json.encode(t.data)
+    let recreated = try commit_test(mut t,.DeleteKnowledgeEntry,q)
+    assert recreated is .Err(e) && e.status == 409
+    assert std.json.encode(t.data) == before
+}
+
+test "a legitimate detach leaves no source authority to withdraw on replay" {
+    let t = trial_tx()
+    t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+    let source = create_work(mut t,parse(r#"{"kind":"TROUBLE_TICKET","title":"Source"}"#)?)?.require("id")?
+    let id = save_article(mut t,linked_article(source))?
+    let detach = linked_article(source)
+    detach.set("knowledge_entry_id",id)
+    detach.number("expected_version",1)
+    detach.fields.insert("source_work_item_id",.Null)
+    detach.set("idempotency_key","detach")
+    let detached = commit_test(mut t,.UpsertKnowledgeEntry,detach)?
+    let before = std.json.encode(t.data)
+    let replay = commit_test(mut t,.UpsertKnowledgeEntry,detach)?
+    assert replay.ordered() == detached.ordered() && std.json.encode(t.data) == before
+    let delete = field("knowledge_entry_id",id)
+    delete.number("expected_version",2)
+    delete.set("idempotency_key","delete-detached")
+    let removed = commit_test(mut t,.DeleteKnowledgeEntry,delete)?
+    let source_row = t.get("work_item",source)?
+    source_row.set("visibility","MSP_INTERNAL")
+    t.data.rows.insert("work_item/$source",source_row)
+    let after = std.json.encode(t.data)
+    let replayed = commit_test(mut t,.DeleteKnowledgeEntry,delete)?
+    assert replayed.ordered() == removed.ordered() && std.json.encode(t.data) == after
+}
+
+test "promotion and withdrawal keep their replay contracts after source deletion" {
+    let source = trial_tx()
+    let publish = reviewed_copy(mut source)?
+    let local = publish.require("knowledge_entry_id")?
+    let shared = commit_test(mut source,.PromoteKnowledgeEntry,publish)?
+    let shared_id = shared.require("knowledge_entry_id")?
+    let remove = field("knowledge_entry_id",local)
+    remove.set("tenant_id","acme")
+    remove.number("expected_version",1)
+    let _ = commit_test(mut source,.DeleteKnowledgeEntry,remove)?
+    let before = std.json.encode(source.data)
+    let directory = std.json.encode(source.directory)
+    let replay = commit_test(mut source,.PromoteKnowledgeEntry,publish)?
+    assert replay.ordered() == shared.ordered() && std.json.encode(source.data) == before &&
+        std.json.encode(source.directory) == directory
+    let method = operation("WithdrawSharedKnowledgeEntry")?
+    let t = Tx {
+        who:source.who.clone(),tenant:"_provider",now:source.now+30,op:method,
+        data:source.directory.clone(),secret:source.secret.clone()
+    }
+    let q = withdraw_copy(shared_id)
+    let first = commit_test(mut t,method,q)?
+    let saved = std.json.encode(t.data)
+    let replayed = commit_test(mut t,method,q)?
+    assert replayed.ordered() == first.ordered() && std.json.encode(t.data) == saved
+}
+
+test "knowledge replay is denied when the operator assignment is withdrawn" {
+    let t = trial_tx()
+    let terms = assignment_terms(t.now)
+    let grant = assign_operator(mut t,terms)?
+    t.who = assigned_responder()
+    let q = article_input("Assigned","Only while assigned.")
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","assigned-knowledge")
+    let first = commit_test(mut t,.UpsertKnowledgeEntry,q)?
+    let active = commit_test(mut t,.UpsertKnowledgeEntry,q)?
+    assert active.ordered() == first.ordered()
+    let _ = end_assignment(mut t,grant)?
+    t.who = assigned_responder()
+    let before = std.json.encode(t.data)
+    let attempt = try commit_test(mut t,.UpsertKnowledgeEntry,q)
+    assert attempt is .Err(e) && e.status == 403
+    assert std.json.encode(t.data) == before && first.has("knowledge_entry_id")
+}
+
+test "keyed delete requires visible article and accessible canonical source before writing" {
+    for variant in ["missing","malformed","hidden"] {
+        let t = trial_tx()
+        t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+        let source = create_work(mut t,parse(r#"{"kind":"TROUBLE_TICKET","title":"Source"}"#)?)?.require("id")?
+        let article = article_input("Delete","Body.")
+        article.set("source_work_item_id",source.clone())
+        let id = save_article(mut t,article)?
+        if variant == "missing" {
+            let _ = t.data.rows.remove("work_item/$source")
+        } else if variant == "malformed" {
+            let row = t.get("knowledge",id)?
+            row.number("source_work_item_id",12)
+            t.data.rows.insert("knowledge/$id",row)
+        } else {
+            let row = t.get("work_item",source)?
+            row.set("visibility","MSP_INTERNAL")
+            t.data.rows.insert("work_item/$source",row)
+        }
+        let q = field("knowledge_entry_id",id)
+        q.number("expected_version",1)
+        q.set("idempotency_key","delete-source-required")
+        let before = std.json.encode(t.data)
+        let directory = std.json.encode(t.directory)
+        let refused = try commit_test(mut t,.DeleteKnowledgeEntry,q)
+        assert refused is .Err(e) && e.status == 404 && e.message == "work item not found" &&
+            !e.message.contains(source)
+        assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory &&
+            t.data.receipts.is_empty() && verify_journal(t).flag("chain_intact")
+    }
+}
+
+test "keyed delete refuses a hidden article before writing without creating a receipt" {
+    let t = trial_tx()
+    let id = save_article(mut t,article_input("Private","Body.","MSP_INTERNAL"))?
+    t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+    let q = field("knowledge_entry_id",id)
+    q.number("expected_version",1)
+    q.set("idempotency_key","delete-hidden-article")
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let refused = try commit_test(mut t,.DeleteKnowledgeEntry,q)
+    assert refused is .Err(e) && e.status == 404 && e.message == "knowledge not found"
+    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory &&
+        t.data.receipts.is_empty() && verify_journal(t).flag("chain_intact")
+}
+
+test "unkeyed delete keeps existing source behavior and stores no replay evidence" {
+    for variant in ["missing","malformed","hidden"] {
+        let t = trial_tx()
+        t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+        let source = create_work(mut t,parse(r#"{"kind":"TROUBLE_TICKET","title":"Source"}"#)?)?.require("id")?
+        let article = article_input("Delete","Body.")
+        article.set("source_work_item_id",source.clone())
+        let id = save_article(mut t,article)?
+        if variant == "missing" {
+            let _ = t.data.rows.remove("work_item/$source")
+        } else if variant == "malformed" {
+            let row = t.get("knowledge",id)?
+            row.number("source_work_item_id",12)
+            t.data.rows.insert("knowledge/$id",row)
+        } else {
+            let row = t.get("work_item",source)?
+            row.set("visibility","MSP_INTERNAL")
+            t.data.rows.insert("work_item/$source",row)
+        }
+        let q = field("knowledge_entry_id",id)
+        q.number("expected_version",1)
+        let removed = commit_test(mut t,.DeleteKnowledgeEntry,q)?
+        assert !t.data.has("knowledge",id) && t.data.receipts.is_empty() &&
+            !removed.ordered().contains(source) && verify_journal(t).flag("chain_intact")
+    }
+}

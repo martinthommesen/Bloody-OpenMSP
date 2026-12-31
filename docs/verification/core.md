@@ -45,6 +45,23 @@ blood test tests/state/receipt_modes.blood --engine native
 | [Audit sealing](../../tests/state/audit.blood) | Interleaved incidents with fresh polls check contiguous ranges, boundary proofs, chain integrity and unchanged idle snapshots. | Unbounded journals, simultaneous writers and external witnesses. A [database test](../../tests/database.blood) reopens the store and confirms idle polls leave the file byte-for-byte unchanged. |
 | [Durability](../../tests/state/storage.blood) | Reopen the SQLite adapter on Blood's simulated filesystem after a full disk, a retry or use of the wrong key. | Kernel failures, arbitrary crash timing and physical media |
 
+### Recheck saved results
+
+Use `blood test tests/removed_retries.blood tests/state/removed_retries.blood tests/knowledge/replay.blood tests/knowledge/replay_public.blood tests/state/knowledge/replay.blood tests/assertion_source.blood tests/state/assertion_source.blood --engine native`. Each row assumes the original principal, tenant, command, request key and fingerprint. Access and consistency checks run before replay. Changed input under the same key conflicts.
+
+| Command | What must still be true |
+| --- | --- |
+| `DeleteAttachment` | The original work and file audience are accessible. The original uploader or internal staff basis still holds, and the file and bytes are gone. |
+| `UnlinkWorkItems` | The link is gone and both original work items are visible. |
+| `UpsertKnowledgeEntry` | The current local article and any current source work are visible. |
+| `DeleteKnowledgeEntry` | The article is gone and the retained audience and any original source work are accessible. |
+| `PromoteKnowledgeEntry` | The shared publication still has the saved version. |
+| `WithdrawSharedKnowledgeEntry` | The owner still has authority; withdrawal survives source deletion. |
+| `IngestAssertions` | Manual authority or an enabled connector at the original company, ID and revision. |
+| `StreamEdgeAssertions` | The enabled connector also matches the original execution plane and authenticated zone. |
+
+Require exhaustive `Proved` verdicts. The [file and link model](../../tests/state/removed_retries.blood) covers 32 states and 320 transitions, including missing or wrong evidence, a foreign parent, recreation and a serialization round trip. The [article model](../../tests/state/knowledge/replay.blood) covers 34 states and 612 transitions. The [assertion models](../../tests/state/assertion_source.blood) cover source selection (300 states, 7,800 transitions) and saved replies (27 states, 729 transitions). The [SQLite trials](../../tests/removed_retries.blood) compare database bytes before and after replay, including after a support assignment ends. These checks exclude arbitrary concurrent writers, external identity synchronization and migration of prior receipt formats.
+
 ## Connect clients and control access
 
 | Model | Finite scope and invariant | Outside this proof |

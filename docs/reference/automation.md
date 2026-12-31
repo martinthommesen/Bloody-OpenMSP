@@ -176,6 +176,8 @@ Write · Access `edge` · Scope `tenant` · Retry `replay`
 
 Send a chunk of `assertions` with `connector_binding_id`, `connector_binding_version` and `chunk_index`. The binding must belong to the authenticated edge zone. Inspect `total_accepted` and `last_acked_chunk_index`. See [assertion fields](context.md#ingestassertions).
 
+A retry rechecks the enabled binding, its company and exact revision, the `EDGE_MTLS` execution plane and the authenticated zone. A disabled or reassigned binding cannot return saved progress. A successful retry leaves progress and observation times unchanged.
+
 An invalid `valid_to` rejects the whole chunk. If you supplied an `idempotency_key`, you can correct the interval and retry with that key.
 
 ## ListSupplierOptions

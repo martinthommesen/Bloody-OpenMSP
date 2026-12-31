@@ -1,0 +1,133 @@
+namespace openmsp
+
+@derive(std.Json)
+priv struct LegacyReceipt {
+    priv fingerprint: str
+    priv result: Doc
+}
+
+test "only removal receipts encode private authority and the audience round-trips" {
+    let legacy = Receipt { fingerprint:"fp", result:Doc {} }
+    let encoded = std.json.encode(legacy)
+    assert !encoded.contains("removed")
+    let decoded = std.json.decode<Receipt>(encoded) ?? fail invalid("legacy receipt decode")
+    assert decoded.removed.is_none()
+    let evidence = KnowledgeReplayEvidence {
+        tenant_id:"acme", knowledge_entry_id:"article-1", audience:.TenantInternal,
+        source_work_item_id:.Some("work-1")
+    }
+    let receipt = Receipt { fingerprint:"fp",result:Doc {},removed:.Some(.Knowledge(evidence)) }
+    let text = std.json.encode(receipt)
+    assert text.contains("knowledge") && text.contains("tenant_internal")
+    let restored = std.json.decode<Receipt>(text) ?? fail invalid("receipt decode")
+    let .Some(.Knowledge(saved)) = restored.removed else { fail missing("knowledge evidence") }
+    assert saved.tenant_id == "acme" && saved.knowledge_entry_id == "article-1" &&
+        saved.audience == .TenantInternal && saved.source_work_item_id == .Some("work-1")
+}
+
+test "delete replay fails closed when historical evidence is absent" {
+    let t = trial_tx()
+    t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+    let id = save_article(mut t,article_input("Delete","Body."))?
+    let q = field("knowledge_entry_id",id)
+    q.number("expected_version",1)
+    q.set("idempotency_key","delete-missing-evidence")
+    let _ = commit_test(mut t,.DeleteKnowledgeEntry,q)?
+    let identity = request_identity(t,q,"")? ?? fail missing("identity")
+    let receipt = (t.data.receipts.get_view(identity.key) ?? fail missing("receipt")).to_owned()
+    receipt.removed = .None
+    t.data.receipts.insert(identity.key.clone(),receipt)
+    let before = std.json.encode(t.data)
+    let absent = try commit_test(mut t,.DeleteKnowledgeEntry,q)
+    assert absent is .Err(e) && e.status == 409
+    assert std.json.encode(t.data) == before
+}
+
+test "delete evidence retains canonical source identity instead of a display key" {
+    let t = trial_tx()
+    t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+    let work = create_work(mut t,parse(r#"{"kind":"TROUBLE_TICKET","title":"Source"}"#)?)?
+    let source_id = work.require("id")?
+    let display = work.text("display_key")
+    let article = article_input("Source","Body.")
+    article.set("source_work_item_id",display)
+    let id = save_article(mut t,article)?
+    let q = field("knowledge_entry_id",id)
+    q.number("expected_version",1)
+    q.set("idempotency_key","delete-display-source")
+    let _ = commit_test(mut t,.DeleteKnowledgeEntry,q)?
+    let identity = request_identity(t,q,"")? ?? fail missing("identity")
+    let receipt = (t.data.receipts.get_view(identity.key) ?? fail missing("receipt")).to_owned()
+    let .Some(.Knowledge(evidence)) = receipt.removed else { fail missing("evidence") }
+    assert evidence.source_work_item_id == .Some(source_id.clone()) && evidence.knowledge_entry_id == id
+}
+
+test "stored receipt page preserves typed delete evidence across reopen and current replay" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("knowledge-page")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("page.db")?)?
+        let source = test_owner(s,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Page source"}"#)?)?
+            .child("work_item").require("id")?
+        let article = article_input("Delete","Body.")
+        article.set("source_work_item_id",source.clone())
+        let id = test_owner(s,.UpsertKnowledgeEntry,article)?.require("knowledge_entry_id")?
+        let delete = field("knowledge_entry_id",id)
+        delete.number("expected_version",1)
+        delete.set("idempotency_key","delete-page")
+        let removed = test_owner(s,.DeleteKnowledgeEntry,delete)?
+        let stored = std.sys.Fs.read(s.path)?
+        let sealed = only_receipt_page(s.path)?
+        assert sealed.contains("ciphertext") && !sealed.contains("delete-page") && !sealed.contains(source)
+        let reopened = reopen_segment_fixture(s.path,.Complete)?
+        assert reopened.receipts.is_empty() && reopened.receipt_pages.len() == 1
+        let slots = reopened.receipt_pages.keys()
+        assert slots.len() == 1
+        let slot = slots[0].clone()
+        let revision = (reopened.receipt_pages.get_view(slot.clone()) ?? fail missing("receipt revision")).to_owned()
+        let page = {
+            let db = bsqlite.Database.open(s.path)?
+            defer bsqlite.Database.close(move db)
+            read_closed_page(mut db,s.secret,"acme",ReceiptPin { slot:slot.clone(),revision })?
+        }
+        let keys = page.keys()
+        assert keys.len() == 1
+        let receipt = (page.get_view(keys[0].clone()) ?? fail missing("receipt")).to_owned()
+        let .Some(.Knowledge(evidence)) = receipt.removed else { fail missing("knowledge evidence") }
+        assert evidence.tenant_id == "acme" && evidence.knowledge_entry_id == id &&
+            evidence.audience == .PublicRequester && evidence.source_work_item_id == .Some(source.clone())
+        let replay = test_owner(s,.DeleteKnowledgeEntry,delete)?
+        assert replay.ordered() == removed.ordered()
+        assert std.sys.Fs.read(s.path)? == stored
+        assert only_receipt_page(s.path)? == sealed
+    }
+}
+
+test "older receipt-page writers drop typed knowledge evidence and upgraded replay fails closed" {
+    let t = trial_tx()
+    t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+    let source = create_work(mut t,parse(r#"{"kind":"TROUBLE_TICKET","title":"Source"}"#)?)?.require("id")?
+    let article = article_input("Delete","Body.")
+    article.set("source_work_item_id",source)
+    let id = save_article(mut t,article)?
+    let q = field("knowledge_entry_id",id)
+    q.number("expected_version",1)
+    q.set("idempotency_key","legacy-writer")
+    let _ = commit_test(mut t,.DeleteKnowledgeEntry,q)?
+    let identity = request_identity(t,q,"")? ?? fail missing("identity")
+    let slot = receipt_slot(identity.key)?
+    let new_page = t.data.receipts.clone()
+    let text = std.json.encode(new_page)
+    assert text.contains("knowledge")
+    let legacy = std.json.decode<Map<str,LegacyReceipt>>(text) ?? fail invalid("legacy page decode")
+    let rewritten = std.json.encode(legacy)
+    assert !rewritten.contains("knowledge")
+    let box = encrypt(t.secret,t.tenant,.ReceiptPage(slot.clone()),legacy,[12u8;44])?
+    let page_text = std.json.encode(box)
+    let upgraded = open_receipts(t.secret,t.tenant,ReceiptPin { slot,revision:digest(page_text) },page_text)?
+    t.data.receipts = upgraded
+    let before = std.json.encode(t.data)
+    let attempt = try commit_test(mut t,.DeleteKnowledgeEntry,q)
+    assert attempt is .Err(e) && e.status == 409 && e.message == "missing knowledge deletion evidence"
+    assert std.json.encode(t.data) == before
+}

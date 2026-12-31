@@ -28,6 +28,8 @@ Write · Access `ingest` · Scope `tenant` · Retry `replay`
 
 Supply 1–1,000 `assertions` with `assertion_kind`, `subject_layer` and `subject_uri`. An edge also needs `predicate`, `object_layer` and `object_uri` in the same tenant. For connector input provide `connector_binding_id` and `connector_binding_version`. Customer-facing services can set [one of five environment labels](../actions.md#service-environments) in `attributes_json`. An invalid label rejects the batch. Manual input is limited to owners, administrators and operators. [Validity and freshness](../protocols.md#interpret-assertion-history) govern when each observation appears and when it becomes stale. Returns `accepted_count` and `latest_jetstream_seq`.
 
+Omit both binding fields for manual input. Empty IDs and versions without IDs are invalid. A matching retry rechecks manual authority or the enabled binding's company, identity and exact revision. It returns the saved acknowledgement without ingesting the batch again. Observation expiry alone does not invalidate that acknowledgement.
+
 `valid_from` defaults to receipt time. Omit `valid_to` for an open interval or supply a [timestamp](timestamps.md) in a later whole second than `valid_from`. An invalid interval rejects the entire batch.
 
 ## ListNodeAssertions

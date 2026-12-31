@@ -1,0 +1,141 @@
+namespace openmsp
+
+priv fn removal_link() -> Doc fails { Fault } {
+    parse(r#"{"source_work_item_id":"INC-1","link_kind":"blocks","target_work_item_id":"INC-2"}"#)?
+}
+
+priv fn retry_client() -> Principal {
+    Principal { tenant:"acme",role:.Client,actor:"customer-admin" }
+}
+
+// Every command opens a new connection. Read the whole database before
+// replay: even a successful mutation of an unrelated page is a failure.
+priv fn retry_removed_after_reopen(s: Server,op: Operation,hide_target: bool)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts } fails { Fault,std.sys.IoError } {
+    let who = retry_client()
+    let ticket = parse(r#"{"kind":"TROUBLE_TICKET","title":"Replace cable"}"#)?
+    let source = test_owner(s,.CreateWorkItem,ticket)?.child("work_item")
+    let target = test_owner(s,.CreateWorkItem,ticket)?.child("work_item")
+    let parent = if hide_target { target.clone() } else { source.clone() }
+    let request = field("tenant_id","acme")
+    match op {
+        .DeleteAttachment => {
+            let upload = projection_upload(source.text("display_key"),"upload")
+            upload.remove("idempotency_key")
+            let file = run_command(s.path,s.secret,who,.UploadAttachment,upload)?
+            request.set("attachment_id",file.require("attachment_id")?)
+        }
+        .UnlinkWorkItems => {
+            let link = test_owner(s,.LinkWorkItems,removal_link()?)?.child("link")
+            request.set("link_id",link.require("id")?)
+        }
+        .DeleteKnowledgeEntry | .UpsertKnowledgeEntry => {
+            let article = linked_article(source.text("display_key"))
+            let saved = test_owner(s,.UpsertKnowledgeEntry,article)?
+            if op == .UpsertKnowledgeEntry {
+                request = article
+                request.set("tenant_id","acme")
+                request.set("body_markdown","Check both ports.")
+            }
+            request.set("knowledge_entry_id",saved.require("knowledge_entry_id")?)
+            request.number("expected_version",saved.num("version"))
+        }
+        _ => fail invalid("unsupported removal trial")
+    }
+    request.set("idempotency_key","original")
+    let saved = run_command(s.path,s.secret,who,op,request)?
+    assert !saved.has("removed") && !saved.has("uploaded_by") && !saved.has("source_work_item_id")
+    let before = std.sys.Fs.read(s.path)?
+    assert run_command(s.path,s.secret,who,op,request)?.ordered() == saved.ordered()
+    assert std.sys.Fs.read(s.path)? == before
+    let other = who.clone()
+    other.actor = "other"
+    let independent = try run_command(s.path,s.secret,other,op,request)
+    assert independent is .Err(e) && e.status == (if op == .UpsertKnowledgeEntry { 409u64 } else { 404u64 })
+    other.actor = who.actor.clone()
+    other.tenant = "elsewhere"
+    let foreign = try run_command(s.path,s.secret,other,op,request)
+    assert foreign is .Err(e) && e.status == 403
+    assert std.sys.Fs.read(s.path)? == before
+
+    let edit = field("work_item_id",parent.require("id")?)
+    edit.number("expected_version",parent.num("version"))
+    edit.set("visibility","MSP_INTERNAL")
+    let hidden = test_owner(s,.UpdateWorkItem,edit)?.child("work_item")
+    let private_store = std.sys.Fs.read(s.path)?
+    let denied = try run_command(s.path,s.secret,who,op,request)
+    assert denied is .Err(e) && e.status == 404 && e.message == "work item not found"
+    let changed = request.clone()
+    changed.set("work_item_id",target.text("display_key"))
+    let reused = try run_command(s.path,s.secret,who,op,changed)
+    assert reused is .Err(e) && e.status == 409 && e.message == "idempotency key reused with different input"
+    assert std.sys.Fs.read(s.path)? == private_store
+    edit.number("expected_version",hidden.num("version"))
+    edit.set("visibility","PUBLIC_REQUESTER")
+    let _ = test_owner(s,.UpdateWorkItem,edit)?
+    let restored = std.sys.Fs.read(s.path)?
+    assert run_command(s.path,s.secret,who,op,request)?.ordered() == saved.ordered()
+    assert std.sys.Fs.read(s.path)? == restored
+}
+
+test "reopen checks original attachment parent even if delete omitted the work selector" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("file-replay")?
+        defer dir.close_quiet()
+        retry_removed_after_reopen(transport_fixture(dir.join("reply.db")?)?,.DeleteAttachment,false)?
+    }
+}
+
+test "reopen checks both canonical endpoints of an unlinked work pair" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("link-replay")?
+        defer dir.close_quiet()
+        for target in [false,true] {
+            retry_removed_after_reopen(transport_fixture(dir.join("reply-$target.db")?)?,.UnlinkWorkItems,target)?
+        }
+    }
+}
+
+test "reopen checks the source of an edited or deleted article" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("article-replay")?
+        defer dir.close_quiet()
+        for op in [Operation.UpsertKnowledgeEntry,.DeleteKnowledgeEntry] {
+            retry_removed_after_reopen(transport_fixture(dir.join("${op.wire()}.db")?)?,op,false)?
+        }
+    }
+}
+
+test "a revoked support assignment blocks the original internal file deletion receipt after reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("file-assignment")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("assigned.db")?)?
+        let reviewer = Principal { actor:"company",tenant:"acme",role:.Admin }
+        let vote = shift_vote(s,reviewer)?
+        let _ = run_command(s.path,s.secret,reviewer,.DecideOperatorAssignment,vote)?
+        let ticket = parse(r#"{"kind":"TROUBLE_TICKET","title":"Private cable"}"#)?
+        let source = test_owner(s,.CreateWorkItem,ticket)?.child("work_item")
+        let upload = projection_upload(source.require("id")?,"private-file")
+        upload.set("visibility","MSP_INTERNAL")
+        let file = test_owner(s,.UploadAttachment,upload)?
+        let request = file.only("attachment_id")
+        request.set("tenant_id","acme")
+        request.set("idempotency_key","remove-private-file")
+        let operator = assigned_responder()
+        let saved = run_command(s.path,s.secret,operator,.DeleteAttachment,request)?
+        let before = std.sys.Fs.read(s.path)?
+        assert run_command(s.path,s.secret,operator,.DeleteAttachment,request)?.ordered() == saved.ordered()
+        assert std.sys.Fs.read(s.path)? == before
+        let stop = vote.only("assignment_id")
+        stop.number("expected_version",2)
+        stop.set("reason","Shift ended")
+        stop.set("idempotency_key","end-rotation")
+        let _ = run_command(s.path,s.secret,reviewer,.RevokeOperatorAssignment,stop)?
+        let revoked = std.sys.Fs.read(s.path)?
+        let result = try run_command(s.path,s.secret,operator,.DeleteAttachment,request)
+        assert result is .Err(e) && e.status == 403 && e.code == "permission_denied"
+        assert std.sys.Fs.read(s.path)? == revoked
+        assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}
