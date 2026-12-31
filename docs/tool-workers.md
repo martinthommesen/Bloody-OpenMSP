@@ -92,6 +92,16 @@ If the queue denies access or cannot confirm storage, have the assigned local wo
 
 The [cycle summary](worker.md) counts newly observed reviews in `reviewed_later`. Both workers exit 2 with `--once` when this counter is positive. An idle restart can exit 0 while the earlier action still awaits verification.
 
+### Recover a reply when another writer wins
+
+Before enabling supplier changes, arrange for the supplier to retain the original response under the `tenant_id` and `agent_action_id` sent with the call. Keep the worker's cycle output in a restricted log. Each `supplier_handoffs` entry identifies a definitive reply that lost a race. An empty list can also mean there was no usable reply.
+
+1. Select the cycle's tenant. Look up the entry's `agent_action_id` with [ListAgentActions](reference/automation.md#listagentactions) as authorized staff. Compare `dispatch_version` with the stored revision. `action_stopped` means a stop won, `supplier_reported` means another reply was saved and `supplier_decided` means an independent reviewer settled the action. The counter flags a review even if the stored decision is final.
+2. Retrieve the original response from the supplier by the same tenant and action ID. Use a read-only lookup. Never repeat `service.changeProfile`. To compare `receipt_sha256`, encode the original [ToolReceipt](../domains/actions/evidence.blood) with its exact strings and empty defaults for `summary` and `evidence_reference`. Omit absent optional objects. Use [ordered JSON](../kernel/record_json.blood) (recursively sorted keys, compact UTF-8, no trailing newline) and SHA-256 in lowercase hex. The digest checks a match; it cannot reconstruct the receipt or authenticate its source.
+3. Keep a stop or final decision in place. Escalate missing records, a mismatch or contradictory evidence with the supplier and the independent administrator. For an unresolved action, check the current revision and follow the [delayed reply and independent review rules](managed-changes.md#record-a-delayed-supplier-reply). Never overwrite an existing report. Only the original worker can attach eligible evidence, and the reviewer must use separate evidence.
+
+The summary is emitted at the end of a cycle. If output was lost, check the queue's `REVIEW` actions and the supplier's records even when the restarted worker is idle.
+
 ## Verify a peer integration
 
 Run `blood test tests/tools tests/state/tool_sessions.blood tests/state/tool_outcomes.blood --engine native`. The network test connects a real worker to Blood's own MCP server over a private TLS listener, checking protocol headers, typed arguments and a structured receipt. The [worker models](verification/actions.md#reach-a-worker-or-supplier) cover profile reload, receipt framing, lease deadlines, printed counts, exit status and absence of a second dispatch. These checks cannot establish the behavior of a deployed provider.

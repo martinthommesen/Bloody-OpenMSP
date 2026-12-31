@@ -1,0 +1,268 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LateWriter { None, Stop, SameReport, OtherReport, Confirm, Refute }
+
+/// A second connection commits after the ordinary report has been refused
+/// for expiry. The paused worker has already prepared its exact request.
+priv fn write_before_delayed(s: Server,winner: LateWriter,q: Doc,edge: bool)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let row = tool_status(s)?
+    if row.text("status") != "REVIEW" || row.has("delayed_receipt") || row.has("receipt") ||
+        q.has("lease") || q.num("expected_version") != row.num("version") ||
+        row.text("id") != q.text("agent_action_id") || wall_seconds() <= row.num("leased_until") {
+        fail conflict("expected expired dispatch at the renewed revision")
+    }
+    match winner {
+        .None => {}
+        .Stop => withdraw_zone_tool(s,row)?
+        .SameReport | .OtherReport => {
+            let other = q.clone()
+            if winner == .OtherReport {
+                let receipt = other.read<ToolReceipt>("receipt")?
+                receipt.evidence_reference = "supplier/other/87"
+                other.put("receipt",receipt)
+            }
+            let who = if edge { Principal { tenant:"acme",role:.Edge,actor:"west" } }
+                else { Principal { tenant:"acme",role:.Worker,actor:"dispatcher" } }
+            let op = if edge { Operation.RecordDelayedEdgeReceipt } else { Operation.RecordDelayedSupplierReceipt }
+            let _ = run_command(s.path,s.secret,who,op,other)?
+        }
+        .Confirm | .Refute => {
+            let who = Principal { tenant:"acme",role:.Admin,actor:"inspector" }
+            let form = settlement_fields(row)?
+            if winner == .Refute { form.set("outcome","FAILED") }
+            let _ = run_command(s.path,s.secret,who,.ReconcileAgentAction,supplier_result_input(form)?)?
+        }
+    }
+}
+
+/// Record durable state on both sides of the stale submission. Include
+/// the private action, journal head and retry cache, beyond the staff view.
+priv fn late_snapshot(s: Server,id: str) -> str needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    let data = raw_partition(s)?
+    let head = if data.journal.is_empty() { data.archived.head.clone() }
+        else { data.journal[data.journal.len()-1].hash.clone() }
+    encode_parts([data.get("action",id)?.ordered(),"${data.sequence()}","${data.receipts.len()}",
+        std.json.encode(data.receipt_pages),head])
+}
+
+priv fn check_late_write(s: Server,winner: LateWriter,q: Doc,before: str,result: Result<Doc,Fault>) -> Doc
+    needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    if winner != .None && late_snapshot(s,q.require("agent_action_id")?)? != before {
+        fail conflict("a late writer changed the winning state")
+    }
+    match result {
+        .Ok(reply) => {
+            if !(winner is .None | .SameReport) { fail conflict("unexpected stale acknowledgement") }
+            reply.clone()
+        }
+        .Err(fault) => fail fault.clone()
+    }
+}
+
+priv layer BeforeLocalEvidence(s: Server,move winner: LateWriter,offers: std.sync.Atomic<u64>): ToolQueue
+    needs { ToolQueue,std.sys.Fs,std.sys.Random,std.sys.Clock } {
+    fn claim(q: Doc) -> Doc fails { Fault } { ToolQueue.claim(q)? }
+    fn renew(q: Doc) -> Doc fails { Fault } { ToolQueue.renew(q)? }
+    fn report(q: Doc) -> Doc fails { Fault } { ToolQueue.report(q)? }
+    fn delayed(q: Doc) -> Doc fails { Fault } {
+        let _ = offers.fetch_add(1,.Relaxed)
+        write_before_delayed(s,winner,q,false)?
+        let before = late_snapshot(s,q.require("agent_action_id")?)?
+        let result = try ToolQueue.delayed(q)
+        check_late_write(s,winner,q,before,result)?
+    }
+}
+
+priv layer BeforeEdgeEvidence(s: Server,move winner: LateWriter,offers: std.sync.Atomic<u64>): EdgeControl
+    needs { EdgeControl,std.sys.Fs,std.sys.Random,std.sys.Clock } {
+    fn exchange(p: EdgeProfile,op: Operation,q: Doc) -> Doc fails { Fault } {
+        let result = if op == .RecordDelayedEdgeReceipt {
+            let _ = offers.fetch_add(1,.Relaxed)
+            write_before_delayed(s,winner,q,true)?
+            let before = late_snapshot(s,q.require("agent_action_id")?)?
+            let answer = try EdgeControl.exchange(p,op,q)
+            try check_late_write(s,winner,q,before,answer)
+        } else { try EdgeControl.exchange(p,op,q) }
+        match result {
+            .Ok(reply) => reply.clone()
+            .Err(fault) => fail edge_control_fault(op,http.Reply {
+                status:fault.status.to_u16(),headers:"",body:std.bytes.of_str(std.json.encode(fault))
+            })
+        }
+    }
+}
+
+priv fn delayed_writer_state(s: Server,winner: LateWriter,initial: Doc) -> bool
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let row = tool_status(s)?
+    let raw = raw_partition(s)?.get("action",initial.text("id"))?
+    let settled = winner is .Confirm | .Refute
+    let reported = winner is .None | .SameReport | .OtherReport
+    let status = if winner == .Confirm { "SUCCEEDED" } else if winner == .Refute { "FAILED" } else { "REVIEW" }
+    if row.text("id") != initial.text("id") || row.num("version") != initial.num("version")+3 ||
+        row.text("status") != status || row.has("stopped_at") != (winner == .Stop) ||
+        raw.num("version") != row.num("version") || raw.has("lease_hash") != (winner == .Stop) ||
+        raw.has("receipt") != settled || raw.has("completed_at") != settled ||
+        raw.has("delayed_receipt") != reported || raw.has("initial_receipt") { return false }
+    if settled {
+        return row.text("recorded_by") == "inspector" && row.child("receipt").text("outcome") == status &&
+            row.child("receipt").text("evidence_reference") == "supplier/record/28"
+    }
+    if !reported { return !row.has("receipt") && !row.has("delayed_receipt") }
+    let receipt = row.child("delayed_receipt").read<ToolReceipt>("receipt")?
+    let reference = if winner == .OtherReport { "supplier/other/87" } else { "supplier/change/54" }
+    receipt.evidence_reference == reference && receipt.agent_action_id == row.text("id") &&
+        receipt.outcome == .Succeeded && receipt.profile is .Some(p) && p.revision == "rev-20"
+}
+
+priv fn delayed_writer_case(winner: LateWriter,edge: bool) -> bool fails { Fault,bsqlite.Error } {
+    let sends = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move sends) }
+    let offers = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move offers) }
+    provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,
+        std.sys.SimFs,std.sys.Random.Fixed,EdgeTestKeys } {
+        run_delayed_writer(winner,edge,sends,offers)?
+    }
+}
+
+priv fn run_delayed_writer(winner: LateWriter,edge: bool,sends: std.sync.Atomic<u64>,offers: std.sync.Atomic<u64>)
+    -> bool needs { std.tasks.Tasks,std.sys.Clock,std.sim.ClockCtrl,std.sys.Fs,std.sys.Random,WorkerCredentials }
+    fails { Fault,bsqlite.Error } {
+    std.sim.ClockCtrl.set_wall_base(PROFILE_START_NS)
+    let s = transport_fixture("/worker/second-writer.db")?
+    let w = enrolled_profile_worker(s,worker_endpoint(),false,edge)?
+    let initial = tool_status(s)?
+    let id = initial.require("id")?
+    provide { LocalGateway(s,.Normal),BeforeEdgeEvidence(s,winner,offers),SlowProfile(true),CountToolSends(sends) } {
+        let cycle = Cycle { tenant_id:"acme" }
+        if edge {
+            let (code,observed) = tool_once(w,true)?
+            if code != 2 { return false }
+            cycle = observed
+        } else {
+            let routes = destinations(w.profile,.Tool,mut cycle)?
+            provide { LocalToolQueue(w),BeforeLocalEvidence(s,winner,offers) } {
+                if !poll_tool(w.profile,routes,mut cycle)? || poll_tool(w.profile,routes,mut cycle)? { return false }
+            }
+        }
+        if cycle.tool_calls != 1 || cycle.reviewed_later != 1 || cycle.tool_failures != 0 ||
+            sends.load(.Relaxed) != 1 || offers.load(.Relaxed) != 1 ||
+            !delayed_writer_state(s,winner,initial)? || !supplier_handoff_matches(s,winner,cycle,initial)? { return false }
+        let before = late_snapshot(s,id)?
+        std.sys.Clock.sleep(std.time.nanos(61000000000))
+        let (code,idle) = tool_once(w,edge)?
+        code == 0 && std.json.encode(idle) == std.json.encode(Cycle { tenant_id:"acme" }) &&
+            offers.load(.Relaxed) == 1 && sends.load(.Relaxed) == 1 &&
+            late_snapshot(s,id)? == before && delayed_writer_state(s,winner,initial)?
+    }
+}
+
+// Recover by tenant and action ID. Compare a separately reconstructed
+// supplier record with the digest and verify the live staff view by ID.
+priv fn supplier_handoff_matches(s: Server,winner: LateWriter,cycle: Cycle,initial: Doc) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    if winner is .None | .SameReport { return cycle.supplier_handoffs.is_empty() }
+    if cycle.supplier_handoffs.len() != 1 || cycle.tenant_id != "acme" { return false }
+    let item = cycle.supplier_handoffs[0]
+    let expected = if winner == .Stop { "action_stopped" } else if winner == .OtherReport { "supplier_reported" }
+        else { "supplier_decided" }
+    if item.reason != expected || item.agent_action_id != initial.require("id")? ||
+        item.dispatch_version != initial.num("version")+2 { return false }
+    let q = field("agent_action_id",item.agent_action_id)
+    let rows = test_owner(s,.ListAgentActions,q)?.items("actions")
+    if rows.len() != 1 || rows[0].num("version") != item.dispatch_version+1 { return false }
+    let log = field("agent_action_id",initial.require("id")?)
+    log.set("outcome","SUCCEEDED")
+    log.set("summary","")
+    log.set("evidence_reference","supplier/change/54")
+    log.put("profile",ProfileConfirmation {
+        target_uri:PROFILE_TARGET,previous_profile:"standard",previous_revision:"rev-19",
+        profile:"reserve",revision:"rev-20"
+    })
+    if digest(log.ordered()) != item.receipt_sha256 { return false }
+    log.set("evidence_reference","supplier/other/87")
+    let output = std.json.encode(cycle)
+    digest(log.ordered()) != item.receipt_sha256 && !output.contains("supplier/") && !output.contains("lease") &&
+        !output.contains(PROFILE_TARGET) && !output.contains("rev-20") && !output.contains(PROVIDER_TEST_KEY)
+}
+
+test "local and edge workers retain one original reply after expiry, including an identical competing report" {
+    for edge in [false,true] {
+        assert delayed_writer_case(.None,edge)?
+        assert delayed_writer_case(.SameReport,edge)?
+    }
+}
+
+test "both workers preserve a stop committed immediately before delayed evidence" {
+    for edge in [false,true] { assert delayed_writer_case(.Stop,edge)? }
+}
+
+test "a different delayed report wins without stopping the local worker" { assert delayed_writer_case(.OtherReport,false)? }
+test "a different delayed report wins without stopping the edge worker" { assert delayed_writer_case(.OtherReport,true)? }
+
+test "an independent decision wins before the delayed write on the local worker" {
+    for winner in [LateWriter.Confirm,.Refute] { assert delayed_writer_case(winner,false)? }
+}
+
+test "an independent decision wins before the delayed write on the edge worker" {
+    for winner in [LateWriter.Confirm,.Refute] { assert delayed_writer_case(winner,true)? }
+}
+
+test "competing dispatch codes require the same worker, pins and immediately preceding revision" {
+    for edge in [false,true] {
+        for settled in [false,true] {
+            let t = trial_tx()
+            let dispatch = delayed_dispatch(mut t,edge)?
+            let worker = t.who.clone()
+            t.now = dispatch.grant.child("action").num("leased_until")
+            if settled {
+                t.who = Principal { tenant:"acme",role:.Admin,actor:"inspector" }
+                let row = t.get("action",dispatch.id)?
+                let _ = settle_supplier_form(mut t,settlement_fields(row)?)?
+                t.who = worker
+            } else {
+                let _ = commit_test(mut t,dispatch.delayed,dispatch.request)?
+            }
+            let saved = std.json.encode(t.data)
+            let input = dispatch.request.clone()
+            let other = input.child("receipt")
+            other.set("evidence_reference","supplier/another/21")
+            input.put("receipt",other)
+            let expected = if settled { "supplier_decided" } else { "supplier_reported" }
+            let result = try commit_test(mut t,dispatch.delayed,input)
+            assert result is .Err(e) && e.status == 409 && e.code == expected
+            for field in ["payload_digest","connector_binding_id","connector_binding_version","expected_version"] {
+                let wrong = input.clone()
+                if field == "expected_version" { wrong.number(field,input.num(field)-1) }
+                else if field == "connector_binding_version" { wrong.number(field,input.num(field)+1) }
+                else { wrong.set(field,"unrelated") }
+                let failed = try commit_test(mut t,dispatch.delayed,wrong)
+                assert failed is .Err(e) && e.status == 409 && e.code == "aborted"
+            }
+            t.who.actor = "unassigned"
+            assert refused_command(mut t,dispatch.delayed,input,403)
+            assert std.json.encode(t.data) == saved
+        }
+    }
+}
+
+test "only a delayed edge conflict with matching statuses reports a winning writer" {
+    for code in ["supplier_decided","supplier_reported"] {
+        let fault = Fault { status:409,code:code.clone(),message:"private gateway text" }
+        let wire = http.Reply { status:409,headers:"",body:std.bytes.of_str(std.json.encode(fault)) }
+        for op in [Operation.PollEdgeTask,.HeartbeatEdgeTask,.CompleteEdgeTask] {
+            assert edge_control_fault(op,wire).code == "aborted"
+        }
+        let converted = edge_control_fault(.RecordDelayedEdgeReceipt,wire)
+        assert converted.code == code && converted.status == 409 && !converted.message.contains("private")
+        wire.status = 403
+        assert edge_control_fault(.RecordDelayedEdgeReceipt,wire).code == "permission_denied"
+        wire.status = 409
+        fault.status = 503
+        wire.body = std.bytes.of_str(std.json.encode(fault))
+        assert edge_control_fault(.RecordDelayedEdgeReceipt,wire).code == "aborted"
+    }
+}

@@ -12,6 +12,10 @@ blood test tests/state/edge_zone.blood --engine native
 
 ## Reach a worker or supplier
 
+The [delayed writer model](../../tests/state/delayed_writers.blood) requires an exhaustive `Proved` result for 12 states and 84 transitions. Each state executes a [worker scenario](../../tests/tools/delayed_writers.blood) on a fresh simulated disk. Run `blood test tests/tools/delayed_writers.blood tests/state/delayed_writers.blood tests/tools/report_faults.blood --engine native`. The local poll and the edge one-shot command each receive a definitive reply after expiry. Before the delayed write, a second connection can stop, submit the same or a different reply, confirm or refute. A sixth case runs without interference.
+
+Check one outbound call, one delayed offer, the winner's revision and receipts, unchanged journal and retry state on refusal, staff lookup and a matching supplier record for each handoff. Another cycle after reopen must be idle. This covers one controlled interleaving with an in-process gateway. It excludes simultaneous physical writes, arbitrary scheduling, process loss before output, external log retention and the availability of a supplier's own records.
+
 The [reconciliation model](../../tests/state/reconciliation_independence.blood) checks separate actors and fresh outcome evidence for ordinary and compensating actions, before and after reload. [Command checks](../../tests/actions/reconciliation_independence.blood) exercise holds, competing decisions, masked contacts and prior observations along a restoration chain. The fixtures exclude external provider behavior and simultaneous database writes.
 
 | Model | Finite scope and invariant | Outside this proof |
