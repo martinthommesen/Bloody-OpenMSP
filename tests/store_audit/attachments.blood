@@ -133,7 +133,7 @@ test "an upload intent must retain its typed metadata before receiving any bytes
     let intent = commit_test(mut t,.CreateAttachmentUploadUrl,log_declaration())?
     let id = intent.require("attachment_id")?
     let _ = inspect_partition(t)?
-    for key in ["filename","content_type","visibility","upload_status","sha256_digest","byte_size","work_item_id","uploaded_by_pseudonym_id"] {
+    for key in ["filename","content_type","visibility","upload_status","sha256_digest","byte_size","work_item_id","uploaded_by_pseudonym_id","uploaded_by"] {
         let copy = t.clone()
         let row = copy.get("attachment",id)?
         row.remove(key)
@@ -167,4 +167,115 @@ test "stored declarations reject zero and oversized files before reading bytes" 
     let encoded = std.enc.base64_encoded_len(1048576,.Standard)+4
     let _ = oversized.save("blob",id,field("data",std.text.repeat("A",encoded)))
     assert (try inspect_partition(oversized)) is .Err(e) && e.status == 409
+}
+
+test "full uploader principal persists across partition reopen and old rows fail closed" {
+    let t = trial_tx()
+    let work = commit_test(mut t,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Principal storage"}"#)?)?.child("work_item")
+    let work_id = work.require("id")?
+    let upload = principal_upload(work_id.clone(),"PUBLIC_REQUESTER","upload")
+    let saved = commit_test(mut t,.UploadAttachment,upload)?
+    let id = saved.require("attachment_id")?
+    let row = t.get("attachment",id)?
+    assert row.read<Principal>("uploaded_by")? == t.who
+    assert row.text("uploaded_by_pseudonym_id") == t.who.actor
+    let _ = inspect_partition(t)?
+    let before = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("reopen failed")
+    assert std.json.encode(t.data) == before
+    let reopened = t.get("attachment",id)?
+    assert reopened.read<Principal>("uploaded_by")? == Principal { actor:"ada",role:.Admin,tenant:"acme" }
+    assert t.get("blob",id)?.text("data") == "YWJj"
+    let _ = inspect_partition(t)?
+
+    let old = t.clone()
+    let old_row = old.get("attachment",id)?
+    old_row.remove("uploaded_by")
+    let _ = old.save("attachment",id,old_row)
+    let before_old = std.json.encode(old.data)
+    assert (try inspect_partition(old)) is .Err(e) && e.status == 409
+    assert refused_command(mut old,.ListAttachments,field("work_item_id","INC-1"),409)
+    assert refused_command(mut old,.DeleteAttachment,field("attachment_id",id),409)
+    assert std.json.encode(old.data) == before_old && !old.get("attachment",id)?.has("uploaded_by")
+    assert old.get("attachment",id)?.text("uploaded_by_pseudonym_id") == t.who.actor
+}
+
+test "stored uploader principal survives encrypted store reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("attachment-principal")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("store")?)?
+        let work = test_owner(s,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Principal reopen"}"#)?)?.child("work_item")
+        let work_id = work.require("id")?
+        let upload = principal_upload(work_id.clone(),"PUBLIC_REQUESTER","reopen-upload")
+        let saved = test_owner(s,.UploadAttachment,upload)?
+        let id = saved.require("attachment_id")?
+        let t = trial_tx()
+        t.data = reopen_segment_fixture(s.path,.Complete)?
+        let row = t.get("attachment",id)?
+        assert row.read<Principal>("uploaded_by")? == Principal { actor:"operator",role:.Owner,tenant:"*" }
+        assert row.text("uploaded_by_pseudonym_id") == "operator"
+        assert t.get("blob",id)?.text("data") == "YWJj"
+        let _ = inspect_partition(t)?
+    }
+}
+
+test "attachment receipt replay requires the stored full uploader principal" {
+    let t = trial_tx()
+    let work = commit_test(mut t,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Replay principal","visibility":"PUBLIC_REQUESTER","requester_pseudonym_id":"pat"}"#)?)?.child("work_item")
+    let work_id = work.require("id")?
+    let intent_q = principal_stage(work_id.clone(),"PUBLIC_REQUESTER","replay-intent")
+    let intent = commit_test(mut t,.CreateAttachmentUploadUrl,intent_q.clone())?
+    let id = intent.require("attachment_id")?
+    let put = principal_file_request(intent.require("presigned_put_url")?)?
+    put.set("data","YWJj")
+    put.set("idempotency_key","replay-put")
+    let _ = commit_test(mut t,.PutAttachment,put.clone())?
+    let row = t.get("attachment",id)?
+    row.put("uploaded_by",Principal { actor:"ada",role:.Operator,tenant:"acme" })
+    let _ = t.save("attachment",id,row)
+    let before = std.json.encode(t.data)
+    assert refused_command(mut t,.PutAttachment,put.clone(),403)
+    assert refused_command(mut t,.CreateAttachmentUploadUrl,intent_q.clone(),403)
+    assert std.json.encode(t.data) == before
+
+    let verified = trial_tx()
+    let work2 = commit_test(mut verified,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Confirm replay","visibility":"PUBLIC_REQUESTER","requester_pseudonym_id":"pat"}"#)?)?.child("work_item")
+    let work2_id = work2.require("id")?
+    let intent2_q = principal_stage(work2_id.clone(),"PUBLIC_REQUESTER","confirm-intent")
+    let intent2 = commit_test(mut verified,.CreateAttachmentUploadUrl,intent2_q)?
+    let id2 = intent2.require("attachment_id")?
+    let put2 = principal_file_request(intent2.require("presigned_put_url")?)?
+    put2.set("data","YWJj")
+    let _ = commit_test(mut verified,.PutAttachment,put2)?
+    let confirm_q = field("attachment_id",id2)
+    confirm_q.set("idempotency_key","confirm-replay")
+    let _ = commit_test(mut verified,.ConfirmAttachmentUpload,confirm_q.clone())?
+    let row2 = verified.get("attachment",id2)?
+    row2.put("uploaded_by",Principal { actor:"ada",role:.Operator,tenant:"acme" })
+    let _ = verified.save("attachment",id2,row2)
+    let before2 = std.json.encode(verified.data)
+    assert refused_command(mut verified,.ConfirmAttachmentUpload,confirm_q.clone(),403)
+    assert std.json.encode(verified.data) == before2
+
+    let atomic = trial_tx()
+    let work3 = commit_test(mut atomic,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Upload replay","visibility":"PUBLIC_REQUESTER","requester_pseudonym_id":"pat"}"#)?)?.child("work_item")
+    let work3_id = work3.require("id")?
+    let upload = principal_upload(work3_id.clone(),"PUBLIC_REQUESTER","replay-upload")
+    let saved = commit_test(mut atomic,.UploadAttachment,upload.clone())?
+    let id3 = saved.require("attachment_id")?
+    let row3 = atomic.get("attachment",id3)?
+    row3.put("uploaded_by",Principal { actor:"ada",role:.Operator,tenant:"acme" })
+    let _ = atomic.save("attachment",id3,row3)
+    let before3 = std.json.encode(atomic.data)
+    assert refused_command(mut atomic,.UploadAttachment,upload,403)
+    assert std.json.encode(atomic.data) == before3
+}
+
+test "attachment expiry arithmetic rejects unsigned overflow at the boundary" {
+    let overflow = try attachment_expiry(std.u64.MAX)
+    assert overflow is .Err(e) && e.status == 409 &&
+        e.message == "attachment expiry exceeds the supported range"
+    assert (try attachment_expiry(std.u64.MAX - 299)) is .Err(e) && e.status == 409
+    assert attachment_expiry(std.u64.MAX - 300)? == std.u64.MAX
 }

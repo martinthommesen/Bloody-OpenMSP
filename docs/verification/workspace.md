@@ -30,6 +30,7 @@ The sign-in budget model allows two slots, three failures, three idle seconds an
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
+| [Attachment principals](../../tests/state/attachment_principal.blood) | 216 states and 3,240 transitions cover six principals, three audiences, pending and verified uploads, expiry and work access. [Command scenarios](../../tests/attachments_principal.blood) exercise grants, confirmation, removal and the workspace. [Response checks](../../tests/attachment_projection.blood) cover saved replies and public metadata. | Concurrent writers, external object stores and capacity limits |
 | [File access](../../tests/state/attachments.blood) | Cover audiences, callers and conditions. Checks listing, receipt replay, download grants, expiry, hidden work and deletion. | Concurrent changes and unmodeled identities |
 | [File transfers](../../tests/state/attachment_upload.blood) | Compare atomic and staged uploads across formats and framing, metadata, content and expiry cases, including binary controls, invalid UTF-8, embedded NULs and active markup. [HTTP tests](../../tests/workspace/attachments.blood) exercise the same commands through browser and bearer routes. | Arbitrary multipart grammar, file safety and external storage |
 | [Browser upload limits](../../tests/state/upload_profiles.blood) | Check binary and UTF-8 handling, missing and extra controls, repeated files, and byte limits for data and form fields across workflows. | Parsing the contents of an attachment, CSV file or JSON manifest |
