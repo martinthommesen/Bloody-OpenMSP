@@ -30,7 +30,7 @@ function Test-Contents([IO.DirectoryInfo]$Directory, [string[]]$Names) {
 
 function Test-WindowsArtifact([string]$Folder, $Expected, $Lengths) {
     if (![IO.Path]::IsPathFullyQualified($Folder)) { return $false }
-    if (!(Test-Contents $Folder @('INSTALL.md','LICENSE','openmsp.exe','resources','SHA256SUMS'))) { return $false }
+    if (!(Test-Contents $Folder @('INSTALL.md','LICENSE','BLOOD-WEB-NOTICE.txt','openmsp.exe','resources','SHA256SUMS'))) { return $false }
     if (!(Test-Contents "$Folder/resources" @('zoneinfo.zip'))) { return $false }
     foreach ($file in $Expected.Keys) {
         $item = [IO.FileInfo]::new("$Folder/$file")
@@ -44,6 +44,7 @@ function Test-WindowsArtifact([string]$Folder, $Expected, $Lengths) {
 $checkout = Split-Path -Parent $PSScriptRoot
 $guide = Join-Path $checkout 'docs/windows-install.md'
 $license = Join-Path $checkout 'LICENSE'
+$notice = Join-Path $checkout 'docs/licenses/blood-web.txt'
 $zones = Join-Path $checkout 'resources/zoneinfo.zip'
 $clock = [IO.File]::ReadAllText((Join-Path $checkout 'adapters/clock/portable.blood'))
 $pin = [regex]::Matches($clock, '(?m)^priv const ZONE_ARCHIVE_SHA256: str = "([0-9a-f]{64})"$')
@@ -83,6 +84,7 @@ foreach ($step in @(
 $lengths = @{
     'INSTALL.md' = [IO.FileInfo]::new($guide).Length
     'LICENSE' = [IO.FileInfo]::new($license).Length
+    'BLOOD-WEB-NOTICE.txt' = [IO.FileInfo]::new($notice).Length
     'resources/zoneinfo.zip' = [IO.FileInfo]::new($zones).Length
 }
 if ($PSCmdlet.ParameterSetName -eq 'Fixtures') {
@@ -94,6 +96,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Fixtures') {
 $expected = [ordered]@{
     'INSTALL.md' = Get-FileDigest $guide
     'LICENSE' = Get-FileDigest $license
+    'BLOOD-WEB-NOTICE.txt' = Get-FileDigest $notice
     'openmsp.exe' = $ExecutableSha256.ToLowerInvariant()
     'resources/zoneinfo.zip' = $zoneDigest
 }
@@ -107,7 +110,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Staged') {
 }
 
 function Write-FixtureManifest([string]$Folder) {
-    $rows = foreach ($name in 'INSTALL.md','LICENSE','openmsp.exe','resources/zoneinfo.zip') {
+    $rows = foreach ($name in 'INSTALL.md','LICENSE','BLOOD-WEB-NOTICE.txt','openmsp.exe','resources/zoneinfo.zip') {
         $hash = Get-FileDigest "$Folder/$name"
         "$hash  $name"
     }
@@ -132,6 +135,8 @@ $cases = [ordered]@{
     replaced_zones = { [IO.File]::WriteAllText($archive,'wrong timezone data') }
     missing_guide = { [IO.File]::Delete($install) }
     wrong_guide = { [IO.File]::WriteAllText($install,$instructions.Replace('Europe/Oslo','Europe/Rome')) }
+    missing_notice = { [IO.File]::Delete($noticeFile); [IO.File]::WriteAllText($sums,($lines[0,1,3,4] -join '')) }
+    replaced_notice = { Edit-FixtureByte $noticeFile }
     missing_manifest = { [IO.File]::Delete($sums) }
     duplicate = { [IO.File]::AppendAllText($sums,$lines[0]) }
     bad_digest = { [IO.File]::WriteAllText($sums,($lines -join '').Replace($zoneDigest,('0' * 64))) }
@@ -140,6 +145,7 @@ $cases = [ordered]@{
     corrupt_license = { Edit-FixtureByte "$dir/LICENSE" }
     corrupt_exe = { Edit-FixtureByte $exe }
     corrupt_zones = { Edit-FixtureByte $archive }
+    corrupt_notice = { Edit-FixtureByte $noticeFile }
 }
 $results = [ordered]@{}
 $temp = [IO.Directory]::CreateTempSubdirectory('OpenMSP [東京] ')
@@ -149,15 +155,17 @@ try {
         $exe = Join-Path $dir 'openmsp.exe'
         $archive = Join-Path $dir 'resources/zoneinfo.zip'
         $install = Join-Path $dir 'INSTALL.md'
+        $noticeFile = Join-Path $dir 'BLOOD-WEB-NOTICE.txt'
         $sums = Join-Path $dir 'SHA256SUMS'
         $null = [IO.Directory]::CreateDirectory("$dir/resources")
         [IO.File]::WriteAllText($exe,'inert executable')
         [IO.File]::WriteAllText($archive,'inert timezone data')
         [IO.File]::Copy($guide,$install)
         [IO.File]::Copy($license,"$dir/LICENSE")
+        [IO.File]::Copy($notice,"$dir/BLOOD-WEB-NOTICE.txt")
         Write-FixtureManifest $dir
         & $cases[$case]
-        if ($case -in 'replaced_exe','replaced_zones','wrong_guide') {
+        if ($case -in 'replaced_exe','replaced_zones','wrong_guide','replaced_notice') {
             # An internally consistent manifest must still match independent expectations.
             Write-FixtureManifest $dir
         }

@@ -23,7 +23,7 @@ Verification and extraction share a read transaction. This pins a consistent vie
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
-| [Verified source](../../tests/state/store_source.blood) | 18 states and 45 edges. The real adapter reads a directory alone, adds a receipt-only company, then includes a second company with work. Each inventory covers valid and refused opens, ordered reads, a missing partition at every position, repeated completion, close and reopen. A failed read stops the session. The simulated source file stays unchanged. | Concurrent writers, storage faults outside the injected missing row, arbitrary histories, destination durability and activation |
+| [Verified source](../../tests/state/store_source.blood) | The real adapter reads a directory alone, adds a receipt-only company, then includes a second company with work. Each inventory covers valid and refused opens, ordered reads, a missing partition at every position, repeated completion, close and reopen. A failed read stops the session. The simulated source file stays unchanged. | Concurrent writers, storage faults outside the injected missing row, arbitrary histories, destination durability and activation |
 
 The [source scenarios](../../tests/store_audit/source.blood) check receipt-only drift, replay, a shared receipt page, a suspended owner and a deleted responder in an archived journal segment. The generated duplicate-receipt case uses `std.Tape` on the VM. It checks that a conflicting entry cannot replace a reply already read. Let Blood select the engine for this file.
 

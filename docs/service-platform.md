@@ -24,18 +24,7 @@ The scenarios follow a customer from site access and equipment purchases through
 
 ### Run the synthetic scenarios
 
-Run these suites from the package root. Blood selects the VM for generated installation and billing cases.
-
-| Journey | Blood command | Inspect |
-| --- | --- | --- |
-| Shared sites | `blood test tests/sites tests/shared --engine native` | Delegated scope, visibility of shared resources and withdrawal |
-| Equipment | `blood test tests/assets tests/spaces tests/replacements tests/readiness` | Purchase replay, replacement identity and current sign-off |
-| Carrier outage | `blood test tests/journeys tests/state/journeys tests/assurance --engine native` | Three companies, distinct paths, scoped notices, independent clocks and evidence of recovery |
-| Supplier change | `blood test tests/suppliers tests/tools --engine native` | Named changes, review, dispatch and ambiguous outcomes |
-| Billing period | `blood test tests/subscriptions tests/finance tests/billing_proration.blood` | Period boundaries, revisions, correction limits and exported amounts |
-| Parallel trial | `blood test tests/shadow tests/state/shadow --engine native` | Independent sources, intervals, disagreements and review |
-
-The warehouse has a radio backup. The cold store also depends on power from a depot. Restoring the carrier alone leaves the cold store’s case open. The [state check](../tests/state/journeys/shared.blood) varies radio availability, evidence expiry and the order of assessments.
+The [proof index](verification.md#what-the-proofs-cover) links the verification guides for these journeys, including [shared outages](verification/agreements.md#assess-shared-outages). The warehouse has a radio backup. The cold store also depends on power from a depot. Restoring the carrier alone leaves the cold store’s case open. The [state check](../tests/state/journeys/shared.blood) varies radio availability, missing or expired evidence and reassessment.
 
 ### Before any monitoring cutover
 

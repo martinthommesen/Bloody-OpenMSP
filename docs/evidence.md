@@ -5,7 +5,7 @@ Choose **Audit** in the organization you intend to review. Auditors have read ac
 ## Verify a change
 
 1. Open **Audit history**. The service checks the entire hash chain and all saved batch signatures and roots on every visit. The range filter narrows the displayed entries only. Both endpoints are inclusive.
-2. Open an entry to see the SHA-256 hash. The workspace identifies the operation, collection, time and tenant sequence. It omits the actor, record ID and contents.
+2. Open an entry to see the SHA-256 hash. The workspace identifies the operation, collection, time and tenant sequence. It omits the record ID and contents. It also omits the actor, except that entries made with a SCIM credential show that credential; older provisioning entries without attribution say so.
 3. For a sealed entry, select **Verify inclusion**. The service checks the batch root and signature, then verifies the leaf at the selected position. Read the sibling hashes from leaf to root. A one-entry batch needs no siblings.
 4. Open **Sealed batches** for each range and its authenticated root. **View entries** filters history to that range. A failed journal check hides the history and sealing controls. Investigate the trusted store before using any figures from it.
 

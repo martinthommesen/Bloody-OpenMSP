@@ -36,4 +36,6 @@ A zero case count with `support` set to false says nothing about the presence of
 
 ## Verify the report
 
-Run `blood test tests/overview tests/state/overview tests/workspace/overview.blood --engine native`. The [access model](../tests/state/overview/access.blood) covers 32 states and 320 edges. [Handover](../tests/state/overview/handover.blood) covers 16 states and 144 edges. [Filter checks](../tests/state/overview/focus.blood) cover 22 states and 264 edges. These finite scopes include recovery, role changes, loss of access, competing signatories, stale evidence and serialized reload. They do not bound query time or guarantee a consistent snapshot across separate requests.
+Run `blood test tests/overview tests/state/overview tests/workspace/overview.blood --engine native`.
+
+The [company overview proofs](verification/organization.md#delegate-support) cover access, handover freshness, work filters and HTTP search/activity cases. These finite scopes do not bound query time or guarantee a consistent snapshot across separate requests.

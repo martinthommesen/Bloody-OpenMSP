@@ -51,19 +51,72 @@ priv fn run_length(target: Selection) -> u64 {
     }
 }
 
+priv const PIN: str = "0.0.23"
+
+@derive(Copy,Eq)
+priv enum Lock { Root, Skills }
+
+@derive(Copy,Eq)
+priv enum Fault { Error, Status, Timeout }
+
+priv layer Checks(version: str, calls: std.sync.Atomic<u64>, mutate: Option<(u64,Lock)>, failed: Option<(u64,Fault)>): std.sys.Process
+    needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let call = calls.fetch_add(1,.Relaxed)
+        if cmd.program.is_empty() { fail std.sys.io(.Invalid,cmd.program) }
+        if cmd.args == ["--version"] {
+            return std.sys.Output { status:.Code { code:0 },stdout:"blood $version (#synthetic)\n",stderr:"" }
+        }
+        match mutate {
+            .Some((at,target)) => {
+                if call == at+1 {
+                    match target {
+                        .Root => std.sys.write_text("package.lock","altered") ?? fail std.sys.io(.Invalid,"package.lock")
+                        .Skills => std.sys.write_text(".agents/skills/package.lock","altered") ?? fail std.sys.io(.Invalid,".agents/skills/package.lock")
+                    }
+                }
+            }
+            .None => {}
+        }
+        match failed {
+            .Some((at,kind)) => {
+                if call == at+1 {
+                    match kind {
+                        .Error => fail std.sys.io(.Invalid,cmd.program)
+                        .Status => return std.sys.Output { status:.Code { code:1 },stdout:"",stderr:"" }
+                        .Timeout => return std.sys.Output { status:.Code { code:0 },stdout:"",stderr:"",timed_out:true }
+                    }
+                }
+            }
+            .None => {}
+        }
+        std.sys.Output { status:.Code { code:0 },stdout:"",stderr:"" }
+    }
+    ..
+}
+
+priv fn run_with(version: str, calls: std.sync.Atomic<u64>, steps: Vec<std.sys.Command>,
+    mutate: Option<(u64,Lock)>, failed: Option<(u64,Fault)>) -> u8
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    provide { Checks(version,calls,mutate,failed) } { run_checks(steps) }
+}
+
 priv fn check_result(s: Run) -> bool {
     let commands = plan(s.target,"resolved",s.windows)
     let n = run_length(s.target)
     if commands.len() != n { return false }
     let failure = s.stop < n
-    // Process.Test refuses an empty program. This selects any failing step
-    // without changing the next command or executing a real child.
-    if failure { commands[s.stop].program = "" }
+    // Fail only the selected plan step; preflight keeps its own probe.
+    let failed: Option<(u64,Fault)> = if failure { .Some((s.stop,.Error)) } else { .None }
     provide { std.sys.Process.Test, std.sys.Stdio.Capture, std.sim.SimDisk, std.sys.SimFs } {
         std.sys.Fs.make_dir_all(".agents/skills") ?? return false
+        std.sys.write_text("package.blood","toolchain: \"$PIN\"") ?? return false
+        std.sys.write_text(".agents/skills/package.blood","toolchain: \"$PIN\"") ?? return false
         std.sys.write_text("package.lock","application") ?? return false
         std.sys.write_text(".agents/skills/package.lock","tools") ?? return false
-        let code = run_checks(commands)
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        let code = run_with(PIN,calls,commands,.None,failed)
         let log = std.sys.Stdio.Capture.stderr_text() ?? return false
         let emitted = 0u64
         for line in log.split("\n") { if line.starts_with("[") { emitted += 1 } }
@@ -95,6 +148,63 @@ impl verify.Model<Run,u64> for BuildChecks {
     }
 }
 
+priv fn changed_lock(at: u64, target: Lock, path: str, steps: Vec<std.sys.Command>) -> bool
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs } {
+    std.sys.write_text("package.lock","application") ?? return false
+    std.sys.write_text(".agents/skills/package.lock","tools") ?? return false
+    std.sys.Stdio.Capture.clear_stderr()
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    if run_with(PIN,calls,steps,.Some((at,target)),.None) != 1 { return false }
+    let log = std.sys.Stdio.Capture.stderr_text() ?? return false
+    let emitted = 0u64
+    for line in log.split("\n") { if line.starts_with("[") { emitted += 1 } }
+    if calls.load(.Relaxed) != at+2 || emitted != at+1 ||
+        !log.contains("Review the unexpected change in $path before retrying.") { return false }
+    if (std.sys.Fs.read_text(path) ?? return false) != "altered" { return false }
+    std.sys.write_text("package.lock","application") ?? return false
+    std.sys.write_text(".agents/skills/package.lock","tools") ?? return false
+    calls.store(0u64,.Relaxed)
+    return run_with(PIN,calls,steps,.None,.None) == 0 && calls.load(.Relaxed) == 1+run_length(.All) &&
+        unchanged("package.lock","application") && unchanged(".agents/skills/package.lock","tools")
+}
+
+priv fn stopped(fault: Fault, steps: Vec<std.sys.Command>) -> bool
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs } {
+    std.sys.write_text("package.lock","application") ?? return false
+    std.sys.write_text(".agents/skills/package.lock","tools") ?? return false
+    std.sys.Stdio.Capture.clear_stderr()
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    if run_with(PIN,calls,steps,.None,.Some((0,fault))) != 1 { return false }
+    let log = std.sys.Stdio.Capture.stderr_text() ?? return false
+    return calls.load(.Relaxed) == 2 && log.contains("[.] blood pkg fetch") && !log.contains("suite.blood") &&
+        !log.contains("Review the unexpected change") &&
+        unchanged("package.lock","application") && unchanged(".agents/skills/package.lock","tools")
+}
+
+test "changing either selected lock stops the run and retry succeeds" {
+    provide { std.sys.Process.Test, std.sys.Stdio.Capture, std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all(".agents/skills")?
+        std.sys.write_text("package.blood","toolchain: \"$PIN\"")?
+        std.sys.write_text(".agents/skills/package.blood","toolchain: \"$PIN\"")?
+        let steps = plan(.All,"blood",false)
+        assert changed_lock(0,.Skills,".agents/skills/package.lock",steps)
+        assert changed_lock(8,.Root,"package.lock",steps)
+    }
+}
+
+test "a failed or timed out command stops the run" {
+    provide { std.sys.Process.Test, std.sys.Stdio.Capture, std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all(".agents/skills")?
+        std.sys.write_text("package.blood","toolchain: \"$PIN\"")?
+        std.sys.write_text(".agents/skills/package.blood","toolchain: \"$PIN\"")?
+        let steps = plan(.Host,"blood",false)
+        assert stopped(.Status,steps)
+        assert stopped(.Timeout,steps)
+    }
+}
+
 test "model: each selection stops at every possible refusal and can be rerun" {
     let model = verify.spec<BuildChecks,Run,u64>(BuildChecks {})
     let run = model.try_explore(.{ name: "contributor checks",deadlock:true })
@@ -104,11 +214,62 @@ test "model: each selection stops at every possible refusal and can be rerun" {
 
 test "a missing lock stops a check and a changed lock requires review" {
     provide { std.sys.Process.Test, std.sys.Stdio.Capture, std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all(".agents/skills")?
+        std.sys.write_text("package.blood","toolchain: \"$PIN\"")?
+        std.sys.write_text(".agents/skills/package.blood","toolchain: \"$PIN\"")?
         let steps = plan(.Host,"blood",false)
-        assert run_checks(steps) == 2
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        assert run_with(PIN,calls,steps,.None,.None) == 2
         std.sys.write_text("package.lock","first")?
-        assert run_checks(steps) == 0 && unchanged("package.lock","first")
-        std.sys.write_text("package.lock","altered")?
-        assert !unchanged("package.lock","first")
+        calls.store(0u64,.Relaxed)
+        assert run_with(PIN,calls,steps,.None,.None) == 0 && calls.load(.Relaxed) == 1+run_length(.Host)
+        assert unchanged("package.lock","first")
+        calls.store(0u64,.Relaxed)
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_with(PIN,calls,steps,.Some((0,.Root)),.None) == 1
+        let log = std.sys.Stdio.Capture.stderr_text()?
+        assert calls.load(.Relaxed) == 2
+        assert log.contains("Review the unexpected change in package.lock before retrying.") && !log.contains("suite.blood")
+        assert std.sys.Fs.read_text("package.lock")? == "altered"
+        std.sys.write_text("package.lock","first")?
+        calls.store(0u64,.Relaxed)
+        assert run_with(PIN,calls,steps,.None,.None) == 0
+        assert calls.load(.Relaxed) == 1+run_length(.Host) && unchanged("package.lock","first")
+    }
+}
+
+test "a mismatched compiler stops before commands and retry succeeds" {
+    provide { std.sys.Process.Test, std.sys.Stdio.Capture, std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all(".agents/skills")?
+        std.sys.write_text("package.blood","toolchain: \"$PIN\"")?
+        std.sys.write_text(".agents/skills/package.blood","toolchain: \"$PIN\"")?
+        std.sys.write_text("package.lock","application")?
+        std.sys.write_text(".agents/skills/package.lock","tools")?
+        let steps = plan(.Host,"blood",false)
+        let bad = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move bad) }
+        std.sys.write_text(".agents/skills/package.blood","toolchain: \"0.0.24\"")?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_with(PIN,bad,steps,.None,.None) == 2 && bad.load(.Relaxed) == 0
+        let pin_log = std.sys.Stdio.Capture.stderr_text()?
+        assert pin_log.contains("Check the two package.blood toolchain pins") && !pin_log.contains("[.]")
+        std.sys.write_text(".agents/skills/package.blood","toolchain: \"$PIN\"")?
+        std.sys.Stdio.Capture.clear_stderr()
+        let refused = run_with("0.0.24",bad,steps,.None,.None)
+        let log = std.sys.Stdio.Capture.stderr_text()?
+        assert refused == 2 && bad.load(.Relaxed) == 1
+        assert log.contains("Select Blood $PIN on PATH") && !log.contains("[.]")
+        assert unchanged("package.lock","application") && unchanged(".agents/skills/package.lock","tools")
+        let empty = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move empty) }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_with(PIN,empty,plan(.Host,"",false),.None,.None) == 2 && empty.load(.Relaxed) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Select Blood $PIN on PATH")
+        let good = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move good) }
+        assert run_with(PIN,good,steps,.None,.None) == 0
+        assert good.load(.Relaxed) == 1+run_length(.Host)
+        assert unchanged("package.lock","application") && unchanged(".agents/skills/package.lock","tools")
     }
 }

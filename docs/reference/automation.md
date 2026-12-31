@@ -108,7 +108,7 @@ Use `agent_action_id` for the current `action` after a proposal, lost reply or l
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Supply worker-approved `destinations` or a `bindings` array of ID and version pairs for direct claims. Optionally select `agent_action_id`. Check `has_action`. A remote claim returns `action` and a private `lease`. The grant contains the pinned payload, digest, tool, connector identity and revision, action and tenant IDs, version, status and lease deadline. A local discovery completes during the claim. Workers receive the same limited action fields as a detail read. Reviewers can inspect the service list in [ListAgentActions](#listagentactions).
+Supply worker-approved `destinations` or a `bindings` array of ID and version pairs for remote claims; optionally select `agent_action_id`. For local discovery, `agent_action_id` alone is sufficient. Check `has_action`. A remote claim returns `action` and a private `lease`. The grant contains the pinned payload, digest, tool, connector identity and revision, action and tenant IDs, version, status and lease deadline. A local discovery completes during the claim. Workers receive the same limited action fields as a detail read. Reviewers can inspect the service list in [ListAgentActions](#listagentactions).
 
 ## HeartbeatAgentAction
 

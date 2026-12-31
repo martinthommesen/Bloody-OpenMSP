@@ -69,12 +69,6 @@ The chart scales the visible range for readability. For a constant series the do
 
 In a disposable demo, sign in as the operator, open **Monitoring** and inspect **Oslo gateway latency**. Its worker submitted 15 one-minute readings with one recovered condition and one firing condition. The example stops sending after startup. Freshness expires after 30 minutes. Acknowledge the firing alert, reopen the monitor's history and review the larger markers and the table. Sign in as a requester and verify the technical screen is absent.
 
-From the repository root, run `blood test tests/workspace/monitoring tests/state/monitoring_ui tests/monitoring tests/state/monitored_health.blood tests/state/workspace.blood tests/workspace.blood tests/state/reference.blood tests/state/demo.blood --engine native`. The [HTTP scenarios](../tests/workspace/monitoring/) use the production forms, role checks and encrypted transactions. The [state models](../tests/state/monitoring_ui/) require exhaustive `Proved` results over these finite inputs.
+From the repository root, run `blood test tests/workspace/monitoring tests/state/monitoring_ui tests/monitoring tests/state/monitored_health.blood tests/state/workspace.blood tests/workspace.blood tests/state/reference.blood tests/state/demo.blood --engine native`. The [HTTP scenarios](../tests/workspace/monitoring/) use production forms, role checks and encrypted transactions. The [monitoring workspace proof synopsis](verification/collection.md#measure-and-retain-performance) and [state models](../tests/state/monitoring_ui/) cover the finite model scope.
 
-| Model | Scope and check | States | Transitions |
-| --- | --- | ---: | ---: |
-| Chart | Six numeric ranges, four continuity cases and two alarm states. Exact bounds, line breaks and event markers survive fractional and near-maximum input. | 48 | 528 |
-| Actions | Four roles and six submissions. The HTTP handlers reject unauthorized or stale changes, and retries preserve the original decision. | 24 | 240 |
-| Profile | Three formats, two impact settings and eight draft variants. Editing preserves the typed policy and prior revision or rejects the change. | 48 | 576 |
-
-The [workspace navigation model](../tests/state/workspace.blood) checks direct links and navigation across the registered screens, roles and three tenant selections. The model derives its bounds from the screen count. Separate exercises must establish collector independence and deployment capacity.
+The [workspace navigation model](../tests/state/workspace.blood) checks direct links and navigation across registered screens. Separate exercises must establish collector independence and deployment capacity.

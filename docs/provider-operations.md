@@ -33,4 +33,4 @@ Use [company metrics](operations-metrics.md) to collect the totals from one comp
 
 ## Verify
 
-Run `blood test tests/provider tests/state/provider --engine native`. The tests cover group membership, direct searches, paging, authorization, suspension, elevation, evidence ageing, deadline agreement and the browser route. They use synthetic companies and simulated or temporary storage.
+Run `blood test tests/provider tests/state/provider --engine native`. The tests cover group membership, search, paging, authorization, suspension, elevation, evidence ageing, deadline agreement and the browser route, using synthetic companies and simulated or temporary storage.

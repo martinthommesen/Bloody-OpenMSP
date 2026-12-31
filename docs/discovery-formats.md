@@ -72,17 +72,10 @@ Both YANG examples produce the same two normalized records, sorted by source key
 - A missing parent field denotes a root. A supplied parent must exist. Multiple roots are allowed. When present, `contains-child` or `subcomponents/subcomponent` must name each direct child exactly once. Contradictory reverse links, duplicate keys, self-links and longer cycles fail the whole report.
 - With explicit filtering, only an unserialized IETF stack or a recognized OpenConfig software identity is skipped. The entire hierarchy is checked before filtering. A retained item cannot lose its parent. Malformed fields and serialized logical items still fail. Check `Snapshot.skipped_logical` on success. An entirely filtered report fails with `Problem.OnlyLogical(count)`. A zero-row report fails with `Problem.Empty`.
 
-Even a valid snapshot contains **no evidence of removal**. Keep prior inventory until a separate approved reconciliation establishes the change. A failing or incomplete source should generate a visible collection problem.
+Even a valid snapshot contains **no evidence of removal**. Keep prior inventory until a separate approved reconciliation establishes the change. Scheduled collection records a failing or incomplete source as a visible poll failure; direct submission is rejected and leaves prior evidence unchanged, so the sender must surface the error and watch freshness.
 
 ## Verify or extend
 
-Run `blood test tests/discovery tests/state/discovery tests/assets/identity.blood tests/state/assets/identity.blood --engine native`. [Examples](../tests/discovery/) cover schema differences, exact byte and scalar limits, malformed and duplicate fields, and a full 1,024-position chain. [Finite Blood models](../tests/state/discovery/) call the production decoder, require `Proved`, and assert exact counts.
+Run `blood test tests/discovery tests/state/discovery tests/assets/identity.blood tests/state/assets/identity.blood --engine native`. [Examples](../tests/discovery/) cover schema differences, exact byte and scalar limits, and malformed or duplicate fields. The [inventory format proof synopsis](verification/equipment.md#observe-and-reconcile-equipment) and [state checks](../tests/state/discovery/) cover the finite model scope.
 
-| Model | Invariant and bounds | States | Edges |
-| --- | --- | ---: | ---: |
-| DiscoveryForest | Three positions per format, five choices per parent. Every accepted chain reaches a root with its original links. | 375 | 6,750 |
-| DiscoveryReverse | Two YANG formats, two possible owners for each of two children, six reverse claims per owner. Every supplied list agrees. | 288 | 4,320 |
-| DiscoveryIdentity | Three formats, twelve changes and both listing orders. Replacement and collision outcomes preserve source positions. | 72 | 1,152 |
-| DiscoveryFilter | Two YANG formats, two policies and twelve variants. Only valid logical omissions can be counted. | 48 | 672 |
-
-Add a schema by mapping its consumed fields into [Component](../domains/discovery/component.blood) and reusing [containment validation](../domains/discovery/containment.blood). The decoder searches a sorted index of positions, checks sorted identifiers for duplicates and drains leaves iteratively. The lookup bounds are independent of how a source chooses its keys. The algorithm stores the bounded JSON document, rows and links. It does not recurse along equipment chains. The finite cases do not establish source truth, authorization or storage durability. See [service boundaries](adr/0003-service-boundaries.md) for the separation of observations and reviewed baselines.
+Add a schema by mapping its consumed fields into [Component](../domains/discovery/component.blood) and reusing [containment validation](../domains/discovery/containment.blood). The finite cases do not establish source truth, authorization or storage durability. See [service boundaries](adr/0003-service-boundaries.md) for the separation of observations and reviewed baselines.

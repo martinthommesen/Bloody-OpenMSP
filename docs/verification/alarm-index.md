@@ -8,9 +8,9 @@ blood test tests/alarms/index.blood --engine native
 blood test tests/alarms/index_text.blood
 ```
 
-The [model](../../tests/state/alarm_index.blood) requires `Proved` across 132 states and 2,112 edges. Each state combines one of three stored conditions, presence or absence of a linked work item and a resource, and one of eleven state selections. Actions change the condition or selection, or toggle either link.
+The [model](../../tests/state/alarm_index.blood) checks each combination of a stored condition, presence or absence of a linked work item and a resource, and a state selection. Actions change the condition or selection, or toggle either link.
 
-For each state the model checks twelve [ListAlarms](../reference/incidents.md#listalarms) queries. Work can be omitted, match or differ. The resource can be omitted, match directly, match through a padded alias or differ. The expected result comes from literal string comparisons and membership in the requested state list.
+For each state the model checks [ListAlarms](../reference/incidents.md#listalarms) queries. Work can be omitted, match or differ. The resource can be omitted, match directly, match through a padded alias or differ. The expected result comes from literal string comparisons and membership in the requested state list.
 
 The [selector](../../domains/alarms/filter.blood), the alarm's index addresses and the command must agree on whether that row belongs in the result. The model checks the complete row, total count and unchanged tenant and directory data.
 

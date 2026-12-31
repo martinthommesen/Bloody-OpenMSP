@@ -67,20 +67,16 @@ The directory stores a schedule for each assigned actor and company. Only the co
 
 - **Teams** lists local teams and SCIM groups. Open a team to view a page of up to 25 responders sorted by pseudonymous ID. Local administrators can add, promote, demote and remove members. Team membership alone grants no login or role. A disabled, withdrawn or erased profile cannot be added or promoted. Remove obsolete assignments from local teams. Change managed groups through their source directory.
 - **Departments** organize work under company units. Expand a department to rename it or change its type while keeping its ID. Creating a duplicate slug never replaces the existing unit.
-- Deleting a team or department requires the current slug and revision. Work references prevent deletion. A department must also have no child departments, assigned teams or site associations. Check attached schedules and escalation policies before deleting a team.
+- For deletion, provide the current slug as confirmation and the current revision: only team deletion requires the revision, while confirmation is optional on both and department deletion also treats the revision as optional. Work references prevent deletion. A department must also have no child departments, assigned teams or site associations. Check attached schedules and escalation policies before deleting a team.
 
 ## Command contract
 
-| Command | Relevant input and result |
-| --- | --- |
-| `GetProvider`, `UpdateProvider` | Supply `display_name` and the current numeric `expected_version` for a write. A provider that still uses the initial name has revision zero. |
-| `GetTenant`, `ListAuthorizedTenants` | Only the owner and the active tenant's administrators see privileged settings. Other users receive the tenant identity, status, version, timestamps and public branding. Single reads also return `provider_name`. |
-| `UpdateTenant` | Supply `tenant_id` and `expected_version`. The typed `white_label_config` contains `brand_name`, `accent` and `custom_domain`. Use a lowercase accent. A suspended tenant administrator cannot submit or replay a change. |
-| `ListTeams` | Filter by `team_id`. Administrators may include `member_page` with `page_size` and `offset` to receive the team's `roster.members` and `roster.page` in place of raw membership and paging configuration. |
-| `UpsertTeam` | Create with `slug` and `display_name`. For an edit, include both `team_id` and its `expected_version`, even when renaming the team. |
-| `UpsertPartyRole` | The stored `engaged_subject_id` and `spicedb_relation` drop surrounding whitespace. Set `create_only` to `true` to reject a duplicate pair. |
-| `SetTeamMember` | Supply `team_id`, `subject_pseudonym_id` and the team's `expected_version`. Use Boolean `is_lead`, `remove` or `create_only`. Omitted flags default to `false`. Removing an absent member returns 404. Each accepted change advances the team version. |
-| `UpsertDepartment` | Send `create_only: true` on the first write to reject an occupied slug. Use the stable ID and current revision for [edits](commands.md#rename-a-tenant-department). |
+The [organization command reference](reference/organization.md) covers command inputs, results, access and retries. These details are specific to administration:
+
+- **Caller settings.** Only the owner or an active tenant administrator sees privileged tenant settings; other callers get identity, status, version, timestamps and public branding from [GetTenant](reference/organization.md#gettenant) and [ListAuthorizedTenants](reference/organization.md#listauthorizedtenants).
+- **Tenant branding.** [UpdateTenant](reference/organization.md#updatetenant) accepts `brand_name`, `accent` and `custom_domain` in `white_label_config`; use a lowercase accent. A suspended tenant administrator cannot submit or replay a change.
+- **Team roster.** Administrators may include `member_page` with `page_size` and `offset` on [ListTeams](reference/organization.md#listteams) to receive `roster.members` and `roster.page` instead of raw membership and paging configuration.
+- **Team and department edits.** [UpsertTeam](reference/organization.md#upsertteam) still requires `team_id` and `expected_version` for a rename, and each accepted [SetTeamMember](reference/organization.md#setteammember) change advances the team version. For [department edits](commands.md#rename-a-tenant-department), use the stable ID and current revision.
 
 Run `blood test tests/administration tests/state/administration --engine native` for the [HTTP paths](../tests/administration) and [bounded models](../tests/state/administration). The models exercise the production decisions. They cannot prove a browser's color rendering, directory availability, real-time freshness or arbitrary concurrent edits.
 

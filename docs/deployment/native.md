@@ -16,7 +16,7 @@ release="$(realpath "$parent")/release"
 blood run .agents/skills/guide-setup/stage_native.blood -- "$release" "${APPROVED_SHA256:?select the approved build}"
 ```
 
-Require exit zero and retain the printed SHA-256 of `SHA256SUMS` independently with the approved binary digest, source revision and build records. The directory contains only `openmsp`, `INSTALL.md` (this guide), `LICENSE`, `package.blood`, `package.lock`, `RELEASE.json` and `SHA256SUMS`. Keep keys, stores, backups and local settings outside this directory. The release record names the source checkout and direct ELF dependencies. It cannot prove which sources produced an executable. Checksums do not sign a release.
+Require exit zero and retain the printed SHA-256 of `SHA256SUMS` independently with the approved binary digest, source revision and build records. The directory contains only `openmsp`, `INSTALL.md` (this guide), `LICENSE`, `BLOOD-WEB-NOTICE.txt` (the upstream Blood Web notice), `package.blood`, `package.lock`, `RELEASE.json` and `SHA256SUMS`. Keep keys, stores, backups and local settings outside this directory. The release record names the source checkout and direct ELF dependencies. It cannot prove which sources produced an executable. Checksums do not sign a release.
 
 Staging requires a new absolute directory under a canonical mode 0700 parent. It refuses any existing output, even an empty directory. Use regular files with one link, a dynamically linked executable up to 256 MiB and system library names without embedded search paths. If a check fails or the process stops, leave the incomplete directory alone. Correct the cause and retry with a new name. Only use a release with an independently retained checksum from a completed run.
 
@@ -39,8 +39,8 @@ directory_mode=$(stat -c %a .)
 test "$directory_mode" = 700
 shopt -s dotglob nullglob
 files=(*)
-test "${#files[@]}" = 7
-for name in openmsp INSTALL.md LICENSE package.blood package.lock RELEASE.json SHA256SUMS; do
+test "${#files[@]}" = 8
+for name in openmsp INSTALL.md LICENSE BLOOD-WEB-NOTICE.txt package.blood package.lock RELEASE.json SHA256SUMS; do
   test -f "$name" && test ! -L "$name" || exit 1
   test -O "$name"
   metadata=$(stat -c %h:%a -- "$name")
@@ -106,7 +106,7 @@ blood test guide-setup/native_stage_model.blood --engine native
 
 Require exhaustive `Proved` for both models on Linux.
 
-* The image model covers nine sample images and three digest choices, with 27 states and 324 edges. Only matching, approved ELF64 little-endian x86-64 executable and PIE headers pass the admission check.
-* The path model covers unused, partial and issued directories, with three states and 12 edges. It checks installation, failed startup, timeout and retry at another location against temporary files. A child marked as timed out must fail staging even if it reports exit code zero and prints the expected registry. Attempts at an occupied destination must leave the old executable and manifest status intact.
+* The image model checks sample images and digest choices. Only matching, approved ELF64 little-endian x86-64 executable and PIE headers pass the admission check.
+* The path model covers unused, partial and issued directories. It checks installation, failed startup, timeout and retry at another location against temporary files. A child marked as timed out must fail staging even if it reports exit code zero and prints the expected registry. Attempts at an occupied destination must leave the old executable and manifest status intact.
 
 The Linux examples use real filesystem calls and synthetic process results. The models exclude the loader, concurrent filesystem changes, power loss and release origin. Exercise the real build separately.

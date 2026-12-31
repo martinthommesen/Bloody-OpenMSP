@@ -38,7 +38,7 @@ Reserve 1–16 monitors per round. The default of 1 uses individual claims. A la
 
 The [worker](../worker/feeds/parallel.blood) resolves credentials locally, closes the transaction before starting any requests and waits for the group before reporting. Each task receives just its own peer, request and source binding. Check that the slowest reply and the write fit within the 45-second leases. A worker refuses to start a request whose configured timeout reaches the deadline. A delayed report may still miss it. Reduce concurrency or separate slow sources if failures rise.
 
-Run `blood test tests/worker/concurrent.blood tests/worker/feed_network.blood tests/state/concurrent_feeds.blood tests/state/monitoring/staggered.blood --engine native`. The first scenario requires two simultaneous reads to pass. The second serves three synthetic feeds over the authenticated channel. The state models check limits across cycles and [two groups with different due times](../tests/state/monitoring/staggered.blood), including a restart.
+Run `blood test tests/worker/concurrent.blood tests/worker/feed_network.blood tests/state/concurrent_feeds.blood tests/state/monitoring/staggered.blood --engine native`. The scenarios exercise simultaneous reads, synthetic feeds over the authenticated channel, and state limits across cycles and [two groups with different due times](../tests/state/monitoring/staggered.blood), including a restart.
 
 ## Approve a destination
 
@@ -132,10 +132,4 @@ The delay is the base multiplied by the square of the attempt number, capped at 
 
 ## Trace a worker cycle
 
-Start at [run_cycle](../worker/runner.blood). The [profile](../worker/profile.blood) selects the [peers](../worker/peers/bindings.blood). The [route checks](../domains/destinations.blood) decide which configured destinations are eligible.
-
-- **Collect a reading.** The [polling round](../worker/feeds/round.blood) chooses the next queue. A [feed request](../worker/feeds/read.blood) binds the reservation to the configured peer. Follow [parallel reads](../worker/feeds/parallel.blood) for a monitor sweep.
-- **Call a tool.** The [dispatcher](../worker/actions.blood) owns the lease. The [MCP client](../worker/mcp/client.blood) checks the binding and sends the prepared call.
-- **Send an order or event.** The [sender](../worker/delivery.blood) interprets the provider response. The [delivery rules](../domains/deliveries.blood) decide when an event can be retried.
-
-The [channel](../worker/peers/channel.blood) sends requests. Only the coordinator uses [local commands](../worker/local/commands.blood) to claim work or record a result. The [network test](../tests/worker/network.blood) runs a disposable receiver over the mutually authenticated channel.
+The [worker proofs](verification/actions.md#trace-activity-and-control-usage) cover cycle counts, routing, feed polling, tool dispatch and delivery retries. See [collection checks](verification/collection.md#collect-from-workers-and-peers) for polling leases and network behavior.
