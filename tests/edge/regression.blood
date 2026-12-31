@@ -84,6 +84,60 @@ test "an execution cancelled before claim leaves no outstanding tool review" {
     }
 }
 
+priv layer BusyEdgeGateway(calls: std.sync.Atomic<u64>): EdgeControl needs { EdgeControl,std.sys.Fs } {
+    fn exchange(p: EdgeProfile,op: Operation,q: Doc) -> Doc fails { Fault } {
+        let n = calls.fetch_add(1,.Relaxed)
+        if n == 0 && op == .PollEdgeTask { return EdgeControl.exchange(p,op,q)? }
+        if n == 1 && op == .HeartbeatEdgeTask { return EdgeControl.exchange(p,op,q)? }
+        if op != .CompleteEdgeTask || n > 5 { fail denied() }
+        let fingerprint = digest(q.ordered())
+        if n == 2 {
+            std.sys.write_text("/report.digest",fingerprint) ?? fail denied()
+            fail edge_control_fault(op,edge_reply(.StoreBusy))
+        }
+        if (std.sys.Fs.read_text("/report.digest") ?? fail denied()) != fingerprint { fail denied() }
+        if n == 3 { fail edge_control_fault(op,edge_reply(.PeerBusy)) }
+        if n == 4 { fail edge_control_fault(op,edge_reply(.ClientBusy)) }
+        EdgeControl.exchange(p,op,q)?
+    }
+}
+
+priv fn busy_edge_cycle(gateway: Server,zone: EdgeProfile,calls: std.sync.Atomic<u64>,sends: std.sync.Atomic<u64>,once: bool)
+    -> Result<Cycle,Fault> needs { std.sys.Clock,std.sys.Fs,std.sys.Random,WorkerCredentials } {
+    provide { std.sys.Stdio.Capture,LocalGateway(gateway,.Normal),
+        BusyEdgeGateway(calls),ModeledTool(ToolTransportCase {}),CountToolSends(sends) } {
+        try edge_iteration(zone,once)
+    }
+}
+
+test "persistent edge worker retries only the refused completion across store and admission backoff" {
+    for once in [true,false] {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,EdgeTestKeys } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let gateway = transport_fixture("/edge/busy.db")?
+            let worker = tool_fixture(gateway,worker_endpoint(),"west")?
+            let zone = configured_zone(worker,worker_endpoint())?
+            let sends = std.sync.Atomic.new(0u64)
+            defer { let _ = std.sync.Atomic.into_inner(move sends) }
+            let calls = std.sync.Atomic.new(0u64)
+            defer { let _ = std.sync.Atomic.into_inner(move calls) }
+            let start = std.sys.Clock.now()
+            let result = busy_edge_cycle(gateway,zone,calls,sends,once)
+            assert sends.load(.Relaxed) == 1
+            let saved = tool_status(gateway)?
+            if once {
+                assert result is .Err(e) && e.code == "store_busy" && calls.load(.Relaxed) == 3
+                assert saved.text("status") == "LEASED" && !saved.has("receipt")
+                assert std.sys.Clock.now() == start
+            } else {
+                assert result is .Ok(cycle) && cycle.tool_calls == 1 && calls.load(.Relaxed) == 6
+                assert saved.text("status") == "SUCCEEDED" && saved.has("receipt")
+                assert std.sys.Clock.now()-start == (zone.interval_ms+2000)*1000000
+            }
+        }
+    }
+}
+
 priv layer UncertainEdgeGateway(calls: std.sync.Atomic<u64>, complete: std.sync.Atomic<u64>): EdgeControl
     needs { EdgeControl,CommitFaultCtrl } {
     fn exchange(p: EdgeProfile, method: Operation, request: Doc) -> Doc fails { Fault } {
