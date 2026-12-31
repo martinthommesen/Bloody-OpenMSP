@@ -1,4 +1,4 @@
-# Find and extend a command
+# Find and trace a command
 
 Start with [the command reference](reference.md) or a name such as `CreateWorkItem`. Run `./openmsp methods` for exact case-sensitive names. Run `./openmsp methods --json` for an array of command descriptors. Neither requires a database or credentials. An authenticated `Schema` request returns the same descriptors in `methods`.
 
@@ -92,25 +92,4 @@ blood test tests/state/workspace.blood --engine native
 
 The list shows a generated priority test that needs the VM. The first test run chooses an engine for each case. The native [workspace model](../tests/state/workspace.blood) then exercises form retries, stale edits and role changes with a real temporary store. Use the [verification guide](verification.md) to reproduce failures.
 
-## Read a request in Blood
-
-Choose a [record accessor](../kernel/document.blood) that preserves the distinction the command needs.
-
-| When the command needs | Use |
-| --- | --- |
-| A required, nonblank label | `q.require("title")?` trims surrounding ASCII whitespace and rejects missing, blank or non-string input. |
-| An exact type | `q.read<u64>("quantity")?` rejects a quoted number, fraction or negative quantity. Validate the allowed range separately. |
-| An exact form choice | `q.named<FinanceTab>("tab")?` uses the spelling produced by `tab.name()`. Use [the choice model](../tests/state/choice_names.blood) for a new control. Keep `read` for uppercase codes and custom JSON names. |
-| An optional value with a default | `q.optional<u64>("offset")? ?? 0` uses zero only when the field is absent. A supplied `null` or quoted number fails the type check. |
-| An explicit JSON `null` | Test `q.has("field")` before decoding a nullable value. A missing field decodes like `null` through `read` alone. |
-| A display default | `text`, `num` and `flag` can return an empty string, zero or false. `num` also accepts a string of decimal digits. Keep these defaults out of authorization decisions. |
-
-The [record decoder](../kernel/record_json.blood) rejects duplicate names even inside a nested object. The canonical representation sorts object keys and preserves array order and exact numeric spelling. Check the [field model](../tests/state/document.blood) before changing these rules. They affect request receipts and journal evidence.
-
-## Add one command
-
-1. Add a failing Blood test through a public adapter and a state check for allowed and rejected transitions. Use synthetic data.
-2. Add one alphabetized variant to [Operation](../kernel/operation.blood). In the [exhaustive match](../kernel/routes.blood), choose `tenant_route` or `directory_route` and specify the domain, capability and retry policy. Group commands with identical decisions. Use `ReadOnly` only when no record can change. Choose `NoReceipt` when replay would issue a second lease. For one-time credentials, review `OmitSecret` and test what the retry returns.
-3. Implement the typed transition in the owning domain. Parse open input at the boundary. Bind access checks to the target before returning or changing it. For a new domain, add an arm in both [dispatch](../application/dispatch.blood) and [replay](../application/receipts.blood). If a saved reply mentions a record that can change audience, test the retry after losing access. Avoid dispatch by fragments of the wire name.
-4. Wire the relevant adapter or workspace action using the typed variant. Ensure read-only calls never save records. Exercise stale changes, retries, unexpected inputs, visibility and rollback. Add the command to a [reference chapter](reference.md). Use its exact wire name as a level-two heading (`## Name`), copy the metadata format from a nearby entry and describe the actual request fields and externally visible result.
-5. Run the [full checks](verification.md). Each command adds 55 states and 44 transitions to the [access model](../tests/state/access.blood), plus eight states and seven transitions to the [key checks](../tests/state/receipt_modes.blood). Both models check conformance to the declared policy. Independently test the capability, partition and retry behavior the caller needs.
+The [reference check](../tests/state/reference.blood) compares the published command names and route metadata with the registry. The [access](../tests/state/access.blood) and [retry](../tests/state/receipt_modes.blood) models exercise each route across roles, scopes and key choices.

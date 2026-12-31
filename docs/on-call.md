@@ -47,7 +47,3 @@ To check a first handoff, use a daily or weekly UTC layer with responders `a` an
 4. Deduplicate by delivery ID and keep the highest revision per tenant and page. Discard older revisions even if they arrive later. A newer transition cancels superseded attempts. An external call already sent cannot be recalled. A late report cannot mark a newer event delivered.
 
 If validation fails, the team, its subscription and pending notifications stay unchanged. Correct the URL and submit the same `expected_version` and `idempotency_key`. A successful change of URL, reference or delivery policy retires the old queue. Update the worker with the new subscription ID. Clearing the URL disables external paging. A failed attempt retries under the subscription's limit. Inspect `ListWebhookDeliveries` for attempt counts and use `ReplayDeadLetterDeliveries` only after correcting the destination. Stale pages, expired steps and unavailable responders cannot acquire a new lease. The page revision is unaffected by delivery attempts.
-
-## Change the implementation
-
-Follow [selection](../domains/oncall/routing.blood), [policy validation](../domains/oncall/policy.blood), [lifecycle](../domains/oncall/pages.blood), [registration](../domains/oncall/endpoint.blood) and [delivery](../domains/oncall/notifications.blood). Run `blood test tests/oncall --engine native`, then the [state models and full checks](verification.md).

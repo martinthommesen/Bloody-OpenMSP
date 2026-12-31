@@ -116,18 +116,9 @@ A tie, recognized problem report, negation, removal request or absent match sugg
 
 ## Verify or change the implementation
 
-[Reference OpenMSP search](https://github.com/martinthommesen/openmsp/blob/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba/internal/server/knowledge_search.go) can combine full-text retrieval with an embedding provider. This local implementation uses exact word and spelling evidence. The [command dispatcher](../domains/knowledge.blood) delegates article eligibility to [articles](../domains/knowledge/articles.blood), publication to [publication](../domains/knowledge/publication.blood), withdrawal to [withdrawal](../domains/knowledge/withdrawal.blood), text and offsets to [features](../domains/knowledge/features.blood), scoring to [retrieval](../domains/knowledge/retrieval.blood) and selection to [intent](../domains/knowledge/intent.blood). Keep article visibility ahead of every scoring channel. Never pass a search score to order admission.
+[Reference OpenMSP search](https://github.com/martinthommesen/openmsp/blob/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba/internal/server/knowledge_search.go) can combine full-text retrieval with an embedding provider. This local implementation uses exact word and spelling evidence.
 
-After [setting up Blood](../README.md#build), run the focused native tests and [state checks](verification.md).
-
-```sh
-blood check --all-errors
-blood lint
-blood test tests/knowledge tests/state/knowledge tests/workspace/article.blood tests/workspace/runbooks.blood tests/state/workspace.blood tests/state/catalog_choices.blood --engine native
-blood test tests/workspace/knowledge_filter.blood tests/analysis/preview.blood tests/state/workspace/incident_citation.blood --engine native
-```
-
-Require exhaustive `Proved` verdicts and the exact counts below. The [workspace requests](../tests/workspace/knowledge_filter.blood) check a requester’s results and follow a filtered citation through an edit and a preferences submission. The [incident test](../tests/analysis/preview.blood) checks that a narrower search can succeed after an oversized one fails. See [incident verification](analysis.md#verify-the-behavior) for the citation model.
+The [workspace requests](../tests/workspace/knowledge_filter.blood) check a requester’s results and follow a filtered citation through an edit and a preferences submission. The [incident test](../tests/analysis/preview.blood) checks that a narrower search can succeed after an oversized one fails. See [incident verification](analysis.md#verify-the-behavior) for the citation model.
 
 | Model | Finite scope and invariant | States | Edges |
 | --- | --- | ---: | ---: |

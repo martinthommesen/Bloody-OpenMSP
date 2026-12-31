@@ -2,7 +2,7 @@
 
 A requester can send a ticket twice if the first reply never arrives. The server must recognize that retry, check whether the requester can still see the ticket and avoid creating another incident. The same [command boundary](../application/command.blood) makes these decisions for the CLI, web forms and workers.
 
-Read the [command orchestration decision](adr/0004-command-orchestration.md) to trace dependencies. Use the [service platform plan](service-platform.md) to place a new rule in its domain and identify which customers may see the result.
+[Why the application coordinates commands](adr/0004-command-orchestration.md) · [Service scenarios](service-platform.md)
 
 ## From caller to commit
 
@@ -10,7 +10,7 @@ Read the [command orchestration decision](adr/0004-command-orchestration.md) to 
 2. **Choose the scope.** The [route](../kernel/routes.blood) declares the capability, primary partition and [retry policy](commands.md#retry-a-command). The policy determines whether the command writes. A lease claim needs a write transaction even though the result cannot be replayed. The [scope resolver](../kernel/access.blood) rejects contradictory tenant selectors. A write acquires a SQLite writer transaction before reading records. A read pins one snapshot while loading the company, directory and any incident peers. It releases the snapshot before evaluating the command against those records. Separate commands may see different commits.
 3. **Check the current state.** The [application](../application/authorization.blood) checks authority and consistency before looking up a [retry receipt](commands.md#retry-a-command). [Replay](../application/receipts.blood) can still fail when access to a record has changed. A new request goes to [one domain handler](../application/dispatch.blood).
 4. **Record the changes.** Each entity write advances its partition's journal. The outbox adds deliveries for subscribed events. A keyed command can also save a receipt outside the journal. Read-only calls cannot publish changes.
-5. **Commit once.** The [database adapter](../adapters/database/transactions.blood) encrypts the changed partitions and commits them together. A failed command can leave provisional writes in memory. Discard the entire transaction, including secondary writes. [Command tests](../tests/commands.blood) follow the same rule.
+5. **Commit once.** The [database adapter](../adapters/database/transactions.blood) encrypts the changed partitions and commits them together. A failed command can leave provisional writes in memory. The transaction and its secondary writes are discarded.
 
 When another connection holds the store, the [database adapter](../adapters/database/open.blood) closes the refused connection and backs off before loading any company data. The first pause is 4 ms. Pauses double up to 128 ms. An interactive command has a one-second budget. A [local worker](worker.md#wait-for-other-writers) defaults to five seconds per command. Time spent trying to open the store counts toward that budget. An isolated `verify-store` run has separate [verification behavior](../adapters/database/verification.blood). The adapter never repeats command execution or commit. A busy error during either step goes back to the caller.
 
@@ -22,34 +22,11 @@ The [request handler](../workspace/http.blood) checks the browser session. It bi
 
 Only the [screen handler](../workspace/http/screens.blood) for a submission or attachment change provides `FormActions`. A form chooses the operation and constructs its fields. The [command layer](../workspace/commands.blood) applies the current company and submitted action key and refuses a read. Withdrawal of a shared article goes to the provider. Its company is only the return link.
 
-Run `blood test tests/state/workspace_commands.blood tests/state/review_protocol.blood --engine native` when changing these capabilities.
-
 ## Module boundaries
 
 When an event exceeds the webhook size limit, the command must fail before the ticket commits. Both the [queue](../domains/deliveries/queue.blood) and the [sender](../transport/socket.blood) need the limit. Keeping it in [transport policy](../transport/policy/payload.blood) lets the queue validate a delivery without depending on sockets.
 
-Use the same approach for other changes. Put the decision where both callers can use it and keep effects with the adapter that performs them.
-
-| Change | Where to start |
-| --- | --- |
-| Connect the executable, listeners or browser | [CLI](../main.blood) and [gateway](../gateway/). Adapters never call the workspace or executable. |
-| Call OpenMSP as a user or scheduled worker | [Workspace](../workspace/) and [worker](../worker/) call [adapters](../adapters/). Neither imports the other. |
-| Connect a worker to a peer | The [scheduler](../worker/runner.blood) owns leases and [local commands](../worker/local/commands.blood). [Peer configuration and credentials](../worker/peers/) and the [MCP client](../worker/mcp/) cannot call the scheduler or database directly. |
-| Open a store, load a snapshot or commit | [Database](../adapters/database/transactions.blood) owns [opening and contention](../adapters/database/open.blood) and [partition reads and writes](../adapters/database/partitions.blood). It passes the caller and snapshot to the application for authorization. Keep HTTP resource definitions in the integration code. |
-| Read the wall clock or named time zones | [Clock inputs](../adapters/clock/inputs.blood) supply the snapshot time and calendar data. [Windows](../adapters/clock/portable.blood) reads the packaged archive. |
-| Coordinate several domains or replay a command | [Application](../application/) orchestrates [domains](../domains/) on the transaction supplied by the adapter. Domains use the [kernel](../kernel/) and pure [transport policy](../transport/policy/). |
-| Accept a connection or budget a request | [Transport](../transport/) uses [admission](../transport/admission/) and policy. Admission only needs policy. |
-| Share primitives, settings or counters | Keep the kernel, transport policy and [observability](../observability/) independent of other project layers. |
-
-Run the [layer check](../.agents/skills/review-architecture/layers.blood) at the checkout root after [setup](development.md).
-
-```sh
-blood run .agents/skills/review-architecture/layers.blood
-```
-
-The check reads `blood map --deps --limit 40000 --json`. A failure such as `domains/deliveries -> transport (2)` identifies the caller directory, the dependency and the number of references. Follow the symbols with `blood show --callers`. A new top-level directory needs a layer decision. Nested directories normally inherit their parent's rules. A missing, truncated or unrecognized map fails the check.
-
-The [model](../.agents/skills/review-architecture/layers_model.blood) checks 512 states and 16,896 transitions across 16 caller and target groups, including package dependencies, with both path separators. It rejects upward and cyclic calls between groups. The map cannot tell who owns a JSON field, whether two modules within a group belong together or which implementation an effect will use. Review these separately.
+The [layer check](../.agents/skills/review-architecture/layers.blood) reports dependencies and declared effects during the [build](development.md#build-and-test). For example, `domains/deliveries -> transport (2)` points to two references from the delivery domain to the transport adapter. The [model](verification/setup.md) describes the limits of this check.
 
 ## Which records move together?
 
@@ -65,13 +42,7 @@ A failed local transaction can discard its provisional writes. It cannot undo a 
 
 ## Read a collection
 
-Use the [partition methods](../kernel/selection.blood) after checking the caller's scope. Use `t.data.has(kind,id)` for a membership check and `t.get(kind,id)` for an owned copy you can edit. Use `t.data.lookup(kind,id)` to borrow one record, as when [checking a statement against the journal](../domains/usage/revisions.blood). `t.find(kind,key,value)` returns the first matching record. `t.select(kind) { row => … }` visits the collection in map order and copies only matches. Its predicate borrows each record and can propagate a failure. Use `t.all(kind)` when the caller needs the whole snapshot, such as a sweep that changes the collection.
-
-Use `t.data.visit(kind) { row => … }` to compute a total or a projection without copying source records. Use `t.data.scan { kind,id,row => … }` when order across collections matters or a record must [match its stored ID](../domains/finance/credits/history.blood). The ID can itself contain a slash. A failed visitor stops the scan. Discard any partial results it produced.
-
-Use [indexed reads](../kernel/indexed_reads.blood) for work references, published editions, overrides and inventory candidates. Keep the [index maintenance rules](../kernel/lookups.blood) together with the key format. Index hits identify candidates. Callers still check tenant scope, role and current visibility.
-
-A selection is independent of the stored records. Removing a key can move the last entry into its slot. Sort before paging when a command promises a specific order. Editing a selected document alone leaves the partition unchanged. Use the domain's write path to check the revision, maintain indexes and journal the change.
+[Secondary indexes](../kernel/lookups.blood) narrow a search to candidate records. Each read still depends on the current caller’s visibility. A [selection](../kernel/selection.blood) belongs to one snapshot; a later request can see different data and a different order.
 
 ## Storage protection
 

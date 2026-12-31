@@ -50,8 +50,6 @@ To read several ports from one switch, enroll each port as its own monitor. Give
 - Each reservation must still match its own source, version, site, URI and format. Only matching request headers and expiry times within the same sweep share a GET. A later sweep reads again. Different due times, other queued work and the limit of 16 reservations can split a device across sweeps.
 - Each monitor selects its own interface from the response. A missing port fails that monitor. A rejected device response fails all participants in that read. Every monitor keeps its own history, lease, retry delay and alert rules.
 
-Check the [group configuration](../worker/peers/groups.blood), [sharing decision](../worker/feeds/groups.blood) and [port history test](../tests/yang/group.blood) before changing which requests can share a reading.
-
 ## Interpret the evidence
 
 The request sends the bearer, `Accept: application/yang-data+json` and `Cache-Control: no-cache`. It omits the OpenMSP lease, tenant, site, revision and source headers. Refuse a profile that fails its identity checks before sending a request.
@@ -68,4 +66,4 @@ A successful read contributes an observation only. [Reconcile](inventory.md) equ
 blood test tests/yang tests/state/yang_source.blood tests/state/yang_reply.blood tests/state/yang_groups.blood --engine native
 ```
 
-The loopback test uses disposable client and server identities. Check [the binding](../worker/peers/restconf.blood), [response validation](../worker/feeds/restconf.blood) and [worker dispatch](../worker/feeds/read.blood) when extending a resource type.
+The loopback test uses disposable client and server identities. The [port history test](../tests/yang/group.blood) shows what happens when one port is missing from a shared response.

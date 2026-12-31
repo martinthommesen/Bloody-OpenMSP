@@ -78,13 +78,4 @@ A ticket opens at 23:59:50 UTC on January 31 with a continuous 60-second target.
 
 A [service clock](deadlines.md) splits business seconds at UTC month boundaries under the schedule in force for each interval. A target reached exactly at midnight belongs to the new month. Each evaluated month appears under the timer's `months` with `month_start` in Unix seconds. Reopening resumes the remaining resolution obligation. A closed month's earlier completion remains recorded. Compliance is the fraction of evaluated metrics met, in whole basis points, or 10,000 when none were evaluated.
 
-## Change and verify
-
-Start with [issue and verify](../domains/usage.blood), [seat evidence](../domains/usage/seats.blood), [work and timers](../domains/usage/work.blood), [business-time allocation](../domains/sla/monthly.blood), [execution and trace counts](../domains/usage/agents.blood) or [observation intervals](../domains/usage/resources.blood). The [exporter](../domains/usage/export.blood) takes its counter names and order from `UsageTotals`. Review the wire format whenever those fields change.
-
-```sh
-blood test tests/usage tests/worker/usage.blood tests/state/usage tests/state/usage.blood tests/state/agent_trace.blood tests/state/monthly_frames.blood tests/workspace/usage_export.blood --engine native
-blood test tests/usage_csv_cells.blood --engine vm
-```
-
-The [finite models](verification.md) cover selected dates, calendars and evidence. Keep the host clock and time zone data accurate. Computing usage scans the tenant's recorded history.
+Computing usage scans the tenant's recorded history and depends on an accurate host clock and time zone data. The [finite models](verification.md) cover selected dates, calendars and evidence.

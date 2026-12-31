@@ -1,6 +1,6 @@
 # Select one Blood toolchain
 
-Use Blood **0.0.23** for both the [application](../package.blood) and [agent tools](../.agents/skills/package.blood). The compiler and the optional `blood-dev` utility have separate version numbers. Both executables must come from the same release directory.
+Use Blood **0.0.23** for both the [application](../package.blood) and [contributor tools](../.agents/skills/package.blood). The compiler and the optional `blood-dev` utility have separate version numbers. Both executables must come from the same release directory.
 
 For Apple Silicon or x64 Windows, follow [native contributor setup](development.md). The remaining steps use the Linux x86-64 archive and GNU tools.
 
@@ -27,7 +27,7 @@ The demo and ordinary test suite need no PostgreSQL server. Use a matching serve
 
 ## CI PostgreSQL source build
 
-The separate Linux `postgres-source` job runs on the same standard public `ubuntu-26.04` runner as the 45-minute `verify` job, with a 30-minute (1,800s) job ceiling. It preserves the existing `verify` job, all #524 pinned PGDG client and disposable host-server peer checks, and the other existing gates unchanged. The job uses the existing `pull_request`/`push` triggers and read-only `contents` permission; it adds no event, secret or write permission. The shared pinned Blood installation is selected through the YAML anchor on the existing named `Install pinned Blood` step instead of repeating its shell code. The job uses no PGDG package download or install and does not duplicate the #524 libpq step: the source-built PostgreSQL 18.7 prefix supplies `pg_config`, the server, client tools and `libpq` for this job. After checkout and pinned Blood setup, it creates a private `0700` `BLOOD_PKG_CACHE` under `$RUNNER_TEMP` outside the checkout, exports it to later steps, fetches only the locked Blood packages with a bounded command and verifies `package.lock` is unchanged; the compiler, clean validator and peer-test environments receive that same explicit cache.
+In a [full run](development.md#what-ci-verifies), the separate Linux `postgres-source` job runs on `ubuntu-26.04` with a 30-minute (1,800s) ceiling and read-only `contents` permission. The YAML anchor on `Install pinned Blood` shares the installation procedure with `plan` and `verify`. The 45-minute `verify` job checks the pinned PGDG client and disposable host-server peer. The source job gets `pg_config`, the server, client tools and `libpq` from its own PostgreSQL 18.7 prefix. It creates a private `0700` `BLOOD_PKG_CACHE` under `$RUNNER_TEMP` outside the checkout, fetches the locked Blood packages and verifies `package.lock` is unchanged. The compiler, clean validator and peer tests receive that same explicit cache.
 
 ### Prerequisites, download and build
 
@@ -219,11 +219,4 @@ The [pinned installer](https://github.com/anomalyco/blood/blob/f3fc22cb0beab5bef
 
 If a shared default is unavoidable, serialize **all** installers and updates for that root, across versions. Use one provisioning job or one common lock held through installation and verification. Do not change the default while another build uses it. A version-specific lock does not cover the shared selection. Check that `default` points to `toolchains/v0.0.23`, that `bin/blood` resolves to its compiler and that `bin/blood-dev` resolves to its utility. If the release omits the utility, the optional launcher must be absent, including any dangling link. Stop on a mismatch and use a fresh private installation.
 
-## Verify an installer change
-
-Test only in disposable roots with an isolated home. Use two local archives and their verified checksums, one with an executable `blood-dev` and one without. Run the installer with `--archive` and `--checksums`.
-
-1. Install into separate roots with `--no-default`. Complete the two jobs in both orders. Repeat each installation. Check each selected binary's absolute path and version after each run. Neither root should have a default launcher.
-2. Repeat with one serialized shared root and default selection enabled. Verify both installation orders and repeat the last selection. Switching to the smaller archive must leave no old optional launcher.
-3. Check the exact archive and expanded sizes against the proposed limits. In an isolated copy, lower each limit below a known input, vary one checksum or mode, and interrupt setup before selection. Check cleanup and retry. Confirm the previous launchers still run. The [source model](../tests/state/installer_source.blood) checks the decision to try a second endpoint. The [layout model](../tests/state/toolchain.blood) checks the installed tree. Both run only reviewed local rules. After changing a rule, review both copies, update the corresponding digest and rerun its model.
-4. If changing the installer, pin its full revision and checksum together here and in CI. Keep the release aligned with both package manifests and lockfiles. Run [all verification gates](verification.md) and the [skill package gates](../AGENTS.md#change-and-verify) before switching.
+The [installation checks](verification/setup.md#set-up-a-contributor-machine) cover source selection and private directory layouts. They do not run concurrent installations or check a shared default.

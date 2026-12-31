@@ -92,7 +92,9 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Changed
 
-- **Project skills.** All 40 [workflows](.agents/skills/find-skill/WORKFLOWS.md) can be followed from Markdown without a specific assistant or interface. Use `write-project-instructions` to revise project guidance.
+- **CI.** [The workflow](docs/development.md#what-ci-verifies) checks PR metadata first, verifies native results in one application run and reuses recent full checks for identical merges. Ordinary guide edits run the contributor checks.
+- **Contributor checks.** CI now rejects unexpected effects in policy and page code, missing proof calls and unexpected test skips. The [instruction study](evidence/agent-text/results.md) covers the removal of the repository's 40 Markdown skills. The Blood tools keep their existing paths.
+- **Pull requests.** The Linux job checks the title and non-merge commit subjects on pull requests to `main`. A subject such as `fix(queue): keep filters on retry` passes the format check.
 
 - **Record decoding.** Check duplicate JSON members while inserting fields, avoiding a separate traversal of the whole document. (2026-12-31: [#617](https://github.com/martinthommesen/Bloody-OpenMSP/pull/617))
 - **Alarms.** Selection and acknowledgement now use shared rules so readers agree on the affected alarm and responder. (2026-12-30: [#526](https://github.com/martinthommesen/Bloody-OpenMSP/pull/526))
@@ -135,6 +137,8 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 - **Order status setters.** Replaced free-form status updates with claims and reports for durable fulfillment, cancellation, reversal and provider review. (2026-12-25: [#16](https://github.com/martinthommesen/Bloody-OpenMSP/pull/16))
 
 ### Fixed
+
+- **Work queues.** `ListWorkItems` rejects malformed text and SLA filters with `400 invalid_argument`, even on an empty queue. Previously a wrong type could silently remove a filter.
 
 - **PostgreSQL conflicts.** The qualification client preserves the typed cause of a transaction conflict. (2026-12-31: [#618](https://github.com/martinthommesen/Bloody-OpenMSP/pull/618))
 - **Queue reconciliation.** Reordering rows in a migration preview preserves the original source IDs of held incidents. (2026-12-30: [#541](https://github.com/martinthommesen/Bloody-OpenMSP/pull/541))
