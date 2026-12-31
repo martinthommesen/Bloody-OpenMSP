@@ -1,7 +1,11 @@
 namespace openmsp
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum LateWriter { None, Stop, SameReport, OtherReport, Confirm, Refute }
+priv enum LateWriter { None, Stop, SameReport, OtherReport, Confirm, Refute, StopConfirm, StopRefute, OtherRefute, StopReport }
+
+priv fn consecutive_writes(winner: LateWriter) -> bool {
+    winner is .StopConfirm | .StopRefute | .OtherRefute | .StopReport
+}
 
 /// A second connection commits after the ordinary report has been refused
 /// for expiry. The paused worker has already prepared its exact request.
@@ -13,27 +17,27 @@ priv fn write_before_delayed(s: Server,winner: LateWriter,q: Doc,edge: bool)
         row.text("id") != q.text("agent_action_id") || wall_seconds() <= row.num("leased_until") {
         fail conflict("expected expired dispatch at the renewed revision")
     }
-    match winner {
-        .None => {}
-        .Stop => withdraw_zone_tool(s,row)?
-        .SameReport | .OtherReport => {
-            let other = q.clone()
-            if winner == .OtherReport {
-                let receipt = other.read<ToolReceipt>("receipt")?
-                receipt.evidence_reference = "supplier/other/87"
-                other.put("receipt",receipt)
-            }
-            let who = if edge { Principal { tenant:"acme",role:.Edge,actor:"west" } }
-                else { Principal { tenant:"acme",role:.Worker,actor:"dispatcher" } }
-            let op = if edge { Operation.RecordDelayedEdgeReceipt } else { Operation.RecordDelayedSupplierReceipt }
-            let _ = run_command(s.path,s.secret,who,op,other)?
+    if winner is .Stop | .StopConfirm | .StopRefute | .StopReport {
+        withdraw_zone_tool(s,row)?
+    }
+    if winner is .SameReport | .OtherReport | .OtherRefute | .StopReport {
+        let other = q.clone()
+        if winner == .StopReport { other.number("expected_version",tool_status(s)?.num("version")) }
+        if winner != .SameReport {
+            let receipt = other.read<ToolReceipt>("receipt")?
+            receipt.evidence_reference = "supplier/other/87"
+            other.put("receipt",receipt)
         }
-        .Confirm | .Refute => {
-            let who = Principal { tenant:"acme",role:.Admin,actor:"inspector" }
-            let form = settlement_fields(row)?
-            if winner == .Refute { form.set("outcome","FAILED") }
-            let _ = run_command(s.path,s.secret,who,.ReconcileAgentAction,supplier_result_input(form)?)?
-        }
+        let who = if edge { Principal { tenant:"acme",role:.Edge,actor:"west" } }
+            else { Principal { tenant:"acme",role:.Worker,actor:"dispatcher" } }
+        let op = if edge { Operation.RecordDelayedEdgeReceipt } else { Operation.RecordDelayedSupplierReceipt }
+        let _ = run_command(s.path,s.secret,who,op,other)?
+    }
+    if winner is .Confirm | .Refute | .StopConfirm | .StopRefute | .OtherRefute {
+        let who = Principal { tenant:"acme",role:.Admin,actor:"inspector" }
+        let form = settlement_fields(tool_status(s)?)?
+        if winner is .Refute | .StopRefute | .OtherRefute { form.set("outcome","FAILED") }
+        let _ = run_command(s.path,s.secret,who,.ReconcileAgentAction,supplier_result_input(form)?)?
     }
 }
 
@@ -98,21 +102,21 @@ priv fn delayed_writer_state(s: Server,winner: LateWriter,initial: Doc) -> bool
     needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
     let row = tool_status(s)?
     let raw = raw_partition(s)?.get("action",initial.text("id"))?
-    let settled = winner is .Confirm | .Refute
-    let reported = winner is .None | .SameReport | .OtherReport
-    let status = if winner == .Confirm { "SUCCEEDED" } else if winner == .Refute { "FAILED" } else { "REVIEW" }
-    if row.text("id") != initial.text("id") || row.num("version") != initial.num("version")+3 ||
-        row.text("status") != status || row.has("stopped_at") != (winner == .Stop) ||
+    let settled = winner is .Confirm | .Refute | .StopConfirm | .StopRefute | .OtherRefute
+    let reported = winner is .None | .SameReport | .OtherReport | .OtherRefute | .StopReport
+    let stopped = winner is .Stop | .StopConfirm | .StopRefute | .StopReport
+    let status = if winner is .Confirm | .StopConfirm { "SUCCEEDED" } else if settled { "FAILED" } else { "REVIEW" }
+    let advance = if consecutive_writes(winner) { 4u64 } else { 3u64 }
+    if row.text("id") != initial.text("id") || row.num("version") != initial.num("version")+advance ||
+        row.text("status") != status || row.has("stopped_at") != stopped || row.has("dispatch_version") ||
         raw.num("version") != row.num("version") || raw.has("lease_hash") != (winner == .Stop) ||
         raw.has("receipt") != settled || raw.has("completed_at") != settled ||
         raw.has("delayed_receipt") != reported || raw.has("initial_receipt") { return false }
-    if settled {
-        return row.text("recorded_by") == "inspector" && row.child("receipt").text("outcome") == status &&
-            row.child("receipt").text("evidence_reference") == "supplier/record/28"
-    }
-    if !reported { return !row.has("receipt") && !row.has("delayed_receipt") }
+    if settled && (row.text("recorded_by") != "inspector" || row.child("receipt").text("outcome") != status ||
+        row.child("receipt").text("evidence_reference") != "supplier/record/28") { return false }
+    if !reported { return row.has("receipt") == settled && !row.has("delayed_receipt") }
     let receipt = row.child("delayed_receipt").read<ToolReceipt>("receipt")?
-    let reference = if winner == .OtherReport { "supplier/other/87" } else { "supplier/change/54" }
+    let reference = if winner is .OtherReport | .OtherRefute | .StopReport { "supplier/other/87" } else { "supplier/change/54" }
     receipt.evidence_reference == reference && receipt.agent_action_id == row.text("id") &&
         receipt.outcome == .Succeeded && receipt.profile is .Some(p) && p.revision == "rev-20"
 }
@@ -167,13 +171,14 @@ priv fn supplier_handoff_matches(s: Server,winner: LateWriter,cycle: Cycle,initi
     if winner is .None | .SameReport { return cycle.supplier_handoffs.is_empty() }
     if cycle.supplier_handoffs.len() != 1 || cycle.tenant_id != "acme" { return false }
     let item = cycle.supplier_handoffs[0]
-    let expected = if winner == .Stop { "action_stopped" } else if winner == .OtherReport { "supplier_reported" }
+    let expected = if winner == .Stop { "action_stopped" } else if winner is .OtherReport | .StopReport { "supplier_reported" }
         else { "supplier_decided" }
     if item.reason != expected || item.agent_action_id != initial.require("id")? ||
         item.dispatch_version != initial.num("version")+2 { return false }
     let q = field("agent_action_id",item.agent_action_id)
     let rows = test_owner(s,.ListAgentActions,q)?.items("actions")
-    if rows.len() != 1 || rows[0].num("version") != item.dispatch_version+1 { return false }
+    let advance = if consecutive_writes(winner) { 2u64 } else { 1u64 }
+    if rows.len() != 1 || rows[0].num("version") != item.dispatch_version+advance { return false }
     let log = field("agent_action_id",initial.require("id")?)
     log.set("outcome","SUCCEEDED")
     log.set("summary","")
@@ -211,7 +216,15 @@ test "an independent decision wins before the delayed write on the edge worker" 
     for winner in [LateWriter.Confirm,.Refute] { assert delayed_writer_case(winner,true)? }
 }
 
-test "competing dispatch codes require the same worker, pins and immediately preceding revision" {
+test "local worker hands off replies across a stop or another report followed by a second writer" {
+    for winner in [LateWriter.StopConfirm,.StopRefute,.OtherRefute,.StopReport] { assert delayed_writer_case(winner,false)? }
+}
+
+test "edge worker hands off replies across a stop or another report followed by a second writer" {
+    for winner in [LateWriter.StopConfirm,.StopRefute,.OtherRefute,.StopReport] { assert delayed_writer_case(winner,true)? }
+}
+
+test "competing dispatch codes require the same worker, pins and dispatch revision" {
     for edge in [false,true] {
         for settled in [false,true] {
             let t = trial_tx()
@@ -246,6 +259,34 @@ test "competing dispatch codes require the same worker, pins and immediately pre
             assert refused_command(mut t,dispatch.delayed,input,403)
             assert std.json.encode(t.data) == saved
         }
+    }
+}
+
+test "a stop before settlement cannot turn a different revision into the dispatch" {
+    for edge in [false,true] {
+        let t = trial_tx()
+        let dispatch = delayed_dispatch(mut t,edge)?
+        let worker = t.who.clone()
+        t.now = dispatch.grant.child("action").num("leased_until")
+        let action = t.get("action",dispatch.id)?
+        t.who = trial_tx().who
+        let stop = field("agent_execution_id",action.require("agent_execution_id")?)
+        stop.number("expected_version",1)
+        let _ = commit_test(mut t,.CancelAgentExecution,stop)?
+        let stopped = t.get("action",dispatch.id)?
+        t.who = Principal { tenant:"acme",role:.Admin,actor:"inspector" }
+        let _ = settle_supplier_form(mut t,settlement_fields(stopped)?)?
+        t.who = worker
+        let saved = std.json.encode(t.data)
+        let reply = try commit_test(mut t,dispatch.delayed,dispatch.request)
+        assert reply is .Err(e) && e.status == 409 && e.code == "supplier_decided"
+        for version in [action.num("version")-1,stopped.num("version"),stopped.num("version")+1] {
+            let wrong = dispatch.request.clone()
+            wrong.number("expected_version",version)
+            let refusal = try commit_test(mut t,dispatch.delayed,wrong)
+            assert refusal is .Err(e) && e.status == 409 && e.code == "aborted"
+        }
+        assert std.json.encode(t.data) == saved
     }
 }
 

@@ -132,7 +132,7 @@ The original control-plane worker may submit one delayed `service.changeProfile`
 
 The response contains `action.id`, `action.status` and `action.version`. The action stays in `REVIEW`. An identical submission at the same resulting revision returns the same acknowledgement. Changing the input or submitting after a newer action revision fails.
 
-For this command and [RecordDelayedEdgeReceipt](#recorddelayededgereceipt), the original worker may find that a second writer advanced the action by one revision. With the same execution plane, binding, binding version and payload digest, 409 distinguishes `action_stopped` (stop), `supplier_reported` (different delayed report) and `supplier_decided` (independent decision). The refused write adds no evidence. Other conflicts and access failures still require investigation. Inspect the current action before reporting against a later review revision. See [how to recover the reply](../tool-workers.md#recover-a-reply-when-another-writer-wins).
+For this command and [RecordDelayedEdgeReceipt](#recorddelayededgereceipt), another writer may have advanced the action since the last successful grant or heartbeat. For the same worker, dispatch revision, execution plane, binding, binding version and payload digest, 409 distinguishes `action_stopped` (stop), `supplier_reported` (competing delayed report) and `supplier_decided` (independent decision). A decision still takes precedence after an intervening stop or report. The refused write adds no evidence. Other conflicts and access failures still require investigation. Inspect the current action before reporting against a later review revision. See [how to recover the reply](../tool-workers.md#recover-a-reply-when-another-writer-wins).
 
 ## ReconcileAgentAction
 
