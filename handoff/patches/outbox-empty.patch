@@ -1,0 +1,342 @@
+diff --git a/docs/verification/provisioning.md b/docs/verification/provisioning.md
+index 4935c7124a61be72b8bde58fec62fc731a978e47..b8ed372d80761efb7d43193601fbaab9833d614b 100644
+--- a/docs/verification/provisioning.md
++++ b/docs/verification/provisioning.md
+@@ -55,6 +55,7 @@ blood test tests/scim/subject_profile.blood tests/state/scim/subject_profile.blo
+ | [Integration pages](../../tests/state/integrations/audience.blood) | 24 states and 192 edges compare three server-rendered views, four audiences and two registration states. Check access and status against the saved records. | Browser layout, network requests to providers and concurrent sessions |
+ | [Hub input](../../tests/state/registration.blood) | 14 states and 112 edges send seven filter forms through the TMF and RPC handlers. Check status, journal position, stored filters and the exact queue after two tickets. [Adapter scenarios](../../tests/tmf/subscriptions.blood) include additional malformed values. | Network delivery, peer trust and arbitrary URL encodings |
+ | [Event routing](../../tests/state/subscriptions.blood) | 12 states and 60 edges. Compare registered codes, delivery counts and simulated collection and detail reads across three existing layers, two APIs and padded or canonical codes. | External receiver delivery and connector outages |
++| [Outbox ranges](../../tests/state/outbox_ready.blood) | Require `Proved` for 15 states and 225 edges across five outbox paths (empty range, pending range, no-change tick, keyed tick retry and keyed work retry) and three route sets (none, matching, mixed active, filtered, unrelated and retired). Empty ranges assert zero heap allocations and buffer copies; every path compares tenant and directory partitions, and pending fanout checks exact matching subscription counts. [Native scenarios](../../tests/outbox_ready.blood) cover multi-event fanout, repeated empty ranges, tick metadata and keyed retries. | Native-host allocation counters, one synthetic tenant and finite route shapes; no wall-clock timing, external delivery, concurrent writers or arbitrary subscription counts |
+ | [Event retry](../../tests/state/delivery.blood) | 16 states and 112 edges. All five attempts, immediate and due polls, successful and failed reports, actor changes, expiry and administrative replay. | Receiver behavior after a lost acknowledgment |
+ | [Delivery revisions](../../tests/state/delivery_revision.blood) | 16 cases and 256 edges cover queued, expired, retrying and withdrawn deliveries after a partition reload. Direct and approved routes poll at the due second or seven seconds later. Each claim returns the saved revision and timestamps without the lease hash. Withdrawal cancels the due attempt and rejects its late report. [Command tests](../../tests/worker/leases.blood) check tenant scope and stale completion after reclaim. | One subscription, two attempts, no concurrent workers or network delivery |
+ | [Webhook deadlines](../../tests/state/delivery.blood) | Ten scenarios and 100 transitions check a requested 31-second lease rounded up to 32 seconds. With a 30,000 ms timeout, dispatch requires more than 30 seconds left. A one-second delay still permits a send. A 503 reply after subscription retirement cancels delivery without a retry. Reports from another worker or under an expired lease return 403 without a write. Reacquisition must also invalidate the earlier lease. [Worker cycles](../../tests/worker/event_window.blood) exercise a second event, signing delays and replay. | Clock drift between processes and real network latency |
+diff --git a/domains/deliveries/outbox.blood b/domains/deliveries/outbox.blood
+index b5f551d82902b68ac45585cd34f8fa6ce5fb4a6e..def890452e3564cbfb9b0a6891ec8217606ea163 100644
+--- a/domains/deliveries/outbox.blood
++++ b/domains/deliveries/outbox.blood
+@@ -16,9 +16,10 @@ priv fn event_api(kind: str, row: Doc) -> str {
+ /// Fan out only domain changes observed before the outbox pass. Delivery
+ /// bookkeeping cannot recursively enqueue itself.
+ priv fn outbox(mut t: Tx, from: u64) fails { Fault } {
++    let end = t.data.journal.len()
++    if from == end { return }
+     let subscriptions = hub_subscriptions(t)
+     if subscriptions.is_empty() { return }
+-    let end = t.data.journal.len()
+     for i in from..end {
+         let entry = t.data.journal[i].clone()
+         if entry.change.deleted { continue }
+diff --git a/tests/outbox_ready.blood b/tests/outbox_ready.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d56b03c32051e95707825eb3c603463b2d53ebd
+--- /dev/null
++++ b/tests/outbox_ready.blood
+@@ -0,0 +1,173 @@
++namespace openmsp
++
++@derive(Copy,Eq,Hash,Show,std.Enum)
++priv enum OutboxRouteMode { None, Matching, Mixed }
++
++priv fn active_hub_subscription(mut t: Tx, code: str, filter: str = "") -> str fails { Fault } {
++    let input = hub_input(code)
++    if !filter.is_empty() { input.set("query_filter",filter) }
++    commit_test(mut t,.RegisterHubSubscription,input)?.child("subscription").require("id")?
++}
++
++/// Build a deterministic route set. Matching routes accept a TMF621 work item;
++/// excluded, unrelated and retired routes must never receive a delivery.
++priv fn outbox_routes(mut t: Tx, mode: OutboxRouteMode)
++    -> (Vec<str>,Vec<str>,Vec<str>,Vec<str>) fails { Fault } {
++    let matching: Vec<str> = []
++    let excluded: Vec<str> = []
++    let unrelated: Vec<str> = []
++    let inactive: Vec<str> = []
++    if mode == .None { return (matching,excluded,unrelated,inactive) }
++    matching.push(active_hub_subscription(mut t,"TMF621")?)
++    if mode == .Mixed {
++        matching.push(active_hub_subscription(mut t,"TMF621")?)
++        matching.push(active_hub_subscription(mut t,"TMF621","contains=Network")?)
++        excluded.push(active_hub_subscription(mut t,"TMF621","contains=Billing")?)
++        unrelated.push(active_hub_subscription(mut t,"TMF642")?)
++        let retired = active_hub_subscription(mut t,"TMF621")?
++        let _ = commit_test(mut t,.UnregisterHubSubscription,field("subscription_id",retired))?
++        inactive.push(retired)
++    }
++    (matching,excluded,unrelated,inactive)
++}
++
++priv fn outbox_delivery_count(t: Tx, subscription: str) -> u64 {
++    let count: u64 = 0
++    for row in t.all("delivery") {
++        if row.text("subscription_id") == subscription { count += 1 }
++    }
++    count
++}
++
++priv fn outbox_no_unexpected_deliveries(t: Tx, excluded: Vec<str>, unrelated: Vec<str>,
++    inactive: Vec<str>) -> bool {
++    for id in excluded {
++        if outbox_delivery_count(t,id) != 0 { return false }
++    }
++    for id in unrelated {
++        if outbox_delivery_count(t,id) != 0 { return false }
++    }
++    for id in inactive {
++        if outbox_delivery_count(t,id) != 0 { return false }
++    }
++    true
++}
++
++priv fn outbox_deliveries_match(t: Tx, matching: Vec<str>) -> bool {
++    let deliveries = t.all("delivery")
++    if deliveries.len() != matching.len() { return false }
++    let seen = Set.new<str>()
++    for row in deliveries {
++        if row.text("status") != "pending" { return false }
++        let id = row.text("subscription_id")
++        if !matching.contains(id.clone()) || !seen.insert(id) { return false }
++    }
++    for id in matching {
++        if !seen.contains(id) { return false }
++    }
++    true
++}
++
++test "empty journal range returns before hub selection with zero allocations and preserves tenant and directory" {
++    let t = trial_tx()
++    let (matching,excluded,unrelated,inactive) = outbox_routes(mut t,.Mixed)?
++    assert matching.len() == 3 && excluded.len() == 1 && unrelated.len() == 1 && inactive.len() == 1
++    let from = t.data.journal.len()
++    let before = std.json.encode(t.data)
++    let directory = std.json.encode(t.directory)
++    let allocations = std.perf.heap_allocs()
++    let copies = std.perf.buffer_copies()
++    outbox(mut t,from)?
++    let used_allocations = std.perf.heap_allocs() - allocations
++    let used_copies = std.perf.buffer_copies() - copies
++    assert t.all("delivery").is_empty()
++    assert used_allocations == 0 && used_copies == 0
++    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
++}
++
++test "pending range fans out to every matching active route and a repeated empty range stays inert" {
++    let t = trial_tx()
++    let (matching,excluded,unrelated,inactive) = outbox_routes(mut t,.Mixed)?
++    let from = t.data.journal.len()
++    let _ = invoke(mut t,Operation.CreateWorkItem,r#"{"kind":"TROUBLE_TICKET","title":"Network outage"}"#)?
++    assert t.data.journal.len() == from + 1
++    outbox(mut t,from)?
++    assert t.all("delivery").len() == 3
++    let next_from = t.data.journal.len()
++    let _ = invoke(mut t,Operation.CreateWorkItem,r#"{"kind":"TROUBLE_TICKET","title":"Access request"}"#)?
++    assert t.data.journal.len() == next_from + 1
++    outbox(mut t,next_from)?
++    assert t.all("delivery").len() == 5
++    assert outbox_delivery_count(t,matching[0].clone()) == 2 &&
++        outbox_delivery_count(t,matching[1].clone()) == 2
++    assert outbox_delivery_count(t,matching[2].clone()) == 1
++    assert outbox_no_unexpected_deliveries(t,excluded,unrelated,inactive)
++    for row in t.all("delivery") { assert row.text("status") == "pending" }
++    let before = std.json.encode(t.data)
++    let directory = std.json.encode(t.directory)
++    let allocations = std.perf.heap_allocs()
++    let copies = std.perf.buffer_copies()
++    outbox(mut t,t.data.journal.len())?
++    let used_allocations = std.perf.heap_allocs() - allocations
++    let used_copies = std.perf.buffer_copies() - copies
++    assert used_allocations == 0 && used_copies == 0
++    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
++}
++
++test "a no-change tick reports zero metadata and preserves tenant and directory with active routes" {
++    let t = trial_tx()
++    let (matching,excluded,unrelated,inactive) = outbox_routes(mut t,.Mixed)?
++    assert matching.len() == 3 && excluded.len() == 1 && unrelated.len() == 1 && inactive.len() == 1
++    t.who.role = .Worker
++    let journal = t.data.journal.len()
++    let seq = t.seq()
++    let before = std.json.encode(t.data)
++    let directory = std.json.encode(t.directory)
++    let result = commit_test(mut t,.Tick,Doc {})?
++    assert result.num("journal_changes") == 0 && result.num("changes") == 0
++    assert result.num("cancelled_deliveries") == 0 && result.num("deadline_events") == 0
++    assert result.num("decision_escalations") == 0 && result.num("recoveries") == 0
++    assert result.num("recovery_reviews") == 0 && !result.has("audit_seal")
++    assert result.child("consistency").num("jetstream_seq") == seq
++    assert t.data.journal.len() == journal && t.all("delivery").is_empty()
++    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
++}
++
++test "a keyed no-change tick keeps its receipt, metadata and reply across retry without new deliveries" {
++    let t = trial_tx()
++    let (matching,excluded,unrelated,inactive) = outbox_routes(mut t,.Mixed)?
++    assert matching.len() == 3 && excluded.len() == 1 && unrelated.len() == 1 && inactive.len() == 1
++    t.who.role = .Worker
++    let input = field("idempotency_key","tick-ready")
++    let journal = t.data.journal.len()
++    let directory = std.json.encode(t.directory)
++    let first = commit_test(mut t,.Tick,input)?
++    assert first.num("journal_changes") == 0 && first.num("cancelled_deliveries") == 0 && first.num("changes") == 0
++    assert !first.has("audit_seal") && t.data.journal.len() == journal
++    assert t.all("delivery").is_empty() && t.data.receipts.len() == 1
++    assert std.json.encode(t.directory) == directory
++    let before = std.json.encode(t.data)
++    let second = commit_test(mut t,.Tick,input)?
++    assert second.ordered() == first.ordered()
++    assert t.data.journal.len() == journal && t.all("delivery").is_empty() && t.data.receipts.len() == 1
++    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
++}
++
++test "a keyed work retry replays its reply without duplicating fanout or changing tenant or directory" {
++    let t = trial_tx()
++    let (matching,excluded,unrelated,inactive) = outbox_routes(mut t,.Mixed)?
++    let input = parse(r#"{"kind":"TROUBLE_TICKET","title":"Network outage","idempotency_key":"work-once"}"#)?
++    let journal = t.data.journal.len()
++    let first = commit_test(mut t,.CreateWorkItem,input)?
++    assert t.data.journal.len() > journal && t.data.receipts.len() == 1
++    assert outbox_deliveries_match(t,matching.clone())
++    assert outbox_no_unexpected_deliveries(t,excluded,unrelated,inactive)
++    let before = std.json.encode(t.data)
++    let directory = std.json.encode(t.directory)
++    let journal_after = t.data.journal.len()
++    let second = commit_test(mut t,.CreateWorkItem,input)?
++    assert second.ordered() == first.ordered()
++    assert t.data.journal.len() == journal_after && t.data.receipts.len() == 1
++    assert outbox_deliveries_match(t,matching.clone())
++    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
++}
+diff --git a/tests/state/outbox_ready.blood b/tests/state/outbox_ready.blood
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ef2ba20c7740b358d18b5cb07af8f457cdc93e9
+--- /dev/null
++++ b/tests/state/outbox_ready.blood
+@@ -0,0 +1,129 @@
++namespace openmsp
++
++@derive(Copy)
++priv struct OutboxRangeModel {}
++
++@derive(Copy,Eq,Hash,Show,std.Enum)
++priv enum OutboxPath { EmptyRange, PendingRange, NoChangeTick, KeyedTick, KeyedCreate }
++
++@derive(Copy,Eq,Hash,Show)
++priv struct OutboxCase {
++    priv path: OutboxPath = .EmptyRange
++    priv routes: OutboxRouteMode = .None
++}
++
++@derive(Copy,Eq,Hash,Show)
++priv enum OutboxStep { Choose(OutboxPath,OutboxRouteMode) }
++
++impl verify.Named<OutboxStep> for OutboxRangeModel {
++    fn action_name(_m: Self,a: OutboxStep) -> str { std.text.show(a) }
++}
++
++priv fn outbox_case_holds(s: OutboxCase) -> bool fails { Fault } {
++    let t = trial_tx()
++    let (matching,excluded,unrelated,inactive) = outbox_routes(mut t,s.routes)?
++    match s.path {
++        .EmptyRange => {
++            let from = t.data.journal.len()
++            let before = std.json.encode(t.data)
++            let directory = std.json.encode(t.directory)
++            let allocations = std.perf.heap_allocs()
++            let copies = std.perf.buffer_copies()
++            outbox(mut t,from)?
++            let used_allocations = std.perf.heap_allocs() - allocations
++            let used_copies = std.perf.buffer_copies() - copies
++            t.all("delivery").is_empty() && used_allocations == 0 && used_copies == 0 &&
++                before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
++        }
++        .PendingRange => {
++            let from = t.data.journal.len()
++            let _ = invoke(mut t,Operation.CreateWorkItem,r#"{"kind":"TROUBLE_TICKET","title":"Network outage"}"#)?
++            if t.data.journal.len() != from + 1 { return false }
++            outbox(mut t,from)?
++            if !outbox_deliveries_match(t,matching.clone()) ||
++                !outbox_no_unexpected_deliveries(t,excluded,unrelated,inactive) { return false }
++            let settled = std.json.encode(t.data)
++            let settled_directory = std.json.encode(t.directory)
++            let allocations = std.perf.heap_allocs()
++            let copies = std.perf.buffer_copies()
++            outbox(mut t,t.data.journal.len())?
++            let used_allocations = std.perf.heap_allocs() - allocations
++            let used_copies = std.perf.buffer_copies() - copies
++            used_allocations == 0 && used_copies == 0 &&
++                settled == std.json.encode(t.data) && settled_directory == std.json.encode(t.directory)
++        }
++        .NoChangeTick => {
++            t.who.role = .Worker
++            let journal = t.data.journal.len()
++            let before = std.json.encode(t.data)
++            let directory = std.json.encode(t.directory)
++            let result = commit_test(mut t,.Tick,Doc {})?
++            result.num("journal_changes") == 0 && result.num("changes") == 0 &&
++                result.num("cancelled_deliveries") == 0 && result.num("deadline_events") == 0 &&
++                result.num("decision_escalations") == 0 && result.num("recoveries") == 0 &&
++                result.num("recovery_reviews") == 0 && !result.has("audit_seal") &&
++                result.child("consistency").num("jetstream_seq") == journal &&
++                t.data.journal.len() == journal && t.all("delivery").is_empty() &&
++                before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
++        }
++        .KeyedTick => {
++            t.who.role = .Worker
++            let input = field("idempotency_key","tick-ready")
++            let journal = t.data.journal.len()
++            let directory = std.json.encode(t.directory)
++            let first = commit_test(mut t,.Tick,input)?
++            if first.num("journal_changes") != 0 || first.num("cancelled_deliveries") != 0 ||
++                first.num("changes") != 0 || first.has("audit_seal") ||
++                t.data.journal.len() != journal || !t.all("delivery").is_empty() ||
++                directory != std.json.encode(t.directory) || t.data.receipts.len() != 1 { return false }
++            let settled = std.json.encode(t.data)
++            let settled_directory = std.json.encode(t.directory)
++            let second = commit_test(mut t,.Tick,input)?
++            second.ordered() == first.ordered() && settled == std.json.encode(t.data) &&
++                settled_directory == std.json.encode(t.directory) && t.data.journal.len() == journal &&
++                t.all("delivery").is_empty() && t.data.receipts.len() == 1
++        }
++        .KeyedCreate => {
++            let input = parse(r#"{"kind":"TROUBLE_TICKET","title":"Network outage","idempotency_key":"work-once"}"#)?
++            let journal = t.data.journal.len()
++            let first = commit_test(mut t,.CreateWorkItem,input)?
++            if t.data.journal.len() <= journal || t.data.receipts.len() != 1 { return false }
++            if !outbox_deliveries_match(t,matching.clone()) ||
++                !outbox_no_unexpected_deliveries(t,excluded,unrelated,inactive) { return false }
++            let settled = std.json.encode(t.data)
++            let settled_directory = std.json.encode(t.directory)
++            let journal_after = t.data.journal.len()
++            let second = commit_test(mut t,.CreateWorkItem,input)?
++            second.ordered() == first.ordered() && settled == std.json.encode(t.data) &&
++                settled_directory == std.json.encode(t.directory) &&
++                t.data.journal.len() == journal_after && t.data.receipts.len() == 1 &&
++                outbox_deliveries_match(t,matching.clone())
++        }
++    }
++}
++
++impl verify.Model<OutboxCase,OutboxStep> for OutboxRangeModel {
++    fn init(_m: Self,mut out: Vec<OutboxCase>) { out.push(OutboxCase {}) }
++    fn actions(_m: Self,_s: OutboxCase,mut out: Vec<OutboxStep>) {
++        for path in OutboxPath.values() {
++            for routes in OutboxRouteMode.values() { out.push(.Choose(path,routes)) }
++        }
++    }
++    fn step(_m: Self,_s: OutboxCase,a: OutboxStep) -> Option<OutboxCase> {
++        match a {
++            .Choose(path,routes) => .Some(OutboxCase { path,routes })
++        }
++    }
++    fn check(_m: Self,s: OutboxCase,mut errors: Vec<verify.FailureId>) {
++        if !(outbox_case_holds(s) ?? false) {
++            errors.push(verify.FailureId.invariant("Outbox empty and pending ranges",.Custom(std.text.show(s))))
++        }
++    }
++}
++
++test "model: outbox paths preserve partitions, allocation bounds, fanout and tick metadata" {
++    let spec = verify.spec<OutboxRangeModel,OutboxCase,OutboxStep>(OutboxRangeModel {})
++    let run = spec.try_explore(.{ name:"Outbox ranges",deadlock:true })
++    run.verdict.assert_proved()
++    assert run.space.states_len() == 15 && run.space.generated_edges() == 225
++}
