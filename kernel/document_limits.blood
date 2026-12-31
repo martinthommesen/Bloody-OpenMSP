@@ -1,0 +1,127 @@
+namespace openmsp
+
+/// One allowance covers the entire wire document, including ignored fields.
+/// Keys count toward object width and have their own decoded byte limit.
+@derive(Copy)
+priv struct DocumentLimits {
+    priv depth: u64 = 16
+    priv values: u64 = 16384
+    priv fields: u64 = 4096
+    priv items: u64 = 4096
+    priv key_bytes: u64 = 256
+}
+
+/// Agreement preview and publication accept the same proposal shape as the
+/// workspace review form. Raise only the whole-document value ceiling for
+/// those two commands when the allowance is the default; any non-default
+/// DocumentLimits (set directly in same-namespace tests) is preserved,
+/// including a stricter cap. Production uses the fixed default allowance and
+/// exposes no document-limit override configuration.
+priv const AGREEMENT_PROPOSAL_VALUE_LIMIT: u64 = 24576
+
+priv fn command_document_limits(op: Operation,base: DocumentLimits) -> DocumentLimits {
+    let defaults = DocumentLimits {}
+    if (op is .PreviewAgreement | .PublishAgreement) &&
+        base.depth == defaults.depth && base.values == defaults.values &&
+        base.fields == defaults.fields && base.items == defaults.items &&
+        base.key_bytes == defaults.key_bytes {
+        DocumentLimits { values: AGREEMENT_PROPOSAL_VALUE_LIMIT }
+    } else { base }
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum InputFailure {
+    Duplicate,
+    Depth(u64),
+    Values(u64),
+    Fields(u64),
+    Items(u64),
+    KeyBytes(u64),
+    Malformed,
+    Trailing,
+}
+
+priv fn input_fault(e: InputFailure) -> Fault {
+    match e {
+        .Duplicate => invalid("duplicate JSON member"),
+        .Depth(limit) => invalid("JSON nesting exceeds $limit levels"),
+        .Values(limit) => invalid("JSON document exceeds $limit values"),
+        .Fields(limit) => invalid("JSON object exceeds $limit fields"),
+        .Items(limit) => invalid("JSON array exceeds $limit items"),
+        .KeyBytes(limit) => invalid("JSON key exceeds $limit UTF-8 bytes"),
+        .Malformed => invalid("invalid JSON document"),
+        .Trailing => invalid("unexpected data after JSON document"),
+    }
+}
+
+// Sort positions so decoded names are compared without moving or copying them.
+// Callers normalize each object's names through the optional pure hook before
+// this check; exact mode passes no hook.
+priv fn check_names(names: [str]) fails { InputFailure } {
+    let order: Vec<u64> = []
+    for i in 0..names.len() { order.push(i) }
+    order.sort_by { a,b => names[a].cmp(names[b]).then(a.cmp(b)) }
+    if order.len() > 1 {
+        for i in 1..order.len() {
+            if names[order[i - 1]] == names[order[i]] { fail InputFailure.Duplicate }
+        }
+    }
+}
+
+priv fn next_key(mut p: std.json.Pull,mut scratch: std.bytes.Bytes,limits: DocumentLimits) -> Option<str> fails { InputFailure,std.json.Bad } {
+    let .Some(key) = p.next_field_key_bytes(mut scratch)? else { return .None }
+    if key.len > limits.key_bytes { fail InputFailure.KeyBytes(limits.key_bytes) }
+    .Some(std.text.from_utf8_slice(key) ?? fail InputFailure.Malformed)
+}
+
+// Count on the pull parser before allocating a record or normalizing names.
+// Keep the original bytes for the protocol decoder, including numeric lexemes.
+priv fn count_document(mut p: std.json.Pull,limits: DocumentLimits,depth: u64,mut remaining: u64,normalize: Option<fn(str) -> str>) fails { InputFailure,std.json.Bad } {
+    if depth > limits.depth { fail InputFailure.Depth(limits.depth) }
+    if remaining == 0 { fail InputFailure.Values(limits.values) }
+    remaining -= 1
+    let width = 0u64
+    match p.peek_kind()? {
+        .Object => {
+            p.enter_object()?
+            let scratch = std.bytes.Bytes.new()
+            let names: Vec<str> = []
+            while next_key(mut p,mut scratch,limits)? is .Some(name) {
+                if width == limits.fields { fail InputFailure.Fields(limits.fields) }
+                width += 1
+                match normalize {
+                    .None => names.push(name.clone())
+                    .Some(hook) => names.push(hook(name).clone())
+                }
+                count_document(mut p,limits,depth+1,mut remaining,normalize)?
+            }
+            check_names(names.view_of())?
+        }
+        .Array => {
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() {
+                if width == limits.items { fail InputFailure.Items(limits.items) }
+                width += 1
+                count_document(mut p,limits,depth+1,mut remaining,normalize)?
+            }
+        }
+        _ => p.skip_value()?
+    }
+}
+
+priv fn check_document_names(raw: [u8],limits: DocumentLimits,normalize: Option<fn(str) -> str>) fails { InputFailure } {
+    let p = std.json.Pull.with_surrogates(raw,.Reject)
+    let remaining = limits.values
+    count_document(mut p,limits,1,mut remaining,normalize) catch {
+        std.json.Bad { .. } => fail InputFailure.Malformed,
+        e => fail e,
+    }
+    if !p.at_end() { fail InputFailure.Trailing }
+}
+
+priv fn check_document(raw: [u8],limits: DocumentLimits) fails { Fault } {
+    let normalize: Option<fn(str) -> str> = .None
+    check_document_names(raw,limits,normalize) catch {
+        e => fail input_fault(e)
+    }
+}

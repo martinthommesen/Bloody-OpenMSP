@@ -1,14 +1,25 @@
 namespace openmsp
 
-priv fn tmf_context(who: Principal,req: http.Request,query: Doc) -> Doc fails { Fault } {
+// The shared query_params helper is the only TMF query decode. It is bounded
+// by DocumentLimits and rejects decoded duplicates before this adapter maps a
+// typed tenant selector and command context. A malformed or ambiguous query
+// therefore returns 400 before selector-dependent checks because it cannot
+// name a tenant; it is never scanned a second time.
+priv fn tmf_context(who: Principal,req: http.Request,query: Doc) -> (Doc, Option<str>) fails { Fault } {
     let q = Doc {}
     for k in ["offset", "limit"] {
         if query.has(k) { let _ = std.num.parse_u64(query.text(k)) ?? fail invalid("invalid $k") }
     }
-    if query.has("tenantId") { q.set("tenant_id", query.require("tenantId")?) }
-    else if who.tenant != "*" { q.set("tenant_id", who.tenant) }
+    let tenant: Option<str> = if query.has("tenantId") {
+        let id = query.require("tenantId")?
+        q.set("tenant_id", id.clone())
+        .Some(id)
+    } else if who.tenant != "*" && who.role != .ProviderOperator {
+        q.set("tenant_id", who.tenant.clone())
+        .Some(who.tenant.clone())
+    } else { .None }
     if req.header("idempotency-key") is .Some(key) { q.set("idempotency_key", key) }
-    q
+    (q, tenant)
 }
 
 priv fn tmf_http(s: Server,who: Principal,req: http.Request) -> http.Response
@@ -17,16 +28,42 @@ priv fn tmf_http(s: Server,who: Principal,req: http.Request) -> http.Response
     let raw = req.param(2) ?? ""
     let id = ""
     std.url.decode_segment(raw,mut id) ?? fail invalid("invalid id")
+    let hub = (req.param(1) ?? "") == "hub"
+    if hub {
+        if !publishes_events(a.collection) { fail missing("event API") }
+        if req.method() == .Post && id.is_empty() {
+            if !who.allows(Operation.RegisterHubSubscription.route().access) { fail denied() }
+        } else if req.method() == .Delete && !id.is_empty() {
+            if !who.allows(Operation.GetHubSubscription.route().access) { fail denied() }
+        } else {
+            fail missing("hub method")
+        }
+    } else {
+        if a.collection is .Nodes(_) && opaque_inventory_selector(id) && raw != id { fail missing(a.entity) }
+        if who.role == .Requester && a.collection is .Work(kind) && kind is .Change | .Problem { fail denied() }
+        if req.method() == .Get {
+            let read = collection_read(a.collection)
+            if !who.allows(read.command.route().access) { fail denied() }
+        } else if req.method() == .Post && id.is_empty() {
+            let writes = resource_writes(a)
+            if writes is .ReadOnly { fail missing("create") }
+            if writes is .GenerateUsage {
+                if !who.allows(Operation.GenerateTenantUsageStatement.route().access) { fail denied() }
+            } else if !who.allows(Operation.CreateWorkItem.route().access) { fail denied() }
+        } else if req.method() == .Patch && !id.is_empty() && resource_writes(a) is .ManageWork(_) {
+            if !who.allows(Operation.UpdateWorkItem.route().access) { fail denied() }
+        } else {
+            fail missing("TMF operation")
+        }
+    }
     let query = query_params(std.text.from_utf8_slice(req.query()) ?? fail invalid("query"))?
-    let q = tmf_context(who,req,query)?
-    if (req.param(1) ?? "") == "hub" { return tmf_hub(s,who,a,req,move q,id)? }
-    if a.collection is .Nodes(_) && opaque_inventory_selector(id) && raw != id { fail missing(a.entity) }
-    if who.role == .Requester && a.collection is .Work(kind) && kind is .Change | .Problem { fail denied() }
+    let (q, tenant) = tmf_context(who,req,query)?
+    if hub { return tmf_hub(s,who,a,req,move q,id,tenant)? }
     if req.method() == .Get {
         if a.collection == .Usage { return tmf_usage_read(s,who,a,req,move q,id,query)? }
         return tmf_read(s,who,a,move q,id,query,req.header("if-none-match") ?? "")?
     }
-    if req.method() == .Post && id.is_empty() { return tmf_create(s,who,a,req,move q)? }
+    if req.method() == .Post && id.is_empty() { return tmf_create(s,who,a,req,move q,tenant)? }
     if req.method() == .Patch && !id.is_empty() && resource_writes(a) is .ManageWork(_) {
         return tmf_edit(s,who,a,req,move q,id)?
     }

@@ -1,0 +1,893 @@
+namespace openmsp
+
+priv const TMF_TICKET_API: str = "/tmf-api/troubleTicket/v5/troubleTicket"
+priv const TMF_USAGE_API: str = "/tmf-api/usageManagement/v5/usage"
+priv const TMF_HUB_API: str = "/tmf-api/troubleTicket/v5/hub"
+priv const TMF_READONLY_API: str = "/tmf-api/partyManagement/v5/organization"
+priv const TMF_ORDER_API: str = "/tmf-api/serviceOrdering/v5/serviceOrder"
+priv const TMF_MERGE_MEDIA: str = "application/merge-patch+json"
+priv const TMF_PATCH_MEDIA: str = "application/json-patch+json"
+
+priv fn tmf_assign_provider(server: Server,actor: str,tenant: str) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let owner = server.keys.get(TEST_OWNER) ?? fail missing("test owner key")
+    let reviewer = Principal { role:.Admin, tenant:tenant.clone(), actor:"tmf-reviewer" }
+    let now = wall_seconds()
+    let offer = field("operator_actor",actor)
+    offer.set("starts_at",stamp(now))
+    offer.set("ends_at",stamp(now+3600))
+    offer.set("reason","TMF provider assignment")
+    offer.set("tenant_id",tenant.clone())
+    offer.set("idempotency_key","tmf-provider-propose-$actor-$tenant")
+    let proposed = run_command(server.path,server.secret,owner,.ProposeOperatorAssignment,offer)?
+    let id = proposed.child("assignment").require("id")?
+    let vote = field("assignment_id",id)
+    vote.set("tenant_id",tenant.clone())
+    let review = run_command(server.path,server.secret,reviewer,.GetOperatorAssignment,vote)?
+    vote.set("review_token",review.require("review_token")?)
+    vote.number("expected_version",1)
+    vote.set("decision","APPROVE")
+    vote.set("reason","TMF provider assignment")
+    vote.set("idempotency_key","tmf-provider-approve-$actor-$tenant")
+    let saved = run_command(server.path,server.secret,reviewer,.DecideOperatorAssignment,vote)?
+    saved.child("assignment").require("id")?
+}
+
+priv fn tmf_entry_fixture(path: str) -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let server = transport_fixture(path)?
+    let owner = Principal { role:.Owner, tenant:"*", actor:"tester" }
+    let west = field("slug","west")
+    west.set("display_name","West")
+    let _ = run_command(server.path,server.secret,owner,.CreateTenant,west)?
+    server.keys.insert("tmf-admin", Principal { role:.Admin, tenant:"acme", actor:"tmf-admin" })
+    server.keys.insert("tmf-operator", Principal { role:.Operator, tenant:"acme", actor:"tmf-operator" })
+    server.keys.insert("tmf-client", Principal { role:.Client, tenant:"acme", actor:"tmf-client" })
+    server.keys.insert("tmf-worker", Principal { role:.Worker, tenant:"acme", actor:"tmf-worker" })
+    server.keys.insert("tmf-auditor", Principal { role:.Auditor, tenant:"acme", actor:"tmf-auditor" })
+    server.keys.insert("tmf-provider", Principal { role:.ProviderOperator, tenant:"_provider", actor:"rowan" })
+    server.keys.insert("tmf-unassigned-provider", Principal { role:.ProviderOperator, tenant:"_provider", actor:"jamie" })
+    let _ = tmf_assign_provider(server,"rowan","acme")?
+    move server
+}
+
+priv fn tmf_denied_unchanged(server: Server, move request: http.TestReq, token: str, status: u16, code: str) -> bool
+    needs { http.App,std.sys.Fs,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let before_order = std.json.encode(order_storage(server)?)
+    let before_store = inspect_store(server.path,server.secret,"")?
+    let response = http.call_req(request.bearer(token))
+    if response.error.is_some() || response.status != status { return false }
+    let fault = response.json<Fault>()?
+    fault.code == code && std.json.encode(order_storage(server)?) == before_order &&
+        inspect_store(server.path,server.secret,"")? == before_store
+}
+
+// Bind the current limit on every call. A Web created before changing
+// server.document_limits would keep its original copy for all five axes.
+priv fn tmf_limit_exchange(server: Server,move request: http.TestReq,status: u16,token: str) -> http.TestRes
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } {
+    provide { Web(server.clone()) } { exchange(move request,status,token) }
+}
+
+priv fn tmf_limit_refused_unchanged(server: Server, move request: http.TestReq, token: str) -> bool
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let before_order = std.json.encode(order_storage(server)?)
+    let before_store = inspect_store(server.path,server.secret,"")?
+    let response = provide { Web(server.clone()) } { http.call_req(request.bearer(token)) }
+    if response.error.is_some() || response.status != 400 { return false }
+    let fault = response.json<Fault>()?
+    fault.code == "invalid_argument" && fault.message.contains("exceeds") &&
+        std.json.encode(order_storage(server)?) == before_order &&
+        inspect_store(server.path,server.secret,"")? == before_store
+}
+
+priv fn tmf_fault_unchanged(server: Server, move request: http.TestReq, token: str,
+    status: u16, code: str, message: str) -> bool
+    needs { http.App,std.sys.Fs,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let before_acme = std.json.encode(order_storage(server,"acme")?)
+    let before_west = std.json.encode(order_storage(server,"west")?)
+    let before_store = inspect_store(server.path,server.secret,"")?
+    let response = http.call_req(request.bearer(token))
+    if response.error.is_some() || response.status != status { return false }
+    let fault = response.json<Fault>()?
+    fault.code == code && fault.message == message &&
+        std.json.encode(order_storage(server,"acme")?) == before_acme &&
+        std.json.encode(order_storage(server,"west")?) == before_west &&
+        inspect_store(server.path,server.secret,"")? == before_store
+}
+
+test "TMF route and bearer identity reject before document parsing" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = tmf_entry_fixture("/tmf/entry-route")?
+        provide { Web(server.clone()) } {
+            let before_order = std.json.encode(order_storage(server)?)
+            let before_store = inspect_store(server.path,server.secret,"")?
+            let missing = http.call_req(http.TestReq.post("$TMF_TICKET_API?tenantId=acme").body_text(r#"{"name":"#))
+            assert missing.error.is_none() && missing.status == 401 &&
+                missing.json<Fault>()?.code == "unauthenticated"
+            let unknown = http.call_req(http.TestReq.post("$TMF_HUB_API?tenantId=acme")
+                .body_text(r#"{"callback":"#).bearer("unknown-tmf-token"))
+            assert unknown.error.is_none() && unknown.status == 401 &&
+                unknown.json<Fault>()?.code == "unauthenticated"
+            for path in [TMF_TICKET_API,TMF_USAGE_API,TMF_HUB_API] {
+                let scim = exchange(http.TestReq.post("$path?tenantId=acme").body_text(r#"{"broken":"#),
+                    403,"scim.acme.unknown.signature")
+                assert scim.json<Fault>()?.code == "permission_denied"
+                let worker = exchange(http.TestReq.post("$path?tenantId=acme").body_text(r#"{"broken":"#),
+                    403,"tmf-worker")
+                assert worker.json<Fault>()?.code == "permission_denied"
+            }
+            for token in [TEST_OWNER,"tmf-admin","tmf-worker"] {
+                let response = exchange(http.TestReq.post("$TMF_READONLY_API?tenantId=acme")
+                    .body_text(r#"{"name":"#),404,token)
+                let fault = response.json<Fault>()?
+                assert fault.code == "not_found" && fault.message == "create not found"
+            }
+            let _ = exchange(http.TestReq.delete("$TMF_TICKET_API/missing?tenantId=acme")
+                .body_text(r#"{"name":"#),404)
+            let _ = exchange(http.TestReq.patch("$TMF_HUB_API/missing?tenantId=acme")
+                .header("Content-Type",TMF_MERGE_MEDIA).body_text(r#"{"callback":"#),404)
+            assert std.json.encode(order_storage(server)?) == before_order
+            assert inspect_store(server.path,server.secret,"")? == before_store
+        }
+    }
+}
+
+test "TMF route role precedes query decoding" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = tmf_entry_fixture("/tmf/entry-query-role")?
+        let long = std.text.repeat("a",257)
+        provide { Web(server.clone()) } {
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme&bad=%ff").body_text(r#"{"name":"#),
+                "tmf-worker",403,"permission_denied")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme&tenantId=west").body_text(r#"{"name":"Denied"}"#),
+                "tmf-worker",403,"permission_denied")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_USAGE_API?tenantId=acme&$long=1").body_text(r#"{"billingPeriod":"#),
+                "tmf-operator",403,"permission_denied")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_HUB_API?tenantId=acme&bad=%ff").body_text(r#"{"callback":"#),
+                "tmf-operator",403,"permission_denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.patch("$TMF_TICKET_API/missing?tenantId=acme&bad=%ff")
+                    .header("Content-Type",TMF_MERGE_MEDIA).body_text(r#"{"name":"#),
+                "tmf-client",400,"invalid_argument","invalid query string")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.patch("$TMF_TICKET_API/missing?tenantId=acme&bad=%ff")
+                    .header("Content-Type",TMF_MERGE_MEDIA).body_text(r#"{"name":"#),
+                "tmf-worker",403,"permission_denied")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.get("$TMF_TICKET_API?tenantId=acme&bad=%ff"),
+                "tmf-worker",403,"permission_denied")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.get("/tmf-api/changeManagement/v5/changeRequest?tenantId=acme&bad=%ff"),
+                TEST_CLIENT,403,"permission_denied")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.delete("$TMF_HUB_API/missing?tenantId=acme&bad=%ff"),
+                "tmf-client",403,"permission_denied")?
+        }
+    }
+}
+
+test "TMF explicit provider assignment preflight is rechecked in the transaction" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = tmf_entry_fixture("/tmf/entry-provider-authority")?
+        let provider = Principal { role:.ProviderOperator, tenant:"_provider", actor:"rowan" }
+        let reviewer = Principal { role:.Admin, tenant:"acme", actor:"tmf-reviewer" }
+        let listed = test_owner(server.clone(),.ListOperatorAssignments,Doc {})?
+        let assignment_id = (listed.items("assignments").get(0) ?? fail missing("assignment")).require("id")?
+        tmf_provider_preflight(server.clone(),provider.clone(),"acme")?
+        let revoke = field("assignment_id",assignment_id)
+        revoke.set("tenant_id","acme")
+        revoke.number("expected_version",2)
+        revoke.set("reason","Revoked after preflight")
+        revoke.set("idempotency_key","tmf-provider-revoke-rowan-acme")
+        let _ = run_command(server.path,server.secret,reviewer,.RevokeOperatorAssignment,revoke)?
+        let after_revoke = inspect_store(server.path,server.secret,"")?
+        let input = field("tenant_id","acme")
+        input.set("kind","TROUBLE_TICKET")
+        input.set("title","After revoke")
+        let denied = try run_command(server.path,server.secret,provider,.CreateWorkItem,input)
+        assert denied is .Err(e) && e.status == 403 && e.code == "permission_denied"
+        assert inspect_store(server.path,server.secret,"")? == after_revoke
+    }
+}
+
+test "TMF known tenant status and route shape precede document parsing" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = tmf_entry_fixture("/tmf/entry-tenant-status")?
+        provide { Web(server.clone()) } {
+            let ticket = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .json(field("name","Before suspension")),201,TEST_OWNER)
+            let ticket_path = ticket.json<Doc>()?.require("href")?
+            let suspension = field("status","SUSPENDED")
+            suspension.number("expected_version",1)
+            let _ = test_owner(server.clone(),.UpdateTenant,suspension)?
+            for token in ["tmf-admin","tmf-operator","tmf-client",TEST_CLIENT,TEST_OWNER] {
+                assert tmf_fault_unchanged(server,
+                    http.TestReq.post("$TMF_TICKET_API?tenantId=acme").body_text(r#"{"name":"#),
+                    token,403,"permission_denied","access denied")?
+            }
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API").body_text(r#"{"name":"#),
+                "tmf-admin",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_USAGE_API?tenantId=acme").body_text(r#"{"billingPeriod":"#),
+                "tmf-admin",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_HUB_API?tenantId=acme").body_text(r#"{"callback":"#),
+                "tmf-admin",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API").body_text(r#"{"name":"#),
+                TEST_OWNER,400,"invalid_argument","invalid JSON document")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_HUB_API").body_text(r#"{"callback":"#),
+                TEST_OWNER,400,"invalid_argument","invalid JSON document")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme").body_text(r#"{"name":"#),
+                "tmf-provider",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API").body_text(r#"{"name":"#),
+                "tmf-provider",400,"invalid_argument","invalid JSON document")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme&bad=%ff").body_text(r#"{"name":"#),
+                "tmf-admin",400,"invalid_argument","invalid query string")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme&tenantId=acme").body_text(r#"{"name":"#),
+                "tmf-admin",400,"invalid_argument","duplicate parameter tenantId")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_READONLY_API?tenantId=acme&bad=%ff").body_text(r#"{"name":"#),
+                "tmf-admin",404,"not_found","create not found")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.delete("$TMF_TICKET_API/missing?tenantId=acme&bad=%ff").body_text(r#"{"name":"#),
+                "tmf-admin",404,"not_found","TMF operation not found")?
+            let before_put = inspect_store(server.path,server.secret,"")?
+            let _ = exchange(http.TestReq.put("$TMF_HUB_API?tenantId=acme&bad=%ff")
+                .body_text(r#"{"callback":"#),405,"tmf-admin")
+            assert inspect_store(server.path,server.secret,"")? == before_put
+            assert tmf_fault_unchanged(server,
+                http.TestReq.get("$TMF_HUB_API?tenantId=acme&bad=%ff"),
+                "tmf-admin",404,"not_found","hub method not found")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.patch("$ticket_path?tenantId=acme").header("Content-Type",TMF_MERGE_MEDIA)
+                    .body_text(r#"{"name":"#),
+                "tmf-admin",403,"permission_denied","access denied")?
+        }
+    }
+}
+
+test "TMF create work permission and strict preflight preserve corrected reordered retry" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = tmf_entry_fixture("/tmf/entry-create")?
+        provide { Web(server.clone()) } {
+            for token in ["tmf-worker","tmf-auditor","scim.acme.unknown.signature"] {
+                assert tmf_denied_unchanged(server,
+                    http.TestReq.post("$TMF_TICKET_API?tenantId=acme").body_text(r#"{"name":"#),
+                    token,403,"permission_denied")?
+                assert tmf_denied_unchanged(server,
+                    http.TestReq.post("$TMF_TICKET_API?tenantId=acme").json(field("name","Denied")),
+                    token,403,"permission_denied")?
+            }
+            for token in [TEST_OWNER,"tmf-admin","tmf-operator","tmf-client",TEST_CLIENT] {
+                let created = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                    .json(field("name","Allowed")),201,token)
+                assert created.json<Doc>()?.has("id")
+            }
+            let key = "create-retry"
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme").header("Idempotency-Key",key)
+                    .body_text(r#"{"name":"#), "tmf-admin",400,"invalid_argument")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme").header("Idempotency-Key",key)
+                    .body_text(r#"{"name":"A","\u006eame":"B"}"#), "tmf-admin",400,"invalid_argument")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme").header("Idempotency-Key",key)
+                    .body_text(r#"{"name":"A","extra":{"id":1,"\u0069d":2}}"#),
+                "tmf-admin",400,"invalid_argument")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme").header("Idempotency-Key",key)
+                    .body_text(r#"{"name":"\uD800"}"#), "tmf-admin",400,"invalid_argument")?
+            let created = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .header("Idempotency-Key",key).body_text(r#"{"name":"Final","description":"After"}"#),
+                201,"tmf-admin")
+            let state = std.json.encode(order_storage(server)?)
+            let store = inspect_store(server.path,server.secret,"")?
+            let retried = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .header("Idempotency-Key",key).body_text(r#"{"description":"After","name":"Final"}"#),
+                201,"tmf-admin")
+            assert retried.body_text()? == created.body_text()? &&
+                std.json.encode(order_storage(server)?) == state &&
+                inspect_store(server.path,server.secret,"")? == store
+            let surrogate = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .body_text(r#"{"name":"\ud83d\ude00"}"#),201,"tmf-admin")
+            assert surrogate.json<Doc>()?.has("id")
+        }
+    }
+}
+
+test "TMF usage statement permission and strict preflight preserve corrected reordered retry" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = tmf_entry_fixture("/tmf/entry-usage")?
+        provide { Web(server.clone()) } {
+            for token in ["tmf-operator","tmf-client",TEST_CLIENT,"tmf-worker","tmf-auditor",
+                "scim.acme.unknown.signature"] {
+                assert tmf_denied_unchanged(server,
+                    http.TestReq.post("$TMF_USAGE_API?tenantId=acme").body_text(r#"{"billingPeriod":"#),
+                    token,403,"permission_denied")?
+            }
+            let key = "usage-retry"
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_USAGE_API?tenantId=acme").header("Idempotency-Key",key)
+                    .body_text(r#"{"billingPeriod":"#), "tmf-admin",400,"invalid_argument")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_USAGE_API?tenantId=acme").header("Idempotency-Key",key)
+                    .body_text(r#"{"billingPeriod":"2027-01","\u0062illingPeriod":"2027-02"}"#),
+                "tmf-admin",400,"invalid_argument")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_USAGE_API?tenantId=acme").header("Idempotency-Key",key)
+                    .body_text(r#"{"billingPeriod":"2027-01","extra":{"id":1,"\u0069d":2}}"#),
+                "tmf-admin",400,"invalid_argument")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_USAGE_API?tenantId=acme").header("Idempotency-Key",key)
+                    .body_text(r#"{"billingPeriod":"\uD800"}"#), "tmf-admin",400,"invalid_argument")?
+            let created = exchange(http.TestReq.post("$TMF_USAGE_API?tenantId=acme")
+                .header("Idempotency-Key",key)
+                .body_text(r#"{"billingPeriod":"2027-01","tenantId":"acme"}"#),201,"tmf-admin")
+            let state = std.json.encode(order_storage(server)?)
+            let store = inspect_store(server.path,server.secret,"")?
+            let retried = exchange(http.TestReq.post("$TMF_USAGE_API?tenantId=acme")
+                .header("Idempotency-Key",key)
+                .body_text(r#"{"tenantId":"acme","billingPeriod":"2027-01"}"#),201,"tmf-admin")
+            assert retried.body_text()? == created.body_text()? &&
+                std.json.encode(order_storage(server)?) == state &&
+                inspect_store(server.path,server.secret,"")? == store
+        }
+    }
+}
+
+test "TMF hub permission and strict preflight preserve corrected reordered retry" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = tmf_entry_fixture("/tmf/entry-hub")?
+        provide { Web(server.clone()) } {
+            for token in ["tmf-operator","tmf-client",TEST_CLIENT,"tmf-worker","tmf-auditor",
+                "scim.acme.unknown.signature"] {
+                assert tmf_denied_unchanged(server,
+                    http.TestReq.post("$TMF_HUB_API?tenantId=acme").body_text(r#"{"callback":"#),
+                    token,403,"permission_denied")?
+            }
+            let key = "hub-retry"
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_HUB_API?tenantId=acme").header("Idempotency-Key",key)
+                    .body_text(r#"{"callback":"#), "tmf-admin",400,"invalid_argument")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_HUB_API?tenantId=acme").header("Idempotency-Key",key)
+                    .body_text(r#"{"callback":"https://receiver.invalid/events","\u0063allback":"https://receiver.invalid/other"}"#),
+                "tmf-admin",400,"invalid_argument")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_HUB_API?tenantId=acme").header("Idempotency-Key",key)
+                    .body_text(r#"{"callback":"https://receiver.invalid/events","extra":{"id":1,"\u0069d":2}}"#),
+                "tmf-admin",400,"invalid_argument")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.post("$TMF_HUB_API?tenantId=acme").header("Idempotency-Key",key)
+                    .body_text(r#"{"callback":"https://receiver.invalid/\uD800"}"#),
+                "tmf-admin",400,"invalid_argument")?
+            let created = exchange(http.TestReq.post("$TMF_HUB_API?tenantId=acme")
+                .header("Idempotency-Key",key)
+                .body_text(r#"{"callback":"https://receiver.invalid/events","query":"eventType=io.openmsp.v1.example"}"#),
+                201,"tmf-admin")
+            let state = std.json.encode(order_storage(server)?)
+            let store = inspect_store(server.path,server.secret,"")?
+            let retried = exchange(http.TestReq.post("$TMF_HUB_API?tenantId=acme")
+                .header("Idempotency-Key",key)
+                .body_text(r#"{"query":"eventType=io.openmsp.v1.example","callback":"https://receiver.invalid/events"}"#),
+                201,"tmf-admin")
+            assert retried.body_text()? == created.body_text()? &&
+                std.json.encode(order_storage(server)?) == state &&
+                inspect_store(server.path,server.secret,"")? == store
+        }
+    }
+}
+
+test "TMF edit auth and If-Match order precede merge and JSON patch parsing" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = tmf_entry_fixture("/tmf/entry-edit")?
+        provide { Web(server.clone()) } {
+            let first = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .json(field("name","Initial")),201,"tmf-admin")
+            let path = "${first.json<Doc>()?.text("href")}?tenantId=acme"
+            for token in [TEST_CLIENT,"tmf-worker","tmf-auditor","scim.acme.unknown.signature"] {
+                assert tmf_denied_unchanged(server,
+                    http.TestReq.patch(path).header("Content-Type",TMF_MERGE_MEDIA)
+                        .body_text(r#"{"name":"#), token,403,"permission_denied")?
+            }
+            assert tmf_denied_unchanged(server,
+                http.TestReq.patch(path).header("Content-Type",TMF_MERGE_MEDIA)
+                    .body_text(r#"{"name":"#), "tmf-admin",428,"failed_precondition")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.patch(path).header("If-Match","\"0\"")
+                    .header("Content-Type",TMF_MERGE_MEDIA).body_text(r#"{"name":"#),
+                "tmf-admin",412,"failed_precondition")?
+            let key = "merge-retry"
+            assert tmf_fault_unchanged(server,
+                http.TestReq.patch(path).header("If-Match","\"1\"").header("Idempotency-Key",key)
+                    .header("Content-Type",TMF_MERGE_MEDIA)
+                    .body_text(r#"{"name":"BodyTenant","tenantId":"west"}"#),
+                "tmf-admin",400,"invalid_argument","unknown patch field")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.patch(path).header("If-Match","\"1\"").header("Idempotency-Key",key)
+                    .header("Content-Type",TMF_MERGE_MEDIA).body_text(r#"{"name":"#),
+                "tmf-admin",400,"invalid_argument")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.patch(path).header("If-Match","\"1\"").header("Idempotency-Key",key)
+                    .header("Content-Type",TMF_MERGE_MEDIA)
+                    .body_text(r#"{"name":"A","\u006eame":"B"}"#), "tmf-admin",400,"invalid_argument")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.patch(path).header("If-Match","\"1\"").header("Idempotency-Key",key)
+                    .header("Content-Type",TMF_MERGE_MEDIA)
+                    .body_text(r#"{"name":"A","extra":{"id":1,"\u0069d":2}}"#),
+                "tmf-admin",400,"invalid_argument")?
+            assert tmf_denied_unchanged(server,
+                http.TestReq.patch(path).header("If-Match","\"1\"").header("Idempotency-Key",key)
+                    .header("Content-Type",TMF_MERGE_MEDIA).body_text(r#"{"name":"\uD800"}"#),
+                "tmf-admin",400,"invalid_argument")?
+            let merged = exchange(http.TestReq.patch(path).header("If-Match","\"1\"")
+                .header("Idempotency-Key",key).header("Content-Type",TMF_MERGE_MEDIA)
+                .body_text(r#"{"name":"Merged","description":"After"}"#),200,"tmf-admin")
+            assert merged.header("etag") == .Some("\"2\"") &&
+                merged.json<Doc>()?.text("name") == "Merged" &&
+                merged.json<Doc>()?.text("description") == "After"
+            // Post-success PATCH replay rechecks the current strong If-Match
+            // before receipt lookup: stale tag -> 412; current tag changes the
+            // command fingerprint -> 409 without moving durable state.
+            assert tmf_fault_unchanged(server,
+                http.TestReq.patch(path).header("If-Match","\"1\"").header("Idempotency-Key",key)
+                    .header("Content-Type",TMF_MERGE_MEDIA)
+                    .body_text(r#"{"name":"Merged","description":"After"}"#),
+                "tmf-admin",412,"failed_precondition","stale ETag")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.patch(path).header("If-Match","\"2\"").header("Idempotency-Key",key)
+                    .header("Content-Type",TMF_MERGE_MEDIA)
+                    .body_text(r#"{"name":"Merged","description":"After"}"#),
+                "tmf-admin",409,"aborted","idempotency key reused with different input")?
+            let second_body = field("name","Second")
+            second_body.set("description","Before")
+            let second = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .json(second_body),201,"tmf-admin")
+            let second_path = "${second.json<Doc>()?.text("href")}?tenantId=acme"
+            let json_key = "json-retry"
+            assert tmf_denied_unchanged(server,
+                http.TestReq.patch(second_path).header("If-Match","\"1\"").header("Idempotency-Key",json_key)
+                    .header("Content-Type",TMF_PATCH_MEDIA).body_text(r#"[{"op":"replace""#),
+                "tmf-admin",400,"invalid_argument")?
+            let json_body = r#"[{"op":"replace","path":"/name","value":"Patched"},{"op":"replace","path":"/description","value":"Ordered"}]"#
+            let patched = exchange(http.TestReq.patch(second_path).header("If-Match","\"1\"")
+                .header("Idempotency-Key",json_key).header("Content-Type",TMF_PATCH_MEDIA)
+                .body_text(json_body),
+                200,"tmf-admin")
+            assert patched.header("etag") == .Some("\"2\"") &&
+                patched.json<Doc>()?.text("name") == "Patched" &&
+                patched.json<Doc>()?.text("description") == "Ordered"
+            assert tmf_fault_unchanged(server,
+                http.TestReq.patch(second_path).header("If-Match","\"1\"").header("Idempotency-Key",json_key)
+                    .header("Content-Type",TMF_PATCH_MEDIA).body_text(json_body),
+                "tmf-admin",412,"failed_precondition","stale ETag")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.patch(second_path).header("If-Match","\"2\"").header("Idempotency-Key",json_key)
+                    .header("Content-Type",TMF_PATCH_MEDIA).body_text(json_body),
+                "tmf-admin",409,"aborted","idempotency key reused with different input")?
+        }
+    }
+}
+
+test "TMF create, usage, hub, merge patch and JSON patch enforce exact and over limits" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = tmf_entry_fixture("/tmf/entry-limits")?
+        provide { Web(server.clone()) } {
+            let create_shape = DocumentLimits { depth:3,values:5,fields:2,items:2,key_bytes:5 }
+            let create_body = r#"{"name":"Final","extra":[1,2]}"#
+            for axis in DocumentAxis.values() {
+                server.document_limits = document_boundary(create_shape,axis,.Above)
+                assert tmf_limit_refused_unchanged(server,
+                    http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                        .header("Idempotency-Key","limit-create").body_text(create_body),
+                    "tmf-admin")?
+            }
+            server.document_limits = create_shape
+            let created = tmf_limit_exchange(server,http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .header("Idempotency-Key","limit-create").body_text(create_body),201,"tmf-admin")
+            assert created.json<Doc>()?.has("id")
+
+            let hub_shape = DocumentLimits { depth:3,values:5,fields:2,items:2,key_bytes:8 }
+            let hub_body = r#"{"callback":"https://receiver.invalid/events","extra":[1,2]}"#
+            for axis in DocumentAxis.values() {
+                server.document_limits = document_boundary(hub_shape,axis,.Above)
+                assert tmf_limit_refused_unchanged(server,
+                    http.TestReq.post("$TMF_HUB_API?tenantId=acme")
+                        .header("Idempotency-Key","limit-hub").body_text(hub_body),
+                    "tmf-admin")?
+            }
+            server.document_limits = hub_shape
+            let hub = tmf_limit_exchange(server,http.TestReq.post("$TMF_HUB_API?tenantId=acme")
+                .header("Idempotency-Key","limit-hub").body_text(hub_body),201,"tmf-admin")
+            assert hub.json<Doc>()?.has("id")
+
+            let usage_shape = DocumentLimits { depth:3,values:5,fields:2,items:2,key_bytes:13 }
+            let usage_body = r#"{"billingPeriod":"2027-01","extra":[1,2]}"#
+            for axis in DocumentAxis.values() {
+                server.document_limits = document_boundary(usage_shape,axis,.Above)
+                assert tmf_limit_refused_unchanged(server,
+                    http.TestReq.post("$TMF_USAGE_API?tenantId=acme")
+                        .header("Idempotency-Key","limit-usage").body_text(usage_body),
+                    "tmf-admin")?
+            }
+            server.document_limits = usage_shape
+            let usage = tmf_limit_exchange(server,http.TestReq.post("$TMF_USAGE_API?tenantId=acme")
+                .header("Idempotency-Key","limit-usage").body_text(usage_body),201,"tmf-admin")
+            assert usage.json<Doc>()?.has("id")
+
+            server.document_limits = DocumentLimits {}
+            let target = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .json(field("name","Limit")),201,"tmf-admin")
+            let path = "${target.json<Doc>()?.text("href")}?tenantId=acme"
+            let merge_shape = DocumentLimits { depth:2,values:3,fields:2,key_bytes:11 }
+            let merge_body = r#"{"name":"Final","description":"Edit"}"#
+            for axis in [DocumentAxis.Depth,DocumentAxis.Total,DocumentAxis.Fields,DocumentAxis.KeyBytes] {
+                server.document_limits = document_boundary(merge_shape,axis,.Above)
+                assert tmf_limit_refused_unchanged(server,
+                    http.TestReq.patch(path).header("If-Match","\"1\"")
+                        .header("Content-Type",TMF_MERGE_MEDIA)
+                        .header("Idempotency-Key","limit-merge").body_text(merge_body),
+                    "tmf-admin")?
+            }
+            server.document_limits = DocumentLimits { items:1 }
+            assert tmf_limit_refused_unchanged(server,
+                http.TestReq.patch(path).header("If-Match","\"1\"")
+                    .header("Content-Type",TMF_MERGE_MEDIA)
+                    .header("Idempotency-Key","limit-merge")
+                    .body_text(r#"{"description":[1,2]}"#), "tmf-admin")?
+            server.document_limits = DocumentLimits { items:2 }
+            let exact_items = tmf_limit_exchange(server,http.TestReq.patch(path).header("If-Match","\"1\"")
+                .header("Content-Type",TMF_MERGE_MEDIA)
+                .header("Idempotency-Key","limit-merge")
+                .body_text(r#"{"description":[1,2]}"#),400,"tmf-admin")
+            assert !exact_items.body_text()?.contains("exceeds")
+            server.document_limits = merge_shape
+            let merged = tmf_limit_exchange(server,http.TestReq.patch(path).header("If-Match","\"1\"")
+                .header("Content-Type",TMF_MERGE_MEDIA)
+                .header("Idempotency-Key","limit-merge").body_text(merge_body),200,"tmf-admin")
+            assert merged.header("etag") == .Some("\"2\"")
+
+            server.document_limits = DocumentLimits {}
+            let target_json = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .json(field("name","LimitPatch")),201,"tmf-admin")
+            let json_path = "${target_json.json<Doc>()?.text("href")}?tenantId=acme"
+            let json_shape = DocumentLimits { depth:3,values:5,fields:3,items:1,key_bytes:5 }
+            let json_body = r#"[{"op":"replace","path":"/name","value":"Final"}]"#
+            for axis in DocumentAxis.values() {
+                server.document_limits = document_boundary(json_shape,axis,.Above)
+                assert tmf_limit_refused_unchanged(server,
+                    http.TestReq.patch(json_path).header("If-Match","\"1\"")
+                        .header("Content-Type",TMF_PATCH_MEDIA)
+                        .header("Idempotency-Key","limit-json").body_text(json_body),
+                    "tmf-admin")?
+            }
+            server.document_limits = json_shape
+            let patched = tmf_limit_exchange(server,http.TestReq.patch(json_path).header("If-Match","\"1\"")
+                .header("Content-Type",TMF_PATCH_MEDIA)
+                .header("Idempotency-Key","limit-json").body_text(json_body),200,"tmf-admin")
+            assert patched.json<Doc>()?.text("name") == "Final"
+        }
+    }
+}
+
+test "TMF strict preflight preserves service-order numeric lexemes and array order" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = tmf_entry_fixture("/tmf/entry-order")?
+        let spec = field("key","access.desk")
+        spec.set("title","Desk")
+        spec.set("json_schema",r#"{"type":"object","properties":{}}"#)
+        spec.set("fulfillment_workflow_name","recordInventoryWorkflow")
+        let _ = test_owner(server,.ApplyBlueprint,spec)?
+        provide { Web(server.clone()) } {
+            let raw = r#"{"name":"Order","serviceOrderItem":[{"id":"line","action":"add","service":{"serviceSpecification":{"id":"access.desk"},"serviceCharacteristic":[{"name":"observations","value":[9007199254740993,1.00000000000000001,{"level":3}]}]}}]}"#
+            let created = exchange(http.TestReq.post("$TMF_ORDER_API?tenantId=acme")
+                .header("Idempotency-Key","order-retry").body_text(raw),201,"tmf-admin")
+            let row = created.json<Doc>()?
+            let stored = test_owner(server,.GetWorkItem,field("id_or_display_key",row.require("id")?))?
+                .child("work_item")
+            assert stored.text("title") == "Order"
+            let values = stored.items("order_items")[0].require("service_characteristics_json")?
+            assert values == r#"{"observations":[9007199254740993,1.00000000000000001,{"level":3}]}"#
+            let state = std.json.encode(order_storage(server)?)
+            let reordered = r#"{"serviceOrderItem":[{"service":{"serviceCharacteristic":[{"value":[9007199254740993,1.00000000000000001,{"level":3}],"name":"observations"}],"serviceSpecification":{"id":"access.desk"}},"action":"add","id":"line"}],"name":"Order"}"#
+            let retried = exchange(http.TestReq.post("$TMF_ORDER_API?tenantId=acme")
+                .header("Idempotency-Key","order-retry").body_text(reordered),201,"tmf-admin")
+            assert retried.body_text()? == created.body_text()? &&
+                std.json.encode(order_storage(server)?) == state
+        }
+    }
+}
+
+test "TMF explicit query tenant precheck preserves role body and retry identity" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = tmf_entry_fixture("/tmf/entry-tenant")?
+        provide { Web(server.clone()) } {
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=west").body_text(r#"{"name":"#),
+                "tmf-worker",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_USAGE_API?tenantId=west").body_text(r#"{"billingPeriod":"#),
+                "tmf-operator",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_HUB_API?tenantId=west").body_text(r#"{"callback":"#),
+                "tmf-operator",403,"permission_denied","access denied")?
+
+            let key = "tenant-retry"
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=west").header("Idempotency-Key",key)
+                    .body_text(r#"{"name":"#),
+                "tmf-admin",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=west").header("Idempotency-Key",key)
+                    .json(field("name","Wrong")),
+                "tmf-admin",403,"permission_denied","access denied")?
+            let created = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .header("Idempotency-Key",key).body_text(r#"{"name":"Final","description":"After"}"#),
+                201,"tmf-admin")
+            let created_id = created.json<Doc>()?.require("id")?
+            let state = std.json.encode(order_storage(server)?)
+            let store = inspect_store(server.path,server.secret,"")?
+            let retried = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .header("Idempotency-Key",key).body_text(r#"{"description":"After","name":"Final"}"#),
+                201,"tmf-admin")
+            assert retried.body_text()? == created.body_text()? &&
+                retried.json<Doc>()?.require("id")? == created_id &&
+                std.json.encode(order_storage(server)?) == state &&
+                inspect_store(server.path,server.secret,"")? == store
+            let defaulted = exchange(http.TestReq.post("$TMF_TICKET_API")
+                .json(field("name","Default")),201,"tmf-admin")
+            assert defaulted.json<Doc>()?.has("id")
+            let mismatch = field("name","Mismatch")
+            mismatch.set("tenantId","west")
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme").json(mismatch.clone()),
+                "tmf-admin",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API").json(mismatch),
+                "tmf-admin",403,"permission_denied","access denied")?
+            let party = field("name","Party")
+            let customer = field("role","customer")
+            customer.set("id","west")
+            party.put<Vec<Doc>>("relatedParty",[customer])
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme").json(party),
+                "tmf-admin",403,"permission_denied","access denied")?
+            let matching = field("name","Matching")
+            matching.set("tenantId","acme")
+            let matched = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .json(matching),201,"tmf-admin")
+            assert matched.json<Doc>()?.has("id")
+
+            let usage_key = "usage-tenant-retry"
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_USAGE_API?tenantId=west").header("Idempotency-Key",usage_key)
+                    .body_text(r#"{"billingPeriod":"#),
+                "tmf-admin",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_USAGE_API?tenantId=west").header("Idempotency-Key",usage_key)
+                    .json(field("billingPeriod","2027-01")),
+                "tmf-admin",403,"permission_denied","access denied")?
+            let usage = exchange(http.TestReq.post("$TMF_USAGE_API?tenantId=acme")
+                .header("Idempotency-Key",usage_key)
+                .body_text(r#"{"billingPeriod":"2027-01","tenantId":"acme"}"#),201,"tmf-admin")
+            let usage_id = usage.json<Doc>()?.require("id")?
+            let usage_state = std.json.encode(order_storage(server)?)
+            let usage_store = inspect_store(server.path,server.secret,"")?
+            let usage_retry = exchange(http.TestReq.post("$TMF_USAGE_API?tenantId=acme")
+                .header("Idempotency-Key",usage_key)
+                .body_text(r#"{"tenantId":"acme","billingPeriod":"2027-01"}"#),201,"tmf-admin")
+            assert usage_retry.body_text()? == usage.body_text()? &&
+                usage_retry.json<Doc>()?.require("id")? == usage_id &&
+                std.json.encode(order_storage(server)?) == usage_state &&
+                inspect_store(server.path,server.secret,"")? == usage_store
+            let usage_default = exchange(http.TestReq.post("$TMF_USAGE_API")
+                .json(field("billingPeriod","2027-02")),201,"tmf-admin")
+            assert usage_default.json<Doc>()?.has("id")
+
+            let hub_key = "hub-tenant-retry"
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_HUB_API?tenantId=west").header("Idempotency-Key",hub_key)
+                    .body_text(r#"{"callback":"#),
+                "tmf-admin",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_HUB_API?tenantId=west").header("Idempotency-Key",hub_key)
+                    .json(field("callback","https://receiver.invalid/events")),
+                "tmf-admin",403,"permission_denied","access denied")?
+            let hub = exchange(http.TestReq.post("$TMF_HUB_API?tenantId=acme")
+                .header("Idempotency-Key",hub_key)
+                .body_text(r#"{"callback":"https://receiver.invalid/events","query":"eventType=io.openmsp.v1.example"}"#),
+                201,"tmf-admin")
+            let hub_id = hub.json<Doc>()?.require("id")?
+            let hub_state = std.json.encode(order_storage(server)?)
+            let hub_store = inspect_store(server.path,server.secret,"")?
+            let hub_retry = exchange(http.TestReq.post("$TMF_HUB_API?tenantId=acme")
+                .header("Idempotency-Key",hub_key)
+                .body_text(r#"{"query":"eventType=io.openmsp.v1.example","callback":"https://receiver.invalid/events"}"#),
+                201,"tmf-admin")
+            assert hub_retry.body_text()? == hub.body_text()? &&
+                hub_retry.json<Doc>()?.require("id")? == hub_id &&
+                std.json.encode(order_storage(server)?) == hub_state &&
+                inspect_store(server.path,server.secret,"")? == hub_store
+            let hub_default = exchange(http.TestReq.post("$TMF_HUB_API")
+                .json(field("callback","https://receiver.invalid/default")),201,"tmf-admin")
+            assert hub_default.json<Doc>()?.has("id")
+
+            let ticket = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .json(field("name","EditTenant")),201,"tmf-admin")
+            let wrong_path = "${ticket.json<Doc>()?.require("href")?}?tenantId=west"
+            assert tmf_fault_unchanged(server,
+                http.TestReq.patch(wrong_path).header("Content-Type",TMF_MERGE_MEDIA)
+                    .body_text(r#"{"name":"#),
+                "tmf-admin",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.patch(wrong_path).header("If-Match","\"1\"")
+                    .header("Content-Type",TMF_MERGE_MEDIA).json(field("name","Wrong")),
+                "tmf-admin",403,"permission_denied","access denied")?
+        }
+    }
+}
+
+test "TMF owner and provider tenant selection preserves transactional precedence" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = tmf_entry_fixture("/tmf/entry-identity")?
+        provide { Web(server.clone()) } {
+            let west_key = "owner-west-retry"
+            let west_created = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=west")
+                .header("Idempotency-Key",west_key).json(field("name","Owner West")),
+                201,TEST_OWNER)
+            let west_id = west_created.json<Doc>()?.require("id")?
+            let west_state = std.json.encode(order_storage(server,"west")?)
+            let west_store = inspect_store(server.path,server.secret,"")?
+            let west_retry = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=west")
+                .header("Idempotency-Key",west_key).json(field("name","Owner West")),
+                201,TEST_OWNER)
+            assert west_retry.body_text()? == west_created.body_text()? &&
+                west_retry.json<Doc>()?.require("id")? == west_id &&
+                std.json.encode(order_storage(server,"west")?) == west_state &&
+                inspect_store(server.path,server.secret,"")? == west_store
+
+            let body = field("name","Owner Body")
+            body.set("tenantId","acme")
+            let acme_created = exchange(http.TestReq.post("$TMF_TICKET_API")
+                .header("Idempotency-Key","owner-body-retry").json(body.clone()),201,TEST_OWNER)
+            let acme_id = acme_created.json<Doc>()?.require("id")?
+            let acme_state = std.json.encode(order_storage(server)?)
+            let reordered = field("tenantId","acme")
+            reordered.set("name","Owner Body")
+            let acme_retry = exchange(http.TestReq.post("$TMF_TICKET_API")
+                .header("Idempotency-Key","owner-body-retry").json(reordered),201,TEST_OWNER)
+            assert acme_retry.body_text()? == acme_created.body_text()? &&
+                acme_retry.json<Doc>()?.require("id")? == acme_id &&
+                std.json.encode(order_storage(server)?) == acme_state
+            let missing = field("name","No Tenant")
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API").json(missing),
+                TEST_OWNER,400,"invalid_argument","tenant_id required")?
+            let mismatch = field("name","Owner Mismatch")
+            mismatch.set("tenantId","west")
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme").json(mismatch),
+                TEST_OWNER,403,"permission_denied","access denied")?
+            let related = field("name","Owner Related")
+            let customer = field("role","customer")
+            customer.set("id","west")
+            related.put<Vec<Doc>>("relatedParty",[customer])
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme").json(related),
+                TEST_OWNER,403,"permission_denied","access denied")?
+
+            let hub_missing = field("callback","https://receiver.invalid/owner-missing")
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_HUB_API").json(hub_missing),
+                TEST_OWNER,400,"invalid_argument","tenant_id required")?
+            let hub_missing_body = field("callback","https://receiver.invalid/owner-missing-body")
+            hub_missing_body.set("tenantId","acme")
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_HUB_API").json(hub_missing_body),
+                TEST_OWNER,400,"invalid_argument","tenant_id required")?
+            let hub_body = field("callback","https://receiver.invalid/owner-body-ignored")
+            hub_body.set("tenantId","west")
+            let owner_hub_body = exchange(http.TestReq.post("$TMF_HUB_API?tenantId=acme")
+                .header("Idempotency-Key","owner-hub-body-ignored").json(hub_body),201,TEST_OWNER)
+            let owner_hub_body_id = owner_hub_body.json<Doc>()?.require("id")?
+            let stored_hub = test_owner(server,.GetHubSubscription,field("subscription_id",owner_hub_body_id))?
+            assert stored_hub.child("subscription").text("callback_url") == "https://receiver.invalid/owner-body-ignored"
+            let admin_hub_body = field("callback","https://receiver.invalid/admin-body-ignored")
+            admin_hub_body.set("tenantId","west")
+            let admin_hub = exchange(http.TestReq.post("$TMF_HUB_API?tenantId=acme")
+                .header("Idempotency-Key","admin-hub-body-ignored").json(admin_hub_body),201,"tmf-admin")
+            let admin_hub_id = admin_hub.json<Doc>()?.require("id")?
+            let stored_admin_hub = test_owner(server,.GetHubSubscription,field("subscription_id",admin_hub_id))?
+            assert stored_admin_hub.child("subscription").text("callback_url") == "https://receiver.invalid/admin-body-ignored"
+            let owner_hub = exchange(http.TestReq.post("$TMF_HUB_API?tenantId=west")
+                .header("Idempotency-Key","owner-hub-retry")
+                .json(field("callback","https://receiver.invalid/owner-west")),201,TEST_OWNER)
+            let owner_hub_id = owner_hub.json<Doc>()?.require("id")?
+            let owner_hub_retry = exchange(http.TestReq.post("$TMF_HUB_API?tenantId=west")
+                .header("Idempotency-Key","owner-hub-retry")
+                .json(field("callback","https://receiver.invalid/owner-west")),201,TEST_OWNER)
+            assert owner_hub_retry.body_text()? == owner_hub.body_text()? &&
+                owner_hub_retry.json<Doc>()?.require("id")? == owner_hub_id
+            let usage_body = field("billingPeriod","2027-03")
+            usage_body.set("tenantId","acme")
+            let owner_usage = exchange(http.TestReq.post("$TMF_USAGE_API")
+                .json(usage_body),201,TEST_OWNER)
+            assert owner_usage.json<Doc>()?.has("id")
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_USAGE_API").json(field("billingPeriod","2027-04")),
+                TEST_OWNER,400,"invalid_argument","tenant_id required")?
+
+            let provider_key = "provider-acme-retry"
+            let provider_created = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .header("Idempotency-Key",provider_key)
+                .body_text(r#"{"name":"Provider","description":"After"}"#),201,"tmf-provider")
+            let provider_id = provider_created.json<Doc>()?.require("id")?
+            let provider_state = std.json.encode(order_storage(server)?)
+            let provider_store = inspect_store(server.path,server.secret,"")?
+            let provider_retry = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .header("Idempotency-Key",provider_key)
+                .body_text(r#"{"description":"After","name":"Provider"}"#),201,"tmf-provider")
+            assert provider_retry.body_text()? == provider_created.body_text()? &&
+                provider_retry.json<Doc>()?.require("id")? == provider_id &&
+                std.json.encode(order_storage(server)?) == provider_state &&
+                inspect_store(server.path,server.secret,"")? == provider_store
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme").body_text(r#"{"name":"#),
+                "tmf-provider",400,"invalid_argument","invalid JSON document")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=west").json(field("name","Unassigned")),
+                "tmf-provider",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=west").body_text(r#"{"name":"#),
+                "tmf-provider",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API").json(field("name","No Query")),
+                "tmf-provider",400,"invalid_argument","tenant_id required")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API").body_text(r#"{"name":"#),
+                "tmf-provider",400,"invalid_argument","invalid JSON document")?
+            let provider_mismatch = field("name","Provider Mismatch")
+            provider_mismatch.set("tenantId","acme")
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API").json(provider_mismatch),
+                "tmf-provider",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_USAGE_API?tenantId=acme").body_text(r#"{"billingPeriod":"#),
+                "tmf-provider",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_HUB_API?tenantId=acme").body_text(r#"{"callback":"#),
+                "tmf-provider",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme").json(field("name","Unassigned")),
+                "tmf-unassigned-provider",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=west").body_text(r#"{"name":"#),
+                "tmf-unassigned-provider",403,"permission_denied","access denied")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.post("$TMF_TICKET_API?tenantId=acme").body_text(r#"{"name":"#),
+                "tmf-unassigned-provider",403,"permission_denied","access denied")?
+            let provider_ticket = exchange(http.TestReq.post("$TMF_TICKET_API?tenantId=acme")
+                .json(field("name","Provider Edit")),201,"tmf-admin")
+            let provider_path = "${provider_ticket.json<Doc>()?.require("href")?}?tenantId=acme"
+            assert tmf_fault_unchanged(server,
+                http.TestReq.patch(provider_path).header("Content-Type",TMF_MERGE_MEDIA)
+                    .body_text(r#"{"name":"#),
+                "tmf-provider",428,"failed_precondition","If-Match required")?
+            assert tmf_fault_unchanged(server,
+                http.TestReq.patch(provider_path).header("Content-Type",TMF_MERGE_MEDIA)
+                    .body_text(r#"{"name":"#),
+                "tmf-unassigned-provider",403,"permission_denied","access denied")?
+        }
+    }
+}

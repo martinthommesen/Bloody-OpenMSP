@@ -204,6 +204,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 - **Agent results.** Resumed approvals refresh their clocks, trace retries compare exact instants and discovery rejects unsupported revision conditions. (2026-12-25: [#88](https://github.com/martinthommesen/Bloody-OpenMSP/pull/88))
 - **Command retries.** Authorized retries return one saved result for the same operation. (2026-12-25: [#14](https://github.com/martinthommesen/Bloody-OpenMSP/pull/14))
 - **Server startup.** The HTTP server can start with both object routes registered. (2026-12-25: [#3](https://github.com/martinthommesen/Bloody-OpenMSP/pull/3))
+- **Request limits.** The CLI, RPC, CloudEvents, SCIM, TM Forum and workspace reject duplicate fields, invalid Unicode and oversized structured input before building a full document. ([#586](https://github.com/martinthommesen/Bloody-OpenMSP/issues/586))
 
 ### Security
 

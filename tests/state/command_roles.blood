@@ -1,0 +1,345 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct CommandRoleModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RoleSurface { Rpc, Events }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RoleActor { Missing, WrongToken, Authorized, WrongRole }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RoleBody { Malformed, OverLimit, Accepted }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RoleTenant { Active, Suspended }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CommandRoleCase {
+    priv surface: RoleSurface = .Rpc
+    priv actor: RoleActor = .Authorized
+    priv tenant: RoleTenant = .Active
+    priv body: RoleBody = .Accepted
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CommandRoleStep { Surface(RoleSurface), Actor(RoleActor), Tenant(RoleTenant), Body(RoleBody) }
+
+impl verify.Named<CommandRoleStep> for CommandRoleModel {
+    fn action_name(_m: Self,a: CommandRoleStep) -> str { std.text.show(a) }
+}
+
+priv fn role_target(surface: RoleSurface) -> str {
+    match surface {
+        .Rpc => "/rpc/ListAlarms"
+        .Events => "/ingest/v1/cloudevents"
+    }
+}
+
+priv fn role_token(surface: RoleSurface,actor: RoleActor) -> str {
+    match actor {
+        .Missing => ""
+        .WrongToken => "wrong-token-for-entry-tests-0001"
+        .Authorized => if surface == .Rpc { "entry-admin" } else { "source" }
+        .WrongRole => TEST_CLIENT.clone()
+    }
+}
+
+priv fn role_body(surface: RoleSurface,body: RoleBody) -> str {
+    if surface == .Events {
+        return match body {
+            .Malformed => command_entry_event_duplicate_body()
+            .OverLimit => command_entry_event_budget_body()
+            .Accepted => command_entry_event_accepted_body()
+        }
+    }
+    match body {
+        .Malformed => command_entry_duplicate_body()
+        .OverLimit => command_entry_nested_body()
+        .Accepted => r#"{"tenant_id":"acme"}"#
+    }
+}
+
+priv fn command_role_holds(s: CommandRoleCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let server = transport_fixture(if s.surface == .Rpc { "/entry-role-model-rpc.db" } else { "/entry-role-model-events.db" })?
+    server.keys.insert("source",Principal { role:.Worker,tenant:"acme",actor:"monitor" })
+    server.keys.insert("entry-admin",Principal { role:.Admin,tenant:"acme",actor:"entry-admin" })
+    if s.tenant == .Suspended {
+        let suspension = field("status","SUSPENDED")
+        suspension.number("expected_version",1)
+        let _ = test_owner(server.clone(),.UpdateTenant,suspension)?
+    }
+    let before = std.json.encode(order_storage(server)?)
+    let response = command_entry_request(server.clone(),role_target(s.surface),role_body(s.surface,s.body),role_token(s.surface,s.actor))
+    if response.error.is_some() { return false }
+    let expected_status: u16 = match s.actor {
+        .Missing | .WrongToken => 401
+        .WrongRole => 403
+        .Authorized => if s.tenant == .Suspended { 403 }
+            else { match s.body {
+                .Malformed | .OverLimit => 400
+                .Accepted => if s.surface == .Rpc { 200 } else { 202 }
+            } }
+    }
+    if response.status != expected_status { return false }
+    let answer = response.json<Doc>()?
+    let unchanged = std.json.encode(order_storage(server)?) == before
+    if expected_status == 401 {
+        return answer.text("code") == "unauthenticated" && unchanged
+    }
+    if expected_status == 403 {
+        return answer.text("code") == "permission_denied" && unchanged
+    }
+    if expected_status == 400 {
+        let message = if s.body == .Malformed { "duplicate JSON member" } else { "JSON nesting exceeds 16 levels" }
+        return answer.text("code") == "invalid_argument" && answer.text("message").contains(message) && unchanged
+    }
+    if s.surface == .Rpc { return unchanged }
+    !answer.text("alarmId").is_empty() && !unchanged
+}
+
+impl verify.Model<CommandRoleCase,CommandRoleStep> for CommandRoleModel {
+    fn init(_m: Self,mut out: Vec<CommandRoleCase>) { out.push(CommandRoleCase {}) }
+    fn actions(_m: Self,_s: CommandRoleCase,mut out: Vec<CommandRoleStep>) {
+        for x in RoleSurface.values() { out.push(.Surface(x)) }
+        for x in RoleActor.values() { out.push(.Actor(x)) }
+        for x in RoleTenant.values() { out.push(.Tenant(x)) }
+        for x in RoleBody.values() { out.push(.Body(x)) }
+    }
+    fn step(_m: Self,s: CommandRoleCase,a: CommandRoleStep) -> Option<CommandRoleCase> {
+        let next = s
+        match a {
+            .Surface(x) => next.surface = x
+            .Actor(x) => next.actor = x
+            .Tenant(x) => next.tenant = x
+            .Body(x) => next.body = x
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CommandRoleCase,mut errors: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            command_role_holds(s) ?? false
+        }
+        if !ok { errors.push(verify.FailureId.invariant("CommandRole",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: RPC and CloudEvents check capability and known tenant status before body preflight" {
+    let spec = verify.spec<CommandRoleModel,CommandRoleCase,CommandRoleStep>(CommandRoleModel {})
+    let run = spec.try_explore(.{ name:"CommandRole",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 528
+}
+
+@derive(Copy)
+priv struct CommandOrderModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OrderActor { Missing, WrongToken, Authorized, WrongRole }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OrderBody { Malformed, OverLimit }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CommandOrderCase {
+    priv actor: OrderActor = .Missing
+    priv body: OrderBody = .Malformed
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CommandOrderStep { Actor(OrderActor), Body(OrderBody) }
+
+impl verify.Named<CommandOrderStep> for CommandOrderModel {
+    fn action_name(_m: Self,a: CommandOrderStep) -> str { std.text.show(a) }
+}
+
+priv fn command_order_holds(s: CommandOrderCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let server = transport_fixture("/entry-order-model.db")?
+    let before = std.json.encode(order_storage(server)?)
+    let token = match s.actor {
+        .Missing => ""
+        .WrongToken => "wrong-token-for-entry-tests-0001"
+        .Authorized => TEST_OWNER.clone()
+        .WrongRole => TEST_CLIENT.clone()
+    }
+    let body = match s.body {
+        .Malformed => command_entry_duplicate_body()
+        .OverLimit => command_entry_nested_body()
+    }
+    let response = command_entry_request(server.clone(),"/rpc/NotACommand",body,token)
+    if response.error.is_some() { return false }
+    let expected_status: u16 = if s.actor is .Missing | .WrongToken { 401 } else { 404 }
+    if response.status != expected_status { return false }
+    let answer = response.json<Doc>()?
+    let expected_code = if expected_status == 401 { "unauthenticated" } else { "not_found" }
+    answer.text("code") == expected_code && std.json.encode(order_storage(server)?) == before
+}
+
+impl verify.Model<CommandOrderCase,CommandOrderStep> for CommandOrderModel {
+    fn init(_m: Self,mut out: Vec<CommandOrderCase>) { out.push(CommandOrderCase {}) }
+    fn actions(_m: Self,_s: CommandOrderCase,mut out: Vec<CommandOrderStep>) {
+        for x in OrderActor.values() { out.push(.Actor(x)) }
+        for x in OrderBody.values() { out.push(.Body(x)) }
+    }
+    fn step(_m: Self,s: CommandOrderCase,a: CommandOrderStep) -> Option<CommandOrderCase> {
+        let next = s
+        match a {
+            .Actor(x) => next.actor = x
+            .Body(x) => next.body = x
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CommandOrderCase,mut errors: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            command_order_holds(s) ?? false
+        }
+        if !ok { errors.push(verify.FailureId.invariant("CommandOrder",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: RPC authentication and unknown operation precede capability and body checks" {
+    let spec = verify.spec<CommandOrderModel,CommandOrderCase,CommandOrderStep>(CommandOrderModel {})
+    let run = spec.try_explore(.{ name:"CommandOrder",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 8 && run.space.generated_edges() == 48
+}
+
+@derive(Copy)
+priv struct ScimPreflightModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ScimSurface { Rpc, Http }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ScimTokenState { Active, Revoked, Expired, Forged, CrossTenant }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ScimTenantState { Active, Suspended, Uninitialized }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ScimBodyState { Malformed, OverLimit, Accepted }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ScimPreflightCase {
+    priv surface: ScimSurface = .Rpc
+    priv token: ScimTokenState = .Active
+    priv tenant: ScimTenantState = .Active
+    priv body: ScimBodyState = .Accepted
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ScimPreflightStep { Surface(ScimSurface), Token(ScimTokenState), Tenant(ScimTenantState), Body(ScimBodyState) }
+
+impl verify.Named<ScimPreflightStep> for ScimPreflightModel {
+    fn action_name(_m: Self,a: ScimPreflightStep) -> str { std.text.show(a) }
+}
+
+priv fn scim_drop_provider(s: Server) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(s.path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("DELETE FROM tenants WHERE id='_provider'")?
+}
+
+priv fn scim_preflight_body(surface: ScimSurface,body: ScimBodyState) -> str {
+    if surface == .Rpc {
+        return match body {
+            .Malformed => command_entry_duplicate_body()
+            .OverLimit => command_entry_nested_body()
+            .Accepted => r#"{"tenant_id":"acme"}"#
+        }
+    }
+    match body {
+        .Malformed => r#"{"userName":"duplicate","urn:example":{"Name":1,"name":2}}"#
+        .OverLimit => "{\"userName\":\"nested\",\"extra\":${command_entry_nested()}}"
+        .Accepted => r#"{"userName":"model@example.invalid"}"#
+    }
+}
+
+priv fn scim_preflight_holds(s: ScimPreflightCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault,std.json.Bad,std.Malformed,bsqlite.Error,std.sys.IoError } {
+    let server = transport_fixture(if s.surface == .Rpc { "/entry-scim-preflight-rpc.db" } else { "/entry-scim-preflight-http.db" })?
+    let owner = Principal { role:.Owner, tenant:"*", actor:"tester" }
+    let west = field("slug","west")
+    west.set("display_name","West")
+    let _ = run_command(server.path,server.secret,owner,.CreateTenant,west)?
+    let issued = test_owner(server.clone(),.CreateScimToken,field("ttl_seconds",60u64))?
+    let token = issued.require("plaintext_bearer_token")?
+    let token_id = issued.require("token_id")?
+    if s.token == .Revoked {
+        let _ = test_owner(server.clone(),.RevokeScimToken,field("token_id",token_id))?
+    }
+    if s.tenant == .Suspended {
+        let suspension = field("status","SUSPENDED")
+        suspension.number("expected_version",1)
+        let _ = test_owner(server.clone(),.UpdateTenant,suspension)?
+    }
+    if s.token == .Expired { std.sim.ClockCtrl.advance(60000000000) }
+    if s.tenant == .Uninitialized { scim_drop_provider(server.clone())? }
+    let bearer = if s.token == .Forged { "scim.acme.forged.signature" }
+        else if s.token == .CrossTenant { token.replace("scim.acme.","scim.west.") }
+        else { token.clone() }
+    let target = if s.surface == .Rpc { "/rpc/GetScimServiceProviderConfig" } else { "/scim/v2/Users" }
+    if s.tenant == .Uninitialized {
+        let before = std.sys.Fs.read(server.path)?
+        let response = command_entry_request(server.clone(),target,scim_preflight_body(s.surface,s.body),bearer)
+        if response.error.is_some() || response.status != 503 ||
+            std.sys.Fs.read(server.path)? != before { return false }
+        let answer = response.json<Doc>()?
+        if s.surface == .Rpc { return answer.text("code") == "store_uninitialized" }
+        return answer.text("status") == "503" && answer.text("detail") == "database has no provider directory"
+    }
+    let before = inspect_store(server.path,server.secret,"")?
+    let response = command_entry_request(server.clone(),target,scim_preflight_body(s.surface,s.body),bearer)
+    if response.error.is_some() { return false }
+    let changed = inspect_store(server.path,server.secret,"")? != before
+    if s.tenant == .Suspended || s.token != .Active {
+        if response.status != 403 || changed { return false }
+        let answer = response.json<Doc>()?
+        if s.surface == .Rpc { return answer.text("code") == "permission_denied" }
+        return answer.text("status") == "403" && answer.text("detail") == "access denied"
+    }
+    if s.body is .Malformed | .OverLimit {
+        if response.status != 400 || changed { return false }
+        let answer = response.json<Doc>()?
+        if s.surface == .Rpc { return answer.text("code") == "invalid_argument" }
+        return answer.text("status") == "400"
+    }
+    if s.surface == .Rpc { return response.status == 200 && !changed }
+    response.status == 201 && changed
+}
+
+impl verify.Model<ScimPreflightCase,ScimPreflightStep> for ScimPreflightModel {
+    fn init(_m: Self,mut out: Vec<ScimPreflightCase>) { out.push(ScimPreflightCase {}) }
+    fn actions(_m: Self,_s: ScimPreflightCase,mut out: Vec<ScimPreflightStep>) {
+        for x in ScimSurface.values() { out.push(.Surface(x)) }
+        for x in ScimTokenState.values() { out.push(.Token(x)) }
+        for x in ScimTenantState.values() { out.push(.Tenant(x)) }
+        for x in ScimBodyState.values() { out.push(.Body(x)) }
+    }
+    fn step(_m: Self,s: ScimPreflightCase,a: ScimPreflightStep) -> Option<ScimPreflightCase> {
+        let next = s
+        match a {
+            .Surface(x) => next.surface = x
+            .Token(x) => next.token = x
+            .Tenant(x) => next.tenant = x
+            .Body(x) => next.body = x
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ScimPreflightCase,mut errors: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            scim_preflight_holds(s) ?? false
+        }
+        if !ok { errors.push(verify.FailureId.invariant("ScimPreflight",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: SCIM RPC and HTTP verify the token and tenant before query and body preflight" {
+    let spec = verify.spec<ScimPreflightModel,ScimPreflightCase,ScimPreflightStep>(ScimPreflightModel {})
+    let run = spec.try_explore(.{ name:"ScimPreflight",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 90 && run.space.generated_edges() == 1170
+}
