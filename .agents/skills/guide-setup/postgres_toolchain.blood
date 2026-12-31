@@ -1,0 +1,736 @@
+namespace postgres_toolchain
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Refusal { Host, Arch, Account, Prefix, Layout, Version, Library, Environment, Process }
+
+pub struct Toolchain {
+    pub version: str
+    pub bindir: str
+    pub libdir: str
+    pub sharedir: str
+}
+
+priv const VERSION_17: str = "17.12"
+priv const VERSION_18: str = "18.7"
+pub const CHILD_TIMEOUT_NS: u64 = 120_000_000_000
+
+/// Maps an observed child wait result to the command decision: a completed exit is ready to
+/// close, while `None` (deadline or cancelled task scope) maps to the typed `Process` refusal.
+pub fn child_wait_result(waited: Option<std.sys.Exit>) -> Result<std.sys.Exit, Refusal> {
+    match waited {
+        .Some(exit) => .Ok(exit),
+        .None => .Err(.Process),
+    }
+}
+
+/// Maps a simulated `Process.run_status` output to the command decision: a timed-out run maps to
+/// the typed `Process` refusal, while any other output reaches the caller's status checks.
+pub fn command_output_result(move output: std.sys.Output) -> Result<std.sys.Output, Refusal> {
+    if output.timed_out { .Err(.Process) } else { .Ok(output) }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ProbeStreamRead { Data, Eof, Failed }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ProbeStreamStep { ReadStdout, ReadStderr, Complete, Abort }
+
+/// Per-stream cap for validator probe output. Real probes are short version, path and `ldd` lines;
+/// 64 KiB leaves ample room while rejecting a wrong or noisy prefix tool before UTF-8 decoding.
+priv const PROBE_STREAM_LIMIT_BYTES: u64 = 65_536u64;
+
+/// Whether both captured streams fit the target probe cap. The locked library may have queued up to
+/// `std.sys.MAX_CAPTURE_BYTES` per stream during `wait_within`; this target check rejects excess
+/// before decoding and is intentionally separate from that internal ceiling.
+priv fn probe_streams_within_limit(stdout_len: u64, stderr_len: u64) -> bool {
+    stdout_len <= PROBE_STREAM_LIMIT_BYTES && stderr_len <= PROBE_STREAM_LIMIT_BYTES
+}
+
+/// Advances the bounded probe drain one read at a time. A failed read, cancellation, expired
+/// deadline or excess output aborts; EOF closes only the stream just read, so the other captured
+/// stream is drained before completion.
+priv fn probe_drain_action(
+    stdout_open: bool,
+    stderr_open: bool,
+    read: ProbeStreamRead,
+    stdout_len: u64,
+    stderr_len: u64,
+    cancelled: bool,
+    left: u64,
+) -> ProbeStreamStep {
+    if cancelled || left == 0u64 || !probe_streams_within_limit(stdout_len,stderr_len) { return .Abort }
+    if read == .Failed { return .Abort }
+    if stdout_open {
+        if read == .Data { return .ReadStdout }
+        if stderr_open { return .ReadStderr }
+        return .Complete
+    }
+    if stderr_open && read == .Data { return .ReadStderr }
+    .Complete
+}
+
+@derive(Copy,Eq,Show)
+priv struct ProbeLoopState {
+    priv stdout_open: bool
+    priv stderr_open: bool
+}
+
+@derive(Copy,Eq,Show)
+priv enum ProbeLoopStep {
+    Abort
+    Complete
+    ReadStdout(ProbeLoopState)
+    ReadStderr(ProbeLoopState)
+}
+
+/// Advance the production drain loop's stream state through one observed read. The production loop
+/// and the finite model both call this function; only the loop performs I/O and abort.
+priv fn probe_drain_step(state: ProbeLoopState,read: ProbeStreamRead,stdout_len: u64,stderr_len: u64,cancelled: bool,left: u64) -> ProbeLoopStep {
+    match probe_drain_action(state.stdout_open,state.stderr_open,read,stdout_len,stderr_len,cancelled,left) {
+        .Abort => .Abort,
+        .Complete => .Complete,
+        .ReadStdout => .ReadStdout(state),
+        .ReadStderr => .ReadStderr(ProbeLoopState { stdout_open:false, stderr_open:true }),
+    }
+}
+
+/// Post-probe success gate: observe cancellation and the monotonic deadline after draining and
+/// require both streams within the target cap before returning success or decoding.
+priv fn probe_finish_ok(cancelled: bool, left: u64, stdout_len: u64, stderr_len: u64) -> bool {
+    !cancelled && left > 0u64 && probe_streams_within_limit(stdout_len,stderr_len)
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ProbePhase { BeforeSpawn, BeforeWait, AfterWait, BeforeDrain, BeforeRead, BeforeFinish }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ProbeFault { Clear, WaitNone, WaitError, Cancel, Expire }
+
+@derive(Copy,Eq,Show)
+priv struct ProbeObserver {
+    priv gate_at: Option<ProbePhase> = .None
+    priv fault_at: Option<ProbePhase> = .None
+    priv fault: ProbeFault = .Clear
+}
+
+/// Deterministic test observer for the native probe protocol. Production passes the default
+/// observer; a test can notify a shared atomic gate at one phase and/or inject a typed wait,
+/// cancellation or expiry fault at one phase without relying on scheduler timing.
+priv fn probe_observe(observer: ProbeObserver, phase: ProbePhase, gate: std.sync.Atomic<u64>) -> ProbeFault {
+    if observer.gate_at is .Some(at) && at == phase {
+        gate.store(1u64,std.sync.Ordering.Release)
+    }
+    if observer.fault_at is .Some(at) && at == phase {
+        return observer.fault
+    }
+    .Clear
+}
+
+priv fn probe_fault_aborts(fault: ProbeFault) -> bool {
+    fault is .Cancel || fault is .Expire || fault is .WaitError || fault is .WaitNone
+}
+
+/// Pre-spawn and pre-wait launch gate: cancellation, a zero or expired monotonic budget, or a
+/// typed observer fault refuses before any child is spawned or waited on.
+priv fn probe_launch_ok(cancelled: bool, left: u64, fault: ProbeFault) -> bool {
+    !cancelled && left > 0u64 && !probe_fault_aborts(fault)
+}
+
+priv struct ProbeCapture {
+    priv status: std.sys.Exit
+    priv stdout: std.bytes.Bytes
+    priv stderr: std.bytes.Bytes
+    priv elapsed_ms: u64
+}
+
+priv fn valid_version(version: str) -> bool {
+    version == VERSION_17 || version == VERSION_18
+}
+
+priv fn valid_user(user: str) -> bool {
+    if user.is_empty() || user.len() > 63 || user == "root" || user == "openmsp" || user.starts_with("pg_") {
+        return false
+    }
+    for i in 0..user.len() {
+        let c = user.byte(i)
+        if !std.text.is_ascii_alpha(c) && c != '_' && !(i > 0 && (std.text.is_ascii_digit(c) || c == '-')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decimal_uid(line: str) -> Option<u32> {
+    if line.is_empty() { return .None }
+    for i in 0..line.len() {
+        if !std.text.is_ascii_digit(line.byte(i)) { return .None }
+    }
+    let value = std.num.parse_u32(line) ?? return .None
+    .Some(value)
+}
+
+priv fn environment_clean() -> bool needs { std.sys.Env } {
+    for item in std.sys.Env.vars_bytes() {
+        let name = item.key.view_of()
+        if std.bytes.starts_with(name,b"PG") || std.bytes.starts_with(name,b"OPENMSP_") ||
+            std.bytes.starts_with(name,b"LD_") || std.bytes.starts_with(name,b"DYLD_") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bad_path_byte(c: u8) -> bool {
+    c <= 32u8 || c == 127u8 || c == ':' || c == ';' || c == '$'
+}
+
+priv fn sealed_prefix(prefix: str) -> bool {
+    if prefix.len() < 2 || !std.path.is_abs_in(.Posix,prefix) || std.path.normalize_in(.Posix,prefix) != prefix {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if bad_path_byte(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn sealed_child(prefix: str, path: str) -> bool {
+    if !path.starts_with("$prefix/") || std.path.normalize_in(.Posix,path) != path { return false }
+    for i in 0..path.len() {
+        if bad_path_byte(path.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_inside(root: str, path: str) -> bool {
+    path.starts_with("$root/")
+}
+
+/// Validator children never read stdin. Null gives every child EOF instead of a live parent pipe;
+/// stdout and stderr remain separately captured and the child keeps its own process group.
+priv fn probe_spawn_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+}
+
+/// Runs the native bounded probe. The launch gate observes `BeforeSpawn` and checks cancellation,
+/// positive remaining monotonic budget and typed faults before spawning; after spawn, `BeforeWait`
+/// applies the same gate before waiting. A single `defer` abort owns the spawned child handle on
+/// every structured exit (wait error/None, pre-read, drain abort, finish gate or success); accepted
+/// output bytes are returned before UTF-8 decoding in the caller. `abort` releases the direct
+/// child and signals only a retained owned process group; it cannot report kill failure or reap
+/// escaped/orphaned descendants, so success does not prove the group empty when a held-pipe
+/// descendant was uncertain.
+priv fn probe_capture_native(
+    cmd: std.sys.Command,
+    budget_ns: u64,
+    observer: ProbeObserver,
+    gate: std.sync.Atomic<u64>,
+) -> Result<ProbeCapture, Refusal> needs { std.sys.Process } {
+    let started = std.perf.now_ns()
+    let deadline = started.saturating_add(budget_ns)
+    let spawn_fault = probe_observe(observer,.BeforeSpawn,gate)
+    let spawn_left = std.u64.saturating_sub(deadline,std.perf.now_ns())
+    if !probe_launch_ok(std.tasks.scope_cancelled(),spawn_left,spawn_fault) {
+        return .Err(.Process)
+    }
+    let child: std.sys.IoChild = match try std.sys.spawn_io(cmd, probe_spawn_options()) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(.Process),
+    }
+    defer std.sys.IoChild.abort(move child)
+    let wait_fault = probe_observe(observer,.BeforeWait,gate)
+    let wait_left = std.u64.saturating_sub(deadline,std.perf.now_ns())
+    if !probe_launch_ok(std.tasks.scope_cancelled(),wait_left,wait_fault) {
+        return .Err(.Process)
+    }
+    let waited: Option<std.sys.Exit> = match try std.sys.IoChild.wait_within(mut child, wait_left) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(.Process),
+    }
+    let after_wait = probe_observe(observer,.AfterWait,gate)
+    if probe_fault_aborts(after_wait) { return .Err(.Process) }
+    let exit = match child_wait_result(waited) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let drain = ProbeLoopState { stdout_open: true, stderr_open: true }
+    loop {
+        let left = std.u64.saturating_sub(deadline,std.perf.now_ns())
+        let before_drain = probe_observe(observer,.BeforeDrain,gate)
+        if left == 0u64 || std.tasks.scope_cancelled() || probe_fault_aborts(before_drain) {
+            return .Err(.Process)
+        }
+        let read_fault = probe_observe(observer,.BeforeRead,gate)
+        if probe_fault_aborts(read_fault) { return .Err(.Process) }
+        let read = if drain.stdout_open {
+            match try std.sys.IoChild.read_stdout_within(mut child,mut stdout,left) {
+                .Ok(0u64) => ProbeStreamRead.Eof
+                .Ok(_) => ProbeStreamRead.Data
+                .Err(_) => ProbeStreamRead.Failed
+            }
+        } else if drain.stderr_open {
+            match try std.sys.IoChild.read_stderr_within(mut child,mut stderr,left) {
+                .Ok(0u64) => ProbeStreamRead.Eof
+                .Ok(_) => ProbeStreamRead.Data
+                .Err(_) => ProbeStreamRead.Failed
+            }
+        } else {
+            break
+        }
+        let left_after = std.u64.saturating_sub(deadline,std.perf.now_ns())
+        match probe_drain_step(drain,read,stdout.len(),stderr.len(),std.tasks.scope_cancelled(),left_after) {
+            .Abort => return .Err(.Process),
+            .Complete => break,
+            .ReadStdout(next) => { drain = next },
+            .ReadStderr(next) => { drain = next },
+        }
+    }
+    let left = std.u64.saturating_sub(deadline,std.perf.now_ns())
+    let finish_fault = probe_observe(observer,.BeforeFinish,gate)
+    let finish_cancelled = std.tasks.scope_cancelled() ||
+        (probe_fault_aborts(finish_fault) && !(finish_fault is .Expire))
+    let finish_left = if finish_fault is .Expire { 0u64 } else { left }
+    if !probe_finish_ok(finish_cancelled,finish_left,stdout.len(),stderr.len()) {
+        return .Err(.Process)
+    }
+    let now = std.perf.now_ns()
+    let elapsed_ms = if now > started { (now - started) / 1_000_000u64 } else { 0u64 }
+    // Public read_*_within drain both captured streams under the remaining monotonic deadline
+    // and task-scope cancellation. The target enforces a 64 KiB cap per stream before decoding;
+    // locked wait_within/read_*_within may internally queue/copy up to MAX_CAPTURE_BYTES first.
+    .Ok(ProbeCapture { status:exit, stdout, stderr, elapsed_ms })
+}
+
+priv fn execute_command_budget_observed(
+    cmd: std.sys.Command,
+    budget_ns: u64,
+    observer: ProbeObserver,
+    gate: std.sync.Atomic<u64>,
+) -> Result<std.sys.Output, Refusal> needs { std.sys.Process } {
+    let cmd = cmd.clone()
+    cmd.timeout_ns = budget_ns
+    if std.sys.allows_native_spawn() {
+        let capture = match probe_capture_native(cmd,budget_ns,observer,gate) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error),
+        }
+        let ProbeCapture { status, stdout, stderr, elapsed_ms } = move capture
+        .Ok(std.sys.Output {
+            status,
+            stdout:stdout.into_str_lossy(),
+            stderr:stderr.into_str_lossy(),
+            timed_out:false,
+            elapsed_ms,
+        })
+    } else {
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(value) => command_output_result(move value),
+            .Err(_) => .Err(.Process),
+        }
+    }
+}
+
+priv fn execute_command_budget(cmd: std.sys.Command, budget_ns: u64) -> Result<std.sys.Output, Refusal> needs { std.sys.Process } {
+    let gate = std.sync.Atomic.new(0u64)
+    execute_command_budget_observed(cmd,budget_ns,ProbeObserver {}, gate)
+}
+
+priv fn execute_command(cmd: std.sys.Command) -> Result<std.sys.Output, Refusal> needs { std.sys.Process } {
+    execute_command_budget(cmd,CHILD_TIMEOUT_NS)
+}
+
+priv fn run_command(program: str, args: Vec<str>, env: Vec<str>) -> Result<std.sys.Output, Refusal> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = CHILD_TIMEOUT_NS
+    cmd.env = .Some(env.clone())
+    let output = match execute_command(cmd) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    if output.timed_out || !(output.status is .Code { code:0 }) || !output.stderr.is_empty() {
+        return .Err(.Process)
+    }
+    .Ok(output)
+}
+
+priv fn single_line(stdout: str) -> Result<str, Refusal> {
+    if stdout.len() == 0 || !stdout.ends_with("\n") { return .Err(.Process) }
+    let line = stdout[0..stdout.len()-1].clone()
+    if line.is_empty() || line.contains("\n") || line.contains("\r") || line != std.text.trim(line) {
+        return .Err(.Process)
+    }
+    .Ok(line)
+}
+
+priv fn run_line(program: str, args: Vec<str>, env: Vec<str>) -> Result<str, Refusal> needs { std.sys.Process } {
+    let output = match run_command(program,args,env) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    single_line(output.stdout)
+}
+
+priv fn config_line(program: str, option: str, env: Vec<str>) -> Result<str, Refusal> needs { std.sys.Process } {
+    let args: Vec<str> = [option.clone()]
+    run_line(program,args,env)
+}
+
+priv fn base_env() -> Vec<str> {
+    ["PATH=/usr/bin:/bin","LC_ALL=C","TZ=UTC"]
+}
+
+@derive(Copy,Eq,Show)
+priv struct AccessEvidence {
+    priv uid: u32
+    priv mode: u16
+}
+
+priv fn stat_evidence(path: str) -> Option<AccessEvidence> needs { std.sys.Process } {
+    let args: Vec<str> = ["-c","%u:%f","--",path.clone()]
+    let output = match run_command("/usr/bin/stat",args,base_env()) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    let line = match single_line(output.stdout) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    let pair = std.text.split_once(line,":") ?? return .None
+    let uid = std.num.parse_u32(pair.before) ?? return .None
+    let raw = std.num.parse_u64_radix(pair.after,16u8) ?? return .None
+    if raw > 65535u64 { return .None }
+    .Some(AccessEvidence { uid, mode:raw.to_u16() })
+}
+
+priv fn kind_from_mode(mode: u16) -> std.sys.FileKind {
+    let format = mode & 0o170000u16
+    if format == 0o040000u16 { .Dir }
+    else if format == 0o100000u16 { .File }
+    else if format == 0o120000u16 { .Symlink }
+    else { .Other }
+}
+
+priv fn secure_entry(uid: u32, path: str, expected: std.sys.FileKind, allow_symlink: bool) -> bool needs { std.sys.Process } {
+    let evidence = stat_evidence(path) ?? return false
+    if evidence.uid != uid { return false }
+    let kind = kind_from_mode(evidence.mode)
+    if kind == .Symlink { return allow_symlink }
+    if (evidence.mode & 0o022u16) != 0u16 { return false }
+    kind == expected
+}
+
+priv fn secure_path(prefix: str, uid: u32, path: str, expected: std.sys.FileKind,
+    allow_leaf_link: bool, allow_component_link: bool) -> bool needs { std.sys.Process } {
+    if !path.starts_with("$prefix/") || std.path.normalize_in(.Posix,path) != path { return false }
+    let rest = path[prefix.len()+1..].clone()
+    let parts = rest.split("/")
+    if parts.is_empty() { return false }
+    let current = prefix.clone()
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part == "." || part == ".." { return false }
+        current.push("/")
+        current.push(part)
+        let last = i + 1 == parts.len()
+        if last {
+            if !secure_entry(uid,current,expected,allow_leaf_link) { return false }
+        } else {
+            if !secure_entry(uid,current,.Dir,allow_component_link) { return false }
+        }
+    }
+    true
+}
+
+priv fn secure_contained_file(prefix: str, uid: u32, root: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let resolved = std.sys.Fs.resolve(path) ?? return false
+    if !is_inside(root,resolved) || !is_inside(prefix,resolved) { return false }
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    if info.kind != .File || info.len == 0 { return false }
+    secure_path(prefix,uid,path,.File,true,true) &&
+        secure_path(prefix,uid,resolved,.File,false,false)
+}
+
+@derive(Copy)
+priv enum IdentityClaim {
+    Process
+    Claim(Option<u32>)
+}
+
+pub fn verify_toolchain_on(
+    prefix: str,
+    user: str,
+    os: std.os.Os,
+    arch: Option<std.os.CpuArch>,
+    uid: Option<u32>,
+    expected_version: str = ""
+) -> Result<Toolchain, Refusal> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    verify_toolchain_claim(prefix,user,os,arch,.Claim(uid),expected_version)
+}
+
+priv fn verify_toolchain_for(
+    prefix: str,
+    user: str,
+    os: std.os.Os,
+    arch: Option<std.os.CpuArch>,
+    claim: IdentityClaim,
+    expected_version: str
+) -> Result<Toolchain, Refusal> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match claim {
+        .Process => verify_toolchain_claim(prefix,user,os,arch,.Process,expected_version)
+        .Claim(uid) => verify_toolchain_on(prefix,user,os,arch,uid,expected_version)
+    }
+}
+
+priv fn verify_toolchain_claim(
+    prefix: str,
+    user: str,
+    os: std.os.Os,
+    arch: Option<std.os.CpuArch>,
+    claim: IdentityClaim,
+    expected_version: str
+) -> Result<Toolchain, Refusal> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if os != .Linux { return .Err(.Host) }
+    if !(arch is .Some(.X86_64)) { return .Err(.Arch) }
+    let claimed: Option<u32> = match claim {
+        .Claim(uid) => {
+            let value = match uid {
+                .Some(value) => value
+                .None => return .Err(.Account)
+            }
+            if value == 0 { return .Err(.Account) }
+            .Some(value)
+        }
+        .Process => .None
+    }
+    if !valid_user(user) { return .Err(.Account) }
+    if expected_version != "" && !valid_version(expected_version) { return .Err(.Version) }
+    if !environment_clean() { return .Err(.Environment) }
+    let base = base_env()
+    let effective_text = match run_line("/usr/bin/id",["-u"],base.clone()) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let effective = decimal_uid(effective_text) ?? return .Err(.Process)
+    let real_text = match run_line("/usr/bin/id",["-ru"],base.clone()) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let real = decimal_uid(real_text) ?? return .Err(.Process)
+    let account = match run_line("/usr/bin/id",["-un"],base.clone()) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let id = match claimed {
+        .Some(value) => value
+        .None => effective
+    }
+    if id == 0 || effective != id || real != effective || account != user { return .Err(.Account) }
+    if !sealed_prefix(prefix) { return .Err(.Prefix) }
+    let resolved_prefix = std.sys.Fs.resolve(prefix) ?? return .Err(.Prefix)
+    if resolved_prefix != prefix { return .Err(.Prefix) }
+    let prefix_info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(prefix)) ?? return .Err(.Prefix)
+    if prefix_info.kind != .Dir || !secure_entry(id,prefix,.Dir,false) { return .Err(.Prefix) }
+
+    let initial_bindir = "$prefix/bin"
+    if !sealed_child(prefix,initial_bindir) { return .Err(.Layout) }
+    let resolved_initial_bindir = std.sys.Fs.resolve(initial_bindir) ?? return .Err(.Layout)
+    if !is_inside(resolved_prefix,resolved_initial_bindir) { return .Err(.Layout) }
+    let initial_bindir_info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(initial_bindir)) ?? return .Err(.Layout)
+    if initial_bindir_info.kind != .Dir ||
+        !secure_path(prefix,id,initial_bindir,.Dir,true,true) ||
+        !secure_path(prefix,id,resolved_initial_bindir,.Dir,false,false) {
+        return .Err(.Layout)
+    }
+    let pg_config = "$prefix/bin/pg_config"
+    if !sealed_child(prefix,pg_config) ||
+        !secure_contained_file(prefix,id,resolved_initial_bindir,pg_config) {
+        return .Err(.Layout)
+    }
+
+    let config_version = match config_line(pg_config,"--version",base.clone()) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let qualified = if config_version == "PostgreSQL 17.12" {
+        VERSION_17.clone()
+    } else if config_version == "PostgreSQL 18.7" {
+        VERSION_18.clone()
+    } else {
+        return .Err(.Version)
+    }
+    if expected_version != "" && expected_version != qualified { return .Err(.Version) }
+    let expected = if expected_version == "" { qualified.clone() } else { expected_version.clone() }
+
+    let bindir = match config_line(pg_config,"--bindir",base.clone()) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    if bindir != "$prefix/bin" { return .Err(.Layout) }
+    let resolved_bindir = std.sys.Fs.resolve(bindir) ?? return .Err(.Layout)
+    if !is_inside(resolved_prefix,resolved_bindir) || resolved_bindir != resolved_initial_bindir {
+        return .Err(.Layout)
+    }
+    let bindir_info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved_bindir)) ?? return .Err(.Layout)
+    if bindir_info.kind != .Dir { return .Err(.Layout) }
+
+    let libdir = match config_line(pg_config,"--libdir",base.clone()) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    if !sealed_child(prefix,libdir) { return .Err(.Layout) }
+    let resolved_libdir = std.sys.Fs.resolve(libdir) ?? return .Err(.Layout)
+    if !is_inside(resolved_prefix,resolved_libdir) { return .Err(.Layout) }
+    let libdir_info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved_libdir)) ?? return .Err(.Layout)
+    if libdir_info.kind != .Dir ||
+        !secure_path(prefix,id,libdir,.Dir,true,true) ||
+        !secure_path(prefix,id,resolved_libdir,.Dir,false,false) {
+        return .Err(.Layout)
+    }
+
+    let sharedir = match config_line(pg_config,"--sharedir",base.clone()) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    if !sealed_child(prefix,sharedir) { return .Err(.Layout) }
+    let resolved_sharedir = std.sys.Fs.resolve(sharedir) ?? return .Err(.Layout)
+    if !is_inside(resolved_prefix,resolved_sharedir) { return .Err(.Layout) }
+    let sharedir_info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved_sharedir)) ?? return .Err(.Layout)
+    if sharedir_info.kind != .Dir ||
+        !secure_path(prefix,id,sharedir,.Dir,true,true) ||
+        !secure_path(prefix,id,resolved_sharedir,.Dir,false,false) {
+        return .Err(.Layout)
+    }
+
+    let libpq_so = "$libdir/libpq.so"
+    let libpq_so5 = "$libdir/libpq.so.5"
+    let resolved_libpq = std.sys.Fs.resolve(libpq_so5) ?? return .Err(.Library)
+    let resolved_libpq_so = std.sys.Fs.resolve(libpq_so) ?? return .Err(.Library)
+    if !is_inside(resolved_libdir,resolved_libpq) || !is_inside(resolved_prefix,resolved_libpq) ||
+        !is_inside(resolved_libdir,resolved_libpq_so) || !is_inside(resolved_prefix,resolved_libpq_so) ||
+        resolved_libpq != resolved_libpq_so {
+        return .Err(.Library)
+    }
+    for library in [libpq_so.clone(),libpq_so5.clone()] {
+        let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(library)) ?? return .Err(.Library)
+        if info.kind != .File || info.len == 0 { return .Err(.Library) }
+        let resolved = std.sys.Fs.resolve(library) ?? return .Err(.Library)
+        if !is_inside(resolved_libdir,resolved) || !is_inside(resolved_prefix,resolved) {
+            return .Err(.Library)
+        }
+    }
+    if !secure_path(prefix,id,libpq_so,.File,true,true) ||
+        !secure_path(prefix,id,libpq_so5,.File,true,true) ||
+        !secure_path(prefix,id,resolved_libpq,.File,false,false) {
+        return .Err(.Library)
+    }
+
+    for tool in ["postgres","initdb","psql","pg_dump","pg_restore"] {
+        let path = "$prefix/bin/$tool"
+        if !sealed_child(prefix,path) ||
+            !secure_contained_file(prefix,id,resolved_bindir,path) {
+            return .Err(.Layout)
+        }
+    }
+    let tool_env = base.clone()
+    tool_env.push("LD_LIBRARY_PATH=$libdir")
+    for tool in ["postgres","initdb","psql","pg_dump","pg_restore"] {
+        let version = match run_line("$prefix/bin/$tool",["--version"],tool_env) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        if version != "$tool (PostgreSQL) $expected" { return .Err(.Version) }
+    }
+
+    let linkage = match run_command("/usr/bin/ldd",["$prefix/bin/psql"],tool_env.clone()) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let expected_libpq = std.sys.Fs.resolve(libpq_so5) ?? return .Err(.Library)
+    let found = false
+    for raw_line in std.text.lines(linkage.stdout) {
+        let text = std.text.trim(raw_line)
+        let prefix_text = "libpq.so.5 => "
+        if !text.starts_with(prefix_text) { continue }
+        if found { return .Err(.Library) }
+        found = true
+        if !text.ends_with(")") { return .Err(.Library) }
+        let marker = " (0x"
+        let at = std.text.find_sub_in(text,0,text.len(),marker) ?? return .Err(.Library)
+        if at < prefix_text.len() { return .Err(.Library) }
+        let hex_start = at + marker.len()
+        let hex_end = text.len() - 1
+        if hex_end <= hex_start { return .Err(.Library) }
+        for i in hex_start..hex_end {
+            let c = text.byte(i)
+            if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F') {
+                return .Err(.Library)
+            }
+        }
+        let target = text[prefix_text.len()..at].clone()
+        if target.is_empty() { return .Err(.Library) }
+        let resolved_target = std.sys.Fs.resolve(target) ?? return .Err(.Library)
+        if resolved_target != expected_libpq ||
+            !is_inside(resolved_libdir,resolved_target) || !is_inside(resolved_prefix,resolved_target) {
+            return .Err(.Library)
+        }
+        if !secure_path(prefix,id,target,.File,true,true) ||
+            !secure_path(prefix,id,resolved_target,.File,false,false) {
+            return .Err(.Library)
+        }
+    }
+    if !found { return .Err(.Library) }
+    .Ok(Toolchain { version:expected.clone(), bindir, libdir, sharedir })
+}
+
+priv fn refusal_name(refusal: Refusal) -> str {
+    match refusal {
+        .Host => "host"
+        .Arch => "arch"
+        .Account => "account"
+        .Prefix => "prefix"
+        .Layout => "layout"
+        .Version => "version"
+        .Library => "library"
+        .Environment => "environment"
+        .Process => "process"
+    }
+}
+
+priv fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let args = std.os.args()
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln("Supply an absolute PostgreSQL prefix, the unprivileged OS account and the expected version 17.12 or 18.7.")
+        return 2
+    }
+    let prefix = args[0].clone()
+    let account = args[1].clone()
+    let expected = args[2].clone()
+    if !valid_version(expected) {
+        std.sys.Stdio.eprintln("Expected PostgreSQL version must be 17.12 or 18.7.")
+        return 2
+    }
+    match verify_toolchain_for(prefix,account,std.os.target(),std.os.host_arch_raw(),.Process,expected) {
+        .Ok(toolchain) => {
+            let report = "PostgreSQL ${toolchain.version} toolchain verified: bindir=${toolchain.bindir} libdir=${toolchain.libdir} sharedir=${toolchain.sharedir}\n"
+            std.sys.Stdio.write_out(report) ?? return 1
+            0
+        }
+        .Err(refusal) => {
+            std.sys.Stdio.eprintln("PostgreSQL toolchain verification failed: ${refusal_name(refusal)}")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    cli()
+}

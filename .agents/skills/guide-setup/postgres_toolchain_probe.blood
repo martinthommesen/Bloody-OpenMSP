@@ -1,0 +1,918 @@
+namespace postgres_toolchain
+
+// Focused native controls, boundary decisions and finite protocol proof for the bounded native
+// probe drain in postgres_toolchain.blood. Native controls use isolated /bin/sh children only and
+// never start PostgreSQL or signal a PID read from disk.
+
+priv const PROBE_HELD_PIPE_NS: u64 = 300_000_000
+priv const PROBE_WAIT_TIMEOUT_NS: u64 = 300_000_000
+priv const PROBE_EARLY_EXIT_NS: u64 = 1_000_000_000
+priv const PROBE_MARKER_WAIT_NS: u64 = 1_000_000_000
+priv const PROBE_MARKER_STEP_NS: u64 = 10_000_000
+priv const PROBE_CANCEL_WAIT_NS: u64 = 2_000_000_000
+
+// Every shell fixture uses bounded yielding waits: a descendant self-terminates within 2s if
+// never released, and a leader that never sees `ready` exits 1 within 2s instead of spinning.
+priv const PROBE_FIXTURE_EXIT: str = r#"(printf ready > "$3"; i=0; while [ ! -f "$2" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.01; done; printf leaked > "$1") >/dev/null 2>&1 &
+i=0; while [ ! -f "$3" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.01; done; [ -f "$3" ] || exit 1
+exit 0"#
+
+priv const PROBE_FIXTURE_HELD: str = r#"(printf ready > "$3"; i=0; while [ ! -f "$2" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.01; done; printf leaked > "$1") &
+i=0; while [ ! -f "$3" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.01; done; [ -f "$3" ] || exit 1
+exit 0"#
+
+priv const PROBE_FIXTURE_WAIT: str = r#"(printf ready > "$3"; i=0; while [ ! -f "$2" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.01; done; printf leaked > "$1") >/dev/null 2>&1 &
+i=0; while [ ! -f "$3" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.01; done; [ -f "$3" ] || exit 1
+i=0; while [ ! -f "$2" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.01; done"#
+
+priv const PROBE_FIXTURE_OVER_STDOUT: str = r#"(printf ready > "$3"; i=0; while [ ! -f "$2" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.01; done; printf leaked > "$1") >/dev/null 2>&1 &
+i=0; while [ ! -f "$3" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.01; done; [ -f "$3" ] || exit 1
+dd if=/dev/zero bs=65536 count=1 2>/dev/null
+printf x"#
+
+priv const PROBE_FIXTURE_OVER_STDERR: str = r#"(printf ready > "$3"; i=0; while [ ! -f "$2" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.01; done; printf leaked > "$1") >/dev/null 2>&1 &
+i=0; while [ ! -f "$3" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.01; done; [ -f "$3" ] || exit 1
+dd if=/dev/zero bs=65536 count=1 1>&2 2>/dev/null
+printf x >&2"#
+
+// Direct child marker: if this script is spawned at all, it writes `ready` immediately before
+// exiting. It uses only the shell builtin printf and has no descendant or release file.
+priv const PROBE_FIXTURE_SPAWN: str = r#"printf ready > "$1""#
+
+priv fn probe_shell(script: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c",script.clone()]
+    cmd.env = .Some(["PATH=/usr/bin:/bin","LC_ALL=C","TZ=UTC"])
+    cmd
+}
+
+priv fn probe_shell_args(script: str,args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    let argv: Vec<str> = ["-c",script.clone(),"probe"]
+    for arg in args { argv.push(arg.clone()) }
+    cmd.args = argv
+    cmd.env = .Some(["PATH=/usr/bin:/bin","LC_ALL=C","TZ=UTC"])
+    cmd
+}
+
+/// Finite no-survivor observation for the same-group marker only. The test releases `go` after
+/// the production call returns; a surviving descendant writes `leaked` on seeing it. The bounded
+/// wait observes marker absence, not kill success, reaping, PID absence or escaped groups.
+priv fn probe_observe_absent(leaked: str,go: str) -> bool needs { std.sys.Fs,std.sys.Clock } {
+    std.sys.write_text(go,"go") ?? return false
+    let waited: u64 = 0u64
+    while waited < PROBE_MARKER_WAIT_NS {
+        if std.sys.Fs.exists(leaked) ?? true { return false }
+        std.sys.Clock.sleep(std.time.nanos(PROBE_MARKER_STEP_NS))
+        waited += PROBE_MARKER_STEP_NS
+    }
+    !(std.sys.Fs.exists(leaked) ?? true)
+}
+
+/// Deterministic canceller for the observer gate: waits finitely for the production read phase
+/// gate, cancels the real task-scope token only then, and reports whether it saw the gate.
+priv fn probe_cancel_on_gate(gate: std.sync.Atomic<u64>,token: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    let waited: u64 = 0u64
+    while waited < PROBE_CANCEL_WAIT_NS {
+        if gate.load(std.sync.Ordering.Acquire) != 0u64 {
+            token.cancel()
+            return true
+        }
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+        waited += 10_000_000u64
+    }
+    false
+}
+
+test "native probe gives children null stdin and captures short stdout and stderr" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let started = std.perf.now_ns()
+        let result = execute_command_budget(
+            probe_shell("IFS= read -r line || true; printf out; printf err >&2"),
+            5_000_000_000u64
+        )
+        let elapsed = std.perf.now_ns() - started
+        assert result is .Ok(out) && out.status is .Code {code:0} &&
+            out.stdout == "out" && out.stderr == "err" && !out.timed_out &&
+            elapsed < 2_000_000_000u64
+    }
+}
+
+test "probe spawn options use null stdin, captured streams and an owned group" {
+    let options = probe_spawn_options()
+    assert options.stdin == std.sys.StdinMode.Null &&
+        options.stdout == std.sys.Stream.Capture &&
+        options.stderr == std.sys.Stream.Capture &&
+        options.own_group && options.reset_sigpipe && !options.detached
+}
+
+test "native probe accepts exactly 64 KiB on each captured stream" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let script = "dd if=/dev/zero bs=65536 count=1 2>/dev/null; dd if=/dev/zero bs=65536 count=1 1>&2 2>/dev/null"
+        let result = execute_command_budget(probe_shell(script),5_000_000_000u64)
+        let limit = PROBE_STREAM_LIMIT_BYTES
+        assert result is .Ok(out) && out.status is .Code {code:0} && !out.timed_out &&
+            out.stdout.len() == limit && out.stderr.len() == limit
+    }
+}
+
+test "native probe rejects stdout over 64 KiB and leaves no same-group marker" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-out")?
+        defer dir.close_quiet()
+        let leaked = "${dir.path()}/leaked"
+        let go = "${dir.path()}/go"
+        let ready = "${dir.path()}/ready"
+        // Pass paths as shell arguments; the fixture leader and descendant are bounded and
+        // yielding, and this observes only the same-group marker.
+        let started = std.perf.now_ns()
+        let result = execute_command_budget(
+            probe_shell_args(PROBE_FIXTURE_OVER_STDOUT,[leaked.clone(),go.clone(),ready.clone()]),
+            5_000_000_000u64
+        )
+        let elapsed = std.perf.now_ns() - started
+        let absent = probe_observe_absent(leaked.clone(),go.clone())
+        assert (std.sys.Fs.exists(ready.clone()) ?? false)
+        assert result is .Err(.Process)
+        assert elapsed < 2_000_000_000u64
+        assert absent
+    }
+}
+
+test "native probe rejects stderr over 64 KiB and leaves no same-group marker" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-err")?
+        defer dir.close_quiet()
+        let leaked = "${dir.path()}/leaked"
+        let go = "${dir.path()}/go"
+        let ready = "${dir.path()}/ready"
+        let started = std.perf.now_ns()
+        let result = execute_command_budget(
+            probe_shell_args(PROBE_FIXTURE_OVER_STDERR,[leaked.clone(),go.clone(),ready.clone()]),
+            5_000_000_000u64
+        )
+        let elapsed = std.perf.now_ns() - started
+        let absent = probe_observe_absent(leaked.clone(),go.clone())
+        assert (std.sys.Fs.exists(ready.clone()) ?? false)
+        assert result is .Err(.Process)
+        assert elapsed < 2_000_000_000u64
+        assert absent
+    }
+}
+
+test "native probe aborts a held-pipe descendant at the deadline without a same-group marker" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-held")?
+        defer dir.close_quiet()
+        let leaked = "${dir.path()}/leaked"
+        let go = "${dir.path()}/go"
+        let ready = "${dir.path()}/ready"
+        // The descendant inherits stdout/stderr to hold both pipes open and self-terminates
+        // within 2s if never released. No PID is read or signalled.
+        let started = std.perf.now_ns()
+        let result = execute_command_budget(
+            probe_shell_args(PROBE_FIXTURE_HELD,[leaked.clone(),go.clone(),ready.clone()]),
+            PROBE_HELD_PIPE_NS
+        )
+        let elapsed = std.perf.now_ns() - started
+        let absent = probe_observe_absent(leaked.clone(),go.clone())
+        assert (std.sys.Fs.exists(ready.clone()) ?? false)
+        assert result is .Err(.Process)
+        assert elapsed < 2_000_000_000u64
+        assert absent
+    }
+}
+
+test "native probe aborts a retained owned group after an early leader exit without a same-group marker" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-exit")?
+        defer dir.close_quiet()
+        let leaked = "${dir.path()}/leaked"
+        let go = "${dir.path()}/go"
+        let ready = "${dir.path()}/ready"
+        let result = execute_command_budget(
+            probe_shell_args(PROBE_FIXTURE_EXIT,[leaked.clone(),go.clone(),ready.clone()]),
+            PROBE_EARLY_EXIT_NS
+        )
+        let absent = probe_observe_absent(leaked.clone(),go.clone())
+        assert (std.sys.Fs.exists(ready.clone()) ?? false)
+        assert result is .Ok(out) && out.status is .Code {code:0} &&
+            out.stdout.is_empty() && out.stderr.is_empty()
+        assert absent
+    }
+}
+
+test "native probe fixture fails a missing ready handshake within its bounded wait" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-handshake")?
+        defer dir.close_quiet()
+        let missing = "${dir.path()}/missing"
+        let script = r#"i=0; while [ ! -f "$1" ] && [ "$i" -lt 20 ]; do i=$((i+1)); sleep 0.01; done; [ -f "$1" ] || exit 1"#
+        let started = std.perf.now_ns()
+        let result = execute_command_budget(probe_shell_args(script,[missing]),5_000_000_000u64)
+        let elapsed = std.perf.now_ns() - started
+        assert result is .Ok(out) && out.status is .Code {code:1} &&
+            out.stdout.is_empty() && out.stderr.is_empty() && elapsed < 2_000_000_000u64
+    }
+}
+
+test "native probe aborts wait timeout with a same-group marker witness" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-wait-timeout")?
+        defer dir.close_quiet()
+        let leaked = "${dir.path()}/leaked"
+        let go = "${dir.path()}/go"
+        let ready = "${dir.path()}/ready"
+        let started = std.perf.now_ns()
+        let result = execute_command_budget(
+            probe_shell_args(PROBE_FIXTURE_WAIT,[leaked.clone(),go.clone(),ready.clone()]),
+            PROBE_WAIT_TIMEOUT_NS
+        )
+        let elapsed = std.perf.now_ns() - started
+        let absent = probe_observe_absent(leaked.clone(),go.clone())
+        assert (std.sys.Fs.exists(ready.clone()) ?? false)
+        assert result is .Err(.Process)
+        assert elapsed < 2_000_000_000u64
+        assert absent
+    }
+}
+
+test "native probe refuses zero budget before spawn with BeforeSpawn observed and no BeforeWait or child marker" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-zero-budget")?
+        defer dir.close_quiet()
+        let ok = true
+        for i in 0..2u64 {
+            let ready = "${dir.path()}/ready${i}"
+            let gate = std.sync.Atomic.new(0u64)
+            let phase: ProbePhase = if i == 0u64 { ProbePhase.BeforeSpawn } else { ProbePhase.BeforeWait }
+            let observer = ProbeObserver { gate_at:.Some(phase) }
+            let started = std.perf.now_ns()
+            let result = execute_command_budget_observed(
+                probe_shell_args(PROBE_FIXTURE_SPAWN,[ready.clone()]),
+                0u64,
+                observer,
+                gate
+            )
+            let elapsed = std.perf.now_ns() - started
+            let observed = gate.load(std.sync.Ordering.Acquire) != 0u64
+            let matched = result is .Err(.Process) && elapsed < 2_000_000_000u64 &&
+                !(std.sys.Fs.exists(ready.clone()) ?? true) &&
+                (if i == 0u64 { observed } else { !observed })
+            if !matched { ok = false }
+        }
+        assert ok
+    }
+}
+
+test "native probe observes BeforeSpawn gate and refuses cancellation or expiry before spawn without child marker" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-before-spawn")?
+        defer dir.close_quiet()
+        for i in 0..2u64 {
+            let ready = "${dir.path()}/ready${i}"
+            let fault: ProbeFault = if i == 0u64 { ProbeFault.Cancel } else { ProbeFault.Expire }
+            let gate = std.sync.Atomic.new(0u64)
+            let observer = ProbeObserver {
+                gate_at:.Some(ProbePhase.BeforeSpawn),
+                fault_at:.Some(ProbePhase.BeforeSpawn),
+                fault:fault,
+            }
+            let started = std.perf.now_ns()
+            let result = execute_command_budget_observed(
+                probe_shell_args(PROBE_FIXTURE_SPAWN,[ready.clone()]),
+                5_000_000_000u64,
+                observer,
+                gate
+            )
+            let elapsed = std.perf.now_ns() - started
+            assert result is .Err(.Process)
+            assert elapsed < 2_000_000_000u64
+            assert gate.load(std.sync.Ordering.Acquire) != 0u64
+            assert !(std.sys.Fs.exists(ready.clone()) ?? true)
+        }
+    }
+}
+
+test "native probe observes BeforeWait gate and refuses cancellation or expiry before wait without a same-group marker" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-before-wait")?
+        defer dir.close_quiet()
+        for i in 0..2u64 {
+            let leaked = "${dir.path()}/leaked${i}"
+            let go = "${dir.path()}/go${i}"
+            let ready = "${dir.path()}/ready${i}"
+            let fault: ProbeFault = if i == 0u64 { ProbeFault.Cancel } else { ProbeFault.Expire }
+            let gate = std.sync.Atomic.new(0u64)
+            let observer = ProbeObserver {
+                gate_at:.Some(ProbePhase.BeforeWait),
+                fault_at:.Some(ProbePhase.BeforeWait),
+                fault:fault,
+            }
+            let started = std.perf.now_ns()
+            let result = execute_command_budget_observed(
+                probe_shell_args(PROBE_FIXTURE_WAIT,[leaked.clone(),go.clone(),ready.clone()]),
+                5_000_000_000u64,
+                observer,
+                gate
+            )
+            let elapsed = std.perf.now_ns() - started
+            let absent = probe_observe_absent(leaked.clone(),go.clone())
+            assert result is .Err(.Process)
+            assert elapsed < 2_000_000_000u64
+            assert gate.load(std.sync.Ordering.Acquire) != 0u64
+            assert absent
+        }
+    }
+}
+
+test "native probe refuses pre-cancelled scope before spawn with BeforeSpawn observed and no BeforeWait or child marker" {
+    if std.os.target() is .Windows | .Wasm { return }
+    if std.perf.steps() != 0u64 { return }
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-pre-cancel")?
+        defer dir.close_quiet()
+        let refused: bool = scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            let ok = true
+            for i in 0..2u64 {
+                let ready = "${dir.path()}/ready${i}"
+                let gate = std.sync.Atomic.new(0u64)
+                let phase: ProbePhase = if i == 0u64 { ProbePhase.BeforeSpawn } else { ProbePhase.BeforeWait }
+                let observer = ProbeObserver { gate_at:.Some(phase) }
+                let started = std.perf.now_ns()
+                let result = execute_command_budget_observed(
+                    probe_shell_args(PROBE_FIXTURE_SPAWN,[ready.clone()]),
+                    5_000_000_000u64,
+                    observer,
+                    gate
+                )
+                let elapsed = std.perf.now_ns() - started
+                let observed = gate.load(std.sync.Ordering.Acquire) != 0u64
+                let matched = result is .Err(.Process) && elapsed < 2_000_000_000u64 &&
+                    !(std.sys.Fs.exists(ready.clone()) ?? true) &&
+                    (if i == 0u64 { observed } else { !observed })
+                if !matched { ok = false }
+            }
+            ok
+        }
+        assert refused
+    }
+}
+
+test "native probe aborts an observed wait error before drain without a same-group marker" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-wait-error")?
+        defer dir.close_quiet()
+        let leaked = "${dir.path()}/leaked"
+        let go = "${dir.path()}/go"
+        let ready = "${dir.path()}/ready"
+        let gate = std.sync.Atomic.new(0u64)
+        let observer = ProbeObserver {
+            gate_at:.Some(ProbePhase.BeforeWait),
+            fault_at:.Some(ProbePhase.BeforeWait),
+            fault:ProbeFault.WaitError,
+        }
+        let started = std.perf.now_ns()
+        let result = execute_command_budget_observed(
+            probe_shell_args(PROBE_FIXTURE_WAIT,[leaked.clone(),go.clone(),ready.clone()]),
+            5_000_000_000u64,
+            observer,
+            gate
+        )
+        let elapsed = std.perf.now_ns() - started
+        let absent = probe_observe_absent(leaked.clone(),go.clone())
+        assert result is .Err(.Process)
+        assert elapsed < 2_000_000_000u64
+        assert gate.load(std.sync.Ordering.Acquire) != 0u64
+        assert absent
+    }
+}
+
+test "native probe rejects pre-read expiry and cancellation without attempting a read or leaving a marker" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-pre-read")?
+        defer dir.close_quiet()
+        for i in 0..2u64 {
+            let leaked = "${dir.path()}/leaked${i}"
+            let go = "${dir.path()}/go${i}"
+            let ready = "${dir.path()}/ready${i}"
+            let fault: ProbeFault = if i == 0u64 { ProbeFault.Expire } else { ProbeFault.Cancel }
+            let gate = std.sync.Atomic.new(0u64)
+            let observer = ProbeObserver {
+                gate_at:.Some(ProbePhase.BeforeRead),
+                fault_at:.Some(ProbePhase.BeforeDrain),
+                fault:fault,
+            }
+            let result = execute_command_budget_observed(
+                probe_shell_args(PROBE_FIXTURE_EXIT,[leaked.clone(),go.clone(),ready.clone()]),
+                5_000_000_000u64,
+                observer,
+                gate
+            )
+            let absent = probe_observe_absent(leaked.clone(),go.clone())
+            assert (std.sys.Fs.exists(ready.clone()) ?? false)
+            assert result is .Err(.Process)
+            assert gate.load(std.sync.Ordering.Acquire) == 0u64
+            assert absent
+        }
+    }
+}
+
+test "native probe finish gate rejects cancellation and expiry after draining without a same-group marker" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-finish")?
+        defer dir.close_quiet()
+        for i in 0..2u64 {
+            let leaked = "${dir.path()}/leaked${i}"
+            let go = "${dir.path()}/go${i}"
+            let ready = "${dir.path()}/ready${i}"
+            let fault: ProbeFault = if i == 0u64 { ProbeFault.Cancel } else { ProbeFault.Expire }
+            let gate = std.sync.Atomic.new(0u64)
+            let observer = ProbeObserver {
+                gate_at:.Some(ProbePhase.BeforeFinish),
+                fault_at:.Some(ProbePhase.BeforeFinish),
+                fault:fault,
+            }
+            let result = execute_command_budget_observed(
+                probe_shell_args(PROBE_FIXTURE_EXIT,[leaked.clone(),go.clone(),ready.clone()]),
+                5_000_000_000u64,
+                observer,
+                gate
+            )
+            let absent = probe_observe_absent(leaked.clone(),go.clone())
+            assert (std.sys.Fs.exists(ready.clone()) ?? false)
+            assert result is .Err(.Process)
+            assert gate.load(std.sync.Ordering.Acquire) != 0u64
+            assert absent
+        }
+    }
+}
+
+test "native probe aborts cancellation during drain after the read phase begins without a same-group marker" {
+    if std.os.target() is .Windows | .Wasm { return }
+    if std.perf.steps() != 0u64 { return }
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pg-probe-cancel")?
+        defer dir.close_quiet()
+        let leaked = "${dir.path()}/leaked"
+        let go = "${dir.path()}/go"
+        let ready = "${dir.path()}/ready"
+        let refused: bool = scope {
+            let token = std.tasks.scope_token()
+            let gate = std.sync.Atomic.new(0u64)
+            let observer = ProbeObserver { gate_at:.Some(ProbePhase.BeforeRead) }
+            let canceller = fork { probe_cancel_on_gate(gate,token) }
+            let started = std.perf.now_ns()
+            let result = execute_command_budget_observed(
+                probe_shell_args(PROBE_FIXTURE_HELD,[leaked.clone(),go.clone(),ready.clone()]),
+                5_000_000_000u64,
+                observer,
+                gate
+            )
+            let elapsed = std.perf.now_ns() - started
+            let absent = probe_observe_absent(leaked.clone(),go.clone())
+            let cancelled = std.tasks.Task.join_ok(move canceller)
+            result is .Err(.Process) && cancelled &&
+                gate.load(std.sync.Ordering.Acquire) != 0u64 &&
+                elapsed < 2_000_000_000u64 &&
+                (std.sys.Fs.exists(ready.clone()) ?? false) && absent
+        }
+        assert refused
+    }
+}
+
+test "probe drain decisions cover exact cap, excess, error, deadline and cancellation boundaries" {
+    let limit = PROBE_STREAM_LIMIT_BYTES
+    assert probe_streams_within_limit(0u64,0u64)
+    assert probe_streams_within_limit(limit - 1u64,limit)
+    assert probe_streams_within_limit(limit,limit)
+    assert !probe_streams_within_limit(limit + 1u64,0u64)
+    assert !probe_streams_within_limit(0u64,limit + 1u64)
+    assert probe_drain_action(true,true,.Data,0u64,0u64,false,1u64) == .ReadStdout
+    assert probe_drain_action(true,true,.Data,limit,limit,false,1u64) == .ReadStdout
+    assert probe_drain_action(true,true,.Data,limit + 1u64,0u64,false,1u64) == .Abort
+    assert probe_drain_action(true,true,.Data,0u64,limit + 1u64,false,1u64) == .Abort
+    assert probe_drain_action(true,true,.Data,0u64,0u64,false,0u64) == .Abort
+    assert probe_drain_action(true,true,.Data,0u64,0u64,true,1u64) == .Abort
+    assert probe_drain_action(true,true,.Failed,0u64,0u64,false,1u64) == .Abort
+    assert probe_drain_action(true,true,.Eof,0u64,0u64,false,1u64) == .ReadStderr
+    assert probe_drain_action(false,true,.Eof,0u64,0u64,false,1u64) == .Complete
+    let initial = ProbeLoopState { stdout_open: true, stderr_open: true }
+    match probe_drain_step(initial,.Data,0u64,0u64,false,1u64) {
+        .ReadStdout(next) => assert next.stdout_open && next.stderr_open,
+        _ => assert false,
+    }
+    match probe_drain_step(initial,.Eof,0u64,0u64,false,1u64) {
+        .ReadStderr(next) => assert !next.stdout_open && next.stderr_open,
+        _ => assert false,
+    }
+    match probe_drain_step(ProbeLoopState { stdout_open: false, stderr_open: true },.Data,0u64,0u64,false,1u64) {
+        .ReadStderr(next) => assert !next.stdout_open && next.stderr_open,
+        _ => assert false,
+    }
+    assert probe_drain_step(ProbeLoopState { stdout_open: false, stderr_open: true },.Eof,0u64,0u64,false,1u64) is .Complete
+    assert probe_drain_step(initial,.Data,limit + 1u64,0u64,false,1u64) is .Abort
+    assert probe_finish_ok(false,1u64,limit,limit)
+    assert !probe_finish_ok(false,0u64,0u64,0u64)
+    assert !probe_finish_ok(true,1u64,0u64,0u64)
+    assert !probe_finish_ok(false,1u64,limit + 1u64,0u64)
+    assert !probe_finish_ok(false,1u64,0u64,limit + 1u64)
+    assert !probe_fault_aborts(.Clear) && probe_fault_aborts(.WaitNone) &&
+        probe_fault_aborts(.WaitError) && probe_fault_aborts(.Cancel) && probe_fault_aborts(.Expire)
+    assert probe_launch_ok(false,1u64,.Clear)
+    assert !probe_launch_ok(true,1u64,.Clear)
+    assert !probe_launch_ok(false,0u64,.Clear)
+    assert !probe_launch_ok(false,1u64,.WaitNone)
+    assert !probe_launch_ok(false,1u64,.WaitError)
+    assert !probe_launch_ok(false,1u64,.Cancel)
+    assert !probe_launch_ok(false,1u64,.Expire)
+    let gate = std.sync.Atomic.new(0u64)
+    let observer = ProbeObserver {
+        gate_at:.Some(ProbePhase.BeforeRead),
+        fault_at:.Some(ProbePhase.BeforeRead),
+        fault:ProbeFault.Cancel,
+    }
+    assert probe_observe(observer,.BeforeWait,gate) is .Clear &&
+        gate.load(std.sync.Ordering.Acquire) == 0u64
+    assert probe_observe(observer,.BeforeRead,gate) is .Cancel &&
+        gate.load(std.sync.Ordering.Acquire) == 1u64
+    let spawn_gate = std.sync.Atomic.new(0u64)
+    let spawn_observer = ProbeObserver {
+        gate_at:.Some(ProbePhase.BeforeSpawn),
+        fault_at:.Some(ProbePhase.BeforeSpawn),
+        fault:ProbeFault.Expire,
+    }
+    assert probe_observe(spawn_observer,.BeforeWait,spawn_gate) is .Clear &&
+        spawn_gate.load(std.sync.Ordering.Acquire) == 0u64
+    assert probe_observe(spawn_observer,.BeforeSpawn,spawn_gate) is .Expire &&
+        spawn_gate.load(std.sync.Ordering.Acquire) == 1u64
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ProbeStage { Wait, Drain, Finish, Done }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ProbeSize { Empty, AtLimit, OverLimit }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ProbeCleanup { Pending, Aborted, Succeeded }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ProbeDrainState {
+    priv stage: ProbeStage = .Wait
+    priv stdout_open: bool = true
+    priv stderr_open: bool = true
+    priv stdout_len: ProbeSize = .Empty
+    priv stderr_len: ProbeSize = .Empty
+    priv cancelled: bool = false
+    priv expired: bool = false
+    priv failed: bool = false
+    priv held_pipe: bool = false
+    priv aborted: bool = false
+    priv cleanup: ProbeCleanup = .Pending
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ProbeDrainAction {
+    WaitExit, WaitNone, WaitError,
+    StdoutWithin, StdoutEof, StdoutOver,
+    StderrWithin, StderrEof, StderrOver,
+    ReadFailed, Cancel, Expire,
+    FinishSuccess, FinishCancel, FinishExpire,
+    Idle,
+}
+
+@derive(Copy)
+priv struct ProbeDrainModel {}
+
+impl verify.Named<ProbeDrainAction> for ProbeDrainModel {
+    fn action_name(_m: Self,a: ProbeDrainAction) -> str { std.text.show(a) }
+}
+
+priv fn probe_size_value(size: ProbeSize) -> u64 {
+    match size {
+        .Empty => 0u64,
+        .AtLimit => PROBE_STREAM_LIMIT_BYTES,
+        .OverLimit => PROBE_STREAM_LIMIT_BYTES + 1u64,
+    }
+}
+
+priv fn probe_aborted_state(s: ProbeDrainState, cancelled: bool, expired: bool) -> ProbeDrainState {
+    let next = s
+    next.stage = .Done
+    next.cancelled = cancelled
+    next.expired = expired
+    next.aborted = true
+    next.cleanup = .Aborted
+    next
+}
+
+priv fn probe_finish_state(s: ProbeDrainState) -> ProbeDrainState {
+    let next = s
+    next.stage = .Finish
+    next.stdout_open = false
+    next.stderr_open = false
+    next.cancelled = false
+    next.expired = false
+    next.aborted = false
+    next.cleanup = .Pending
+    next
+}
+
+priv fn probe_success_state(s: ProbeDrainState) -> ProbeDrainState {
+    let next = s
+    next.stage = .Done
+    next.stdout_open = false
+    next.stderr_open = false
+    next.cancelled = false
+    next.expired = false
+    next.failed = false
+    next.aborted = true
+    next.cleanup = .Succeeded
+    next
+}
+
+priv fn probe_drain_transition(
+    s: ProbeDrainState,
+    read: ProbeStreamRead,
+    stdout_len: ProbeSize,
+    stderr_len: ProbeSize,
+    cancelled: bool,
+    expired: bool,
+) -> Option<ProbeDrainState> {
+    let left: u64 = if expired { 0u64 } else { 1u64 }
+    let step = probe_drain_step(
+        ProbeLoopState { stdout_open: s.stdout_open, stderr_open: s.stderr_open },
+        read,
+        probe_size_value(stdout_len),
+        probe_size_value(stderr_len),
+        cancelled,
+        left,
+    )
+    let next = s
+    next.stdout_len = stdout_len
+    next.stderr_len = stderr_len
+    next.cancelled = cancelled
+    next.expired = expired
+    next.failed = read == .Failed
+    match step {
+        .Abort => .Some(probe_aborted_state(next,cancelled,expired)),
+        .ReadStdout(state) => {
+            next.stdout_open = state.stdout_open
+            next.stderr_open = state.stderr_open
+            .Some(next)
+        },
+        .ReadStderr(state) => {
+            next.stdout_open = state.stdout_open
+            next.stderr_open = state.stderr_open
+            .Some(next)
+        },
+        // A descendant still holding a captured pipe open cannot have produced EOF; if EOF is
+        // observed while the abstract held-pipe flag remains set, the only safe outcome is abort.
+        .Complete => if s.held_pipe {
+            .Some(probe_aborted_state(next,cancelled,expired))
+        } else {
+            .Some(probe_finish_state(next))
+        },
+    }
+}
+
+priv fn probe_done_valid(s: ProbeDrainState) -> bool {
+    match s.cleanup {
+        .Pending => false,
+        .Aborted => true,
+        .Succeeded => !s.cancelled && !s.expired && !s.failed && !s.stdout_open && !s.stderr_open && !s.held_pipe &&
+            !(s.stdout_len is .OverLimit) && !(s.stderr_len is .OverLimit) &&
+            probe_finish_ok(false,1u64,probe_size_value(s.stdout_len),probe_size_value(s.stderr_len)),
+    }
+}
+
+priv fn probe_state_valid(s: ProbeDrainState) -> bool {
+    match s.stage {
+        .Wait => s.stdout_open && s.stderr_open && (s.stdout_len is .Empty) && (s.stderr_len is .Empty) &&
+            !s.cancelled && !s.expired && !s.failed && !s.aborted && (s.cleanup is .Pending),
+        .Drain => s.stderr_open && !s.aborted && (s.cleanup is .Pending) && !s.cancelled && !s.expired && !s.failed &&
+            !(s.stdout_len is .OverLimit) && !(s.stderr_len is .OverLimit),
+        .Finish => !s.stdout_open && !s.stderr_open && !s.held_pipe && !s.aborted && (s.cleanup is .Pending) &&
+            !s.cancelled && !s.expired && !s.failed && !(s.stdout_len is .OverLimit) && !(s.stderr_len is .OverLimit),
+        .Done => s.aborted && probe_done_valid(s),
+    }
+}
+
+impl verify.Model<ProbeDrainState,ProbeDrainAction> for ProbeDrainModel {
+    fn init(_m: Self,mut out: Vec<ProbeDrainState>) {
+        out.push(ProbeDrainState {})
+        out.push(ProbeDrainState { held_pipe: true })
+    }
+    fn actions(_m: Self,s: ProbeDrainState,mut out: Vec<ProbeDrainAction>) {
+        match s.stage {
+            .Wait => {
+                out.push(.WaitExit)
+                out.push(.WaitNone)
+                out.push(.WaitError)
+            },
+            .Drain => {
+                if s.stdout_open {
+                    out.push(.StdoutWithin)
+                    out.push(.StdoutEof)
+                    out.push(.StdoutOver)
+                } else if s.stderr_open {
+                    out.push(.StderrWithin)
+                    out.push(.StderrEof)
+                    out.push(.StderrOver)
+                }
+                out.push(.ReadFailed)
+                out.push(.Cancel)
+                out.push(.Expire)
+            },
+            .Finish => {
+                out.push(.FinishSuccess)
+                out.push(.FinishCancel)
+                out.push(.FinishExpire)
+            },
+            .Done => out.push(.Idle),
+        }
+    }
+    fn step(_m: Self,s: ProbeDrainState,a: ProbeDrainAction) -> Option<ProbeDrainState> {
+        match s.stage {
+            .Wait => match a {
+                .WaitExit => match child_wait_result(.Some(std.sys.Exit.Code { code:0u8 })) {
+                    .Ok(_) => {
+                        let next = s
+                        next.stage = .Drain
+                        .Some(next)
+                    },
+                    .Err(_) => .None,
+                },
+                .WaitNone => match child_wait_result(.None) {
+                    .Ok(_) => .None,
+                    .Err(_) => .Some(probe_aborted_state(s,false,false)),
+                },
+                .WaitError => .Some(probe_aborted_state(s,false,false)),
+                _ => .None,
+            },
+            .Drain => match a {
+                .StdoutWithin => if s.stdout_open {
+                    probe_drain_transition(s,.Data,.AtLimit,s.stderr_len,false,false)
+                } else {
+                    .None
+                },
+                .StdoutEof => if s.stdout_open {
+                    probe_drain_transition(s,.Eof,s.stdout_len,s.stderr_len,false,false)
+                } else {
+                    .None
+                },
+                .StdoutOver => if s.stdout_open {
+                    probe_drain_transition(s,.Data,.OverLimit,s.stderr_len,false,false)
+                } else {
+                    .None
+                },
+                .StderrWithin => if !s.stdout_open && s.stderr_open {
+                    probe_drain_transition(s,.Data,s.stdout_len,.AtLimit,false,false)
+                } else {
+                    .None
+                },
+                .StderrEof => if !s.stdout_open && s.stderr_open {
+                    probe_drain_transition(s,.Eof,s.stdout_len,s.stderr_len,false,false)
+                } else {
+                    .None
+                },
+                .StderrOver => if !s.stdout_open && s.stderr_open {
+                    probe_drain_transition(s,.Data,s.stdout_len,.OverLimit,false,false)
+                } else {
+                    .None
+                },
+                .ReadFailed => probe_drain_transition(s,.Failed,s.stdout_len,s.stderr_len,false,false),
+                .Cancel => probe_drain_transition(s,.Data,s.stdout_len,s.stderr_len,true,false),
+                .Expire => probe_drain_transition(s,.Data,s.stdout_len,s.stderr_len,false,true),
+                _ => .None,
+            },
+            .Finish => match a {
+                .FinishSuccess => if probe_finish_ok(
+                    false,
+                    1u64,
+                    probe_size_value(s.stdout_len),
+                    probe_size_value(s.stderr_len),
+                ) {
+                    .Some(probe_success_state(s))
+                } else {
+                    .Some(probe_aborted_state(s,false,false))
+                },
+                .FinishCancel => if probe_finish_ok(
+                    true,
+                    1u64,
+                    probe_size_value(s.stdout_len),
+                    probe_size_value(s.stderr_len),
+                ) {
+                    let next = probe_success_state(s)
+                    next.cancelled = true
+                    .Some(next)
+                } else {
+                    .Some(probe_aborted_state(s,true,false))
+                },
+                .FinishExpire => if probe_finish_ok(
+                    false,
+                    0u64,
+                    probe_size_value(s.stdout_len),
+                    probe_size_value(s.stderr_len),
+                ) {
+                    let next = probe_success_state(s)
+                    next.expired = true
+                    .Some(next)
+                } else {
+                    .Some(probe_aborted_state(s,false,true))
+                },
+                _ => .None,
+            },
+            .Done => match a {
+                .Idle => .Some(s),
+                _ => .None,
+            },
+        }
+    }
+    fn check(_m: Self,s: ProbeDrainState,mut errors: Vec<verify.FailureId>) {
+        if !probe_state_valid(s) {
+            errors.push(verify.FailureId.invariant("PostgresProbeDrain",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: bounded probe drain enforces stream caps, cancellation, deadlines and cleanup" {
+    let spec = verify.spec<ProbeDrainModel,ProbeDrainState,ProbeDrainAction>(ProbeDrainModel {})
+    let run = spec.try_explore(.{ name:"PostgresProbeDrain",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 78 && run.space.generated_edges() == 150
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ProbeLaunchGate { BeforeSpawn, BeforeWait }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ProbeLaunchState {
+    priv gate: ProbeLaunchGate
+    priv cancelled: bool
+    priv expired: bool
+    priv fault: ProbeFault
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ProbeLaunchAction { Evaluate }
+
+priv struct ProbeLaunchModel {}
+
+impl verify.Named<ProbeLaunchAction> for ProbeLaunchModel {
+    fn action_name(_m: Self,a: ProbeLaunchAction) -> str { std.text.show(a) }
+}
+
+priv fn probe_launch_expected(s: ProbeLaunchState) -> bool {
+    !s.cancelled && !s.expired && s.fault == .Clear
+}
+
+impl verify.Model<ProbeLaunchState,ProbeLaunchAction> for ProbeLaunchModel {
+    fn init(_m: Self,mut out: Vec<ProbeLaunchState>) {
+        for gate in ProbeLaunchGate.values() {
+            for cancelled in [false,true] {
+                for expired in [false,true] {
+                    for fault in [ProbeFault.Clear,ProbeFault.WaitNone,ProbeFault.WaitError,ProbeFault.Cancel,ProbeFault.Expire] {
+                        out.push(ProbeLaunchState { gate,cancelled,expired,fault })
+                    }
+                }
+            }
+        }
+    }
+    fn actions(_m: Self,_s: ProbeLaunchState,mut out: Vec<ProbeLaunchAction>) {
+        out.push(.Evaluate)
+    }
+    fn step(_m: Self,s: ProbeLaunchState,_a: ProbeLaunchAction) -> Option<ProbeLaunchState> {
+        .Some(s)
+    }
+    fn check(_m: Self,s: ProbeLaunchState,mut errors: Vec<verify.FailureId>) {
+        let left: u64 = if s.expired { 0u64 } else { 1u64 }
+        if probe_launch_ok(s.cancelled,left,s.fault) != probe_launch_expected(s) {
+            errors.push(verify.FailureId.invariant("PostgresProbeLaunch",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: prelaunch gates refuse cancellation, expiry and faults before spawn or wait" {
+    let spec = verify.spec<ProbeLaunchModel,ProbeLaunchState,ProbeLaunchAction>(ProbeLaunchModel {})
+    let run = spec.try_explore(.{ name:"PostgresProbeLaunch",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 40 && run.space.generated_edges() == 40
+}
