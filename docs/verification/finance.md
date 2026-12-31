@@ -12,6 +12,8 @@ blood test tests/state/subscription_charges.blood --engine native
 
 ## Post, adjust and close charges
 
+The [customer text model](../../tests/state/customer_text.blood) exercises 16 article, service notice and adjustment inputs before and after reopen, with and without replay (64 states, 1,152 transitions). The [billing cases](../../tests/finance/corrections/customer_text.blood) check customer and provider views, exports, reversals and historical reasons. They cover the documented markers and whitespace boundaries; review other identifying information manually.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Posted charges](../../tests/state/subscription_charges.blood) | Cover six occurrence times, usage or one-time pricing and current or stale terms. Check posting, duplicate rejection and visibility. | External meter accuracy |

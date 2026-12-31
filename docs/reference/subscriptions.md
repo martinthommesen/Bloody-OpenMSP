@@ -126,7 +126,7 @@ Requires `BILLING` for `site_id`. Optional `subscription_id` and `billing_period
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Requires `BILLING` at `site_id`. Send `subscription_id`, an open `billing_period` through the current UTC month, `purpose`, `adjustment_ref`, positive `amount_minor` and `reason`. The reference is visible to both parties and on exports. It must be unique per site even after rejection, ignoring case and surrounding spaces. Use the same request and key to retry. Returns the proposed `adjustment` with its calculated `direction`.
+Requires `BILLING` at `site_id`. Send `subscription_id`, an open `billing_period` through the current UTC month, `purpose`, `adjustment_ref`, positive `amount_minor` and `reason`. The reference is visible to both parties and on exports. It must be unique per site even after rejection, ignoring case and surrounding spaces. The `reason` is visible to both parties: before saving, each token delimited by ASCII controls (bytes 0–32) or Unicode White_Space and containing `@` or a case-insensitive marker from `[subject:`, `{{subject:`, `[pii:` or `{{pii:` is replaced with `[redacted]`, independent of the directory; the original delimiter bytes and ordinary punctuation or multibyte text outside those tokens are preserved. Use the same request and key to retry. Returns the proposed `adjustment` with its calculated `direction`.
 
 | Purpose | Additional fields | Effect after approval |
 | --- | --- | --- |
@@ -138,13 +138,13 @@ Requires `BILLING` at `site_id`. Send `subscription_id`, an open `billing_period
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Send `site_id`, `adjustment_id`, `expected_version`, `decision` and `reason`. A requester or client with `BILLING` and `APPROVE` can `ACCEPT` or `DISPUTE`. An independent provider owner may `APPROVE` an undisputed credit or an accepted debit. The provider owner may `REJECT` any unresolved proposal. Returns `adjustment` with the outcome. A reversal rechecks the original line and remaining amount on acceptance and approval. Reject a stale proposal and submit a fresh one with a new reference.
+Send `site_id`, `adjustment_id`, `expected_version`, `decision` and `reason`. A requester or client with `BILLING` and `APPROVE` can `ACCEPT` or `DISPUTE`. An independent provider owner may `APPROVE` an undisputed credit or an accepted debit. The provider owner may `REJECT` any unresolved proposal. The decision `reason` uses the same customer-facing redaction as the proposal. Returns `adjustment` with the outcome. A reversal rechecks the original line and remaining amount on acceptance and approval. Reject a stale proposal and submit a fresh one with a new reference.
 
 ## ListBillingAdjustments
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Requires `BILLING` for `site_id`. Optionally supply `subscription_id`, `billing_period` and `status` of `PROPOSED`, `ACCEPTED`, `DISPUTED`, `APPROVED` or `REJECTED`. Returns `adjustments` with customer-facing reasons. Customer responses omit actor identities.
+Requires `BILLING` for `site_id`. Optionally supply `subscription_id`, `billing_period` and `status` of `PROPOSED`, `ACCEPTED`, `DISPUTED`, `APPROVED` or `REJECTED`. Returns `adjustments` with customer-facing reasons projected under the same redaction, including stored rows and saved replies. Customer responses omit actor identities; provider responses retain authorized attribution. Statement exports omit free-text reasons.
 
 ## PreviewSiteBill
 

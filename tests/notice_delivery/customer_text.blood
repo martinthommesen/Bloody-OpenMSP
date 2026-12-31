@@ -1,0 +1,210 @@
+namespace openmsp
+
+priv fn notice_known_contact(mut t: Tx,email: str) -> str fails { Fault } {
+    let profile = field("external_idp_subject","notice-customer-text")
+    profile.set("email",email)
+    commit_test(mut t,.UpsertSubject,profile)?.require("subject_pseudonym_id")?
+}
+
+priv fn notice_leaks(text: str) -> bool {
+    let folded = std.text.lower(text)
+    folded.contains("@") || folded.contains("[subject:") || folded.contains("{{subject:") ||
+        folded.contains("[pii:") || folded.contains("{{pii:")
+}
+
+test "service notice route reasons redact contacts and subject markers for both companies and keep attribution" {
+    let t = trial_tx()
+    let known = notice_known_contact(mut t,"alice@example.test")?
+    let item = response_setup(mut t)?
+    let text = "Énergie — contact alice@example.test ou dispatch@example.test ; [SUBJECT:local] {{Subject:other}} [PII:secret] {{Pii:value}} (réseau) !"
+    let expected = "Énergie — contact [redacted] ou [redacted] ; [redacted] [redacted] [redacted] [redacted] (réseau) !"
+    let q = notice_proposal(t,item)
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","notice-public")
+    q.set("reason",text)
+    t.who = agreement_owner()
+    let proposed = scoped_call(mut t,"ProposeServiceNoticeRoute",q)?.read<Doc>("route")?
+    assert proposed.text("proposal_reason") == expected && proposed.text("proposed_by") == "contracts"
+    assert !proposed.ordered().contains("alice@example.test") && !proposed.ordered().contains("dispatch@example.test")
+    assert !notice_leaks(proposed.ordered()) && !proposed.ordered().contains(known)
+    let id = proposed.require("id")?
+    assert t.get("subscription",id)?.text("proposal_reason") == expected
+    t.who = Principal { role:.Admin,tenant:"acme",actor:"company-admin" }
+    let detail = notice_route_details(mut t,proposed)?
+    assert detail.child("route").text("proposal_reason") == expected && detail.child("route").text("proposed_by") == "contracts"
+    assert !notice_leaks(detail.ordered()) && !detail.ordered().contains(known)
+    let filter = field("site_id",item.site)
+    filter.set("service_id",item.service.text("id"))
+    let routes = scoped_call(mut t,"ListServiceNoticeRoutes",filter)?.items("routes")
+    assert routes.len() == 1 && routes[0].text("proposal_reason") == expected && !routes[0].ordered().contains("alice@example.test")
+    let approval = route_approval(mut t,proposed)?
+    let review_text = "Vérifié — [subject:reviewer] alice@example.test ; dispatch@example.test {{PII:review}} [pii:other] !"
+    let review_expected = "Vérifié — [redacted] [redacted] ; [redacted] [redacted] [redacted] !"
+    approval.set("reason",review_text)
+    approval.set("idempotency_key","notice-approve")
+    let approved = scoped_call(mut t,"DecideServiceNoticeRoute",approval)?.read<Doc>("route")?
+    assert approved.text("decision_reason") == review_expected && approved.text("decided_by") == "company-admin"
+    assert approved.text("proposal_reason") == expected && !approved.ordered().contains("alice@example.test")
+    assert t.get("subscription",id)?.text("decision_reason") == review_expected
+    let approval_identity = request_identity(t,approval,"")? ?? fail missing("decision key")
+    let decision_receipt = t.data.receipts.get(approval_identity.key) ?? fail missing("receipt")
+    let saved_decision = decision_receipt.result.read<Doc>("route")?
+    saved_decision.set("decision_reason","Legacy [SUBJECT:$known] alice@example.test {{Subject:decision}} (réseau) !")
+    decision_receipt.result.put("route",saved_decision)
+    t.data.receipts.insert(approval_identity.key.clone(),decision_receipt)
+    let decision_before = std.json.encode(t.data)
+    let decision_directory = std.json.encode(t.directory)
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("corrupt snapshot")
+    t.directory = std.json.decode<Partition>(std.json.encode(t.directory)) ?? fail conflict("corrupt snapshot")
+    let decision_replay = scoped_call(mut t,"DecideServiceNoticeRoute",approval)?.read<Doc>("route")?
+    assert decision_replay.text("decision_reason") == "Legacy [redacted] [redacted] [redacted] (réseau) !"
+    assert decision_replay.text("decided_by") == "company-admin" && decision_replay.text("proposal_reason") == expected
+    assert !notice_leaks(decision_replay.ordered()) && !decision_replay.ordered().contains(known)
+    assert std.json.encode(t.data) == decision_before && std.json.encode(t.directory) == decision_directory
+    t.who = agreement_owner()
+    let owner_view = notice_route_details(mut t,approved)?.child("route")
+    assert owner_view.text("decision_reason") == review_expected && owner_view.text("decided_by") == "company-admin"
+    let revoke = notice_route_key(approved)
+    revoke.number("expected_version",approved.num("version"))
+    revoke.set("reason","Fermé — alice@example.test [subject:local] {{Subject:close}} (réseau) !")
+    revoke.set("idempotency_key","notice-revoke")
+    let revoked = scoped_call(mut t,"RevokeServiceNoticeRoute",revoke)?.read<Doc>("route")?
+    assert revoked.text("revocation_reason") == "Fermé — [redacted] [redacted] [redacted] (réseau) !"
+    assert revoked.text("revoked_by") == "contracts" && revoked.text("proposal_reason") == expected && revoked.text("decision_reason") == review_expected
+    assert !notice_leaks(revoked.ordered()) && !revoked.ordered().contains(known)
+    assert t.get("subscription",id)?.text("revocation_reason") == "Fermé — [redacted] [redacted] [redacted] (réseau) !"
+}
+
+test "stored notice reasons and saved replies are masked on read and replay while the record stays intact" {
+    let t = trial_tx()
+    let known = notice_known_contact(mut t,"alice@example.test")?
+    let item = response_setup(mut t)?
+    let q = notice_proposal(t,item)
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","notice-legacy")
+    t.who = agreement_owner()
+    let proposed = scoped_call(mut t,"ProposeServiceNoticeRoute",q)?.read<Doc>("route")?
+    let id = proposed.require("id")?
+    let identity = request_identity(t,q,"")? ?? fail missing("notice key")
+    let legacy = "Legacy [SUBJECT:$known] alice@example.test ; dispatch@example.test {{Subject:other}} [PII:secret] {{pii:value}} (réseau) !"
+    let expected = "Legacy [redacted] [redacted] ; [redacted] [redacted] [redacted] [redacted] (réseau) !"
+    let stored = t.get("subscription",id)?
+    stored.set("proposal_reason",legacy)
+    t.data.rows.insert("subscription/$id",stored)
+    let receipt = t.data.receipts.get(identity.key) ?? fail missing("receipt")
+    let saved_route = receipt.result.read<Doc>("route")?
+    saved_route.set("proposal_reason",legacy)
+    receipt.result.put("route",saved_route)
+    t.data.receipts.insert(identity.key.clone(),receipt)
+    let before = std.json.encode(t.data)
+    t.who = Principal { role:.Admin,tenant:"acme",actor:"company-admin" }
+    let detail = notice_route_details(mut t,proposed)?
+    assert detail.child("route").text("proposal_reason") == expected
+    assert !notice_leaks(detail.ordered()) && !detail.ordered().contains(known)
+    let filter = field("site_id",item.site)
+    filter.set("service_id",item.service.text("id"))
+    let routes = scoped_call(mut t,"ListServiceNoticeRoutes",filter)?.items("routes")
+    assert routes.len() == 1 && routes[0].text("proposal_reason") == expected
+    assert std.json.encode(t.data) == before
+    t.who = agreement_owner()
+    let replay_before = std.json.encode(t.data)
+    let directory_before = std.json.encode(t.directory)
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("corrupt snapshot")
+    t.directory = std.json.decode<Partition>(std.json.encode(t.directory)) ?? fail conflict("corrupt snapshot")
+    let replay = scoped_call(mut t,"ProposeServiceNoticeRoute",q)?
+    assert replay.child("route").text("proposal_reason") == expected && replay.child("route").text("proposed_by") == "contracts"
+    assert !notice_leaks(replay.ordered()) && !replay.ordered().contains(known)
+    assert std.json.encode(t.data) == replay_before && std.json.encode(t.directory) == directory_before
+    t.who.role = .Operator
+    assert refused_command(mut t,.ProposeServiceNoticeRoute,q,403)
+    assert std.json.encode(t.data) == replay_before
+}
+
+test "notice delivery retry reasons are redacted in replies and views while refusal leaves delivery state unchanged" {
+    let t = trial_tx()
+    let known = notice_known_contact(mut t,"alice@example.test")?
+    let route = offered_notice_with_failure(mut t)?
+    let row = notice_route_details(mut t,route)?.items("deliveries")[0].clone()
+    assert row.read<DeliveryStatus>("status")? == .DeadLetter && row.flag("may_retry")
+    let q = notice_route_key(route)
+    q.set("delivery_id",row.require("id")?)
+    q.number("expected_version",row.num("version"))
+    q.set("reason","Énergie — alice@example.test [SUBJECT:local] {{Subject:retry}} [pii:secret] (réseau) !")
+    q.set("idempotency_key","notice-retry")
+    let invalid = q.clone()
+    invalid.set("idempotency_key","notice-invalid")
+    invalid.set("reason","\u{200b}")
+    assert refused_command(mut t,.RetryServiceNoticeDelivery,invalid,400)
+    let expected = "Énergie — [redacted] [redacted] [redacted] [redacted] (réseau) !"
+    let first = scoped_call(mut t,"RetryServiceNoticeDelivery",q)?.read<Doc>("delivery")?
+    let identity = request_identity(t,q,"")? ?? fail missing("retry key")
+    assert first.text("retry_reason") == expected && first.text("retried_by") == "company-admin"
+    assert !notice_leaks(first.ordered()) && !first.ordered().contains(known)
+    let id = row.require("id")?
+    assert t.get("delivery",id)?.text("retry_reason") == expected
+    let details = notice_route_details(mut t,route)?
+    let after = details.items("deliveries")[0].clone()
+    assert after.text("retry_reason") == expected && after.text("retried_by") == "company-admin"
+    assert !notice_leaks(details.ordered()) && !details.ordered().contains(known)
+    let legacy = "Legacy [SUBJECT:$known] alice@example.test {{Pii:value}} (réseau) !"
+    let stored = t.get("delivery",id)?
+    stored.set("retry_reason",legacy)
+    t.data.rows.insert("delivery/$id",stored)
+    let receipt = t.data.receipts.get(identity.key) ?? fail missing("receipt")
+    let saved_delivery = receipt.result.read<Doc>("delivery")?
+    saved_delivery.set("retry_reason",legacy)
+    receipt.result.put("delivery",saved_delivery)
+    t.data.receipts.insert(identity.key.clone(),receipt)
+    let before = std.json.encode(t.data)
+    let legacy_view = notice_route_details(mut t,route)?.items("deliveries")[0]
+    assert legacy_view.text("retry_reason") == "Legacy [redacted] [redacted] [redacted] (réseau) !"
+    assert !notice_leaks(legacy_view.ordered()) && !legacy_view.ordered().contains(known)
+    assert std.json.encode(t.data) == before
+    let replay_before = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("corrupt snapshot")
+    let replay = scoped_call(mut t,"RetryServiceNoticeDelivery",q)?.read<Doc>("delivery")?
+    assert replay.text("retry_reason") == "Legacy [redacted] [redacted] [redacted] (réseau) !"
+    assert !notice_leaks(replay.ordered()) && !replay.ordered().contains(known)
+    assert std.json.encode(t.data) == replay_before
+}
+
+test "multilingual whitespace delimiters preserve notice reason words and bytes across proposal, decision and reopen" {
+    let t = trial_tx()
+    let known = notice_known_contact(mut t,"alice@example.test")?
+    let item = response_setup(mut t)?
+    let reason = "Énergie\u{00a0}alice@example.test\u{2003}[SUBJECT:local]\u{3000}{{Subject:other}}\u{00a0}[PII:secret] (réseau) !"
+    let expected = "Énergie\u{00a0}[redacted]\u{2003}[redacted]\u{3000}[redacted]\u{00a0}[redacted] (réseau) !"
+    let q = notice_proposal(t,item)
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","notice-unicode")
+    q.set("reason",reason)
+    t.who = agreement_owner()
+    let proposed = scoped_call(mut t,"ProposeServiceNoticeRoute",q)?.read<Doc>("route")?
+    assert proposed.text("proposal_reason") == expected && proposed.text("proposed_by") == "contracts"
+    assert !notice_leaks(proposed.ordered()) && !proposed.ordered().contains(known)
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("corrupt snapshot")
+    t.directory = std.json.decode<Partition>(std.json.encode(t.directory)) ?? fail conflict("corrupt snapshot")
+    t.who = Principal { role:.Admin,tenant:"acme",actor:"company-admin" }
+    let reopened = notice_route_details(mut t,proposed)?
+    assert reopened.child("route").text("proposal_reason") == expected && !notice_leaks(reopened.ordered())
+    let approval = route_approval(mut t,proposed)?
+    let review = "Vérifié\u{00a0}[subject:reviewer]\u{2003}alice@example.test\u{3000}{{PII:review}} (réseau) !"
+    let review_expected = "Vérifié\u{00a0}[redacted]\u{2003}[redacted]\u{3000}[redacted] (réseau) !"
+    approval.set("reason",review)
+    approval.set("idempotency_key","notice-unicode-approve")
+    let approved = scoped_call(mut t,"DecideServiceNoticeRoute",approval)?.read<Doc>("route")?
+    assert approved.text("decision_reason") == review_expected && approved.text("proposal_reason") == expected
+    assert !notice_leaks(approved.ordered()) && !approved.ordered().contains(known)
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("corrupt snapshot")
+    t.directory = std.json.decode<Partition>(std.json.encode(t.directory)) ?? fail conflict("corrupt snapshot")
+    let final = notice_route_details(mut t,approved)?
+    assert final.child("route").text("decision_reason") == review_expected && !notice_leaks(final.ordered())
+    t.who = agreement_owner()
+    let revoke = notice_route_key(approved)
+    revoke.number("expected_version",approved.num("version"))
+    revoke.set("reason","Fermé\u{00a0}alice@example.test\u{2003}[subject:local]\u{3000}{{Pii:close}} (réseau) !")
+    revoke.set("idempotency_key","notice-unicode-revoke")
+    let revoked = scoped_call(mut t,"RevokeServiceNoticeRoute",revoke)?.read<Doc>("route")?
+    assert revoked.text("revocation_reason") == "Fermé\u{00a0}[redacted]\u{2003}[redacted]\u{3000}[redacted] (réseau) !"
+    assert !notice_leaks(revoked.ordered()) && !revoked.ordered().contains(known)
+}
