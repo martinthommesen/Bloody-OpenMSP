@@ -1,0 +1,247 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct KnowledgeReplayModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum KnowledgeReplayInput {
+    UpsertCurrent, UpsertChanged, UpsertVisibilityWithdrawn, UpsertSourceWithdrawn,
+    DeleteCurrent, DeleteMissingEvidence, DeleteSourceWithdrawn, DeleteDetached, DeleteRecreated,
+    DeleteChangedInput, DeleteOtherPrincipal, DeleteOtherTenant,
+    DeleteMissingSource, DeleteMalformedSource, DeleteHiddenSource,
+    PromoteSourceDeleted, WithdrawSourceDeleted
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct KnowledgeReplayCase {
+    priv input: KnowledgeReplayInput = .UpsertCurrent
+    priv reopened: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum KnowledgeReplayStep { Reopen, Choose(KnowledgeReplayInput) }
+
+impl verify.Named<KnowledgeReplayStep> for KnowledgeReplayModel {
+    fn action_name(_m: Self,a: KnowledgeReplayStep) -> str { std.text.show(a) }
+}
+
+priv fn reopen_knowledge(mut t: Tx) fails { Fault } {
+    let data = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    t.data = std.json.decode<Partition>(data) ?? fail conflict("data decode")
+    t.directory = std.json.decode<Partition>(directory) ?? fail conflict("directory decode")
+}
+
+priv fn replay_state_unchanged(t: Tx,data: str,directory: str,receipts: u64) -> bool {
+    data == std.json.encode(t.data) && directory == std.json.encode(t.directory) &&
+        t.data.receipts.len() == receipts && verify_journal(t).flag("chain_intact")
+}
+
+priv fn replay_upsert_case(input: KnowledgeReplayInput,reopened: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+    let source = create_work(mut t,parse(r#"{"kind":"TROUBLE_TICKET","title":"Source"}"#)?)?.require("id")?
+    let q = article_input("Replay","Original body.")
+    q.set("source_work_item_id",source.clone())
+    q.set("idempotency_key","upsert-replay")
+    let first = commit_test(mut t,.UpsertKnowledgeEntry,q)?
+    let id = first.require("knowledge_entry_id")?
+    if input == .UpsertChanged { q.set("body_markdown","Changed body.") }
+    if input == .UpsertVisibilityWithdrawn {
+        let row = t.get("knowledge",id)?
+        row.set("visibility","MSP_INTERNAL")
+        t.data.rows.insert("knowledge/$id",row)
+    }
+    if input == .UpsertSourceWithdrawn {
+        let row = t.get("work_item",source)?
+        row.set("visibility","MSP_INTERNAL")
+        t.data.rows.insert("work_item/$source",row)
+    }
+    if reopened { reopen_knowledge(mut t)? }
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let attempt = try commit_test(mut t,.UpsertKnowledgeEntry,q)
+    let matched = match input {
+        .UpsertCurrent => attempt is .Ok(reply) && reply.ordered() == first.ordered(),
+        .UpsertChanged => attempt is .Err(e) && e.status == 409,
+        .UpsertVisibilityWithdrawn | .UpsertSourceWithdrawn =>
+            attempt is .Err(e) && (e.status == 403 || e.status == 404),
+        _ => false
+    }
+    matched && replay_state_unchanged(t,before,directory,1)
+}
+
+priv fn replay_delete_invalid_source(input: KnowledgeReplayInput,reopened: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+    let source = create_work(mut t,parse(r#"{"kind":"TROUBLE_TICKET","title":"Source"}"#)?)?.require("id")?
+    let article = article_input("Delete","Body.")
+    article.set("source_work_item_id",source.clone())
+    let id = save_article(mut t,article)?
+    if input == .DeleteMissingSource {
+        let _ = t.data.rows.remove("work_item/$source")
+    } else if input == .DeleteMalformedSource {
+        let row = t.get("knowledge",id)?
+        row.number("source_work_item_id",12)
+        t.data.rows.insert("knowledge/$id",row)
+    } else {
+        let row = t.get("work_item",source)?
+        row.set("visibility","MSP_INTERNAL")
+        t.data.rows.insert("work_item/$source",row)
+    }
+    let q = field("knowledge_entry_id",id)
+    q.number("expected_version",1)
+    q.set("idempotency_key","delete-invalid-source")
+    if reopened { reopen_knowledge(mut t)? }
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let attempt = try commit_test(mut t,.DeleteKnowledgeEntry,q)
+    attempt is .Err(e) && e.status == 404 && e.message == "work item not found" &&
+        replay_state_unchanged(t,before,directory,0)
+}
+
+priv fn replay_delete_case(input: KnowledgeReplayInput,reopened: bool) -> bool fails { Fault } {
+    if input is .DeleteMissingSource | .DeleteMalformedSource | .DeleteHiddenSource {
+        return replay_delete_invalid_source(input,reopened)?
+    }
+    let t = trial_tx()
+    t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+    let source = create_work(mut t,parse(r#"{"kind":"TROUBLE_TICKET","title":"Source"}"#)?)?.require("id")?
+    let id = save_article(mut t,linked_article(source))?
+    if input == .DeleteDetached {
+        let detach = linked_article(source)
+        detach.set("knowledge_entry_id",id)
+        detach.number("expected_version",1)
+        detach.fields.insert("source_work_item_id",.Null)
+        detach.set("idempotency_key","detach")
+        let _ = commit_test(mut t,.UpsertKnowledgeEntry,detach)?
+    }
+    let original = t.get("knowledge",id)?
+    let q = field("knowledge_entry_id",id)
+    q.number("expected_version",if input == .DeleteDetached { 2 } else { 1 })
+    q.set("idempotency_key","delete-replay")
+    let first = commit_test(mut t,.DeleteKnowledgeEntry,q)?
+    if input == .DeleteMissingEvidence {
+        let identity = request_identity(t,q,"")? ?? fail missing("identity")
+        let receipt = (t.data.receipts.get_view(identity.key) ?? fail missing("receipt")).to_owned()
+        receipt.removed = .None
+        t.data.receipts.insert(identity.key.clone(),receipt)
+    }
+    if input == .DeleteRecreated {
+        t.data.rows.insert("knowledge/$id",original)
+    }
+    if input == .DeleteSourceWithdrawn {
+        let row = t.get("work_item",source)?
+        row.set("visibility","MSP_INTERNAL")
+        t.data.rows.insert("work_item/$source",row)
+    }
+    let attempt_q = q.clone()
+    if input == .DeleteChangedInput { attempt_q.number("expected_version",2) }
+    if input == .DeleteOtherPrincipal { t.who.actor = "other" }
+    if input == .DeleteOtherTenant {
+        attempt_q.set("tenant_id","acme")
+        t.who.tenant = "other"
+        t.tenant = "other"
+    }
+    if reopened { reopen_knowledge(mut t)? }
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let attempt = try commit_test(mut t,.DeleteKnowledgeEntry,attempt_q)
+    let expected_receipts: u64 = if input == .DeleteDetached { 2 } else { 1 }
+    let matched = match input {
+        .DeleteCurrent | .DeleteDetached =>
+            attempt is .Ok(reply) && reply.ordered() == first.ordered(),
+        .DeleteMissingEvidence | .DeleteRecreated | .DeleteChangedInput =>
+            attempt is .Err(e) && e.status == 409,
+        .DeleteSourceWithdrawn =>
+            attempt is .Err(e) && (e.status == 403 || e.status == 404),
+        .DeleteOtherPrincipal =>
+            attempt is .Err(e) && e.status == 404,
+        .DeleteOtherTenant =>
+            attempt is .Err(e) && e.status == 403,
+        _ => false
+    }
+    if input == .DeleteOtherPrincipal { t.who.actor = "client" }
+    if input == .DeleteOtherTenant {
+        t.who.tenant = "acme"
+        t.tenant = "acme"
+    }
+    matched && replay_state_unchanged(t,before,directory,expected_receipts)
+}
+
+priv fn replay_publication_case(input: KnowledgeReplayInput,reopened: bool) -> bool fails { Fault } {
+    let source = trial_tx()
+    let publish = reviewed_copy(mut source)?
+    let local = publish.require("knowledge_entry_id")?
+    let shared = commit_test(mut source,.PromoteKnowledgeEntry,publish)?
+    let shared_id = shared.require("knowledge_entry_id")?
+    let remove = field("knowledge_entry_id",local)
+    remove.set("tenant_id","acme")
+    remove.number("expected_version",1)
+    let _ = commit_test(mut source,.DeleteKnowledgeEntry,remove)?
+    if reopened { reopen_knowledge(mut source)? }
+    match input {
+        .PromoteSourceDeleted => {
+            let before = std.json.encode(source.data)
+            let directory = std.json.encode(source.directory)
+            let replay = commit_test(mut source,.PromoteKnowledgeEntry,publish)?
+            replay.ordered() == shared.ordered() &&
+                replay_state_unchanged(source,before,directory,1)
+        }
+        .WithdrawSourceDeleted => {
+            let method = operation("WithdrawSharedKnowledgeEntry")?
+            let t = Tx {
+                who:source.who.clone(),tenant:"_provider",now:source.now+30,op:method,
+                data:source.directory.clone(),secret:source.secret.clone()
+            }
+            let q = withdraw_copy(shared_id)
+            let first = commit_test(mut t,method,q)?
+            let before = std.json.encode(t.data)
+            let directory = std.json.encode(t.directory)
+            let replay = commit_test(mut t,method,q)?
+            replay.ordered() == first.ordered() &&
+                replay_state_unchanged(t,before,directory,1)
+        }
+        _ => false
+    }
+}
+
+priv fn knowledge_replay_case(s: KnowledgeReplayCase) -> bool fails { Fault } {
+    match s.input {
+        .UpsertCurrent | .UpsertChanged | .UpsertVisibilityWithdrawn | .UpsertSourceWithdrawn =>
+            replay_upsert_case(s.input,s.reopened)?
+        .DeleteCurrent | .DeleteMissingEvidence | .DeleteSourceWithdrawn | .DeleteDetached |
+        .DeleteRecreated | .DeleteChangedInput | .DeleteOtherPrincipal | .DeleteOtherTenant |
+        .DeleteMissingSource | .DeleteMalformedSource | .DeleteHiddenSource =>
+            replay_delete_case(s.input,s.reopened)?
+        .PromoteSourceDeleted | .WithdrawSourceDeleted => replay_publication_case(s.input,s.reopened)?
+    }
+}
+
+impl verify.Model<KnowledgeReplayCase,KnowledgeReplayStep> for KnowledgeReplayModel {
+    fn init(_m: Self,mut out: Vec<KnowledgeReplayCase>) { out.push(KnowledgeReplayCase {}) }
+    fn actions(_m: Self,_s: KnowledgeReplayCase,mut out: Vec<KnowledgeReplayStep>) {
+        out.push(.Reopen)
+        for input in KnowledgeReplayInput.values() { out.push(.Choose(input)) }
+    }
+    fn step(_m: Self,s: KnowledgeReplayCase,a: KnowledgeReplayStep) -> Option<KnowledgeReplayCase> {
+        let next = s
+        match a {
+            .Reopen => next.reopened = !s.reopened
+            .Choose(value) => next.input = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: KnowledgeReplayCase,mut errors: Vec<verify.FailureId>) {
+        if !(knowledge_replay_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("KnowledgeReplay",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: knowledge replay requires current rights and closed evidence after reopen" {
+    let spec = verify.spec<KnowledgeReplayModel,KnowledgeReplayCase,KnowledgeReplayStep>(KnowledgeReplayModel {})
+    let run = spec.try_explore(.{ name:"KnowledgeReplay",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 34 && run.space.generated_edges() == 612
+}

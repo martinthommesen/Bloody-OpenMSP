@@ -25,14 +25,50 @@ test "unrelated conflicts, denial and unconfirmed storage results cannot become 
         conflict("lease ended, reconcile the outcome"),denied(),invalid("unexpected field"),
         Fault { status:403,code:"action_lease_ended",message:"denied" },
         Fault { status:403,code:"action_stopped",message:"denied" },
+        Fault { status:403,code:"supplier_reported",message:"denied" },
+        Fault { status:503,code:"supplier_decided",message:"unavailable" },
         Fault { status:503,code:"store_busy",message:"busy" },
         Fault { status:500,code:"internal",message:"result not confirmed" }
     ] {
         for delayed in [false,true] {
             provide { std.sim.SimClockStore,std.sim.SimClock,RefusedToolReport(problem,delayed) } {
-                let result = try record_tool_observation(action,request,observation)
+                let cycle = Cycle { tenant_id:"acme" }
+                let result = try record_tool_observation(action,request,observation,mut cycle)
                 assert result is .Err(e) && std.json.encode(e) == std.json.encode(problem)
+                assert cycle.supplier_handoffs.is_empty()
             }
+        }
+    }
+}
+
+priv layer DelayedAcknowledgement(reply: Doc): ToolQueue {
+    fn claim(_request: Doc) -> Doc fails { Fault } { fail denied() }
+    fn renew(_request: Doc) -> Doc fails { Fault } { fail denied() }
+    fn report(_request: Doc) -> Doc fails { Fault } { fail action_lease_fault(false) }
+    fn delayed(_request: Doc) -> Doc fails { Fault } { field("action",reply) }
+}
+
+test "the delayed acknowledgement identifies the exact next action revision" {
+    let t = trial_tx()
+    let d = delayed_dispatch(mut t,false)?
+    let action = d.grant.child("action")
+    let version = action.num("version")
+    let observation = ToolObservation {
+        version,leased_until:action.num("leased_until"),receipt:d.reply.read<ToolReceipt>("receipt")?
+    }
+    let request = d.reply.only("agent_action_id lease")
+    for scenario in ["current","missing","stale","later","other","settled"] {
+        let row = field("id",d.id)
+        row.set("status",if scenario == "settled" { "SUCCEEDED" } else { "REVIEW" })
+        if scenario == "other" { row.set("id","another") }
+        if scenario != "missing" {
+            row.number("version",if scenario == "stale" { version } else if scenario == "later" { version+2 } else { version+1 })
+        }
+        provide { std.sim.SimClockStore,std.sim.SimClock,DelayedAcknowledgement(row) } {
+            let cycle = Cycle { tenant_id:"acme" }
+            let result = try record_tool_observation(action,request,observation,mut cycle)
+            if scenario == "current" { assert result is .Ok(.Review) } else { assert result.is_err() }
+            assert cycle.supplier_handoffs.is_empty()
         }
     }
 }
@@ -65,7 +101,9 @@ test "invalid delayed supplier evidence cannot settle or add history after expir
         let observation = ToolObservation { receipt,version:action.num("version"),leased_until:60 }
         provide { std.sim.SimClockStore,std.sim.SimClock,ExpiredProfileQueue } {
             std.sim.ClockCtrl.set_wall_base(60000000000)
-            assert record_tool_observation(action,d.reply.only("agent_action_id lease"),observation)? == .Review
+            let cycle = Cycle { tenant_id:"acme" }
+            assert record_tool_observation(action,d.reply.only("agent_action_id lease"),observation,mut cycle)? == .Review
+            assert cycle.supplier_handoffs.is_empty()
         }
     }
 }
@@ -171,7 +209,7 @@ priv fn supplier_report_race(stopped: bool)
         receipt:reply.read<ToolReceipt>("receipt")?,version:renewed.read<u64>("version")?,leased_until:renewed.read<u64>("leased_until")?
     }
     provide { LocalToolQueue(w),ExpireAtReport(server,stopped) } {
-        assert record_tool_observation(action,request,observation)? == .Review
+        assert record_tool_observation(action,request,observation,mut cycle)? == .Review
     }
     let row = tool_status(server)?
     assert row.text("status") == "REVIEW" && !row.has("receipt") && row.num("version") == observation.version+1

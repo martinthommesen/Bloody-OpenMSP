@@ -1,0 +1,516 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AssertionCaller { Owner, Admin, Operator, Worker, EdgeOwner, Collector }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SourceInput {
+    Omitted, VersionOnly, NullId, NumericId, EmptyId, PaddedId, IdOnly, NullVersion,
+    Quoted, Negative, Fraction, Overflow, TrueVersion, IntegralFloat, Exponent, Zero, Stale,
+    Maximum, Unknown, Disabled, Control, West, WestNoZone, East, MissingConnector
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AssertionSourceCase {
+    priv caller: AssertionCaller
+    priv input: SourceInput = .Omitted
+    priv malformed: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AssertionSourceStep { Edit(SourceInput), Malformed }
+
+@derive(Copy)
+priv struct AssertionSourceModel {}
+
+impl verify.Named<AssertionSourceStep> for AssertionSourceModel {
+    fn action_name(_m: Self,a: AssertionSourceStep) -> str { std.text.show(a) }
+}
+
+priv fn source_binding(mut t: Tx,zone: str,enabled: bool = true) -> Doc fails { Fault } {
+    let setup = field("name","Monitor")
+    setup.toggle("enabled",enabled)
+    if zone.is_empty() {
+        setup.set("connector_type","topology")
+        setup.set("execution_plane","CONTROL_PLANE")
+    } else {
+        setup.set("connector_type","topology")
+        setup.set("execution_plane","EDGE_MTLS")
+        setup.set("edge_zone",zone)
+    }
+    let binding = commit_test(mut t,.RegisterConnectorBinding,setup)?.read<Doc>("binding")?
+    if enabled { return binding }
+    let change = field("connector_binding_id",binding.require("id")?)
+    change.number("expected_version",binding.num("version"))
+    change.toggle("enabled",false)
+    commit_test(mut t,.UpdateConnectorBinding,change)?.read<Doc>("binding")?
+}
+
+priv fn source_status(s: AssertionSourceCase) -> u64 {
+    let restricted = s.caller is .Worker | .Collector
+    match s.input {
+        .Omitted => if restricted { 403 } else if s.caller == .EdgeOwner { 400 } else { 200 }
+        .VersionOnly | .NullId | .NumericId | .EmptyId => if restricted { 403 } else { 400 }
+        .NullVersion | .Quoted | .Negative | .Fraction | .Overflow | .TrueVersion | .IntegralFloat | .Exponent | .MissingConnector => 400
+        .PaddedId | .Unknown => 404
+        .IdOnly | .Zero | .Stale | .Maximum | .Disabled => 409
+        .Control | .East => if s.caller is .Collector | .EdgeOwner { 403 } else { 200 }
+        .West | .WestNoZone => 200
+    }
+}
+
+priv fn assertion_source_case(s: AssertionSourceCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let admin = t.who.clone()
+    let west = source_binding(mut t,"west")?
+    let binding = match s.input {
+        .Control => source_binding(mut t,"")?
+        .East => source_binding(mut t,"east")?
+        .Disabled => source_binding(mut t,"west",false)?
+        .MissingConnector => {
+            let missing = source_binding(mut t,"west")?
+            let damaged = missing.clone()
+            damaged.remove("connector_type")
+            t.save("binding",missing.require("id")?,damaged)
+        }
+        _ => west.clone()
+    }
+    let role = match s.caller {
+        .Owner | .EdgeOwner => Role.Owner
+        .Admin => Role.Admin
+        .Operator => Role.Operator
+        .Worker => Role.Worker
+        .Collector => Role.Edge
+    }
+    t.who = Principal { role,actor:"west",tenant:if role == .Owner { "*" } else { "acme" } }
+    let authority = t.who.clone()
+    let q = field("tenant_id","acme")
+    let op = if s.caller is .Collector | .EdgeOwner {
+        q.set("zone","west")
+        q.number("chunk_index",7)
+        Operation.StreamEdgeAssertions
+    } else { Operation.IngestAssertions }
+    q.set("idempotency_key","observation")
+    q.put<Vec<Doc>>("assertions",[evidence_node("sid:pump","RESOURCE")])
+    let id = binding.require("id")?
+    q.set("connector_binding_id",id)
+    q.number("connector_binding_version",binding.num("version"))
+    match s.input {
+        .Omitted => { q.remove("connector_binding_id"); q.remove("connector_binding_version") }
+        .VersionOnly => q.remove("connector_binding_id")
+        .NullId => q.fields.insert("connector_binding_id",.Null)
+        .NumericId => q.number("connector_binding_id",1)
+        .EmptyId => q.set("connector_binding_id","")
+        .PaddedId => q.set("connector_binding_id"," $id")
+        .IdOnly => q.remove("connector_binding_version")
+        .NullVersion => q.fields.insert("connector_binding_version",.Null)
+        .Quoted => q.set("connector_binding_version","1")
+        .Negative => q.put<i64>("connector_binding_version",-1)
+        .Fraction => q.put<f64>("connector_binding_version",1.5)
+        .Overflow => q.merge(parse(r#"{"connector_binding_version":18446744073709551616}"#)?,"connector_binding_version")
+        .TrueVersion => q.merge(parse(r#"{"connector_binding_version":true}"#)?,"connector_binding_version")
+        .IntegralFloat => q.merge(parse(r#"{"connector_binding_version":1.0}"#)?,"connector_binding_version")
+        .Exponent => q.merge(parse(r#"{"connector_binding_version":1e0}"#)?,"connector_binding_version")
+        .Zero => q.number("connector_binding_version",0)
+        .Stale => q.number("connector_binding_version",2)
+        .Maximum => q.number("connector_binding_version",std.u64.MAX)
+        .Unknown => q.set("connector_binding_id","missing")
+        .WestNoZone => q.remove("zone")
+        .Disabled | .Control | .West | .East | .MissingConnector => {}
+    }
+
+    let status = source_status(s)
+    if s.malformed {
+        q.put<bool>("assertions",true)
+        let expected = if status == 200 { 400 } else { status }
+        return refused_command(mut t,op,q,expected)
+    }
+    let seq = t.seq()
+    if status != 200 {
+        if !refused_command(mut t,op,q,status) { return false }
+        q.set("connector_binding_id",west.require("id")?)
+        q.number("connector_binding_version",1)
+    }
+    let ack = commit_test(mut t,op,q)?
+    if ack.read<u64>("accepted_count")? != 1 || t.seq() != seq+1 || t.data.receipts.len() != 1 { return false }
+    let saved = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    if commit_test(mut t,op,q)?.ordered() != ack.ordered() ||
+        std.json.encode(t.data) != saved || std.json.encode(t.directory) != directory { return false }
+    t.who = Principal { role:.Client,actor:"client",tenant:"acme" }
+    if !refused_command(mut t,op,q,403) { return false }
+    t.who = authority
+    if commit_test(mut t,op,q)?.ordered() != ack.ordered() ||
+        std.json.encode(t.data) != saved || std.json.encode(t.directory) != directory { return false }
+    t.who = admin
+    let history = commit_test(mut t,.ListNodeAssertions,field("subject_uri","sid:pump"))?.read<Vec<Doc>>("assertions")?
+    if history.len() != 1 { return false }
+    let row = history[0]
+    let manual = s.input == .Omitted && status == 200
+    let connector = if manual { "manual" } else { "topology" }
+    row.read<str>("source_binding_id")? == q.text("connector_binding_id") &&
+        row.require("source_connector")? == connector && row.read<u64>("source_priority")? == (if manual { 70 } else { 50 })
+}
+
+impl verify.Model<AssertionSourceCase,AssertionSourceStep> for AssertionSourceModel {
+    fn init(_m: Self,mut out: Vec<AssertionSourceCase>) {
+        for caller in AssertionCaller.values() { out.push(AssertionSourceCase { caller }) }
+    }
+    fn actions(_m: Self,_s: AssertionSourceCase,mut out: Vec<AssertionSourceStep>) {
+        for input in SourceInput.values() { out.push(.Edit(input)) }
+        out.push(.Malformed)
+    }
+    fn step(_m: Self,s: AssertionSourceCase,a: AssertionSourceStep) -> Option<AssertionSourceCase> {
+        let next = s
+        match a {
+            .Edit(value) => next.input = value
+            .Malformed => next.malformed = !s.malformed
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AssertionSourceCase,mut errors: Vec<verify.FailureId>) {
+        if !(assertion_source_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("AssertionSource",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+priv fn assertion_priority_agrees(manual_first: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let binding = source_binding(mut t,"")?
+    let connector_id = binding.require("id")?
+    let connector = evidence_node("sid:priority","CUSTOMER_FACING_SERVICE")
+    connector.set("attributes_json",field("display_name","Connector").ordered())
+    connector.number("source_priority",999)
+    connector.set("source_connector","spoofed")
+    connector.set("source_binding_id","spoofed")
+    let manual = evidence_node("sid:priority","CUSTOMER_FACING_SERVICE")
+    manual.set("attributes_json",field("display_name","Confirmed").ordered())
+    manual.number("source_priority",999)
+    manual.set("source_connector","spoofed")
+    manual.set("source_binding_id","spoofed")
+    let cq = field("connector_binding_id",connector_id)
+    cq.number("connector_binding_version",binding.num("version"))
+    cq.set("idempotency_key","connector-priority")
+    cq.number("source_priority",999)
+    cq.set("source_connector","spoofed")
+    cq.put<Vec<Doc>>("assertions",[connector])
+    let mq = field("idempotency_key","manual-priority")
+    mq.number("source_priority",999)
+    mq.set("source_connector","spoofed")
+    mq.put<Vec<Doc>>("assertions",[manual])
+    if manual_first {
+        let _ = commit_test(mut t,.IngestAssertions,mq)?
+        let _ = commit_test(mut t,.IngestAssertions,cq)?
+    } else {
+        let _ = commit_test(mut t,.IngestAssertions,cq)?
+        let _ = commit_test(mut t,.IngestAssertions,mq)?
+    }
+    let node = commit_test(mut t,.GetNode,field("sid_uri","sid:priority"))?.read<Doc>("node")?
+    if node.read<u64>("source_priority")? != 70 || node.text("display_name") != "Confirmed" { return false }
+    let rows = commit_test(mut t,.ListNodeAssertions,field("subject_uri","sid:priority"))?.read<Vec<Doc>>("assertions")?
+    if rows.len() != 2 { return false }
+    let manual_ok = false
+    let connector_ok = false
+    for row in rows {
+        if row.read<str>("source_binding_id")? == "" && row.require("source_connector")? == "manual" &&
+            row.read<u64>("source_priority")? == 70 { manual_ok = true }
+        if row.read<str>("source_binding_id")? == connector_id && row.require("source_connector")? == "topology" &&
+            row.read<u64>("source_priority")? == 50 { connector_ok = true }
+    }
+    manual_ok && connector_ok
+}
+
+test "manual priority overrides connector evidence in both projection orders and ignores supplied source fields" {
+    for manual_first in [false,true] {
+        assert assertion_priority_agrees(manual_first)?
+    }
+}
+
+test "an empty source cannot establish manual authority on write or replay" {
+    let t = trial_tx()
+    let admin = t.who.clone()
+    let q = field("idempotency_key","historical-empty")
+    q.put<Vec<Doc>>("assertions",[evidence_node("sid:historical","RESOURCE")])
+    let reply = commit_test(mut t,.IngestAssertions,q)?
+    q.set("connector_binding_id","")
+    let identity = request_identity(t,q,"")? ?? fail missing("receipt identity")
+    t.data.receipts.insert(identity.key.clone(),Receipt { fingerprint:identity.fingerprint.clone(),result:reply.clone() })
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    assert refused_command(mut t,.IngestAssertions,q,400)
+    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
+    t.who = Principal { actor:"client", role:.Client, tenant:"acme" }
+    assert refused_command(mut t,.IngestAssertions,q,403)
+    t.who = admin
+    q.set("idempotency_key","fresh-empty")
+    assert refused_command(mut t,.IngestAssertions,q,400)
+    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
+}
+
+test "model: each assertion batch has one authorized source through rejection, correction and retry" {
+    let spec = verify.spec<AssertionSourceModel,AssertionSourceCase,AssertionSourceStep>(AssertionSourceModel {})
+    let run = spec.try_explore(.{ name:"AssertionSource",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 300 && run.space.generated_edges() == 7800
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AssertionReplayCase {
+    ValidToExpiry, ManualLegacy, ManualLegacyWorker, SourceDeleted, SourceDisabled, SourceChanged,
+    Revoked, ChangedInput, CrossTenant, EdgeDisabled, EdgeWrongZone,
+    EdgeWrongPlane, EdgeChangedVersion, ManualLegacyNullVersion,
+    ManualLegacyNumericVersion, ManualLegacyStringVersion, EdgeManualLegacy,
+    EdgeAbsentLegacy, EdgeOwnerWrongZone, EdgeOwnerWrongPlane, EdgeOwnerDisabled,
+    EdgeOwnerChangedVersion, EdgeOwnerNoZoneWrongZone, EdgeOwnerNoZoneWrongPlane,
+    EdgeExplicitWrongZone, EdgeOwnerExplicitWrongZone, ForeignPrincipal
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AssertionReplayStep { Case(AssertionReplayCase) }
+
+priv struct AssertionReplayModel {}
+
+impl verify.Named<AssertionReplayStep> for AssertionReplayModel {
+    fn action_name(_m: Self,a: AssertionReplayStep) -> str { std.text.show(a) }
+}
+
+priv fn assertion_replay_request(binding: Doc,key: str,edge: bool) -> Doc fails { Fault } {
+    let q = field("idempotency_key",key)
+    q.set("connector_binding_id",binding.require("id")?)
+    q.number("connector_binding_version",binding.num("version"))
+    if edge {
+        q.number("chunk_index",7)
+        q.set("zone","west")
+    }
+    q.put<Vec<Doc>>("assertions",[evidence_node("sid:replay","RESOURCE")])
+    q
+}
+
+priv fn assertion_replay_refused(mut t: Tx,op: Operation,q: Doc,status: u64,message: str) -> bool fails { Fault } {
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let attempt = try commit_test(mut t,op,q)
+    attempt is .Err(e) && e.status == status &&
+        (message.is_empty() || e.message == message) &&
+        std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
+}
+
+priv fn assertion_replay_saved(mut t: Tx,op: Operation,q: Doc,expected: Doc) -> bool fails { Fault } {
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let attempt = try commit_test(mut t,op,q)
+    match attempt {
+        .Ok(reply) => reply.ordered() == expected.ordered() &&
+            std.json.encode(t.data) == before && std.json.encode(t.directory) == directory,
+        .Err(_) => false
+    }
+}
+
+priv fn assertion_replay_owner_edge(s: AssertionReplayCase) -> bool {
+    match s {
+        .EdgeManualLegacy | .EdgeAbsentLegacy | .EdgeOwnerWrongZone | .EdgeOwnerWrongPlane | .EdgeOwnerDisabled | .EdgeOwnerChangedVersion | .EdgeOwnerNoZoneWrongZone | .EdgeOwnerNoZoneWrongPlane | .EdgeOwnerExplicitWrongZone => true
+        _ => false
+    }
+}
+
+priv fn assertion_replay_edge(s: AssertionReplayCase) -> bool {
+    if assertion_replay_owner_edge(s) { return true }
+    match s {
+        .EdgeDisabled | .EdgeWrongZone | .EdgeWrongPlane | .EdgeChangedVersion | .EdgeExplicitWrongZone => true
+        _ => false
+    }
+}
+
+priv fn assertion_replay_case(s: AssertionReplayCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let admin = t.who.clone()
+    let edge = Principal { role:.Edge, actor:"west", tenant:"acme" }
+    let owner = Principal { role:.Owner, actor:"west", tenant:"*" }
+    let binding = source_binding(mut t,"west")?
+    let binding_id = binding.require("id")?
+    let version = binding.num("version")
+    let owner_edge = assertion_replay_owner_edge(s)
+    let edge_case = assertion_replay_edge(s)
+    let op = if edge_case { Operation.StreamEdgeAssertions } else { Operation.IngestAssertions }
+    let q = assertion_replay_request(binding.clone(),"replay",edge_case)?
+    if owner_edge || s == .ForeignPrincipal { q.set("tenant_id","acme") }
+    t.who = if owner_edge { owner.clone() } else if edge_case { edge.clone() } else { admin.clone() }
+    t.op = op
+    if s == .ValidToExpiry {
+        let fact = evidence_node("sid:replay","RESOURCE")
+        fact.set("valid_to",stamp(t.now+2))
+        q.put<Vec<Doc>>("assertions",[fact])
+    }
+    if s is .EdgeManualLegacy | .EdgeAbsentLegacy {
+        let original = commit_test(mut t,op,q)?
+        let legacy = q.clone()
+        legacy.set("idempotency_key","legacy-edge")
+        legacy.remove("connector_binding_version")
+        if s == .EdgeAbsentLegacy { legacy.remove("connector_binding_id") } else { legacy.set("connector_binding_id","") }
+        let identity = request_identity(t,legacy,"")? ?? return false
+        t.data.receipts.insert(identity.key.clone(),Receipt {
+            fingerprint:identity.fingerprint.clone(),result:original.clone()
+        })
+        return assertion_replay_refused(mut t,op,legacy,400,"invalid connector_binding_id")?
+    }
+    let ingest_legacy = s is .ManualLegacy | .ManualLegacyWorker | .ManualLegacyNullVersion | .ManualLegacyNumericVersion | .ManualLegacyStringVersion
+    if ingest_legacy {
+        q.remove("connector_binding_id")
+        q.remove("connector_binding_version")
+    }
+    if s is .EdgeOwnerNoZoneWrongZone | .EdgeOwnerNoZoneWrongPlane { q.remove("zone") }
+    let original = commit_test(mut t,op,q)?
+    if s == .ManualLegacyWorker {
+        t.who = Principal { role:.Worker, actor:"worker", tenant:"acme" }
+        q.set("connector_binding_id","")
+        let identity = request_identity(t,q,"")? ?? return false
+        t.data.receipts.insert(identity.key.clone(),Receipt {
+            fingerprint:identity.fingerprint.clone(),result:original.clone()
+        })
+        return assertion_replay_refused(mut t,op,q,403,"")?
+    }
+    if s is .EdgeExplicitWrongZone | .EdgeOwnerExplicitWrongZone {
+        if !assertion_replay_saved(mut t,op,q,original.clone())? { return false }
+        let wrong = q.clone()
+        wrong.set("zone","east")
+        if !assertion_replay_refused(mut t,op,wrong.clone(),409,"idempotency key reused with different input")? { return false }
+        let identity = request_identity(t,wrong.clone(),"")? ?? return false
+        t.data.receipts.insert(identity.key.clone(),Receipt {
+            fingerprint:identity.fingerprint.clone(),result:original.clone()
+        })
+        return assertion_replay_refused(mut t,op,wrong,403,"")?
+    }
+    if s == .ForeignPrincipal {
+        t.who = Principal { role:.Admin, tenant:"west", actor:"operator" }
+        if !assertion_replay_refused(mut t,op,q,403,"")? { return false }
+        t.who = admin.clone()
+        return assertion_replay_saved(mut t,op,q,original)?
+    }
+    if ingest_legacy {
+        q.set("connector_binding_id","")
+        if s == .ManualLegacyNullVersion { q.fields.insert("connector_binding_version",.Null) }
+        else if s == .ManualLegacyNumericVersion { q.number("connector_binding_version",1) }
+        else if s == .ManualLegacyStringVersion { q.set("connector_binding_version","1") }
+        let identity = request_identity(t,q,"")? ?? return false
+        t.data.receipts.insert(identity.key.clone(),Receipt {
+            fingerprint:identity.fingerprint.clone(),result:original.clone()
+        })
+    }
+    if s is .EdgeOwnerNoZoneWrongZone | .EdgeOwnerNoZoneWrongPlane {
+        if !assertion_replay_saved(mut t,op,q,original.clone())? { return false }
+    }
+    match s {
+        .ValidToExpiry => {
+            t.now += 10
+            assertion_replay_saved(mut t,op,q,original)?
+        }
+        .ManualLegacy => {
+            if !assertion_replay_refused(mut t,op,q,400,"invalid connector_binding_id")? { return false }
+            let fresh = q.clone()
+            fresh.set("idempotency_key","fresh")
+            assertion_replay_refused(mut t,op,fresh,400,"invalid connector_binding_id")?
+        }
+        .ManualLegacyNullVersion | .ManualLegacyNumericVersion | .ManualLegacyStringVersion => {
+            assertion_replay_refused(mut t,op,q,400,"invalid connector_binding_id")?
+        }
+        .SourceDeleted => {
+            t.who = admin.clone()
+            let remove = field("connector_binding_id",binding_id)
+            remove.number("expected_version",version)
+            let _ = commit_test(mut t,.DeleteConnectorBinding,remove)?
+            assertion_replay_refused(mut t,op,q,404,"")?
+        }
+        .SourceDisabled => {
+            t.who = admin.clone()
+            let change = field("connector_binding_id",binding_id)
+            change.number("expected_version",version)
+            change.toggle("enabled",false)
+            let _ = commit_test(mut t,.UpdateConnectorBinding,change)?
+            assertion_replay_refused(mut t,op,q,409,"disabled or changed connector")?
+        }
+        .SourceChanged => {
+            t.who = admin.clone()
+            let change = field("connector_binding_id",binding_id)
+            change.number("expected_version",version)
+            change.set("name","Changed")
+            let _ = commit_test(mut t,.UpdateConnectorBinding,change)?
+            assertion_replay_refused(mut t,op,q,409,"disabled or changed connector")?
+        }
+        .Revoked => {
+            t.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+            if !assertion_replay_refused(mut t,op,q,403,"")? { return false }
+            t.directory.rows.insert("tenant/acme",field("status","ACTIVE"))
+            assertion_replay_saved(mut t,op,q,original)?
+        }
+        .ChangedInput => {
+            t.who = admin.clone()
+            let change = field("connector_binding_id",binding_id)
+            change.number("expected_version",version)
+            change.toggle("enabled",false)
+            let _ = commit_test(mut t,.UpdateConnectorBinding,change)?
+            let changed = q.clone()
+            changed.remove("assertions")
+            assertion_replay_refused(mut t,op,changed,409,"idempotency key reused with different input")?
+        }
+        .CrossTenant => {
+            let changed = q.clone()
+            changed.set("tenant_id","west")
+            assertion_replay_refused(mut t,op,changed,403,"")?
+        }
+        .EdgeDisabled | .EdgeOwnerDisabled => {
+            t.who = admin.clone()
+            let change = field("connector_binding_id",binding_id)
+            change.number("expected_version",version)
+            change.toggle("enabled",false)
+            let _ = commit_test(mut t,.UpdateConnectorBinding,change)?
+            t.who = if s == .EdgeOwnerDisabled { owner.clone() } else { edge.clone() }
+            assertion_replay_refused(mut t,op,q,409,"disabled or changed connector")?
+        }
+        .EdgeChangedVersion | .EdgeOwnerChangedVersion => {
+            t.who = admin.clone()
+            let change = field("connector_binding_id",binding_id)
+            change.number("expected_version",version)
+            change.set("name","Changed edge")
+            let _ = commit_test(mut t,.UpdateConnectorBinding,change)?
+            t.who = if s == .EdgeOwnerChangedVersion { owner.clone() } else { edge.clone() }
+            assertion_replay_refused(mut t,op,q,409,"disabled or changed connector")?
+        }
+        .EdgeWrongZone | .EdgeWrongPlane | .EdgeOwnerWrongZone | .EdgeOwnerWrongPlane | .EdgeOwnerNoZoneWrongZone | .EdgeOwnerNoZoneWrongPlane => {
+            let damaged = t.get("binding",binding_id)?
+            if s is .EdgeWrongZone | .EdgeOwnerWrongZone | .EdgeOwnerNoZoneWrongZone {
+                damaged.set("edge_zone","east")
+            } else {
+                damaged.set("execution_plane","CONTROL_PLANE")
+            }
+            put_row(mut t.data,"binding",binding_id,damaged)
+            t.who = if owner_edge { owner.clone() } else { edge.clone() }
+            assertion_replay_refused(mut t,op,q,403,"")?
+        }
+        .EdgeManualLegacy | .EdgeAbsentLegacy | .EdgeExplicitWrongZone | .EdgeOwnerExplicitWrongZone | .ForeignPrincipal | .ManualLegacyWorker => false
+    }
+}
+
+impl verify.Model<AssertionReplayCase,AssertionReplayStep> for AssertionReplayModel {
+    fn init(_m: Self,mut out: Vec<AssertionReplayCase>) {
+        for case in AssertionReplayCase.values() { out.push(case) }
+    }
+    fn actions(_m: Self,_s: AssertionReplayCase,mut out: Vec<AssertionReplayStep>) {
+        for case in AssertionReplayCase.values() { out.push(.Case(case)) }
+    }
+    fn step(_m: Self,_s: AssertionReplayCase,a: AssertionReplayStep) -> Option<AssertionReplayCase> {
+        match a { .Case(case) => .Some(case) }
+    }
+    fn check(_m: Self,s: AssertionReplayCase,mut failures: Vec<verify.FailureId>) {
+        if !(assertion_replay_case(s) ?? false) {
+            failures.push(verify.FailureId.invariant("AssertionReplay",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: v25 assertion replay preserves expiry and requires current source authority" {
+    let spec = verify.spec<AssertionReplayModel,AssertionReplayCase,AssertionReplayStep>(AssertionReplayModel {})
+    let run = spec.try_explore(.{ name:"AssertionReplay",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 27 && run.space.generated_edges() == 729
+}

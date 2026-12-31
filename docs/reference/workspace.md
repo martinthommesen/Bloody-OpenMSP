@@ -95,6 +95,8 @@ Write · Access `staff` · Scope `tenant` · Retry `replay`
 
 Remove one relationship by `link_id`. The operation checks both work items and preserves them. No link record is returned.
 
+A matching retry requires current access to **both** original work items. The encrypted receipt retains their canonical IDs. A missing endpoint, a change in access or a reappearing link prevents replay.
+
 ## UploadAttachment
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
@@ -144,6 +146,8 @@ The authenticated GET route passes `attachment_id`, `expires` and `signature` fr
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
 Supply `attachment_id` and, optionally, `work_item_id` as a guard. The exact uploader principal may remove their pending or verified file. Other internal staff can remove verified files they can see under the current work and audience policy; pending files remain hidden from them. Removes metadata and bytes together and returns `cleanup_pending` as false. Rows lacking the persisted full uploader principal fail closed instead of inferring ownership from the pseudonym.
+
+A matching retry checks the original work item even when the request omitted `work_item_id`. The encrypted receipt retains the work ID, file audience, uploader identity and whether the caller acted as uploader or internal staff. The caller must still qualify on that basis and have access to the work and audience. The file and its bytes must still be absent.
 
 ## Tick
 

@@ -132,7 +132,7 @@ The original control-plane worker may submit one delayed `service.changeProfile`
 
 The response contains `action.id`, `action.status` and `action.version`. The action stays in `REVIEW`. An identical submission at the same resulting revision returns the same acknowledgement. Changing the input or submitting after a newer action revision fails.
 
-For this command and [RecordDelayedEdgeReceipt](#recorddelayededgereceipt), a stop can advance an unreported dispatch by one revision before the delayed write. An otherwise matching dispatch at the immediately preceding revision still returns 409. Its code is now `action_stopped` instead of `aborted`. The stop stands and the refused write adds no evidence. Other stale revisions retain their conflict behavior. Inspect the current action before reporting against a later review revision.
+For this command and [RecordDelayedEdgeReceipt](#recorddelayededgereceipt), another writer may have advanced the action since the last successful grant or heartbeat. For the same worker, dispatch revision, execution plane, binding, binding version and payload digest, 409 distinguishes `action_stopped` (stop), `supplier_reported` (competing delayed report) and `supplier_decided` (independent decision). A decision still takes precedence after an intervening stop or report. The refused write adds no evidence. Other conflicts and access failures still require investigation. Inspect the current action before reporting against a later review revision. See [how to recover the reply](../tool-workers.md#recover-a-reply-when-another-writer-wins).
 
 ## ReconcileAgentAction
 
@@ -175,6 +175,8 @@ Use the original authenticated edge zone and the [delayed receipt fields](#recor
 Write · Access `edge` · Scope `tenant` · Retry `replay`
 
 Send a chunk of `assertions` with `connector_binding_id`, `connector_binding_version` and `chunk_index`. The binding must belong to the authenticated edge zone. Inspect `total_accepted` and `last_acked_chunk_index`. See [assertion fields](context.md#ingestassertions).
+
+A retry rechecks the enabled binding, its company and exact revision, the `EDGE_MTLS` execution plane and the authenticated zone. A disabled or reassigned binding cannot return saved progress. A successful retry leaves progress and observation times unchanged.
 
 An invalid `valid_to` rejects the whole chunk. If you supplied an `idempotency_key`, you can correct the interval and retry with that key.
 

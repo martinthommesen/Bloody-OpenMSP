@@ -11,4 +11,6 @@ For fields read by [Doc.time](../../kernel/state.blood), supply either of these 
 
 For [assertions](../protocols.md#interpret-assertion-history), `valid_from` can be the RFC 3339 epoch. A supplied `valid_to` must fall in a later whole second. An end anywhere in the first second of 1970 UTC rejects a new batch with `400 invalid_argument`, even if you omit the start. Previously accepted assertions with an end in that second still have no scheduled end.
 
+Service scheduling and clock boundaries use the same floor rule for RFC 3339 fractional seconds and equivalent offsets. Schedule layers, overrides, policy validity bounds and timer cursors are stored and compared as whole UTC seconds; reloading a serialized schedule or timer selects the same interval. A skipped local handoff shifts forward by the gap using the pre-gap offset (for example `Antarctica/Troll` local 02:00 on 2026-03-29 becomes 04:00 local, or 02:00Z), while a repeated local handoff uses the first occurrence. Commands with an exact whole-second contract reject a non-zero fraction before conversion.
+
 Check the command's own requirements. For example, [ProposeOperatorAssignment](organization.md#proposeoperatorassignment) requires RFC 3339 text at exact whole seconds.
