@@ -15,12 +15,15 @@ blood test tests/state/orders/decision.blood --engine native
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Form values](../../tests/state/catalog_numbers.blood) and [choices](../../tests/state/catalog_choices.blood) | Compare rendered controls, HTTP submission and direct orders for numeric bounds, exact tokens, missing choices and an explicit empty string. | Input locales and browser keyboard behavior |
+| [Catalog entry](../../tests/state/catalog_parity.blood) | 44 states and 572 transitions compare direct orders with HTTP forms for open and closed schemas, placeholders, empty strings, command names, excess extensions and retries. [Command scenarios](../../tests/catalog/forms.blood) also verify replacement at the 128-field limit. | Arbitrary schemas, parallel writers and live browsers |
 | [Order confirmation](../../tests/state/catalog_receipts.blood) and [request authority](../../tests/state/catalog_request.blood) | Check the form redirect and work count after an offering change, conflicting inputs, mixed command fields, suspension, principal permissions and tenant selection. | Real network loss and release-to-release receipt retention |
 | [Catalog routing](../../tests/state/catalog_routing.blood) | Cover canonical and padded team creates and renames, duplicate detection, eight priority expressions and two ticket modes. | Additional CEL operators and concurrent writers |
 | [Catalog availability](../../tests/state/catalog_availability.blood) | Check typed availability on creation and replacement through catalog listing and order intake. | Concurrent publication |
 | [Catalog](../../tests/state/catalog_revision.blood) | Cover defaults, replay, key normalization, override scope and routing. [Numeric limits](../../tests/state/catalog_bounds.blood) adds checks covering adjacent positive and negative values around 2⁵³ at all four bounds. | Arbitrary schemas, other decimal scales and external GitOps tooling |
 
 ## Publish and fulfill orders
+
+The [order entry model](../../tests/state/catalog_parity.blood) compares direct and form submissions on open and closed schemas, including extra fields, reserved names, placeholders and explicit empty strings. The [guard model](../../tests/state/catalog/guards.blood) checks policy edits, effective visibility and existing orders across replacement, removal and retry. These checks use bounded synthetic catalogs and exclude external fulfillment and simultaneous edits.
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |

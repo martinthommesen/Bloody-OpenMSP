@@ -47,7 +47,7 @@ release=$(printf '%s\n' "$exported" | jq -c '{expected_source:.source,idempotenc
 printf '%s\n' "$release" | ./openmsp call ReleaseBlueprintSource - | jq .source
 ```
 
-The result should show an inactive source at version two. The lock version continues to increase on each change. Previously approved plans remain stale even if the same source claims the same content again. Existing blueprint revisions, pinned orders and historical receipts remain intact.
+The result should show an inactive source at version two. The lock version continues to increase on each change. Previously approved plans remain stale even if the same source claims the same content again. Existing blueprint revisions, pinned orders and historical receipts remain intact. Deprecating a pinned edition blocks new automation executions and cancels queued actions when a worker tries to claim them; the accepted order, its pinned specification, its receipt and historical records remain intact.
 
 ## Command contracts
 
