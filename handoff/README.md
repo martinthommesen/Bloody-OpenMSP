@@ -1,6 +1,6 @@
 # OpenMSP enterprise handoff · 31 December 2026
 
-**[#640](https://github.com/martinthommesen/Bloody-OpenMSP/issues/640) tracks the integrated assessment.** [#543](https://github.com/martinthommesen/Bloody-OpenMSP/issues/543) covers the first managed-provider trial. Development is paused. All 24 bug reports remain open. The 111 patches preserve candidate source, including work from a separate workload repository. This archive branch is for recovery and comparison. Its only changes are inside `handoff/`.
+**[#640](https://github.com/martinthommesen/Bloody-OpenMSP/issues/640) tracks the integrated assessment.** [#543](https://github.com/martinthommesen/Bloody-OpenMSP/issues/543) covers the first managed-provider trial. Development is paused. All 24 bug reports remain open. The 115 patches preserve candidate source, including work from a separate workload repository. This archive branch is for recovery and comparison. Its only changes are inside `handoff/`.
 
 | Priority | What remains |
 | --- | --- |
@@ -25,6 +25,12 @@ Each patch is independent against its listed **base commit**. The **result tree*
   name=alarm-lifetime
   read -r key base expected digest file < <(awk -v k="$name" '$1 == k {print; exit}' handoff/sources.tsv)
   test "$key" = "$name"
+  if command -v sha256sum >/dev/null; then
+    actual=$(sha256sum "handoff/$file")
+  else
+    actual=$(shasum -a 256 "handoff/$file")
+  fi
+  test "${actual%% *}" = "$digest"
   git worktree add --detach ../openmsp-inspect "$base"
   git -C ../openmsp-inspect apply --index --whitespace=nowarn "$PWD/handoff/$file"
   test "$(git -C ../openmsp-inspect write-tree)" = "$expected"
@@ -32,7 +38,11 @@ Each patch is independent against its listed **base commit**. The **result tree*
 )
 ```
 
-Use the patch name from the tables below. A complete clone includes the 16 public base commits at handoff. For a base missing from a shallow or later clone, fetch the listed full commit ID from `origin`. The `alarm-public` patch also reproduces the exact base tree of `94cc06a3` from `1d20e438` if the PR branch moves. Use the source table for SHA-256 checks. All 111 patches were applied to clean checkouts in a fresh GitHub clone and matched their expected trees and file lists. This verifies portability only.
+Use the patch name from the tables below. The example checks SHA-256 with `sha256sum` or `shasum`. A complete clone includes the 16 public base commits at handoff. For a base missing from a shallow or later clone, fetch the listed full commit ID from `origin`.
+
+**If the PR branch moves:** `alarm-public` reproduces the exact base tree of `94cc06a3` from `1d20e438`. Restore `alarm-public` as above. In that same new worktree, apply just one of the 24 patches based on `94cc06a3` with `git apply --index`, then compare `git write-tree` to its entry in `sources.tsv`. This is the only case that needs a second patch.
+
+**Verification:** All 115 patches were applied to clean checkouts in a fresh GitHub clone and matched their SHA-256 checksums, expected trees and file lists. The 24 PR-based snapshots also matched using the fallback tree. This verifies portability only. The full source inventory is pinned by [a signed archive commit](https://github.com/martinthommesen/Bloody-OpenMSP/commit/d8ec4969c305084370685eca539fd7cb691f4636); two earlier data commits (`af254184`, `00f429d6`) were unsigned.
 
 ## Delivery issues
 
@@ -127,6 +137,7 @@ For paired trials, compare both `comparison-*` changes to `comparison-base`. For
 | [record-cases](patches/record-cases.patch) | [#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550), [#636](https://github.com/martinthommesen/Bloody-OpenMSP/issues/636), [#646](https://github.com/martinthommesen/Bloody-OpenMSP/issues/646) | `0b30c95b` → `709e7db2` | Eight transfer and resolution selectors across two database versions over record-base. Join record-owner and recheck current CI behavior; no hosted run. |
 | [directory-plan](patches/directory-plan.patch) | [#644](https://github.com/martinthommesen/Bloody-OpenMSP/issues/644), [#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550) | `1d20e438` → `6633ca46` | Paired directory keys, owner checks and populated plan SQL. The final 30-second full-fixture trial remains unmeasured on both database versions. |
 | [worker-takeover](patches/worker-takeover.patch) | [#551](https://github.com/martinthommesen/Bloody-OpenMSP/issues/551) | `1d20e438` → `363f20c5` | Durable worker replacement tests on an earlier /13 context. Join #592 and #594 outcomes and the selected incident path before testing failover. |
+| [incident-handoff](patches/incident-handoff.patch) | [#551](https://github.com/martinthommesen/Bloody-OpenMSP/issues/551) | `94cc06a3` → `911dd75f` | The four v25 test and guide changes from the earlier recovery work, isolated on the public PR base. Covers pre-send reclaim, a 503 retry and independent reconciliation after lease expiry. Static review only. Separate from the PostgreSQL takeover trial. |
 | [reference-region](patches/reference-region.patch) | [#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550), [#654](https://github.com/martinthommesen/Bloody-OpenMSP/issues/654) | `1d20e438` → `ee07324f` | Five-site stock, typed facts, request and fixture fingerprints. Bounded scenario only; no enterprise-scale stored run. |
 | [source-fence](patches/source-fence.patch) | [#626](https://github.com/martinthommesen/Bloody-OpenMSP/issues/626), [#648](https://github.com/martinthommesen/Bloody-OpenMSP/issues/648) | `1d20e438` → `2ec6ebb9` | Observed source head, transfer fence, failure and ledger checks. Activation, external authority and actual dual-writer exclusion remain unqualified. |
 | [migration-authority](patches/migration-authority.patch) | [#626](https://github.com/martinthommesen/Bloody-OpenMSP/issues/626), [#648](https://github.com/martinthommesen/Bloody-OpenMSP/issues/648) | `1d20e438` → `7b15d525` | Drain authority, permits and capacity. Pure decision logic and tests; durable adapter, custody and cutover evidence are outstanding. |
@@ -172,6 +183,7 @@ Compare `release-graph` and `release-admission` independently against `release-e
 | [map-history](patches/map-history.patch) | [#563](https://github.com/martinthommesen/Bloody-OpenMSP/issues/563) | `fc191479` → `f1d0f81c` | Reconstruct service map evidence and history. Verify aliases, asset history, concurrent changes and browser behavior. |
 | [inventory-fields](patches/inventory-fields.patch) | [#564](https://github.com/martinthommesen/Bloody-OpenMSP/issues/564) | `fc191479` → `c0056b98` | Typed reconciliation for three fields and up to 16 sources. Verify conflict, precedence and provenance. |
 | [alarm-shadow](patches/alarm-shadow.patch) | [#566](https://github.com/martinthommesen/Bloody-OpenMSP/issues/566) | `fc191479` → `3945faa9` | Read-only alarm grouping with corrections to window and root ranking. No live suppression or write path. |
+| [inventory-paging](patches/inventory-paging.patch) | [#650](https://github.com/martinthommesen/Bloody-OpenMSP/issues/650) | `8364737a` → `3588dad0` | Installation editor offsets and draft preservation. Verify the last reachable page and an unrepresentable next page. Compare with the larger inventory checkpoint before porting. |
 | [margin-close](patches/margin-close.patch) | [#568](https://github.com/martinthommesen/Bloody-OpenMSP/issues/568), [#606](https://github.com/martinthommesen/Bloody-OpenMSP/issues/606) | `b8ca7a76` → `7652682d` | Closed-month currency, reconciled statements and source identifiers with precedence correction. Check the final close evidence and v25 scan limits. |
 | [workflow-simulation](patches/workflow-simulation.patch) | [#570](https://github.com/martinthommesen/Bloody-OpenMSP/issues/570), [#571](https://github.com/martinthommesen/Bloody-OpenMSP/issues/571) | `fc191479` → `68c777c8` | Bounded visual workflow authoring and offline simulation. Verify the six blueprint operation selectors and stale review behavior. |
 | [delay-evidence](patches/delay-evidence.patch) | [#574](https://github.com/martinthommesen/Bloody-OpenMSP/issues/574), [#604](https://github.com/martinthommesen/Bloody-OpenMSP/issues/604) | `fc191479` → `d8d19b80` | Corrected incident delays, handoff evidence and pause accounting. Check current clocks, navigation and authority. |
@@ -186,6 +198,8 @@ The selector context predates the final work filters. Compare projections agains
 
 | Patch | Issues | Base → tree | Scope and remaining checks |
 | --- | --- | --- | --- |
+| [alarm-identities](patches/alarm-identities.patch) | [#642](https://github.com/martinthommesen/Bloody-OpenMSP/issues/642), [#566](https://github.com/martinthommesen/Bloody-OpenMSP/issues/566) | `a1a2d9d8` → `c3a55031` | Alarm source identity, fingerprint type and replay. Check binding IDs containing interior line separators, malformed values, active target changes and the current event boundary. |
+| [graph-readback](patches/graph-readback.patch) | [#642](https://github.com/martinthommesen/Bloody-OpenMSP/issues/642), [#587](https://github.com/martinthommesen/Bloody-OpenMSP/issues/587) | `fc191479` → `36d6ea69` | Graph depth, selected node readback and public action evidence. Retain the newer impact-nodes corrections. Check max_depth as an unsigned integer, deep attributes, access precedence and unchanged state on rejection. |
 | [reopen-assignee](patches/reopen-assignee.patch) | [#642](https://github.com/martinthommesen/Bloody-OpenMSP/issues/642) | `80777f7a` → `17dfbbfe` | Reopen drafts and assignee confirmation. Compare the requester service selection separately. |
 | [support-evidence](patches/support-evidence.patch) | [#642](https://github.com/martinthommesen/Bloody-OpenMSP/issues/642), [#603](https://github.com/martinthommesen/Bloody-OpenMSP/issues/603) | `03691ae6` → `fec3890f` | Supplier integrity and support case history. Check malformed zones, customer faults, exact strings and substitution. |
 | [coverage-evidence](patches/coverage-evidence.patch) | [#642](https://github.com/martinthommesen/Bloody-OpenMSP/issues/642), [#603](https://github.com/martinthommesen/Bloody-OpenMSP/issues/603), [#604](https://github.com/martinthommesen/Bloody-OpenMSP/issues/604) | `03691ae6` → `edab9a2a` | Coverage and published clock failure precedence. Reconcile with support-intake and service-clocks. |
