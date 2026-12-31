@@ -22,7 +22,11 @@ Supply visible `source_work_item_id` (a problem) and `target_work_item_id` (an i
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-Pass `kind` and `title` for a new item. An incident uses `TROUBLE_TICKET`. Priority defaults to 2, severity to `MINOR` and visibility to `PUBLIC_REQUESTER`. For a [catalog order](../catalog.md), use `catalog_request` instead. Supply selected fields as text in `catalog_request.values`. Leave out unselected fields. The [workspace form](../catalog.md) uses `value_mode` set to `browser_form` for placeholders. Returns `work_item` with an ID, display key and version. Requesters can submit incidents and orders but cannot set assignments or select an SLA policy.
+Pass `kind` and `title` for a new item. An incident uses `TROUBLE_TICKET`. Priority defaults to 2 (an explicit 0 on creation also uses 2), severity to `MINOR` and visibility to `PUBLIC_REQUESTER`. For a [catalog order](../catalog.md), use `catalog_request` instead. Supply selected fields as text in `catalog_request.values`. Leave out unselected fields. The [workspace form](../catalog.md) uses `value_mode` set to `browser_form` for placeholders. Returns `work_item` with an ID, display key and version.
+
+Supply priority as a whole number from 1 through 5. Omit it or send `0` on creation to use the configured default. Use RFC 3339 text or epoch seconds for timestamps, a string array for `impacted_cfs_uris` and strings for text fields, including `blueprint_id` and `requester_pseudonym_id`. Only `change_type`, `risk_level` and `description_md` accept `null` to clear the field. Invalid types return 400 without a write.
+
+Requesters can submit incidents and orders. They always receive their own `requester_pseudonym_id`. Omit assignments, department and SLA policy or send empty strings for those fields. Nonempty strings return 403 and malformed values return 400. Only staff can call `UpdateWorkItem` and `TransitionWorkItem`.
 
 ## GetWorkItem
 
@@ -34,15 +38,19 @@ Pass `id_or_display_key` to read one visible `work_item`. Running timers reflect
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `work_items`. `search_query`, `assigned_team_id`, `assignee_pseudonym_id`, `requester_pseudonym_id` and `impacted_cfs_uri` take strings. An empty string leaves that filter open. `only_sla_breached` takes a Boolean and defaults to `false`. A supplied `null` or wrong type returns `400 invalid_argument` even when no records match.
+Returns a page of visible `work_items`. Use `assigned_team_id`, `assignee_pseudonym_id` or `requester_pseudonym_id` for an exact match. `impacted_cfs_uri` must match a stored service URI. `search_query` searches the display key, title and description without regard to case. Omit any of these string filters or send an empty string to leave it open. The ID and URI filters compare literally: surrounding whitespace, control characters or nonbreaking spaces are not trimmed or normalized and select no rows; a valid exact ID or URI matches its stored value.
 
-Use arrays for `kinds` and `lifecycle_states`. Omission and empty arrays leave that filter open. For queue counts and priority filtering, choose `queue` from `open`, `mine`, `unassigned` and `closed`. Then `sort` accepts `priority` (default), `newest`, `updated` or `deadline`.
+Set `only_sla_breached` to Boolean `true` to show only items with a breach as of this read. It defaults to `false`. Use arrays for `kinds` and `lifecycle_states`. Omission and empty arrays leave that filter open. Supplying the wrong type for these filters, including `null`, returns 400 even on an empty list. Unknown classification names are valid strings and select no rows rather than widening the list.
+
+To filter by `priority`, use a whole number from 1 through 5. Omission and `0` select all priorities. The command validates priority before the other work filters, even on an empty list. For queue counts choose `queue` from `open`, `mine`, `unassigned` and `closed`. Then `sort` accepts `priority` (default), `newest`, `updated` or `deadline`.
 
 ## UpdateWorkItem
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Pass `work_item_id`, `expected_version` and the fields to edit, such as `title`, `description_md`, `priority` or `assigned_team_id`. Set `update_impacted_cfs_uris` to true and provide `replace_impacted_cfs_uris` to replace the service list. Returns the revised `work_item`. Accepted order inputs are immutable.
+Pass `work_item_id`, `expected_version` and the fields to edit, such as `title`, `description_md`, `priority` or `assigned_team_id`. Set `update_impacted_cfs_uris` to Boolean `true` and provide `replace_impacted_cfs_uris` as a string array to replace the service list. The replacement list is validated whenever supplied, even when the flag is omitted or `false`; it is applied only with a `true` flag, which also requires the list. Returns the revised `work_item`. Accepted order inputs are immutable.
+
+Each supplied work field uses the same typed rules as creation and is validated before permissions, version conflicts and storage; malformed `update_impacted_cfs_uris`, missing or wrong-typed replacement lists, malformed `description_md`, mixed valid/invalid edits, and requester-restricted values return 400/403 before any field, revision, journal, notification or delivery changes. Type errors return 400 before requester restrictions or stale-version conflicts. Requester field restrictions apply on edit as well as creation; authorized operator changes and valid requester edits remain allowed. A rejected keyed edit does not consume its key: the corrected request can reuse it once and exact replay returns the saved reply.
 
 ## TransitionWorkItem
 

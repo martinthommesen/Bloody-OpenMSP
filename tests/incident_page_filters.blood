@@ -1,0 +1,81 @@
+namespace openmsp
+
+priv fn incident_inbox_fixture(mut t: Tx) -> (Doc,Doc) fails { Fault } {
+    let ticket = pager_fixture(mut t)?
+    let team = commit_test(mut t,.UpsertTeam,routing_team("plant"))?.read<Doc>("team")?
+    let setup = parse(r#"{"name":"Cooling","steps":[{"target_kind":"subject","target_id":"monitor"}]}"#)?
+    setup.set("team_id",team.require("id")?)
+    let policy = commit_test(mut t,.UpsertEscalationPolicy,setup)?.read<Doc>("policy")?
+    let alarm = commit_test(mut t,.IngestAlarm,panel_alarm("cold-room"))?.read<Doc>("alarm")?
+    let request = select_alarm_route(alarm.require("id")?,policy.require("id")?)
+    let private = commit_test(mut t,.TriggerIncidentPage,request)?.read<Doc>("page")?
+    (ticket,private)
+}
+
+test "the incident inbox rejects malformed filters even when a tenant has no pages" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("incident-inbox")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("store")?)?
+        // The first tenant write creates the partition. Leave its inbox empty.
+        let _ = test_owner(s,.UpsertTeam,routing_team("desk"))?
+        let tenant = stored_text(s.path,"acme")?
+        let directory = stored_text(s.path,"_provider")?
+        provide { Web(s.clone()) } {
+            let q = field("tenant_id","acme")
+            q.set("only_mine","true")
+            let endpoint = "/rpc/ListIncidentPages"
+            let fault = exchange(http.TestReq.post(endpoint).json(q),400).json<Fault>()?
+            assert fault.code == "invalid_argument"
+            q.toggle("only_mine",true)
+            q.number("team_id",1)
+            let _ = exchange(http.TestReq.post(endpoint).json(q),400)
+            q.set("team_id","unknown")
+            let wrapped = parse(r#"{"tenant_id":"acme","statuses":[{"TRIGGERED":{}}]}"#)?
+            let bad = exchange(http.TestReq.post(endpoint).json(wrapped),400).json<Fault>()?
+            assert bad.code == "invalid_argument"
+            q.put<Vec<str>>("statuses",["TRIGGERED","ACKNOWLEDGED","EXHAUSTED","RESOLVED"])
+            let result = exchange(http.TestReq.post(endpoint).json(q),200).json<Doc>()?
+            assert result.read<Vec<Doc>>("pages")?.is_empty() && result.child("page").read<u64>("total_count")? == 0
+        }
+        assert stored_text(s.path,"acme")? == tenant && stored_text(s.path,"_provider")? == directory
+    }
+}
+
+test "personal incident pages follow the current responder and filter before pagination" {
+    let t = trial_tx()
+    let (ticket,alarm) = incident_inbox_fixture(mut t)?
+    t.who = Principal { role:.Operator,tenant:"acme",actor:"first" }
+    let q = field("page",field("page_size",1u64))
+    let all = commit_test(mut t,.ListIncidentPages,q)?
+    assert all.child("page").num("total_count") == 2 && all.child("page").text("next_page_token") == "1"
+    assert all.items("pages").len() == 1 && all.items("pages")[0].text("id") == alarm.text("id")
+    q.set("only_mine","true")
+    assert refused_command(mut t,.ListIncidentPages,q,400)
+    q.toggle("only_mine",true)
+    q.put<Vec<PageStatus>>("statuses",[.Triggered,.Acknowledged])
+    let mine = commit_test(mut t,.ListIncidentPages,q)?
+    assert mine.child("page").num("total_count") == 1 && !mine.child("page").has("next_page_token")
+    assert mine.items("pages").len() == 1 && mine.items("pages")[0].text("id") == ticket.text("id")
+    let _ = run_deadlines(mut t,10)?
+    assert commit_test(mut t,.ListIncidentPages,q)?.read<Vec<Doc>>("pages")?.is_empty()
+    t.who.actor = "backup"
+    let current = commit_test(mut t,.ListIncidentPages,q)?.read<Vec<Doc>>("pages")?
+    assert current.len() == 1 && current[0].text("id") == ticket.text("id")
+    let saved = acknowledge_page(mut t,current[0],false)?
+    let acknowledged = commit_test(mut t,.ListIncidentPages,q)?.read<Vec<Doc>>("pages")?
+    assert acknowledged.len() == 1 && acknowledged[0].ordered() == saved.ordered()
+    q.put<Vec<PageStatus>>("statuses",[.Triggered])
+    assert commit_test(mut t,.ListIncidentPages,q)?.read<Vec<Doc>>("pages")?.is_empty()
+    t.who.actor = "first"
+    let resolved = acknowledge_page(mut t,saved,true)?
+    q.put<Vec<PageStatus>>("statuses",[.Resolved])
+    assert commit_test(mut t,.ListIncidentPages,q)?.read<Vec<Doc>>("pages")?.is_empty()
+    t.who.actor = "backup"
+    let closed = commit_test(mut t,.ListIncidentPages,q)?.read<Vec<Doc>>("pages")?
+    assert closed.len() == 1 && closed[0].ordered() == resolved.ordered()
+    t.who.role = .Requester
+    assert refused_command(mut t,.ListIncidentPages,q,403)
+    q.set("only_mine","true")
+    assert refused_command(mut t,.ListIncidentPages,q,403)
+}

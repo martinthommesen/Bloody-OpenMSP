@@ -101,12 +101,64 @@ priv fn select_work_target(t: Tx,mut w: Doc) fails { Fault } {
     if t.internal() { w.set("primary_resource_uri",target) }
 }
 
+/// Parse every supplied work field once. Wrong types and null on typed
+/// fields fail before visibility, requester permissions or storage use them.
+priv fn work_fields(q: Doc) -> Doc fails { Fault } {
+    let out = Doc {}
+    for key in ["department_id","title","severity","visibility","assigned_team_id","assignee_pseudonym_id","primary_resource_uri","sla_policy_id","custom_fields_json","blueprint_id","requester_pseudonym_id"] {
+        if q.has(key) { out.set(key,q.read<str>(key)?) }
+    }
+    if q.has("description_md") {
+        if q.value("description_md").is_null() { out.fields.insert("description_md",.Null) }
+        else { out.set("description_md",q.read<str>("description_md")?) }
+    }
+    if q.has("priority") {
+        let priority = q.read<u64>("priority")?
+        if priority > 5 { fail invalid("priority must be 1 through 5") }
+        out.number("priority",priority)
+    }
+    if q.has("impacted_cfs_uris") { out.put<Vec<str>>("impacted_cfs_uris",q.read<Vec<str>>("impacted_cfs_uris")?) }
+    for key in ["planned_start_at","planned_end_at","actual_start_at","actual_end_at"] {
+        if q.has(key) { out.set(key,stamp(q.time(key)?)) }
+    }
+    for key in ["change_type","risk_level"] {
+        if q.has(key) {
+            if q.value(key).is_null() { out.fields.insert(key.clone(),.Null) }
+            else { out.set(key,q.read<str>(key)?) }
+        }
+    }
+    out
+}
+
+/// Validate the replacement controls even when the flag is false. Only a
+/// typed true flag applies the replacement list.
+priv fn work_impact_update(q: Doc) -> Doc fails { Fault } {
+    let out = Doc {}
+    let replace = q.optional<bool>("update_impacted_cfs_uris")? ?? false
+    out.toggle("replace",replace)
+    out.toggle("flag_present",q.has("update_impacted_cfs_uris"))
+    if q.has("replace_impacted_cfs_uris") {
+        out.put<Vec<str>>("impacted_cfs_uris",q.read<Vec<str>>("replace_impacted_cfs_uris")?)
+    } else if replace {
+        fail invalid("missing replace_impacted_cfs_uris")
+    }
+    out
+}
+
+priv fn check_requester_fields(t: Tx,fields: Doc) fails { Fault } {
+    if t.who.role == .Requester {
+        for k in ["assigned_team_id","assignee_pseudonym_id","sla_policy_id","department_id"] {
+            if fields.has(k) && !fields.text(k).is_empty() { fail denied() }
+        }
+    }
+}
+
 /// Omission leaves an existing value alone. Null clears an optional
 /// attribute. An empty string remains explicitly present.
-priv fn work_text(t: Tx,mut w: Doc,q: Doc) fails { Fault } {
-    if q.has("description_md") {
-        if q.value("description_md").is_null() { w.remove("description_tokenized_md") }
-        else { w.set("description_tokenized_md",tokenize(t,q.read<str>("description_md")?)) }
+priv fn work_text(t: Tx,mut w: Doc,fields: Doc) fails { Fault } {
+    if fields.has("description_md") {
+        if fields.value("description_md").is_null() { w.remove("description_tokenized_md") }
+        else { w.set("description_tokenized_md",tokenize(t,fields.read<str>("description_md")?)) }
     }
     for field in ["change_type","risk_level"] {
         if w.has(field) && w.value(field).is_null() { w.remove(field) }
@@ -122,29 +174,28 @@ priv fn work_record(t: Tx,q: Doc) -> Doc fails { Fault } {
     let kind = q.read<WorkKind>("kind")?
     let prefix = kind.prefix()
     if t.who.role == .Requester && !(kind is .TroubleTicket | .ServiceOrder) { fail denied() }
-    let w = q.only(WORK_FIELDS)
+    let fields = work_fields(q)?
+    check_requester_fields(t,fields)?
+    let w = fields.only(WORK_FIELDS)
+    w.put("kind",kind)
+    w.merge(fields, "impacted_cfs_uris blueprint_id")
     select_work_target(t,mut w)?
-    w.merge(q, "kind impacted_cfs_uris blueprint_id")
-    if t.who.role == .Requester {
-        for k in ["assigned_team_id","assignee_pseudonym_id","sla_policy_id","department_id"] {
-            if !q.text(k).is_empty() { fail denied() }
-        }
-    }
-    let requester = if t.internal() && !q.text("requester_pseudonym_id").is_empty() {
-        q.text("requester_pseudonym_id")
+    let requested_requester = fields.text("requester_pseudonym_id")
+    let requester = if t.internal() && !requested_requester.is_empty() {
+        requested_requester
     } else { t.who.actor.clone() }
     w.set("requester_pseudonym_id", requester)
     w.set("display_key", "$prefix-${t.all("work_item").len() + 1}")
-    work_text(t,mut w,q)?
+    work_text(t,mut w,fields)?
     w.put("lifecycle_state",kind.initial())
     w.set("status_changed_at",stamp(t.now))
-    if !q.has("severity") { w.set("severity", "MINOR") }
-    if !q.has("visibility") { w.set("visibility", "PUBLIC_REQUESTER") }
-    if !q.has("priority") || q.value("priority").as_u64() == .Some(0) { w.number("priority", 2) }
+    if !fields.has("severity") { w.set("severity", "MINOR") }
+    if !fields.has("visibility") { w.set("visibility", "PUBLIC_REQUESTER") }
+    if fields.num("priority") == 0 { w.number("priority", 2) }
     if q.has("order_items") && kind != .ServiceOrder { fail invalid("order items require service order") }
     impact(t, mut w)?
     if kind == .ServiceOrder { prepare_order(t,mut w,q)? }
-    pin_spec(t, mut w, q)?
+    pin_spec(t, mut w, fields)?
     check_work(t, w)?
     if kind == .TroubleTicket { w.number("opening_priority",w.num("priority")) }
     initialize_timers(t, mut w)?
@@ -153,20 +204,23 @@ priv fn work_record(t: Tx,q: Doc) -> Doc fails { Fault } {
 
 priv fn change_work(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     let w = work_by_ref(t, q.require("work_item_id")?)?
+    let fields = work_fields(q)?
+    let impact_update = work_impact_update(q)?
+    check_requester_fields(t,fields)?
     if w.has("site_order_id") { fail conflict("Use the linked site order.") }
-    if w.has("service_case_id") && ((q.has("visibility") && q.text("visibility") != "MSP_INTERNAL") ||
-        q.has("primary_resource_uri") || q.has("update_impacted_cfs_uris")) { fail denied() }
+    if w.has("service_case_id") && ((fields.has("visibility") && fields.text("visibility") != "MSP_INTERNAL") ||
+        fields.has("primary_resource_uri") || impact_update.flag("flag_present")) { fail denied() }
     w.check_version(q)?
-    protect_profile_history(t,w,q)?
-    if w.text("kind") == "SERVICE_ORDER" && (q.has("order_items") || q.has("blueprint_id") || q.has("custom_fields_json")) { fail conflict("accepted order inputs are immutable") }
+    protect_profile_history(t,w,fields)?
+    if w.text("kind") == "SERVICE_ORDER" && (q.has("order_items") || fields.has("blueprint_id") || fields.has("custom_fields_json")) { fail conflict("accepted order inputs are immutable") }
     let before = w.clone()
     let policy = w.text("sla_policy_id")
     // Both commands have the same access class. Apply edits before checking the
     // transition guard so a TMF PATCH commits exactly one guarded revision.
-    w.merge(q, WORK_FIELDS)
-    if q.has("primary_resource_uri") { select_work_target(t,mut w)? }
-    work_text(t,mut w,q)?
-    if q.flag("update_impacted_cfs_uris") { w.put("impacted_cfs_uris", q.read<Vec<str>>("replace_impacted_cfs_uris")?) }
+    w.merge(fields, WORK_FIELDS)
+    if fields.has("primary_resource_uri") { select_work_target(t,mut w)? }
+    work_text(t,mut w,fields)?
+    if impact_update.flag("replace") { w.put("impacted_cfs_uris", impact_update.read<Vec<str>>("impacted_cfs_uris")?) }
     check_work(t, w)?
     if t.op == .TransitionWorkItem {
         let target = q.read<WorkStatus>("target_lifecycle_state")?
@@ -182,13 +236,6 @@ priv fn change_work(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     saved
 }
 
-priv fn matches(row: Doc, q: Doc, keys: str) -> bool {
-    for key in keys.split(" ") {
-        if !q.text(key).is_empty() && q.text(key) != row.text(key) { return false }
-    }
-    true
-}
-
 /// Read the running interval without persisting a cursor or claiming a
 /// warning. Only a workflow transaction may revise work and emit events.
 priv fn live_work(t: Tx, row: Doc) -> Doc fails { Fault } {
@@ -199,6 +246,8 @@ priv fn live_work(t: Tx, row: Doc) -> Doc fails { Fault } {
 
 priv fn list_work(t: Tx, q: Doc) -> Doc fails { Fault } {
     let rows: Vec<Doc> = []
+    let priority = q.optional<u64>("priority")? ?? 0
+    if priority > 5 { fail invalid("priority must be 0 through 5") }
     let needle = std.text.lower(q.optional<str>("search_query")? ?? "")
     let team = q.optional<str>("assigned_team_id")? ?? ""
     let assignee = q.optional<str>("assignee_pseudonym_id")? ?? ""
@@ -209,6 +258,7 @@ priv fn list_work(t: Tx, q: Doc) -> Doc fails { Fault } {
     let states = q.selection("lifecycle_states")?
     for w in t.all("work_item") {
         if !t.visible(w) { continue }
+        if priority != 0 && priority != w.num("priority") { continue }
         if !team.is_empty() && team != w.text("assigned_team_id") { continue }
         if !assignee.is_empty() && assignee != w.text("assignee_pseudonym_id") { continue }
         if !requester.is_empty() && requester != w.text("requester_pseudonym_id") { continue }

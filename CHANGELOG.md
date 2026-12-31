@@ -141,6 +141,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 ### Fixed
 
 - **Work queues.** `ListWorkItems` rejects malformed text and SLA filters with `400 invalid_argument`, even on an empty queue. Previously a wrong type could silently remove a filter.
+- **Work and paging.** Operators get a field error for invalid priorities and malformed alarm, schedule, page and alias filters. Invalid work fields leave the ticket and retry key unchanged. ([#601](https://github.com/martinthommesen/Bloody-OpenMSP/issues/601))
 - **Audit inputs.** Audit filters and seal limits now reject malformed numbers and flags with `400 invalid_argument`. `GetMerkleProof` returns 400 if `tenant_seq` is missing and 404 for an explicit zero.
 - **Edge ingestion.** Send `chunk_index` as a nonnegative JSON integer. Callers now get `400 invalid_argument` from `StreamEdgeAssertions` when it is missing or malformed, before the chunk is saved; zero remains valid.
 

@@ -1,0 +1,107 @@
+namespace openmsp
+
+priv fn schedule_directory_fixture(mut t: Tx,slug: str) -> (str,str) fails { Fault } {
+    let team = reporting_team(mut t,slug,"")?
+    let schedule = schedule_target(mut t,team,true)?
+    let _ = pager_policy(mut t,team,false)?
+    (team,schedule)
+}
+
+test "team and schedule filters select the same rotation across an override boundary" {
+    let t = trial_tx()
+    monday(mut t)?
+    let (other,other_schedule) = schedule_directory_fixture(mut t,"support")?
+    let (team,schedule) = schedule_directory_fixture(mut t,"repairs")?
+    t.who = Principal { actor:"desk",role:.Operator,tenant:"acme" }
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let by_team = field("team_id",team)
+    let by_schedule = field("schedule_id",schedule)
+    let shifts = scoped_call(mut t,"ListOnCallSchedules",by_team)?.read<Vec<Doc>>("schedules")?
+    assert shifts.len() == 1 && shifts[0].require("id")? == schedule
+    let policies = scoped_call(mut t,"ListEscalationPolicies",by_team)?.read<Vec<Doc>>("policies")?
+    assert policies.len() == 1 && policies[0].require("team_id")? == team
+    let overrides = scoped_call(mut t,"ListOnCallOverrides",by_schedule)?.read<Vec<Doc>>("overrides")?
+    assert overrides.len() == 1 && overrides[0].require("schedule_id")? == schedule
+    let both = by_schedule.clone()
+    both.set("team_id",team)
+    let current = scoped_call(mut t,"ResolveCurrentOnCall",both)?.read<Vec<Doc>>("responders")?
+    assert current.len() == 1 && current[0].require("active_override_id")? == overrides[0].require("id")?
+    assert current[0].require("primary_responder_pseudonym_id")? == "covering"
+    assert current[0].time("shift_ends_at")? == t.now+10
+    both.set("at_time",stamp(t.now+10))
+    let after = scoped_call(mut t,"ResolveCurrentOnCall",both)?.read<Vec<Doc>>("responders")?
+    assert after.len() == 1 && after[0].require("schedule_id")? == schedule
+    assert !after[0].flag("active_override") && after[0].require("primary_responder_pseudonym_id")? == "first"
+    both.set("team_id",other)
+    assert scoped_call(mut t,"ResolveCurrentOnCall",both)?.read<Vec<Doc>>("responders")?.is_empty()
+    let crossed = by_team.clone()
+    crossed.set("schedule_id",other_schedule)
+    assert scoped_call(mut t,"ResolveCurrentOnCall",crossed)?.read<Vec<Doc>>("responders")?.is_empty()
+    assert before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+}
+
+test "a malformed team filter cannot widen a schedule list" {
+    let t = trial_tx()
+    let (team,schedule) = schedule_directory_fixture(mut t,"support")?
+    let q = field("team_id",false)
+    assert refused_command(mut t,.ListOnCallSchedules,q,400)
+    q.set("team_id",team)
+    let rows = commit_test(mut t,.ListOnCallSchedules,q)?.read<Vec<Doc>>("schedules")?
+    assert rows.len() == 1 && rows[0].require("id")? == schedule
+}
+
+test "a malformed schedule selector cannot masquerade as an empty roster" {
+    let t = trial_tx()
+    let (team,schedule) = schedule_directory_fixture(mut t,"support")?
+    let q = field("team_id",team)
+    q.number("schedule_id",1)
+    assert refused_command(mut t,.ResolveCurrentOnCall,q,400)
+    q.set("schedule_id",schedule)
+    let rows = commit_test(mut t,.ResolveCurrentOnCall,q)?.read<Vec<Doc>>("responders")?
+    assert rows.len() == 1 && rows[0].require("schedule_id")? == schedule
+}
+
+test "the roster, schedule, override and policy routes reject malformed selectors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("schedule-filters")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("store")?)?
+        let team = test_owner(s,.UpsertTeam,routing_team("desk"))?.child("team").require("id")?
+        let schedule = parse(r#"{"name":"Primary","iana_timezone":"UTC","layers":[{"participant_pseudonym_ids":["first","backup"],"rotation_interval_hours":24}]}"#)?
+        schedule.set("team_id",team)
+        let saved = test_owner(s,.UpsertOnCallSchedule,schedule)?.child("schedule").require("id")?
+        let tenant = stored_text(s.path,"acme")?
+        let directory = stored_text(s.path,"_provider")?
+        provide { Web(s.clone()) } {
+            let list = field("tenant_id","acme")
+            list.toggle("team_id",false)
+            let fault = exchange(http.TestReq.post("/rpc/ListOnCallSchedules").json(list),400).json<Fault>()?
+            assert fault.code == "invalid_argument"
+            list.set("team_id",team)
+            let schedules = exchange(http.TestReq.post("/rpc/ListOnCallSchedules").json(list),200).json<Doc>()?.read<Vec<Doc>>("schedules")?
+            assert schedules.len() == 1 && schedules[0].require("id")? == saved
+            let overrides = field("tenant_id","acme")
+            overrides.toggle("schedule_id",false)
+            let _ = exchange(http.TestReq.post("/rpc/ListOnCallOverrides").json(overrides),400)
+            overrides.set("schedule_id",saved)
+            let listed = exchange(http.TestReq.post("/rpc/ListOnCallOverrides").json(overrides),200).json<Doc>()?.read<Vec<Doc>>("overrides")?
+            assert listed.is_empty()
+            let roster = field("tenant_id","acme")
+            roster.set("team_id",team)
+            roster.number("schedule_id",1)
+            let roster_fault = exchange(http.TestReq.post("/rpc/ResolveCurrentOnCall").json(roster),400).json<Fault>()?
+            assert roster_fault.code == "invalid_argument"
+            roster.set("schedule_id",saved)
+            let responders = exchange(http.TestReq.post("/rpc/ResolveCurrentOnCall").json(roster),200).json<Doc>()?.read<Vec<Doc>>("responders")?
+            assert responders.len() == 1 && responders[0].require("schedule_id")? == saved
+            let policies = field("tenant_id","acme")
+            policies.toggle("team_id",false)
+            let _ = exchange(http.TestReq.post("/rpc/ListEscalationPolicies").json(policies),400)
+            policies.set("team_id",team)
+            let listed_policies = exchange(http.TestReq.post("/rpc/ListEscalationPolicies").json(policies),200).json<Doc>()?.read<Vec<Doc>>("policies")?
+            assert listed_policies.is_empty()
+        }
+        assert stored_text(s.path,"acme")? == tenant && stored_text(s.path,"_provider")? == directory
+    }
+}
