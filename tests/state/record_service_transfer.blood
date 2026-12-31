@@ -1,0 +1,104 @@
+namespace openmsp
+
+priv struct RecordServiceModel { priv sample: ServiceSource }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordServiceCase {
+    priv visible: bool = false
+    priv hidden: bool = false
+    priv suspended: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordServiceStep { RedirectVisible, RedirectHidden, ChangeStatus, Restart }
+
+// Derive the expected page from the verified v25 answer. A redirected ticket
+// leaves that page, but remains addressable under its original display key.
+priv fn service_case_answer(s: RecordServiceCase,sample: ServiceSource,read: ServiceRead,answer: Result<Doc,Fault>)
+    -> bool fails { Fault } {
+    if s.suspended { return answer is .Err(e) && std.json.encode(e) == std.json.encode(denied()) }
+    let .Ok(before) = read.answer else { return same_service_answer(read,answer) }
+    let .Ok(actual) = answer else { return false }
+    let expected = before.clone()
+    if read.op == .ListWorkItems {
+        let kept: Vec<Doc> = []
+        for row in before.read<Vec<Doc>>("work_items")? {
+            let id = row.require("id")?
+            if (s.visible && id == sample.visible) || (s.hidden && id == sample.hidden) { continue }
+            kept.push(row.clone())
+        }
+        expected.put("page",field("total_count",kept.len()))
+        expected.put("work_items",kept)
+    } else if read.op == .GetWorkItem && s.visible {
+        let ticket = before.read<Doc>("work_item")?
+        ticket.put<Vec<str>>("impacted_cfs_uris",[RECORD_OTHER_SERVICE])
+        expected.put("work_item",ticket)
+    }
+    actual.ordered() == expected.ordered()
+}
+
+priv fn service_case_agrees(sample: ServiceSource,s: RecordServiceCase) -> bool fails { Fault } {
+    let t = sample.original.clone()
+    t.data = rebuild_service_rows(sample.original.data)?
+    t.directory = rebuild_service_rows(sample.original.directory)?
+    if s.visible { redirect_service_ticket(mut t,sample.visible)? }
+    if s.hidden { redirect_service_ticket(mut t,sample.hidden)? }
+    if s.suspended {
+        let company = t.settings()?
+        company.set("status","SUSPENDED")
+        put_row(mut t.directory,"tenant",t.tenant,company)
+    }
+    let intact = !s.visible && !s.hidden
+    if same_alarm_partition(sample.original.data,t.data,true) != intact ||
+        same_alarm_partition(sample.original.directory,t.directory,true) == s.suspended { return false }
+    let inspected = try inspect_partition(t)
+    if intact {
+        if !inspected.is_ok() { return false }
+    } else if !(inspected is .Err(e) && e.status == 409) { return false }
+    // Inspect the visibility consequence on a private copy only, even for
+    // candidates that the history check has already disqualified.
+    for read in sample.reads {
+        if !service_case_answer(s,sample,read,service_readback(t,read)?)? { return false }
+    }
+    sample.reads.len() == 8
+}
+
+impl verify.Named<RecordServiceStep> for RecordServiceModel {
+    fn action_name(_m: Self,a: RecordServiceStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordServiceCase,RecordServiceStep> for RecordServiceModel {
+    fn init(_m: Self,mut out: Vec<RecordServiceCase>) { out.push(RecordServiceCase {}) }
+    fn actions(_m: Self,_s: RecordServiceCase,mut out: Vec<RecordServiceStep>) {
+        out.push(.RedirectVisible)
+        out.push(.RedirectHidden)
+        out.push(.ChangeStatus)
+        out.push(.Restart)
+    }
+    fn step(_m: Self,s: RecordServiceCase,a: RecordServiceStep) -> Option<RecordServiceCase> {
+        let next = s
+        match a {
+            .RedirectVisible => next.visible = !s.visible
+            .RedirectHidden => next.hidden = !s.hidden
+            .ChangeStatus => next.suspended = !s.suspended
+            .Restart => return .Some(RecordServiceCase {})
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: RecordServiceCase,mut errors: Vec<verify.FailureId>) {
+        if !(service_case_agrees(m.sample,s) ?? false) {
+            errors.push(verify.FailureId.invariant("restored service links",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: service transfer detects each changed ticket link and checks the current company before reads" {
+    let sample = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        service_source("/services/model.db")?
+    }
+    let spec = verify.spec<RecordServiceModel,RecordServiceCase,RecordServiceStep>(RecordServiceModel { sample })
+    let run = spec.try_explore(.{ name:"restored service links",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 8 && run.space.generated_edges() == 32
+}

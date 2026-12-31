@@ -1,0 +1,116 @@
+namespace openmsp
+
+// This is a separate qualification schema. Its bootstrap reads synthetic v25
+// data, never the other way round. Database identifiers are opaque, while
+// collection, revisions and membership order remain visible to the operator.
+priv const ALARM_SCHEMA: str = "alarm-qualification/3"
+
+// A logical row and its opaque database address are deliberately distinct.
+priv struct RecordKey {
+    priv family: str
+    priv id: str
+}
+
+priv struct RecordLocation {
+    priv scope: str
+    priv family: str
+    priv id: str
+}
+
+priv fn record_scope(secret: str,tenant: str) -> str {
+    std.enc.hex_32(std.crypto.hmac_sha256(secret,encode_parts([ALARM_SCHEMA,"scope",tenant.clone()])))
+}
+
+priv fn record_location(secret: str,tenant: str,key: RecordKey) -> RecordLocation {
+    let scope = record_scope(secret,tenant)
+    let raw = encode_parts([ALARM_SCHEMA,"row",scope.clone(),key.family.clone(),key.id.clone()])
+    let id = std.enc.hex_32(std.crypto.hmac_sha256(secret,raw))
+    RecordLocation { scope,family:key.family.clone(),id }
+}
+
+priv fn record_binding(row: RecordLocation,revision: u64) -> Purpose {
+    .Record(RecordBinding {
+        schema:ALARM_SCHEMA,collection:row.family.clone(),key:row.id.clone(),revision
+    })
+}
+
+priv fn member_binding(secret: str,index: RecordLocation,position: u64,row: RecordLocation) -> str {
+    let raw = encode_parts([ALARM_SCHEMA,"member",index.scope.clone(),index.id.clone(),"$position",
+        row.scope.clone(),row.family.clone(),row.id.clone()])
+    std.enc.hex_32(std.crypto.hmac_sha256(secret,raw))
+}
+
+priv fn validate_member(secret: str,index: RecordLocation,row: RecordLocation,expected: u64,actual: u64,tag: str) -> bool {
+    index.scope == row.scope && expected == actual &&
+        std.crypto.ct_eq(member_binding(secret,index,expected,row),tag)
+}
+
+priv fn selected_company(mut db: openmsp.postgres.Session,secret: str,tenant: str)
+    needs { openmsp.postgres.Pg } fails { openmsp.postgres.Error,Fault } {
+    let scope = record_scope(secret,tenant)
+    let directory = record_scope(secret,"_provider")
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT set_config('openmsp.tenant',$1,true),set_config('openmsp.directory',$2,true)",
+        [scope.clone(),directory.clone()],2,1)?
+    if rows.len() != 1 || rows[0][0] != scope || rows[0][1] != directory { fail denied() }
+}
+
+priv struct SealedRecord {
+    priv revision: u64
+    priv box: Envelope
+}
+
+priv fn read_sealed(revision: str,ciphertext: str) -> SealedRecord fails { Fault } {
+    let number = std.num.parse_u64(revision) ?? fail conflict("invalid record revision")
+    let box = std.json.decode<Envelope>(ciphertext) ?? fail conflict("invalid record envelope")
+    SealedRecord { revision:number,box }
+}
+
+priv fn lookup_record(mut db: openmsp.postgres.Session,address: RecordLocation,lock: bool = false)
+    -> Option<SealedRecord> needs { openmsp.postgres.Pg } fails { openmsp.postgres.Error,Fault } {
+    let sql = if lock {
+        c"SELECT revision::text,sealed FROM work.records WHERE tenant=$1 AND family=$2 AND row_id=$3 FOR UPDATE"
+    } else {
+        c"SELECT revision::text,sealed FROM work.records WHERE tenant=$1 AND family=$2 AND row_id=$3"
+    }
+    let result = openmsp.postgres.query(mut db,sql,
+        [address.scope.clone(),address.family.clone(),address.id.clone()],2,1)?
+    if result.is_empty() { return .None }
+    .Some(read_sealed(result[0][0],result[0][1])?)
+}
+
+priv fn store_record<T: std.Json>(mut db: openmsp.postgres.Session,secret: str,tenant: str,
+    address: RecordLocation,revision: u64,data: T,previous: Option<u64> = .None)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { openmsp.postgres.Error,Fault } {
+    if address.scope != record_scope(secret,tenant) { fail denied() }
+    let random = std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable")
+    let box = encrypt(secret,tenant,record_binding(address,revision),data,random)?
+    let params: Vec<str> = [address.scope.clone(),address.family.clone(),address.id.clone(),"$revision",sealed_parameter(box)?]
+    let sql = if previous is .Some(prior) {
+        if prior >= revision { fail conflict("record revision did not advance") }
+        params.push("$prior")
+        c"UPDATE work.records SET revision=$4::numeric,sealed=$5 WHERE tenant=$1 AND family=$2 AND row_id=$3 AND revision=$6::numeric RETURNING row_id"
+    } else {
+        c"INSERT INTO work.records(tenant,family,row_id,revision,sealed) VALUES($1,$2,$3,$4::numeric,$5) RETURNING row_id"
+    }
+    let changed = openmsp.postgres.query(mut db,sql,params.view_of(),1,1)?
+    if changed.len() != 1 || changed[0][0] != address.id { fail conflict("stale record") }
+}
+
+priv fn read_document(secret: str,tenant: str,address: RecordLocation,record: SealedRecord) -> Doc fails { Fault } {
+    let row = decrypt<Doc>(secret,tenant,record_binding(address,record.revision),record.box)?
+    let expected = record_location(secret,tenant,RecordKey { family:address.family.clone(),id:row.read<str>("id")? })
+    if row.read<str>("tenant_id")? != tenant || address.scope != expected.scope || address.id != expected.id ||
+        row.read<u64>("version")? != record.revision || record.revision == 0 {
+        fail conflict("record does not match its address")
+    }
+    row
+}
+
+priv fn load_document(mut db: openmsp.postgres.Session,secret: str,tenant: str,mut data: Partition,kind: str,id: str)
+    needs { openmsp.postgres.Pg } fails { openmsp.postgres.Error,Fault } {
+    let address = record_location(secret,tenant,RecordKey { family:kind.clone(),id:id.clone() })
+    let .Some(record) = lookup_record(mut db,address)? else { return }
+    let row = read_document(secret,tenant,address,record)?
+    put_row(mut data,kind,id,row)
+}

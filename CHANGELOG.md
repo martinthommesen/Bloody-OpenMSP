@@ -10,6 +10,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Added
 
+- **Recovery verification.** Contributors can check alarms, acknowledgement retries and pending deliveries on disposable PostgreSQL 17.12→18.7 and 18.7→18.7. The runner identifies failed control stages without printing database output. The application keeps store format v25. ([#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550), [#643](https://github.com/martinthommesen/Bloody-OpenMSP/issues/643))
 - **Changelog.** Contributors can trace changes back to the first two commits. Pull requests now have a [changelog check](CONTRIBUTING.md#update-the-changelog).
 - **Incident retries.** Regression tests follow an incident resolution and a public reply through a lost response, checking saved results and delivery identities. (2026-12-31: [#585](https://github.com/martinthommesen/Bloody-OpenMSP/pull/585))
 - **PostgreSQL builds.** A separate Linux CI job builds PostgreSQL 18.7 from pinned source, checks the installation and exercises a private test cluster. (2026-12-31: [#616](https://github.com/martinthommesen/Bloody-OpenMSP/pull/616))

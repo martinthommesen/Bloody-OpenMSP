@@ -4,6 +4,8 @@ A requester can send a ticket twice if the first reply never arrives. The server
 
 [Why the application coordinates commands](adr/0004-command-orchestration.md) · [Service scenarios](service-platform.md)
 
+The [record storage decision](adr/0006-record-storage.md) explains the separate PostgreSQL comparison, the commands it exercises and what still prevents switching an installation.
+
 ## From caller to commit
 
 1. **Identify the caller.** Local `call` runs as owner with direct database access. HTTP uses a bearer or workspace session, and a [remote request](transport.md) authenticates both peers. The principal supplies actor, role and tenant. A command body cannot select them.

@@ -136,20 +136,23 @@ entry() {
 }
 
 base_jobs_json=$(jq -n --arg stamp "Tree $tree from $base" --arg verified "Verified tree $tree from $base" '
-  {total_count:5, jobs:[
+  {total_count:7, jobs:[
     {name:"plan", conclusion:"success", steps:[{name:"Select checks",conclusion:"success"}]},
     {name:"verify", conclusion:"success", steps:[{name:$stamp,conclusion:"success"}]},
     {name:"PostgreSQL 18.7 source qualification", conclusion:"success", steps:[]},
+    {name:"PostgreSQL 17.12 to 18.7 recovery qualification", conclusion:"success", steps:[]},
+    {name:"PostgreSQL 18.7 to 18.7 recovery qualification", conclusion:"success", steps:[]},
     {name:"Native on macos-15", conclusion:"success", steps:[]},
     {name:"Native on windows-2025", conclusion:"success", steps:[]}
   ]}')
 
 matrix_jobs() {
   jq -n --arg step "$1" '
-    {total_count:4, jobs:[
+    {total_count:5, jobs:[
       {name:"plan", conclusion:"success", steps:[{name:"Select checks",conclusion:"success"}]},
       {name:"verify", conclusion:"success", steps:[{name:$step,conclusion:"success"}]},
       {name:"Native on ${{ matrix.os }}", conclusion:"skipped", steps:[]},
+      {name:"PostgreSQL ${{ matrix.source }} to ${{ matrix.target }} recovery qualification", conclusion:"skipped", steps:[]},
       {name:"PostgreSQL 18.7 source qualification", conclusion:"skipped", steps:[]}
     ]}'
 }
@@ -163,16 +166,19 @@ write_jobs() {
     failed-step) jq '.jobs |= map(if .name == "verify" then .steps[0].conclusion = "failure" else . end)' <<< "$base_jobs_json" > "$file" ;;
     wrong-stamp) jq '.jobs |= map(if .name == "verify" then .steps = [{name:"Tree deadbeef from '"$base"'",conclusion:"success"}] else . end)' <<< "$base_jobs_json" > "$file" ;;
     missing-step) jq '.jobs |= map(if .name == "verify" then .steps = [{name:"Other",conclusion:"success"}] else . end)' <<< "$base_jobs_json" > "$file" ;;
-    missing-job) jq '.total_count = 4 | .jobs |= map(select(.name != "Native on windows-2025"))' <<< "$base_jobs_json" > "$file" ;;
-    extra-job) jq '.total_count = 6 | .jobs += [{name:"extra",conclusion:"success",steps:[]}]' <<< "$base_jobs_json" > "$file" ;;
+    missing-job) jq '.total_count -= 1 | .jobs |= map(select(.name != "Native on windows-2025"))' <<< "$base_jobs_json" > "$file" ;;
+    missing-upgrade) jq '.total_count -= 1 | .jobs |= map(select(.name != "PostgreSQL 17.12 to 18.7 recovery qualification"))' <<< "$base_jobs_json" > "$file" ;;
+    failed-restore) jq '.jobs |= map(if .name=="PostgreSQL 18.7 to 18.7 recovery qualification" then .conclusion="failure" else . end)' <<< "$base_jobs_json" > "$file" ;;
+    extra-job) jq '.total_count += 1 | .jobs += [{name:"extra",conclusion:"success",steps:[]}]' <<< "$base_jobs_json" > "$file" ;;
     wrong-name) jq '.jobs |= map(if .name == "Native on windows-2025" then .name = "Native on other" else . end)' <<< "$base_jobs_json" > "$file" ;;
     wrong-total) jq '.total_count = 4' <<< "$base_jobs_json" > "$file" ;;
-    skipped-native) jq '.jobs |= map(if (.name == "Native on macos-15" or .name == "Native on windows-2025" or .name == "PostgreSQL 18.7 source qualification") then .conclusion = "skipped" else . end)' <<< "$base_jobs_json" > "$file" ;;
-    verified-compatible) jq --arg step "Verified tree $tree from $base" '.jobs |= map(if .name == "verify" then .steps = [{name:$step,conclusion:"success"}] elif (.name == "Native on macos-15" or .name == "Native on windows-2025" or .name == "PostgreSQL 18.7 source qualification") then .conclusion = "skipped" else . end)' <<< "$base_jobs_json" > "$file" ;;
-    guide-compatible) jq '.jobs |= map(if (.name == "Native on macos-15" or .name == "Native on windows-2025" or .name == "PostgreSQL 18.7 source qualification") then .conclusion = "skipped" else . end)' <<< "$base_jobs_json" > "$file" ;;
+    skipped-native|guide-compatible|verified-compatible|verified-wrong-stamp)
+      local step="Tree $tree from $base"
+      if [[ $variant == verified-compatible ]]; then step="Verified tree $tree from $base"; fi
+      if [[ $variant == verified-wrong-stamp ]]; then step="Verified tree deadbeef from $base"; fi
+      jq --arg step "$step" '.jobs |= map(if .name == "verify" then .steps = [{name:$step,conclusion:"success"}] elif .name != "plan" then .conclusion = "skipped" else . end)' <<< "$base_jobs_json" > "$file" ;;
     verified-compatible-matrix) matrix_jobs "Verified tree $tree from $base" > "$file" ;;
     guide-compatible-matrix) matrix_jobs "Tree $tree from $base" > "$file" ;;
-    verified-wrong-stamp) jq --arg step "Verified tree deadbeef from $base" '.jobs |= map(if .name == "verify" then .steps = [{name:$step,conclusion:"success"}] elif (.name == "Native on macos-15" or .name == "Native on windows-2025" or .name == "PostgreSQL 18.7 source qualification") then .conclusion = "skipped" else . end)' <<< "$base_jobs_json" > "$file" ;;
     malformed) printf '{broken\n' > "$file" ;;
     *) fail "unknown jobs fixture $variant" ;;
   esac
@@ -291,7 +297,9 @@ prior_jobs "mismatched tree/base stamp is rejected" "" jobs-mismatch 504 wrong-s
 prior_jobs "missing verify stamp is rejected" "" jobs-mismatch 505 missing-step "$(entry 505 completed success 1 0)"
 prior_jobs "failed verify stamp is rejected" "" jobs-mismatch 513 failed-step "$(entry 513 completed success 1 0)"
 prior_jobs "failed job inside successful run is rejected" "" jobs-mismatch 503 failed-job "$(entry 503 completed success 1 0)"
-prior_jobs "missing fifth job is rejected" "" jobs-mismatch 506 missing-job "$(entry 506 completed success 1 0)"
+prior_jobs "missing native job is rejected" "" jobs-mismatch 506 missing-job "$(entry 506 completed success 1 0)"
+prior_jobs "missing upgrade is rejected" "" jobs-mismatch 506 missing-upgrade "$(entry 506 completed success 1 0)"
+prior_jobs "failed restore is rejected" "" jobs-mismatch 506 failed-restore "$(entry 506 completed success 1 0)"
 prior_jobs "extra job is rejected" "" jobs-mismatch 507 extra-job "$(entry 507 completed success 1 0)"
 prior_jobs "mismatched job name is rejected" "" jobs-mismatch 508 wrong-name "$(entry 508 completed success 1 0)"
 prior_jobs "mismatched total_count is rejected" "" jobs-mismatch 509 wrong-total "$(entry 509 completed success 1 0)"
@@ -419,6 +427,7 @@ changed_targets=(
   .agents/skills/tests/guides/installer_pins.blood
   .agents/skills/guide-setup/postgres_toolchain_model.blood
   tests/state/postgres_build_workflow.blood
+  tests/state/postgres_recovery_workflow.blood
   tests/state/toolchain.blood
   tests/state/installer_source.blood
   tests/state/native_selection.blood

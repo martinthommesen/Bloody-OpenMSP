@@ -1,0 +1,83 @@
+namespace openmsp
+
+priv fn sealed_fixture_size(kind: str,row: Doc,entropy: [u8]) -> u64 fails { Fault } {
+    let address = record_location(STORE_TEST_KEY,"acme",RecordKey { family:kind.clone(),id:row.require("id")? })
+    let purpose = record_binding(address,row.read<u64>("version")?)
+    let box = encrypt(STORE_TEST_KEY,"acme",purpose,row,entropy)?
+    std.json.encode(box).len()
+}
+
+test "an alarm that would overflow a nested delivery cannot enter a hub fixture" {
+    let t = trial_tx()
+    let input = disk_issue("sid:array","escape")
+    input.set("probable_cause",std.text.repeat("\\",800000))
+    assert openmsp.transport.body_fits(std.json.encode(input))
+    let alarm = commit_test(mut t,.IngestAlarm,input)?.child("alarm")
+    assert sealed_fixture_size("alarm",alarm,[1u8;44])? < 4194304
+    assert delivery_index(t.data)?.is_empty()
+    let _ = commit_test(mut t,.RegisterHubSubscription,alarm_subscription())?
+    let source = try delivery_index(t.data)
+    let p = RecordPosition { sequence:t.seq(),first:t.data.first_hash(),head:t.head(),rows:t.data.rows.len(),generation:1 }
+    t.data.archived = record_prefix(p)
+    t.data.journal = []
+    let q = alarm_ack(alarm.require("id")?,1,true)
+    q.set("idempotency_key","ack-escape")
+    let _ = commit_test(mut t,.AcknowledgeAlarm,q)?
+    let jobs = t.all("delivery")
+    assert jobs.len() == 1 && openmsp.transport.body_fits(jobs[0].require("payload")?)
+    assert sealed_fixture_size("delivery",jobs[0],[2u8;44])? > 4194304
+    assert source is .Err(e) && e.status == 409
+    let before = std.json.encode(p)
+    assert (try refresh_delivery_index(mut p,t)) is .Err(e) && e.status == 409
+    assert std.json.encode(p) == before
+}
+
+test "an alarm without hubs reserves room for a keyed reply even if the decision is unchanged" {
+    let probe = trial_tx()
+    let input = disk_issue("sid:array","oversize-reply")
+    input.set("probable_cause","")
+    let empty = commit_test(mut probe,.IngestAlarm,input)?.child("alarm")
+    let fixed = std.json.encode(empty).len()
+    assert fixed < 3145580
+    input.set("probable_cause",std.text.repeat("x",3145580-fixed))
+    assert openmsp.transport.body_fits(std.json.encode(input))
+    let t = trial_tx()
+    let alarm = commit_test(mut t,.IngestAlarm,input)?.child("alarm")
+    assert std.json.encode(alarm).len() == 3145580
+    assert sealed_fixture_size("alarm",alarm,[4u8;44])? <= 4194304
+    let head = t.head()
+    let source = try delivery_index(t.data)
+    let q = alarm_ack(alarm.require("id")?,1,false)
+    q.set("idempotency_key","repeat-decision")
+    let _ = commit_test(mut t,.AcknowledgeAlarm,q)?
+    assert t.head() == head && t.all("delivery").is_empty()
+    let identity = request_identity(t,q,"")? ?? fail missing("request identity")
+    let receipt = t.data.receipts.get_view(identity.key) ?? fail missing("saved reply")
+    let purpose = record_binding(record_location(STORE_TEST_KEY,"acme",RecordKey { family:"reply",id:identity.key.clone() }),0)
+    let box = encrypt(STORE_TEST_KEY,"acme",purpose,receipt,[5u8;44])?
+    assert std.json.encode(box).len() > 4194304
+    assert (try sealed_parameter(box)) is .Err(e) && e.status == 409
+    assert source is .Err(e) && e.status == 409
+    let corrected = trial_tx()
+    input.set("probable_cause",std.text.repeat("x",3112960-fixed))
+    let smaller = commit_test(mut corrected,.IngestAlarm,input)?.child("alarm")
+    assert smaller.text("id") == alarm.text("id") && delivery_index(corrected.data)?.is_empty()
+    let before = corrected.head()
+    let reply = commit_test(mut corrected,.AcknowledgeAlarm,q)?
+    let saved = corrected.data.receipts.get_view(identity.key) ?? fail missing("corrected reply")
+    let accepted = encrypt(STORE_TEST_KEY,"acme",purpose,saved,[6u8;44])?
+    assert sealed_parameter(accepted)?.len() <= 4194304
+    assert commit_test(mut corrected,.AcknowledgeAlarm,q)?.ordered() == reply.ordered()
+    assert corrected.head() == before && corrected.data.receipts.len() == 1
+}
+
+test "an active delivery needs space for the next lease even when the event fits transport" {
+    let t = queued_alarms(0)?
+    let route = t.all("subscription")[0].require("id")?
+    let payload = std.json.encode(field("event",std.text.repeat("x",3120000)))
+    let row = enqueue_delivery(mut t,route,1,payload)?
+    assert sealed_fixture_size("delivery",row,[3u8;44])? < 4194304
+    let before = t.head()
+    assert (try delivery_index(t.data)) is .Err(e) && e.status == 409
+    assert t.head() == before && t.all("delivery").len() == 1
+}

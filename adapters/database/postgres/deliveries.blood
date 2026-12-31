@@ -1,0 +1,199 @@
+namespace openmsp
+
+// This qualification bounds the entire active queue. Reject the originating
+// transaction if the complete set of jobs would exceed it.
+priv const MAX_RECORD_JOBS: u64 = 16
+
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct DeliverySlot {
+    priv ordinal: u64
+    priv id: str
+    priv subscription: str
+    priv revision: u64
+    priv due: u64
+}
+
+priv fn active_delivery_slot(data: Partition,row: Doc,ordinal: u64) -> Option<DeliverySlot> fails { Fault } {
+    let id = row.require("id")?
+    let sub = row.require("subscription_id")?
+    let route = data.lookup("subscription",sub) ?? fail conflict("missing alarm hub")
+    if !alarm_hub(route) || route.require("tenant_id")? != row.require("tenant_id")? ||
+        id != row.text("id") || sub != row.text("subscription_id") || id.len() > 64 || sub.len() > 64 ||
+        row.has("page_id") || row.has("notice_id") ||
+        row.has("notice_kind") || row.has("impact_id") || row.has("lease") {
+        fail conflict("unsupported alarm delivery")
+    }
+    let status = row.read<DeliveryStatus>("status")?
+    let attempts = row.read<u64>("attempt_count")?
+    let policy = delivery_policy(route)?
+    if attempts > policy.max_attempts || (status == .Sending &&
+        (attempts == 0 || !digest_text(row.text("lease_hash")) || row.text("lease_actor").trim().is_empty())) ||
+        (status != .Sending && (row.has("lease_hash") || row.has("lease_actor"))) {
+        fail conflict("invalid delivery attempts or lease")
+    }
+    match status {
+        .Delivered | .DeadLetter => return .None
+        .Cancelled => fail conflict("cancelled delivery outside qualification")
+        .Sending | .Pending => {}
+    }
+    .Some(DeliverySlot { ordinal,id,subscription:sub,revision:row.read<u64>("version")?,due:row.read<u64>("next_attempt_at")? })
+}
+
+priv fn check_delivery_order(jobs: Vec<DeliverySlot>,rows: u64) fails { Fault } {
+    if jobs.len() > MAX_RECORD_JOBS { fail conflict("too many active deliveries for qualification") }
+    let ids = Set.new<str>()
+    for i in 0..jobs.len() {
+        let slot = jobs[i]
+        if slot.ordinal >= rows || (i > 0 && jobs[i-1].ordinal >= slot.ordinal) || slot.id.is_empty() ||
+            slot.revision == 0 || !ids.insert(slot.id.clone()) { fail conflict("invalid delivery index") }
+    }
+}
+
+// A hub can follow the alarm in source order. Reserve capacity for every
+// active hub so admission need not predict future payload matches.
+priv fn has_record_hubs(data: Partition) -> bool fails { Fault } {
+    let subscribed = false
+    data.visit("subscription") { row =>
+        if !alarm_hub(row) { fail conflict("only active TMF642 hubs are supported") }
+        subscribed = true
+    }?
+    subscribed
+}
+
+/// At bootstrap and offline reconciliation, account for all subscriptions
+/// and every delivery in the original row order, including the last one.
+priv fn delivery_index(data: Partition) -> Vec<DeliverySlot> fails { Fault } {
+    let subscribed = has_record_hubs(data)?
+    let jobs: Vec<DeliverySlot> = []
+    let ordinal = 0u64
+    data.scan { kind,_,row =>
+        if kind == "alarm" && row.text("alarm_state") != "CLEARED" {
+            require_record_capacity(if subscribed { .Alarm } else { .UnroutedAlarm },row)?
+        }
+        if kind == "delivery" {
+            if active_delivery_slot(data,row,ordinal)? is .Some(slot) {
+                if jobs.len() >= MAX_RECORD_JOBS { fail conflict("too many active deliveries for qualification") }
+                require_record_capacity(.Delivery,row)?
+                jobs.push(slot)
+            }
+        }
+        ordinal += 1
+    }?
+    check_delivery_order(jobs,data.rows.len())?
+    jobs
+}
+
+priv fn delivery_slot_index(jobs: Vec<DeliverySlot>,id: str) -> Option<u64> {
+    for i in 0..jobs.len() { if jobs[i].id == id { return .Some(i) } }
+    .None
+}
+
+// Apply the complete effect set to a private copy. An update retains its
+// ordinal. Only enqueue can extend the order and only terminal jobs leave it.
+priv fn refresh_delivery_index(mut checkpoint: RecordPosition,t: Tx) fails { Fault } {
+    check_delivery_order(checkpoint.jobs,checkpoint.rows)?
+    let jobs = checkpoint.jobs.clone()
+    let rows = checkpoint.rows
+    let entries = t.data.journal
+    for i in 0..entries.len() {
+        let change = entries[i].change
+        if t.op == .AcknowledgeAlarm && i == 0 && change.collection == "alarm" {
+            let alarm = t.data.lookup("alarm",change.entity_id) ?? fail conflict("missing alarm effect")
+            require_record_capacity(if has_record_hubs(t.data)? { .Alarm } else { .UnroutedAlarm },alarm)?
+            continue
+        }
+        if change.deleted || change.collection != "delivery" { fail conflict("unexpected delivery effect") }
+        let id = change.entity_id
+        let row = t.data.lookup("delivery",id) ?? fail conflict("missing delivery effect")
+        if !matches_recorded_change(t.tenant,change,row) { fail conflict("delivery differs from its journal entry") }
+        require_record_capacity(.Delivery,row)?
+        let version = row.read<u64>("version")?
+        if t.op == .AcknowledgeAlarm {
+            if version != 1 || rows == std.u64.MAX || jobs.len() >= MAX_RECORD_JOBS {
+                fail conflict("cannot append alarm delivery")
+            }
+            let slot = active_delivery_slot(t.data,row,rows)? ?? fail conflict("new delivery already closed")
+            jobs.push(slot)
+            rows += 1
+        } else {
+            let at = delivery_slot_index(jobs,id) ?? fail conflict("delivery missing from the active queue")
+            let old = jobs[at]
+            if old.revision == std.u64.MAX || version != old.revision+1 || row.text("subscription_id") != old.subscription {
+                fail conflict("unexpected delivery revision or route")
+            }
+            if active_delivery_slot(t.data,row,old.ordinal)? is .Some(slot) { jobs[at] = slot }
+            else { let _ = jobs.remove(at) ?? fail conflict("missing delivery slot") }
+        }
+    }
+    check_delivery_order(jobs,rows)?
+    checkpoint.jobs = move jobs
+}
+
+priv fn delivery_candidates(t: Tx,p: RecordPosition,q: Doc) -> Vec<str> fails { Fault } {
+    check_delivery_order(p.jobs,p.rows)?
+    if t.op == .CompleteDelivery { return [q.require("delivery_id")?] }
+    if t.op != .ClaimDelivery || (q.has("subscription_ids") && !q.has("destinations")) {
+        fail invalid("use approved alarm destinations for this qualification")
+    }
+    let ids: Vec<str> = []
+    for slot in p.jobs {
+        if slot.due <= t.now { ids.push(slot.id.clone()) }
+    }
+    ids
+}
+
+priv fn validate_delivery_rows(t: Tx,p: RecordPosition,ids: Vec<str>) fails { Fault } {
+    if t.op == .ClaimDelivery {
+        for slot in p.jobs {
+            if !t.data.has("subscription",slot.subscription) { fail conflict("missing indexed alarm hub") }
+        }
+    }
+    for id in ids {
+        let slot = delivery_slot_index(p.jobs,id)
+        let .Some(row) = t.data.lookup("delivery",id) else {
+            if slot.is_some() { fail conflict("missing indexed delivery") }
+            fail missing("delivery")
+        }
+        if row.text("tenant_id") != t.tenant { fail denied() }
+        if slot is .Some(at) {
+            let expected = p.jobs[at]
+            let current = active_delivery_slot(t.data,row,expected.ordinal)? ?? fail conflict("indexed terminal delivery")
+            if current != expected { fail conflict("stale delivery index") }
+            // Let completion evaluate the current lease/expiry denial before the
+            // revision-exhausted write guard. Claims still reject a maximum slot.
+            if current.revision == std.u64.MAX && t.op != .CompleteDelivery { fail conflict("record revision exhausted") }
+        } else if active_delivery_slot(t.data,row,0)?.is_some() { fail conflict("unindexed active delivery") }
+    }
+}
+
+priv fn process_record_delivery(mut db: openmsp.postgres.Session,mut t: Tx,q: Doc,move plan: AuthorizedCommand,
+    position: RecordPosition,next: Option<str>) -> Doc needs { openmsp.postgres.Pg,std.sys.Random }
+    fails { Fault,openmsp.postgres.Error } {
+    let ids = delivery_candidates(t,position,q)?
+    if t.op == .ClaimDelivery { read_alarm_hubs(mut db,mut t)? }
+    for id in ids {
+        load_document(mut db,t.secret,t.tenant,mut t.data,"delivery",id)?
+        if t.op == .CompleteDelivery && t.data.lookup("delivery",id) is .Some(row) {
+            let sub = row.require("subscription_id")?
+            load_document(mut db,t.secret,t.tenant,mut t.data,"subscription",sub)?
+        }
+    }
+    validate_delivery_rows(t,position,ids)?
+    let result = execute_authorized(mut t,q,move plan)?
+    let entries = t.data.journal
+    if entries.is_empty() && next.is_none() { return result }
+    let updated = position.clone()
+    refresh_delivery_index(mut updated,t)?
+    let replies = stage_record_reply(mut db,t,position,next)?
+    save_prefix(mut db,t.secret,t.tenant,updated,entries,0,replies)?
+    for entry in entries {
+        let id = entry.change.entity_id
+        let row = t.data.lookup("delivery",id) ?? fail conflict("missing delivery revision")
+        let version = row.read<u64>("version")?
+        if version < 2 { fail conflict("expected a revised delivery") }
+        let address = record_location(t.secret,t.tenant,RecordKey { family:"delivery",id:id.clone() })
+        store_record(mut db,t.secret,t.tenant,address,version,row,.Some(version-1))?
+    }
+    result
+}

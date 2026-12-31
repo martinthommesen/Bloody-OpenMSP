@@ -1,0 +1,182 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct AlarmLeaseModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum LeaseRecovery { Committed, Checked, Broken }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LeaseEvidence { Exact, OldHead, MissingSlot, OldVersion, WrongActor, WrongDeadline, WrongToken, BrokenLink }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum LeaseAction { Open(LeaseEvidence), Close, EarlyClaim, Complete, Replace }
+
+priv fn lease_recovery_step(a: LeaseAction) -> LeaseRecovery fails { Fault } {
+    let t = queued_alarms(2)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let previous = t.head()
+    let reply = commit_test(mut t,.ClaimDelivery,ask)?
+    let grant = reply.read<Doc>("delivery")?
+    let id = grant.require("id")?
+    let checkpoint = std.json.encode(worker_checkpoint(t)?)
+    let snapshot = std.json.encode(t.data)
+    let p = std.json.decode<RecordPosition>(checkpoint) ?? return .Broken
+    t.data = std.json.decode<Partition>(snapshot) ?? return .Broken
+    check_restored_partition(t,p)?
+    if p.sequence == 0 { return .Broken }
+    let entry = t.data.journal.get(p.sequence-1) ?? return .Broken
+    let row = t.get("delivery",id)?
+    if a is .Open(input) {
+        match input {
+            .Exact => {}
+            .OldHead => p.head = previous.clone()
+            .MissingSlot => p.jobs = []
+            .OldVersion => p.jobs[0].revision = 1
+            .WrongActor => grant.set("lease_actor","other")
+            .WrongDeadline => grant.number("next_attempt_at",t.now)
+            .WrongToken => grant.set("lease","unrelated")
+            .BrokenLink => entry.change.previous_hash = ""
+        }
+        reply.put("delivery",grant)
+        let valid = matches_alarm_lease(p,previous,reply,entry,row)?
+        if valid != (input == .Exact) || std.json.encode(t.data) != snapshot { return .Broken }
+        return if valid { LeaseRecovery.Checked } else { LeaseRecovery.Committed }
+    }
+    if !matches_alarm_lease(p,previous,reply,entry,row)? { return .Broken }
+    let trial = t.clone()
+    let expiry = grant.read<u64>("next_attempt_at")?
+    trial.now = expiry-1
+    let report = delivery_report(grant,204)
+    match a {
+        .Close => {}
+        .EarlyClaim => {
+            trial.who = record_worker("night")
+            let other = compare_worker_projection(mut trial,.ClaimDelivery,ask)?.child("delivery")
+            if other.require("id")? == id || trial.get("delivery",id)?.ordered() != row.ordered() { return .Broken }
+        }
+        .Complete => {
+            let done = compare_worker_projection(mut trial,.CompleteDelivery,report)?
+            if done.read<DeliveryStatus>("status")? != .Delivered { return .Broken }
+        }
+        .Replace => {
+            trial.now = expiry
+            if !refused_command(mut trial,.CompleteDelivery,report,403) { return .Broken }
+            trial.who = record_worker("night")
+            let fresh = compare_worker_projection(mut trial,.ClaimDelivery,ask)?.child("delivery")
+            if fresh.require("id")? != id || fresh.num("attempt_count") != 2 ||
+                !refused_command(mut trial,.CompleteDelivery,report,403) { return .Broken }
+        }
+        .Open(_) => return .Broken
+    }
+    if std.json.encode(t.data) != snapshot { return .Broken }
+    .Committed
+}
+
+impl verify.Named<LeaseAction> for AlarmLeaseModel {
+    fn action_name(_m: Self,a: LeaseAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<LeaseRecovery,LeaseAction> for AlarmLeaseModel {
+    fn init(_m: Self,mut out: Vec<LeaseRecovery>) { out.push(.Committed) }
+    fn actions(_m: Self,s: LeaseRecovery,mut out: Vec<LeaseAction>) {
+        if s == .Committed {
+            for input in LeaseEvidence.values() { out.push(.Open(input)) }
+        } else {
+            out.push(.Close)
+            out.push(.EarlyClaim)
+            out.push(.Complete)
+            out.push(.Replace)
+        }
+    }
+    fn step(_m: Self,_s: LeaseRecovery,a: LeaseAction) -> Option<LeaseRecovery> {
+        .Some(lease_recovery_step(a) ?? LeaseRecovery.Broken)
+    }
+    fn check(_m: Self,s: LeaseRecovery,mut errors: Vec<verify.FailureId>) {
+        if s == .Broken { errors.push(verify.FailureId.invariant("delivery lease",.Custom("incorrect recovered grant"))) }
+    }
+}
+
+test "model: reopening an alarm lease requires exact evidence and preserves the committed snapshot" {
+    let spec = verify.spec<AlarmLeaseModel,LeaseRecovery,LeaseAction>(AlarmLeaseModel {})
+    let run = spec.try_explore(.{ name:"reopened delivery lease",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 2 && run.space.generated_edges() == 12
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum JournalLinkCase { Genesis, Prior, WrongTenant, WrongNumber, BadDigest, WrongPredecessor, GenesisPredecessor }
+
+priv fn journal_link_agrees(case: JournalLinkCase) -> bool {
+    // trial_tx starts with no journal history: record() makes seq 1 genesis and
+    // seq 2 linked to the stored seq 1 hash.
+    let t = trial_tx()
+    t.record("alarm","sample",Doc {},false)
+    t.record("alarm","sample",Doc {},false)
+    let first = t.data.journal[0].clone()
+    let second = t.data.journal[1].clone()
+    match case {
+        .Genesis => valid_journal_link(first,"acme",1,"") && !valid_journal_link(second,"acme",1,""),
+        .Prior => valid_journal_entry(second,"acme",2) &&
+            valid_journal_link(second,"acme",2,first.hash) &&
+            !valid_journal_link(second,"acme",2,"independent"),
+        .WrongTenant => {
+            let bad = second.clone()
+            bad.change.tenant_id = "west"
+            bad.hash = digest(std.json.encode(bad.change))
+            !valid_journal_entry(bad,"acme",2) && !valid_journal_link(bad,"acme",2,first.hash)
+        }
+        .WrongNumber => {
+            let bad = second.clone()
+            bad.change.tenant_seq = 3
+            bad.hash = digest(std.json.encode(bad.change))
+            !valid_journal_entry(bad,"acme",2) && !valid_journal_link(bad,"acme",2,first.hash)
+        }
+        .BadDigest => {
+            let bad = second.clone()
+            bad.change.previous_hash = "independent"
+            !valid_journal_entry(bad,"acme",2) && !valid_journal_link(bad,"acme",2,first.hash)
+        }
+        .WrongPredecessor => {
+            let bad = second.clone()
+            bad.change.previous_hash = "independent"
+            bad.hash = digest(std.json.encode(bad.change))
+            valid_journal_entry(bad,"acme",2) && !valid_journal_link(bad,"acme",2,first.hash)
+        }
+        .GenesisPredecessor => {
+            let bad = first.clone()
+            bad.change.previous_hash = "independent"
+            bad.hash = digest(std.json.encode(bad.change))
+            !valid_journal_entry(bad,"acme",1) && !valid_journal_link(bad,"acme",1,"")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct JournalLinkModel {}
+
+impl verify.Named<JournalLinkCase> for JournalLinkModel {
+    fn action_name(_m: Self,a: JournalLinkCase) -> str { std.text.show(a) }
+}
+
+impl verify.Model<JournalLinkCase,JournalLinkCase> for JournalLinkModel {
+    fn init(_m: Self,mut out: Vec<JournalLinkCase>) {
+        for case in JournalLinkCase.values() { out.push(case) }
+    }
+    fn actions(_m: Self,_s: JournalLinkCase,mut out: Vec<JournalLinkCase>) {
+        for case in JournalLinkCase.values() { out.push(case) }
+    }
+    fn step(_m: Self,_s: JournalLinkCase,a: JournalLinkCase) -> Option<JournalLinkCase> { .Some(a) }
+    fn check(_m: Self,s: JournalLinkCase,mut errors: Vec<verify.FailureId>) {
+        if !journal_link_agrees(s) {
+            errors.push(verify.FailureId.invariant("journal predecessor",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: recovery journal links bind an independent predecessor or genesis" {
+    let spec = verify.spec<JournalLinkModel,JournalLinkCase,JournalLinkCase>(JournalLinkModel {})
+    let run = spec.try_explore(.{ name:"journal predecessor",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 7 && run.space.generated_edges() == 49
+}

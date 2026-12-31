@@ -1,0 +1,92 @@
+namespace openmsp
+
+// An entity ID can contain more separators. Only the first one separates
+// the SQL family from the opaque ID used to derive its record address.
+priv fn ordered_record_key(path: str) -> RecordKey fails { Fault } {
+    let at = std.text.find(path,"/") ?? fail conflict("invalid row address")
+    let family = path[0..at]
+    let id = path[at+1..]
+    if family.is_empty() || family.len() > 80 || family.contains("\x00") || id.is_empty() ||
+        family is "audit" | "position" | "selection" | "reply" | "row_order" | "receipt_order" | "transfer" {
+        fail conflict("invalid row address")
+    }
+    RecordKey { family:family.clone(),id:id.clone() }
+}
+
+priv fn ordered_row_address(data: Partition,ordinal: u64,path: str) -> RecordKey fails { Fault } {
+    if ordinal != data.rows.len() || data.rows.contains(path) { fail conflict("invalid row order") }
+    ordered_record_key(path)?
+}
+
+priv fn check_receipt_order(data: Partition,ordinal: u64,key: str) fails { Fault } {
+    if ordinal != data.receipts.len() || data.receipts.contains(key) || !digest_text(key) {
+        fail conflict("invalid receipt order")
+    }
+}
+
+// Each row and receipt needs both a value and an order record. Check the
+// physical total for surplus records without adding untrusted dimensions.
+priv fn record_count_matches(p: RecordPosition,total: u64) -> bool {
+    let left = total
+    for n in [1u64,p.sequence,p.rows,p.rows,p.receipts,p.receipts] {
+        if n > left { return false }
+        left -= n
+    }
+    left == 0
+}
+
+priv fn ordered_value<T: std.Json>(mut db: openmsp.postgres.Session,secret: str,tenant: str,
+    family: str,number: u64,revision: u64) -> T needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let address = record_location(secret,tenant,RecordKey { family:family.clone(),id:"$number" })
+    let record = lookup_record(mut db,address)? ?? fail conflict("missing ordered record")
+    if record.revision != revision { fail conflict("invalid ordered record revision") }
+    decrypt<T>(secret,tenant,record_binding(address,revision),record.box)?
+}
+
+priv fn check_restored_partition(t: Tx,p: RecordPosition) fails { Fault } {
+    let prefix = t.data.archived
+    if prefix.count != 0 || !prefix.first.is_empty() || !prefix.head.is_empty() || !prefix.deleted_users.is_empty() ||
+        !t.data.receipt_pages.is_empty() || t.data.rows.len() != p.rows || t.data.receipts.len() != p.receipts ||
+        t.seq() != p.sequence || t.data.first_hash() != p.first || t.head() != p.head {
+        fail conflict("restored partition differs from its checkpoint")
+    }
+    let _ = inspect_partition(t)?
+    if delivery_index(t.data)? != p.jobs { fail conflict("active delivery index differs from history") }
+    if record_zone_names(t.data)? != p.zone_names { fail conflict("required time zones differ from history") }
+}
+
+/// For offline qualification, read one complete owner inside the caller's
+/// transaction. The caller must discard the staging attempt on any error.
+priv fn restore_record_partition(mut db: openmsp.postgres.Session,secret: str,tenant: str) -> Partition
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    selected_company(mut db,secret,tenant)?
+    let position = record_position(mut db,secret,tenant,false)?
+    let counts = openmsp.postgres.query(mut db,
+        c"SELECT count(*)::text FROM work.records WHERE tenant=$1 AND family <> 'selection'",
+        [record_scope(secret,tenant)],1,1)?
+    if counts.len() != 1 { fail conflict("missing record count") }
+    let total = std.num.parse_u64(counts[0][0]) ?? fail conflict("invalid record count")
+    if !record_count_matches(position,total) { fail conflict("unexpected partition size") }
+    let verifier = Principal { actor:"local",tenant:"*",role:.Owner }
+    let t = Tx { who:verifier,op:.VerifyAuditChain,now:0,secret:secret.clone(),tenant:tenant.clone() }
+    for i in 0..position.rows {
+        let path = ordered_value<str>(mut db,secret,tenant,"row_order",i,0)?
+        let RecordKey { family,id } = ordered_row_address(t.data,i,path)?
+        load_document(mut db,secret,tenant,mut t.data,family,id)?
+        if !t.data.rows.contains(path) { fail conflict("missing current record") }
+    }
+    for i in 0..position.receipts {
+        let key = ordered_value<str>(mut db,secret,tenant,"receipt_order",i,0)?
+        check_receipt_order(t.data,i,key)?
+        if !read_alarm_retry(mut db,mut t,key)? { fail conflict("missing receipt") }
+    }
+    for i in 0..position.sequence {
+        let number = i+1
+        let entry = ordered_value<Entry>(mut db,secret,tenant,"audit",number,number)?
+        t.data.journal.push(entry)
+    }
+    check_restored_partition(t,position)?
+    verify_record_members(mut db,secret,tenant,t.data)?
+    let Tx { data,.. } = move t
+    data
+}
