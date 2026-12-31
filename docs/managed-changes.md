@@ -27,13 +27,13 @@ For a typed connector request, supply this `action_scope` alongside the [binding
 
 Open a monitor and choose **Plan a supplier change**. Check the resource, keep **Provider staff only** selected and enter the start and end in UTC. Submit the ticket. During the window, open **Change supplier profile**. For an incident, start from the private ticket or a service case with an affected monitored input.
 
-1. Pick the supplier and the exact transition. Check the current profile and revision with the supplier. Enter that revision and explain why you need the change.
-2. Select **Review change**. Verify the names, window, signed scope, supplier and approval rules. Go back if the current profile differs or a service is missing. Previewing has no effect on the ticket or supplier.
-3. Confirm and choose **Request approval**. The request appears under **Approvals** for a separate reviewer. Never approve on behalf of the requester. A correction requires a new review. Use the execution history to follow the dispatch.
+1. Pick the supplier and the exact transition. Check the current profile and revision with the supplier. Enter that revision and explain why you need the change. Surrounding ASCII whitespace is removed and CRLF/CR line endings are normalized to LF; internal spaces, line breaks and multibyte text are preserved. A whitespace-only reason is rejected.
+2. Select **Review change**. Verify the names, window, signed scope, supplier and approval rules. The preview binds the current work revision and shows the same canonical reason that confirmation submits. Go back if the current profile differs or a service is missing. Previewing has no effect on the ticket or supplier.
+3. Confirm and choose **Request approval**. The request appears under **Approvals** for a separate reviewer. Never approve on behalf of the requester. A correction requires a new review. A changed canonical reason, target, preview time or supplier revision requires a fresh review. Use the execution history to follow the dispatch.
 
 A staff request opens one execution for one profile change. A worker tick closes unclaimed requests after expiry. A lease that expires after claim requires investigation.
 
-To automate the same workflow from a staff client, call [ListSupplierOptions](reference/automation.md#listsupplieroptions), [PreviewSupplierChange](reference/automation.md#previewsupplierchange) and [RequestSupplierChange](reference/automation.md#requestsupplierchange). Keep one idempotency key across retries of the approved submission. The preview expires after 15 minutes or when relevant terms change.
+To automate the same workflow from a staff client, call [ListSupplierOptions](reference/automation.md#listsupplieroptions), [PreviewSupplierChange](reference/automation.md#previewsupplierchange) and [RequestSupplierChange](reference/automation.md#requestsupplierchange). Keep one idempotency key across exact retries of the approved submission; the keyed receipt binds the raw request text, so changing only surrounding whitespace or line endings under the same key conflicts. The preview binds the current `work_version` and expires after 15 minutes or when relevant terms change.
 
 ## Submit for approval from an agent
 

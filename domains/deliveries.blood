@@ -71,12 +71,43 @@ priv fn cancel_delivery(mut t: Tx, original: Doc) fails { Fault } {
     else { row.put("status",DeliveryStatus.Cancelled) }
     checked_next_change(t,row.num("version"))?
     let _ = t.save("delivery",row.text("id"),row)
+    t.cancelled_deliveries += 1
+}
+
+priv fn stored_delivery_status(row: Doc) -> Option<DeliveryStatus> {
+    let value = row.fields.get_view("status") ?? return .None
+    let name = value.as_str_view() ?? return .None
+    if name == "pending" { return .Some(.Pending) }
+    if name == "sending" { return .Some(.Sending) }
+    if name == "delivered" { return .Some(.Delivered) }
+    if name == "dead_letter" { return .Some(.DeadLetter) }
+    if name == "cancelled" { return .Some(.Cancelled) }
+    .None
+}
+
+priv fn stored_text_equals(row: Doc,key: str,expected: str) -> bool {
+    let value = row.fields.get_view(key) ?? return false
+    let text = value.as_str_view() ?? return false
+    text == expected
+}
+
+priv fn cleanup_cancelled_lease(mut t: Tx,row: Doc) fails { Fault } {
+    if row.num("next_attempt_at") <= t.now && (row.has("lease_hash") || row.has("lease_actor")) {
+        let cleaned = row.clone()
+        release_delivery(mut cleaned,.Cancelled)
+        checked_next_change(t,cleaned.num("version"))?
+        let _ = t.save("delivery",cleaned.text("id"),cleaned)
+    }
 }
 
 /// Stop unsent work immediately on retirement. Give a request already
 /// sent its original observation window. No retired route can retry.
 priv fn retire_if_due(mut t: Tx,row: Doc) -> bool fails { Fault } {
     let status = row.read<DeliveryStatus>("status")?
+    if status == .Cancelled {
+        cleanup_cancelled_lease(mut t,row)?
+        return false
+    }
     if status != .Pending && !(status == .Sending && row.num("next_attempt_at") <= t.now) { return false }
     let sub = t.get("subscription",row.require("subscription_id")?)?
     if callback_scope(sub) == .ServiceNotice {
@@ -90,28 +121,66 @@ priv fn retire_if_due(mut t: Tx,row: Doc) -> bool fails { Fault } {
     true
 }
 
-priv fn retire_undeliverable(mut t: Tx, only: str) fails { Fault } {
-    if only.is_empty() {
-        let scheduled = for sub in t.all("subscription") {
-            if !sub.flag("active") || callback_scope(sub) == .ServiceNotice { break true }
-        } else { false }
-        if !scheduled { return }
-    }
-    for row in t.all("delivery") {
-        if !only.is_empty() && row.text("subscription_id") != only { continue }
-        let _ = retire_if_due(mut t,row)?
-    }
-}
+priv enum RetireTarget { Cleanup(str), Retired(str), Notice(str,str) }
 
-priv fn delivery_cancellations(t: Tx, start: u64) -> u64 fails { Fault } {
-    let seen = Set.new<str>()
-    let count = 0u64
-    for i in start..t.data.journal.len() {
-        let change = t.data.journal[i].change
-        if change.collection != "delivery" || change.deleted || !seen.insert(change.entity_id.clone()) { continue }
-        if t.get("delivery",change.entity_id)?.read<DeliveryStatus>("status")? == .Cancelled { count += 1 }
+priv fn retire_undeliverable(mut t: Tx, only: str) fails { Fault } {
+    // Two borrowed passes preserve map order. The first gathers only
+    // retired/service-notice route IDs. The second selects expired cancelled
+    // lease IDs and pending work on those routes without materializing active
+    // pending deliveries. Retained payloads stay borrowed and unrelated
+    // malformed rows are skipped. Under v25 each pass still visits every
+    // tenant row key.
+    let now = t.now
+    let retired = Set.new<str>()
+    let notices = Set.new<str>()
+    t.data.scan { kind,id,row =>
+        if kind != "subscription" { return }
+        if callback_scope(row) == .ServiceNotice {
+            let _ = notices.insert(id.to_owned())
+        } else if !row.flag("active") {
+            let _ = retired.insert(id.to_owned())
+        }
     }
-    count
+    let targets: Vec<RetireTarget> = []
+    t.data.scan { kind,id,row =>
+        if kind != "delivery" { return }
+        if !only.is_empty() && !stored_text_equals(row,"subscription_id",only) { return }
+        let status = stored_delivery_status(row) ?? return
+        if status == .Cancelled {
+            if row.num("next_attempt_at") <= now && (row.has("lease_hash") || row.has("lease_actor")) {
+                targets.push(.Cleanup(id.to_owned()))
+            }
+            return
+        }
+        if status != .Pending && !(status == .Sending && row.num("next_attempt_at") <= now) { return }
+        let value = row.fields.get_view("subscription_id") ?? return
+        let subscription = value.as_str_view() ?? return
+        if subscription.is_empty() { return }
+        if retired.contains(subscription) {
+            targets.push(.Retired(id.to_owned()))
+        } else if notices.contains(subscription) {
+            targets.push(.Notice(id.to_owned(),subscription.to_owned()))
+        }
+    }
+    for target in targets {
+        match target {
+            .Cleanup(id) => {
+                let row = t.get("delivery",id)?
+                cleanup_cancelled_lease(mut t,row)?
+            }
+            .Retired(id) => {
+                let row = t.get("delivery",id)?
+                cancel_delivery(mut t,row)?
+            }
+            .Notice(id,subscription) => {
+                let row = t.get("delivery",id)?
+                let route = t.get("subscription",subscription)?
+                if notice_window(t,route,row)? is .Some(reason) {
+                    cancel_service_notice(mut t,row,reason)?
+                }
+            }
+        }
+    }
 }
 
 // Claim and manual replay use the same page deadline and current responder.
@@ -175,13 +244,19 @@ priv fn complete_delivery(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     let row = t.get("delivery",q.require("delivery_id")?)?
     if row.text("lease_actor") != t.who.actor ||
         row.num("next_attempt_at") <= t.now || !std.crypto.ct_eq(row.text("lease_hash"),digest(q.require("lease")?)) { fail denied() }
-    match row.read<DeliveryStatus>("status")? {
-        .Sending => {}
-        .Cancelled => return field("status",DeliveryStatus.Cancelled)
-        _ => fail denied()
-    }
     let status = q.read<u64>("http_status")?
     if status != 0 && (status < 100 || status > 599) { fail invalid("invalid delivery status") }
+    match row.read<DeliveryStatus>("status")? {
+        .Sending => {}
+        .Cancelled => {
+            row.number("last_http_status",status)
+            release_delivery(mut row,.Cancelled)
+            checked_next_change(t,row.num("version"))?
+            let _ = t.save("delivery",row.text("id"),row)
+            return field("status",DeliveryStatus.Cancelled)
+        }
+        _ => fail denied()
+    }
     let subscription = t.get("subscription",row.require("subscription_id")?)?
     let policy = delivery_policy(subscription)?
     let attempt = row.num("attempt_count")

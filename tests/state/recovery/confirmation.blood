@@ -4,7 +4,11 @@ namespace openmsp
 priv struct RecoveryDecisionModel {}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum VerificationCase { Independent, Requester, Planner, Dispatcher, Operator, OldWork, OldAction, WrongTicket, WrongTarget, NewSignal, MissingKey, MissingProof, Cancelled }
+priv enum VerificationCase {
+    Independent, Requester, Planner, Dispatcher, Operator, OldWork, OldAction,
+    WrongTicket, WrongTarget, NewSignal, MissingKey, MissingProof, Cancelled,
+    CompetingWork, FailedSettlement
+}
 
 @derive(Copy,Eq,Hash,Show)
 priv struct RecoveryDecisionCase {
@@ -22,10 +26,22 @@ impl verify.Named<RecoveryDecisionStep> for RecoveryDecisionModel {
 }
 
 priv fn verified_confirmation(s: RecoveryDecisionCase) -> bool fails { Fault } {
-    let t = waiting_recovery(s.edge,s.pending)?
+    let t = if s.change == .FailedSettlement { guarded_waiting_recovery(s.edge,s.pending)? }
+        else { waiting_recovery(s.edge,s.pending)? }
     let q = confirmation(t)
     if s.display { q.set("work_item_id","INC-1") }
     let action = t.all("action")[0].clone()
+    let plan = action.child("recovery")
+    let reviewed = plan.num("work_version")
+    let settled = plan.num("committed_work_version")
+    let work = t.all("work_item")[0].clone()
+    if s.change == .FailedSettlement {
+        if s.pending {
+            if plan.text("status") != "WAITING_CHANGE" || work.text("lifecycle_state") != "WAITING_CHANGE" ||
+                settled != work.num("version") || settled <= reviewed { return false }
+        } else if plan.text("status") != "NEEDS_VERIFICATION" || settled != 0 ||
+            work.text("lifecycle_state") == "RESOLVED" { return false }
+    }
     match s.change {
         .Requester => t.who.actor = "ada"
         .Planner => t.who.actor = "planner"
@@ -46,23 +62,69 @@ priv fn verified_confirmation(s: RecoveryDecisionCase) -> bool fails { Fault } {
             cancel.number("expected_version",1)
             let _ = commit_test(mut t,.CancelAgentExecution,cancel)?
         }
-        .Independent => {}
+        .Independent | .CompetingWork | .FailedSettlement => {}
     }
     let c = ViewContext { person:t.who.clone(),page:.Automation,tenant:"acme",organization:"Acme",
         now:t.now,csrf:"token",action_key:"recovery",query:Doc {} }
     let current = t.get("action",action.require("id")?)?
+    let expected_status = if s.change == .Cancelled { "ABANDONED" } else { plan.text("status") }
+    if current.child("recovery").text("status") != expected_status { return false }
     let details = recovery_panel(c,current)?
+    let rendered = details.as_str()
     let expected = !(s.change is .Requester | .Planner | .Dispatcher | .Operator | .Cancelled)
-    if details.as_str().contains("name='observed_revision'") != expected { return false }
+    if rendered.contains("name='observed_revision'") != expected { return false }
+    if settled > 0 {
+        if !rendered.contains("Committed work revision $settled") ||
+            rendered.contains("Reviewed incident revision $reviewed") { return false }
+    } else if !rendered.contains("Reviewed incident revision $reviewed") ||
+        rendered.contains("Committed work revision") { return false }
+    if s.change == .CompetingWork {
+        let edit_work = t.all("work_item")[0].clone()
+        let edit = field("work_item_id",edit_work.require("id")?)
+        edit.number("expected_version",edit_work.num("version"))
+        edit.set("title","Competing edit")
+        let _ = scoped_call(mut t,"UpdateWorkItem",edit)?
+    }
     let before = std.json.encode(t.data)
     let result = commit_test(mut t,.ConfirmIncidentRecovery,q) catch {
-        e => return s.change != .Independent && e.status >= 400 && e.status < 500 && before == std.json.encode(t.data)
+        e => {
+            let status_ok = if s.change == .FailedSettlement { e.status == 409 }
+                else { e.status >= 400 && e.status < 500 }
+            let after_plan = t.get("action",action.require("id")?)?.child("recovery")
+            return s.change != .Independent && status_ok && before == std.json.encode(t.data) &&
+                after_plan.text("status") == expected_status &&
+                after_plan.num("work_version") == reviewed &&
+                after_plan.num("committed_work_version") == settled
+        }
     }
     if s.change != .Independent || result.child("action").child("recovery").text("status") != "RESOLVED" { return false }
+    let committed = t.all("work_item")[0].num("version")
+    let returned = result.child("action").child("recovery")
+    let stored = t.get("action",action.require("id")?)?.child("recovery")
+    let admin = t.who.clone()
+    t.who = Principal { actor:"owner",tenant:"*",role:.Owner }
+    let read = scoped_call(mut t,"GetAgentAction",field("agent_action_id",action.require("id")?))?.child("action")
+    t.who = admin
+    if returned.num("work_version") != reviewed || returned.num("committed_work_version") != committed ||
+        stored.num("work_version") != reviewed || stored.num("committed_work_version") != committed ||
+        read.child("recovery").num("work_version") != reviewed ||
+        read.child("recovery").num("committed_work_version") != committed { return false }
+    let preview = action_preview(t.all("action")[0])?
+    if preview.input.recover_incident_version != .Some(reviewed) { return false }
+    let settled_json = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(settled_json) ?? return false
+    if t.all("action")[0].child("recovery").num("work_version") != reviewed ||
+        t.all("action")[0].child("recovery").num("committed_work_version") != committed ||
+        t.all("work_item")[0].num("version") != committed { return false }
     let done = std.json.encode(t.data)
     let again = commit_test(mut t,.ConfirmIncidentRecovery,q)?
-    if again.child("action").ordered() != result.child("action").ordered() || std.json.encode(t.data) != done { return false }
-    if recovery_panel(c,t.all("action")[0])?.as_str().contains("name='observed_revision'") { return false }
+    if again.child("action").ordered() != result.child("action").ordered() || std.json.encode(t.data) != done ||
+        again.child("action").child("recovery").num("work_version") != reviewed ||
+        again.child("action").child("recovery").num("committed_work_version") != committed { return false }
+    let finished = recovery_panel(c,t.all("action")[0])?.as_str()
+    if finished.contains("name='observed_revision'") ||
+        !finished.contains("Committed work revision $committed") ||
+        finished.contains("Reviewed incident revision $reviewed") { return false }
     verify_journal(t).flag("chain_intact") && t.all("work_item")[0].text("lifecycle_state") == "RESOLVED"
 }
 
@@ -93,5 +155,5 @@ test "model: the trace offers independent confirmation and every stale or incomp
     let spec = verify.spec<RecoveryDecisionModel,RecoveryDecisionCase,RecoveryDecisionStep>(RecoveryDecisionModel {})
     let run = spec.try_explore(.{ name:"RecoveryDecision",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 104 && run.space.generated_edges() == 1664
+    assert run.space.states_len() == 120 && run.space.generated_edges() == 2160
 }

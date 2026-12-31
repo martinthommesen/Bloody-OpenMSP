@@ -64,6 +64,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Query and form budgets](verification/query-budgets.md) | Bound decoded query and form names, pair counts, duplicate ordering and SCIM normalization before field maps. |
 | [Listener exercise and allocation evidence](verification/listener-evidence.md) | Exercise strict inputs on real loopback and mutual-PQ gateway listeners and collect bounded, baseline-correlated allocation evidence around `http.App.handle`. |
 | [Identity, integrations and external APIs](verification/provisioning.md) | Exercise SCIM, TM Forum resources, connectors and subscription delivery. |
+| [Worker delivery outcomes and callback roots](verification/worker-outcomes.md) | Check offline receiver outcomes, retirement cleanup and root callback normalization. |
 | [Requests, incidents and response times](verification/service-desk.md) | Exercise ticket changes, prioritization, duty clocks, paging and technician schedules. |
 | [Service agreements, cases and notices](verification/agreements.md) | Follow a service promise through entitlement, impact, outreach and recovery. |
 | [Automation, suppliers and approvals](verification/actions.md) | Trace a proposal through review, dispatch and reconciliation. |

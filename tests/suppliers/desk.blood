@@ -4,6 +4,51 @@ priv fn supplier_view(t: Tx) -> ViewContext {
     ViewContext { person:t.who.clone(),page:.Detail,tenant:"acme",organization:"Acme",now:t.now,csrf:"form",action_key:"supplier",query:Doc {} }
 }
 
+priv fn save_supplier_workspace(s: Server,t: Tx) needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let key = std.crypto.SipKey.random() ?? fail conflict("missing test entropy")
+    let db = bsqlite.Database.open_rw_with_key(s.path,key)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    write_partition(mut db,s.secret,t.tenant,t.data)?
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn supplier_hidden_value(body: str,key: str) -> str fails { Fault } {
+    let prefix = "name='$key' value='"
+    let value = body.split(prefix).get(1) ?? fail missing(key)
+    value.split("'")[0].clone()
+}
+
+priv fn supplier_form_fields(body: str,action: str,from_profile: str = "") -> Doc fails { Fault } {
+    for form in body.split("<form") {
+        let fragment = form.split("</form>")[0].clone()
+        if !fragment.contains("name='action' value='$action'") { continue }
+        if !from_profile.is_empty() && !fragment.contains("name='from_profile' value='$from_profile'") { continue }
+        let out = Doc {}
+        for key in ["tenant","csrf","action_key","action","id","version","connector_binding_id","binding_version","target_uri","from_profile","to_profile","supplier_revision","reason","reviewed_at","review_token"] {
+            if fragment.contains("name='$key' value='") { out.set(key,supplier_hidden_value(fragment,key)?) }
+        }
+        return out
+    }
+    fail missing(action)
+}
+
+priv fn supplier_form_body(fields: Doc,reason: str,submit: bool) -> str fails { Fault } {
+    let body = ""
+    for key in ["tenant","csrf","action_key","action","id","version","connector_binding_id","binding_version","target_uri","from_profile","to_profile","supplier_revision","reviewed_at","review_token"] {
+        if fields.has(key) {
+            if !body.is_empty() { body.push("&") }
+            body.push("$key=")
+            std.url.encode_component(mut body,fields.text(key))
+        }
+    }
+    if !body.is_empty() { body.push("&") }
+    body.push("reason=")
+    std.url.encode_component(mut body,reason)
+    if submit { body.push("&confirm=on") }
+    body
+}
+
 priv fn settlement_fields(action: Doc) -> Doc fails { Fault } {
     let form = field("id",action.require("id")?)
     set_form_number(mut form,"version",action.read<u64>("version")?)
@@ -49,6 +94,98 @@ test "supplier controls show both profile names, forbid a revised proposal and l
     assert (try commit_test(mut t,.ListAgentActions,unknown)) is .Err(e) && e.status == 400
     t.who.role = .Client
     assert supplier_panel(supplier_view(t),work)?.as_str().is_empty()
+}
+
+test "supplier confirmation shows and submits the canonical reviewed reason" {
+    let t = trial_tx()
+    let q = supplier_proposal(mut t)?
+    let canonical = "café  — “行 29” 次の確認"
+    q.set("reason","  $canonical  ")
+    let c = supplier_view(t)
+    let plan = scoped_call(mut t,"PreviewSupplierChange",q)?.child("review")
+    let work_version = t.get("work_item",q.require("work_item_id")?)?.num("version")
+    assert plan.text("change_reason") == canonical && plan.num("work_version") == work_version
+    let check = supplier_confirmation(c,q,plan)?.into_str()
+    assert check.contains("<p class='body-text'>$canonical</p>")
+    assert check.contains("name='reason' value='$canonical'")
+    assert check.contains("name='version' value='$work_version'")
+    assert !check.contains("name='reason' value='  $canonical  '")
+}
+
+test "workspace supplier form normalizes line endings and keeps raw keyed submissions distinct" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(608)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/supplier/workspace-confirm.db")?
+        let t = trial_tx()
+        let q = supplier_proposal(mut t)?
+        let work_id = q.require("work_item_id")?
+        let work = t.get("work_item",work_id)?
+        let display = work.require("display_key")?
+        let work_version = work.num("version")
+        save_supplier_workspace(s,t)?
+        let policy = field("expected_version",test_owner(s,.GetTenant,field("tenant_id","acme"))?.child("tenant").num("version"))
+        let settings = t.directory.rows.get("tenant/acme") ?? fail missing("fixture settings")
+        policy.merge(settings,"default_autonomy_tier autonomy_governance")
+        let _ = test_owner(s,.UpdateTenant,policy)?
+        s.keys.insert("supplier-staff",Principal { actor:"field-lead",role:.Operator,tenant:"acme" })
+        std.sim.ClockCtrl.set_wall_base((t.now * 1000000000u64).to_i64())
+        let canonical = "café  —\n“行 29”\n次の確認"
+        let raw_reason = " \tcafé  —\r\n“行 29”\r次の確認\n "
+        provide { Web(s.clone()) } {
+            let staff = form_cookie(http.call_req(form_request("/login","key=supplier-staff")))?
+            let base = address(.Detail,"acme",display)
+            let work_url = "$base&tab=supplier"
+            let page = visit(work_url,staff)
+            assert page.status == 200
+            let preview_fields = supplier_form_fields(page.body_text()?,"preview_supplier","standard")?
+            preview_fields.set("supplier_revision","rev-19")
+            let preview_body = supplier_form_body(preview_fields,raw_reason,false)?
+            let confirmation = http.call_req(form_request(work_url,preview_body,staff))
+            assert confirmation.status == 200
+            let text = confirmation.body_text()?
+            assert text.contains("<p class='body-text'>$canonical</p>")
+            let fields = supplier_form_fields(text,"request_supplier")?
+            assert fields.text("reason") == canonical
+            assert fields.text("version") == "$work_version"
+            let baseline_store = inspect_store(s.path,s.secret,"")?
+            let baseline_bytes = std.sys.Fs.read(s.path)?
+            let changed = supplier_form_body(fields,"café  — “行 29” 次の確認",true)?
+            let rejected = http.call_req(form_request(work_url,changed,staff))
+            assert rejected.status == 409
+            assert inspect_store(s.path,s.secret,"")? == baseline_store &&
+                std.sys.Fs.read(s.path)? == baseline_bytes
+            let transport_reason = canonical.replace("\n","\r\n")
+            let body = supplier_form_body(fields,transport_reason,true)?
+            let accepted = http.call_req(form_request(work_url,body,staff))
+            assert accepted.status == 303
+            let location = accepted.header("location") ?? fail missing("supplier redirect")
+            assert location.starts_with("/app/automation?")
+            let saved_store = inspect_store(s.path,s.secret,"")?
+            let saved_bytes = std.sys.Fs.read(s.path)?
+            let actions = test_owner(s,.ListAgentActions,field("mcp_tool_name","service.changeProfile"))?.items("actions")
+            assert actions.len() == 1
+            let action = actions[0].clone()
+            assert action.text("change_reason") == canonical && action.text("status") == "PENDING"
+            let execution = test_owner(s,.GetAgentExecution,field("agent_execution_id",action.require("agent_execution_id")?))?.child("execution")
+            let approval = test_owner(s,.GetApprovalRequest,field("approval_request_id",action.require("approval_request_id")?))?.child("approval")
+            assert execution.text("change_reason") == canonical && approval.text("change_reason") == canonical
+            let replay = http.call_req(form_request(work_url,body,staff))
+            assert replay.status == 303 && replay.header("location") == .Some(location)
+            assert inspect_store(s.path,s.secret,"")? == saved_store &&
+                std.sys.Fs.read(s.path)? == saved_bytes
+            let variant = supplier_form_body(fields,canonical,true)?
+            let conflict = http.call_req(form_request(work_url,variant,staff))
+            assert conflict.status == 409
+            assert inspect_store(s.path,s.secret,"")? == saved_store &&
+                std.sys.Fs.read(s.path)? == saved_bytes
+        }
+        let reopened = test_owner(s,.ListAgentActions,field("mcp_tool_name","service.changeProfile"))?
+        let actions = reopened.items("actions")
+        assert actions.len() == 1 && actions[0].text("change_reason") == canonical
+        let read = test_owner(s,.GetAgentAction,field("agent_action_id",actions[0].require("id")?))?.child("action")
+        assert read.text("change_reason") == canonical
+    }
 }
 
 test "an unclaimed supplier proposal expires on tick while an uncertain leased action stays open" {

@@ -81,7 +81,7 @@ Set `environment` in the `attributes_json` of a customer-facing service. [Classi
 
 ## Reasons and independent evidence
 
-Describe what you checked and why the decision follows. A vote needs a reason of up to 1,000 UTF-8 bytes. A temporary support request needs a justification. Written explanations can include line breaks, tabs, punctuation and text in any language. Spaces, blank cells and invisible marks alone cannot satisfy a required explanation.
+Describe what you checked and why the decision follows. A vote needs a reason of up to 1,000 UTF-8 bytes. A temporary support request needs a justification. Written explanations can include line breaks, tabs, punctuation and text in any language. Spaces, blank cells and invisible marks alone cannot satisfy a required explanation. Staff supplier reasons are trimmed of surrounding ASCII whitespace and CRLF/CR line endings are normalized to LF before preview, token binding and confirmation, while internal spacing and multibyte text are preserved.
 
 A definitive tool result needs a visible evidence reference on one line, up to 512 bytes with no outer whitespace. An unusable reply leaves the worker uncertain and the action in review. Do not repeat the tool call. Use the provider log and a separate observation to [reconcile it](#worker-contract).
 
