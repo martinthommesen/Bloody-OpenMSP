@@ -24,9 +24,11 @@ jobs:
       scope: ${{ steps.select.outputs.scope }}
       tree: ${{ steps.select.outputs.tree }}
       base: ${{ steps.select.outputs.base }}
+      prior: ${{ steps.select.outputs.prior }}
     env: &linux-env
       BLOOD_VERSION: "0.0.23"
       BLOOD_TOOLCHAIN_AUTO: "0"
+      BLOOD_INSTALL: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,37 +55,35 @@ jobs:
           BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
-          read -r base head extra <<< "$(git show -s --format=%P HEAD)"
-          [[ $base == "$BEFORE" && -n $head && -z $extra ]] || exit 0
-          tree=$(git rev-parse 'HEAD^{tree}')
-          repo="repos/$GITHUB_REPOSITORY/actions"
-          # Older runs, partial reruns and unavailable metadata keep full coverage.
-          run=$(timeout 15s gh api "$repo/workflows/blood.yml/runs?event=pull_request&head_sha=$head&per_page=2" |
-            jq -er --arg head "$head" --arg repo "$GITHUB_REPOSITORY" --argjson current "$GITHUB_RUN_ID" '
-              first(.workflow_runs[] | select(.id != $current)) |
-              select(.head_sha == $head and .head_repository.full_name == $repo
-                and .event == "pull_request" and .path == ".github/workflows/blood.yml"
-                and .status == "completed" and .conclusion == "success" and .run_attempt == 1
-                and (now - (.created_at | fromdateiso8601) | . >= 0 and . <= 86400)) | .id') || exit 0
-          [[ $run =~ ^[0-9]+$ ]] || exit 0
-          timeout 15s gh api "$repo/runs/$run/attempts/1/jobs" |
-            jq -e --arg stamp "Tree $tree from $base" '
-              .total_count == 5 and (.jobs | length) == 5 and
-              all(.jobs[]; .conclusion == "success") and
-              ([.jobs[].name] | sort) == (["plan","verify","PostgreSQL 18.7 source qualification",
-                "Native on macos-15","Native on windows-2025"] | sort) and
-              any(.jobs[]; .name == "verify" and any(.steps[]; .name == $stamp and .conclusion == "success"))
-            ' >/dev/null || exit 0
-          echo "run=$run" >> "$GITHUB_OUTPUT"
+          helper=$(mktemp)
+          remove_helper() { rm -f -- "$helper"; }
+          trap remove_helper EXIT
+          if [[ $BEFORE =~ ^[0-9a-f]{40}$ ]] &&
+            git cat-file -e "$BEFORE:.github/scripts/ci-selection.sh" 2>/dev/null; then
+            git show "$BEFORE:.github/scripts/ci-selection.sh" > "$helper"
+            bash "$helper" prior
+          else
+            echo "reason=selection-source-unavailable" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Skip plan compiler setup for pushes with prior results
+        if: github.event_name == 'push' && steps.prior.outputs.run != ''
+        shell: bash
+        env:
+          PRIOR: ${{ steps.prior.outputs.run }}
+        run: |
+          set -euo pipefail
+          [[ $PRIOR =~ ^[0-9]+$ ]] || exit 0
+          echo "BLOOD_INSTALL=false" >> "$GITHUB_ENV"
       - &linux-pinned-blood
         name: Install pinned Blood
+        if: env.BLOOD_INSTALL != 'false'
         shell: bash
         run: |
           set -euo pipefail
           umask 077
           test "$EUID" -ne 0 && test "$UID" = "$EUID" || { echo 'Use the unprivileged build account.' >&2; exit 1; }
           test "$(uname -sm)" = "Linux x86_64"
-          unset BLOOD_TOOLCHAIN
+          unset BLOOD_TOOLCHAIN BLOOD_STD_STORE
           root=$(mktemp -d "$RUNNER_TEMP/openmsp-blood.XXXXXXXX")
           trap 'echo "Blood setup failed. Check the pins, private modes and free space, then retry in a fresh directory." >&2; rm -rf -- "$root"' EXIT
           trap 'exit 1' HUP INT TERM
@@ -130,11 +130,11 @@ jobs:
           test -f "$tools/blood" && test -x "$tools/blood" || exit 1
           test -f "$tools/blood-dev" && test -x "$tools/blood-dev" || exit 1
           test -f "$tools/std-store/sysroot.k2"
-          bad=$(find -P "$root" \
+          bad=$(cd "$root" && find -P . \
             \( ! -uid "$EUID" -o ! \( -type d -o -type f \) \
                -o \( -type d ! -perm 0700 \) -o \( -type f ! -links 1 \) \
-               -o \( -type f \( -path "$tools/blood" -o -path "$tools/blood-dev" -o -name 'libblood_rt_dev-*.so' \) ! -perm 0700 \) \
-               -o \( -type f ! -path "$tools/blood" ! -path "$tools/blood-dev" ! -name 'libblood_rt_dev-*.so' ! -perm 0600 \) \
+               -o \( -type f ! -path "./toolchains/v$BLOOD_VERSION/blood" ! -path "./toolchains/v$BLOOD_VERSION/blood-dev" ! -name 'libblood_rt_dev-*.so' ! -perm 0600 \) \
+               -o \( -type f \( -path "./toolchains/v$BLOOD_VERSION/blood" -o -path "./toolchains/v$BLOOD_VERSION/blood-dev" -o -name 'libblood_rt_dev-*.so' \) ! -perm 0700 \) \
             \) -print -quit)
           test -z "$bad" || { echo "Unexpected ownership, file type or mode at $bad" >&2; exit 1; }
           installed=$(du -sb -- "$root" | cut -f1)
@@ -145,6 +145,34 @@ jobs:
           trap - EXIT HUP INT TERM
           echo "$tools" >> "$GITHUB_PATH"
           echo "OPENMSP_TOOLS=$tools" >> "$GITHUB_ENV"
+      - name: Select checks for the tested tree
+        id: select
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PRIOR: ${{ steps.prior.outputs.run }}
+          PRIOR_REASON: ${{ steps.prior.outputs.reason }}
+          FORCE: ${{ vars.BLOOD_CI_FULL == 'true' }}
+          GH_TOKEN: ${{ steps.prior.outputs.run != '' && github.token || '' }}
+        run: |
+          set -euo pipefail
+          helper=$(mktemp)
+          remove_helper() { rm -f -- "$helper"; }
+          trap remove_helper EXIT
+          if [[ $BASE =~ ^[0-9a-f]{40}$ ]] &&
+            git cat-file -e "$BASE:.github/scripts/ci-selection.sh" 2>/dev/null; then
+            git show "$BASE:.github/scripts/ci-selection.sh" > "$helper"
+            bash "$helper" select
+          else
+            tree=$(git rev-parse 'HEAD^{tree}')
+            printf 'scope=full\ntree=%s\nbase=%s\nprior=\n' "$tree" "$BASE" >> "$GITHUB_OUTPUT"
+            if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+              {
+                printf "Blood: **full** for tree \`%s\` against \`%s\`.\n" "$tree" "$BASE"
+                printf 'Rationale: trusted selection helper unavailable; running full checks.\n'
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
       - name: Check PR title, commit subjects and Unreleased entry
         if: github.event_name == 'pull_request'
         shell: bash
@@ -162,45 +190,45 @@ jobs:
           if [[ -n "$existing" ]]; then
             git show "$BASE_SHA:CHANGELOG.md"
           fi | blood run .agents/skills/changelog.blood
-      - name: Select checks for the tested tree
-        id: select
-        shell: bash
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          PRIOR: ${{ steps.prior.outputs.run }}
-          FORCE: ${{ vars.BLOOD_CI_FULL == 'true' }}
-        run: |
-          set -euo pipefail
-          scope=full
-          tree=$(git rev-parse 'HEAD^{tree}')
-          if [[ $FORCE != true && $GITHUB_RUN_ATTEMPT == 1 ]]; then
-            if [[ $PRIOR =~ ^[0-9]+$ ]]; then
-              scope=verified
-              echo "Full PR checks: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$PRIOR" >> "$GITHUB_STEP_SUMMARY"
-            elif [[ $BASE =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-              scope=$(git diff --no-ext-diff --no-renames --raw --no-abbrev -z "$BASE" HEAD -- |
-                blood run .agents/skills/ci.blood) || scope=full
-            fi
-          fi
-          case "$scope" in full|guides|verified) ;; *) scope=full ;; esac
-          printf 'scope=%s\ntree=%s\nbase=%s\n' "$scope" "$tree" "$BASE" >> "$GITHUB_OUTPUT"
-          echo "Blood: **$scope** for tree \`$tree\` against \`$BASE\`." >> "$GITHUB_STEP_SUMMARY"
 
   verify:
     needs: plan
     runs-on: ubuntu-26.04
     timeout-minutes: 45
-    env: *linux-env
+    env:
+      BLOOD_VERSION: "0.0.23"
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      BLOOD_INSTALL: ${{ needs.plan.outputs.scope != 'verified' }}
     steps:
+      - name: Verified tree ${{ needs.plan.outputs.tree }} from ${{ needs.plan.outputs.base }}
+        if: needs.plan.outputs.scope == 'verified'
+        shell: bash
+        env:
+          PRIOR: ${{ needs.plan.outputs.prior }}
+          TREE: ${{ needs.plan.outputs.tree }}
+          BASE: ${{ needs.plan.outputs.base }}
+        run: |
+          set -euo pipefail
+          [[ $PRIOR =~ ^[0-9]+$ ]]
+          [[ $TREE =~ ^[0-9a-f]{40}$ ]]
+          [[ $BASE =~ ^[0-9a-f]{40}$ ]]
+          echo "Full PR checks: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$PRIOR" >> "$GITHUB_STEP_SUMMARY"
+          echo "Blood: **verified** for tree \`$TREE\` against \`$BASE\`; reused completed full PR run $PRIOR." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.plan.outputs.scope != 'verified'
         with:
           persist-credentials: false
       - name: Tree ${{ needs.plan.outputs.tree }} from ${{ needs.plan.outputs.base }}
+        if: needs.plan.outputs.scope != 'verified'
         env:
           TREE: ${{ needs.plan.outputs.tree }}
         run: test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+      - name: Validate CI reuse and scope guards
+        if: needs.plan.outputs.scope == 'full'
+        run: bash .github/scripts/test-ci-selection.sh
       - *linux-pinned-blood
       - name: Verify contributor tools, guides and workflow models
+        if: needs.plan.outputs.scope != 'verified'
         working-directory: .agents/skills
         run: |
           blood pkg fetch
@@ -211,7 +239,7 @@ jobs:
           blood run suite.blood -- --engine native
           blood build --dev -o "$RUNNER_TEMP/workflows"
       - name: Select PostgreSQL 18 and a matching libpq for the build and tests
-        if: needs.plan.outputs.scope != 'guides'
+        if: needs.plan.outputs.scope != 'guides' && needs.plan.outputs.scope != 'verified'
         shell: bash
         run: |
           set -euo pipefail
@@ -243,7 +271,7 @@ jobs:
           echo "LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
       - name: Check the dependency lock and native types
-        if: needs.plan.outputs.scope != 'guides'
+        if: needs.plan.outputs.scope != 'guides' && needs.plan.outputs.scope != 'verified'
         run: |
           test "$LIBRARY_PATH" = "$LD_LIBRARY_PATH"
           test -f "$LIBRARY_PATH/libpq.so" && test "$LIBRARY_PATH/libpq.so" -ef "$LD_LIBRARY_PATH/libpq.so.5"
@@ -262,7 +290,7 @@ jobs:
           git diff --exit-code -- package.lock
           blood lint
       - name: Check module boundaries, effects and proof callers
-        if: needs.plan.outputs.scope != 'guides'
+        if: needs.plan.outputs.scope != 'guides' && needs.plan.outputs.scope != 'verified'
         run: |
           blood run .agents/skills/review-architecture/layers.blood
           blood run .agents/skills/review-architecture/proofs.blood
@@ -270,7 +298,7 @@ jobs:
         if: &full-checks needs.plan.outputs.scope != 'guides' && needs.plan.outputs.scope != 'verified'
         run: blood run .agents/skills/suite.blood -- --application
       - name: Verify the native client against a disposable PostgreSQL peer
-        if: needs.plan.outputs.scope != 'guides'
+        if: needs.plan.outputs.scope != 'guides' && needs.plan.outputs.scope != 'verified'
         shell: bash
         run: |
           set -euo pipefail
@@ -327,7 +355,7 @@ jobs:
           test ! -s "$lab/err"
           printf 'PostgreSQL peer and read-only transaction verified.\n' | cmp - "$lab/out"
       - name: Build the executable and verify a disposable store
-        if: needs.plan.outputs.scope != 'guides'
+        if: needs.plan.outputs.scope != 'guides' && needs.plan.outputs.scope != 'verified'
         run: |
           blood build --dev -o openmsp
           blood run .agents/skills/guide-setup/try_store.blood
@@ -1005,13 +1033,65 @@ jobs:
         with:
           persist-credentials: false
           path: OpenMSP 東京
-      - name: Select Apple Silicon Blood and OpenSSL 3
+      - name: Identify macOS OpenSSL cache scope
         if: runner.os == 'macOS'
+        id: ssl-cache-key
         shell: bash
         run: |
           set -euo pipefail
           umask 077
           export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          unset DEVELOPER_DIR SDKROOT
+          test "$(uname -sm)" = "Darwin arm64" || { echo 'Use a native arm64 shell on Apple Silicon.' >&2; exit 1; }
+          test "$EUID" -ne 0 && test "$UID" = "$EUID" || { echo 'Use an unprivileged account.' >&2; exit 1; }
+          test -n "${GITHUB_WORKSPACE:-}" && test "$GITHUB_WORKSPACE" != "/" || { echo 'Set the runner workspace.' >&2; exit 1; }
+          case "$GITHUB_WORKSPACE" in /*) ;; *) echo 'Use an absolute runner workspace.' >&2; exit 1 ;; esac
+          cache_parent="$GITHUB_WORKSPACE/.openmsp-cache"
+          if test -e "$cache_parent" || test -L "$cache_parent"; then
+            test -d "$cache_parent" && test ! -L "$cache_parent" || { echo 'Unexpected OpenSSL cache parent.' >&2; exit 1; }
+            test "$(stat -f '%u' -- "$cache_parent")" = "$EUID" || { echo 'Unexpected OpenSSL cache parent owner.' >&2; exit 1; }
+          else
+            mkdir "$cache_parent"
+          fi
+          chmod 0700 "$cache_parent"
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          test -d "$sdk" || { echo 'Missing macOS SDK.' >&2; exit 1; }
+          xcode=unavailable
+          if xcode=$(/usr/bin/xcodebuild -version 2>/dev/null | tr '\n' ' '); then :; else xcode=unavailable; fi
+          toolchain=$(printf '%s\n' \
+            "os=$(sw_vers -productName) $(sw_vers -productVersion) $(sw_vers -buildVersion)" \
+            "arch=$(uname -m)" \
+            "sdk=$sdk" \
+            "sdk_version=$(xcrun --sdk macosx --show-sdk-version)" \
+            "sdk_build=$(xcrun --sdk macosx --show-sdk-build-version)" \
+            "xcode=$xcode" \
+            "clang=$(/usr/bin/clang --version | head -n 1)" | shasum -a 256 | awk '{print $1}')
+          prefix=$(printf '%s' "$cache_parent/openssl" | shasum -a 256 | awk '{print $1}')
+          key="macos-openssl-3.5.10-v1-os-macos15-arch-arm64-config-darwin64-arm64-shared-threads-no-tests-no-docs-source-809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03-prefix-$prefix-toolchain-$toolchain-abi-libssl.3-libcrypto.3"
+          test "${#key}" -le 512 || { echo 'OpenSSL cache key is too long.' >&2; exit 1; }
+          printf 'toolchain=%s\nkey=%s\n' "$toolchain" "$key" >> "$GITHUB_OUTPUT"
+      - name: Restore macOS OpenSSL 3 cache
+        if: runner.os == 'macOS'
+        id: ssl-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ github.workspace }}/.openmsp-cache/openssl
+          key: ${{ steps.ssl-cache-key.outputs.key }}
+          fail-on-cache-miss: false
+          enableCrossOsArchive: false
+      - name: Select Apple Silicon Blood and OpenSSL 3
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          OPENMSP_SSL_KEY: ${{ steps.ssl-cache-key.outputs.key }}
+          OPENMSP_SSL_TOOLCHAIN: ${{ steps.ssl-cache-key.outputs.toolchain }}
+          OPENMSP_SSL_CACHE_HIT: ${{ steps.ssl-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          unset DEVELOPER_DIR SDKROOT
           test "$(uname -sm)" = "Darwin arm64" || { echo 'Use a native arm64 shell on Apple Silicon.' >&2; exit 1; }
           test "$EUID" -ne 0 && test "$UID" = "$EUID" || { echo 'Use an unprivileged account.' >&2; exit 1; }
           unset BLOOD_TOOLCHAIN BLOOD_STD_STORE
@@ -1036,25 +1116,162 @@ jobs:
             test -f tools/blood && test -x tools/blood || exit 1
             test -f tools/blood-dev && test -x tools/blood-dev || exit 1
           )
-          ssl="$root/openssl"
+          test -n "${GITHUB_WORKSPACE:-}" && test "$GITHUB_WORKSPACE" != "/" || { echo 'Set the runner workspace.' >&2; exit 1; }
+          ssl="$GITHUB_WORKSPACE/.openmsp-cache/openssl"
           release=3.5.10
-          (
-            cd "$root"
-            source="openssl-$release.tar.gz"
-            curl --disable --fail --show-error --silent --location --proto '=https' \
-              --connect-timeout 20 --max-time 240 --retry 2 --max-filesize 67108864 \
-              --output "$source" "https://github.com/openssl/openssl/releases/download/openssl-$release/$source"
-            echo "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03  $source" | shasum -a 256 --check
-            expanded=$(gzip -dc "$source" | head -c 536870913 | wc -c)
-            test "$expanded" -le 536870912
-            tar -xzf "$source"
-            cd "openssl-$release"
-            build=(env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$root" TMPDIR="$root")
-            "${build[@]}" /usr/bin/perl ./Configure darwin64-arm64 shared threads no-tests no-docs \
-              --prefix="$ssl" --libdir=lib --openssldir="$ssl/ssl"
-            "${build[@]}" /usr/bin/make -j2
-            "${build[@]}" /usr/bin/make install_sw install_ssldirs
-          )
+          source_digest=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+          path_mode() {
+            case "${OSTYPE:-}" in darwin*) stat -f '%Lp' -- "$1" ;; *) stat -c '%a' -- "$1" ;; esac
+          }
+          path_owner() {
+            case "${OSTYPE:-}" in darwin*) stat -f '%u' -- "$1" ;; *) stat -c '%u' -- "$1" ;; esac
+          }
+          write_openssl_manifest() {
+            local ssl="$1" out="$2" ssl_real
+            test -d "$ssl" && test ! -L "$ssl" || return 1
+            ssl_real=$(cd -P -- "$ssl" 2>/dev/null && pwd -P) || return 1
+            if ! (
+              set -o pipefail; find -P "$ssl" -mindepth 1 -print0 |
+                /usr/bin/perl -0 -e 'use strict; use warnings;
+                use Cwd qw(realpath);
+                use Digest::SHA ();
+                use Fcntl qw(:mode);
+                use File::Basename qw(dirname);
+                sub fail { exit 1; }
+                fail() unless @ARGV == 7;
+                my ($ssl, $out, $ssl_real, $release, $source_digest, $key, $toolchain) = @ARGV;
+                fail() unless length $key && length $toolchain;
+                my @paths;
+                while (my $path = <STDIN>) {
+                  chomp $path;
+                  fail() unless index($path, "$ssl/") == 0;
+                  push @paths, substr($path, length($ssl) + 1);
+                }
+                open(my $out_fh, ">", $out) or fail();
+                sub emit { print {$out_fh} @_ or fail(); }
+                emit("# openmsp-openssl-manifest v1\n");
+                emit("meta\tkey\t$key\n");
+                emit("meta\tversion\t$release\n");
+                emit("meta\tconfig\tdarwin64-arm64 shared threads no-tests no-docs\n");
+                emit("meta\tsource\t$source_digest\n");
+                emit("meta\tprefix\t$ssl\n");
+                emit("meta\ttoolchain\t$toolchain\n");
+                emit("meta\tabi\tlibssl.3.dylib,libcrypto.3.dylib\n");
+                my %alias = ("lib/libssl.dylib" => "libssl.3.dylib",
+                  "lib/libcrypto.dylib" => "libcrypto.3.dylib");
+                for my $rel (sort { $a cmp $b } @paths) {
+                  next if $rel eq ".openmsp-openssl-manifest";
+                  fail() if $rel eq "" || $rel =~ /[\n\t\\]/ || $rel =~ m{^/} || $rel =~ m{(?:^|/)\.\.(?:/|$)};
+                  my $path = "$ssl/$rel";
+                  my @st = lstat($path);
+                  fail() unless @st && $st[4] == $>;
+                  if (S_ISLNK($st[2])) {
+                    my $target = readlink($path);
+                    fail() unless defined $target;
+                    fail() if $target eq "" || $target =~ m{/} || $target =~ /^\./ || $target =~ /\s/;
+                    fail() unless exists $alias{$rel} ? $target eq $alias{$rel} : index($rel, "ssl/misc/") == 0;
+                    my $full_dir = dirname($path);
+                    my $real_dir = realpath($full_dir);
+                    fail() unless defined $real_dir && ($real_dir eq $ssl_real || index($real_dir, "$ssl_real/") == 0);
+                    my @target_st = lstat("$full_dir/$target");
+                    fail() unless @target_st && S_ISREG($target_st[2]);
+                    emit("link\t$rel\t$target\n");
+                  } elsif (S_ISDIR($st[2])) {
+                    my $mode = sprintf("%o", $st[2] & 07777);
+                    fail() unless $mode eq "700" || $mode eq "755";
+                    emit("dir\t$mode\t$rel\n");
+                  } elsif (S_ISREG($st[2])) {
+                    my $mode = sprintf("%o", $st[2] & 07777);
+                    fail() unless $mode eq "600" || $mode eq "644" || $mode eq "700" || $mode eq "755";
+                    open(my $fh, "<:raw", $path) or fail();
+                    my ($hash, $error);
+                    eval { $hash = Digest::SHA->new(256)->addfile($fh)->hexdigest; 1 } or $error = $@;
+                    close($fh) or $error ||= "close failed";
+                    fail() if $error || !defined $hash;
+                    emit("file\t$mode\t$rel\t$hash\n");
+                  } else {
+                    fail();
+                  }
+                }
+                close($out_fh) or fail();
+                exit 0;
+                ' -- "$ssl" "$out" "$ssl_real" "${release:-}" "${source_digest:-}" "${OPENMSP_SSL_KEY:-}" "${OPENMSP_SSL_TOOLCHAIN:-}" ); then
+              rm -f -- "$out"
+              return 1
+            fi
+            chmod 600 "$out" || { rm -f -- "$out"; return 1; }
+          }
+          # The manifest detects partial or corrupt restores and binds the
+          # prefix to the key. It is not a signature: trust comes from the
+          # Actions cache scope and main-only saves, never from PR entries.
+          validate_openssl_cache() {
+            local ssl="$1"
+            local manifest="$ssl/.openmsp-openssl-manifest"
+            local expected="$root/openssl-manifest.expected"
+            local name library
+            test -d "$ssl" && test ! -L "$ssl" || return 1
+            test "$(path_owner "$ssl" 2>/dev/null || true):$(path_mode "$ssl" 2>/dev/null || true)" = "$EUID:700" || return 1
+            test -f "$manifest" && test ! -L "$manifest" || return 1
+            test "$(path_owner "$manifest" 2>/dev/null || true):$(path_mode "$manifest" 2>/dev/null || true)" = "$EUID:600" || return 1
+            rm -f -- "$expected" || return 1
+            write_openssl_manifest "$ssl" "$expected" || { rm -f -- "$expected"; return 1; }
+            cmp -s -- "$expected" "$manifest" || { rm -f -- "$expected"; return 1; }
+            rm -f -- "$expected"
+            test -f "$ssl/bin/openssl" && test -x "$ssl/bin/openssl" && test ! -L "$ssl/bin/openssl" || return 1
+            test -f "$ssl/ssl/openssl.cnf" && test ! -L "$ssl/ssl/openssl.cnf" || return 1
+            for name in ssl crypto; do
+              library="$ssl/lib/lib$name.3.dylib"
+              test -f "$library" && test ! -L "$library" || return 1
+              test -L "$ssl/lib/lib$name.dylib" || return 1
+              test "$(readlink -- "$ssl/lib/lib$name.dylib" 2>/dev/null || true)" = "lib$name.3.dylib" || return 1
+              test "$ssl/lib/lib$name.dylib" -ef "$library" || return 1
+            done
+            return 0
+          }
+          cache_parent="${ssl%/*}"
+          test -d "$cache_parent" && test ! -L "$cache_parent" || { echo 'Missing private OpenSSL cache parent.' >&2; exit 1; }
+          test "$(path_owner "$cache_parent")" = "$EUID" || { echo 'Unexpected OpenSSL cache parent owner.' >&2; exit 1; }
+          test "$(path_mode "$cache_parent")" = "700" || { echo 'Unexpected OpenSSL cache parent mode.' >&2; exit 1; }
+          if validate_openssl_cache "$ssl"; then
+            echo "Reusing validated OpenSSL $release cache."
+          else
+            if test "${OPENMSP_SSL_CACHE_HIT:-}" = "true"; then
+              echo "::warning::Rejected cached OpenSSL $release prefix for an immutable cache hit; rebuilding pinned source. Bump the cache key version (currently v1) to replace the rejected entry." >&2
+            else
+              echo "OpenSSL $release cache missing or invalid; rebuilding pinned source." >&2
+            fi
+            if test -e "$ssl" || test -L "$ssl"; then
+              quarantine=$(mktemp -d "$cache_parent/.rejected.XXXXXXXX") || { echo 'Cannot create OpenSSL quarantine directory.' >&2; exit 1; }
+              test -d "$quarantine" && test ! -L "$quarantine" || { echo 'Unexpected OpenSSL quarantine directory.' >&2; exit 1; }
+              test "$(path_owner "$quarantine")" = "$EUID" || { echo 'Unexpected OpenSSL quarantine owner.' >&2; exit 1; }
+              test "$(path_mode "$quarantine")" = "700" || { echo 'Unexpected OpenSSL quarantine mode.' >&2; exit 1; }
+              mv "$ssl" "$quarantine/prefix" || { echo 'Cannot move rejected OpenSSL prefix aside.' >&2; exit 1; }
+            fi
+            (
+              cd "$root"
+              source="openssl-$release.tar.gz"
+              curl --disable --fail --show-error --silent --location --proto '=https' \
+                --connect-timeout 20 --max-time 240 --retry 2 --max-filesize 67108864 \
+                --output "$source" "https://github.com/openssl/openssl/releases/download/openssl-$release/$source"
+              echo "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03  $source" | shasum -a 256 --check
+              expanded=$(gzip -dc "$source" | head -c 536870913 | wc -c)
+              test "$expanded" -le 536870912
+              tar -xzf "$source"
+              cd "openssl-$release"
+              build=(env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$root" TMPDIR="$root")
+              "${build[@]}" /usr/bin/perl ./Configure darwin64-arm64 shared threads no-tests no-docs \
+                --prefix="$ssl" --libdir=lib --openssldir="$ssl/ssl"
+              "${build[@]}" /usr/bin/make -j2
+              "${build[@]}" /usr/bin/make install_sw install_ssldirs
+            )
+            if ! write_openssl_manifest "$ssl" "$cache_parent/.openmsp-openssl-manifest.tmp"; then
+              rm -f -- "$cache_parent/.openmsp-openssl-manifest.tmp"
+              echo 'Cannot record OpenSSL manifest.' >&2
+              exit 1
+            fi
+            mv -f -- "$cache_parent/.openmsp-openssl-manifest.tmp" "$ssl/.openmsp-openssl-manifest" || { echo 'Cannot install OpenSSL manifest.' >&2; exit 1; }
+            validate_openssl_cache "$ssl" || { echo 'Fresh OpenSSL build failed manifest validation.' >&2; exit 1; }
+          fi
           export PATH="$root/tools:$ssl/bin:/usr/bin:/bin:/usr/sbin:/sbin"
           export LIBRARY_PATH="$ssl/lib"
           test -z "${OPENSSL_CONF+x}${OPENSSL_CONF_INCLUDE+x}${OPENSSL_MODULES+x}${OPENSSL_ENGINES+x}"
@@ -1080,11 +1297,27 @@ jobs:
           test "$actual" = "$stamp (Library: $stamp)"
           echo "$actual"
           blood --version
-          echo "$root/tools" >> "$GITHUB_PATH"
-          echo "$ssl/bin" >> "$GITHUB_PATH"
-          echo "LIBRARY_PATH=$LIBRARY_PATH" >> "$GITHUB_ENV"
-          echo "OPENMSP_TOOLS=$root/tools" >> "$GITHUB_ENV"
-          echo "OPENMSP_SSL=$ssl/bin" >> "$GITHUB_ENV"
+          {
+            echo "$root/tools"
+            echo "$ssl/bin"
+          } >> "$GITHUB_PATH"
+          {
+            echo "LIBRARY_PATH=$LIBRARY_PATH"
+            echo "OPENMSP_TOOLS=$root/tools"
+            echo "OPENMSP_SSL=$ssl/bin"
+          } >> "$GITHUB_ENV"
+      - name: Save macOS OpenSSL 3 cache
+        if: >-
+          runner.os == 'macOS' &&
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          steps.ssl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ github.workspace }}/.openmsp-cache/openssl
+          key: ${{ steps.ssl-cache-key.outputs.key }}
+          enableCrossOsArchive: false
       - name: Select x64 Windows Blood and OpenSSL 3
         if: runner.os == 'Windows'
         run: |
