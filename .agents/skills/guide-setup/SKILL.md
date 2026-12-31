@@ -19,9 +19,9 @@ Run `blood run .agents/skills/check.blood` for both packages. The application bu
 
 For each stage, identify the service, target account or repository, prerequisite, expected result and non-sensitive verification. Verify dashboard paths against current official documentation or the accessible UI. Keep the user informed of meaningful progress and flag irreversible steps before they occur. Reuse decisions the user has supplied.
 
-## Codex walkthrough
+## Guided walkthrough
 
-Use connected tools when they can do the work within scope. Use the native question tool for choices and non-sensitive confirmations, one dependent stage at a time. Resolve facts and routine choices yourself. Wait for actual answers to material decisions. If no question tool is enabled, continue independent work and identify which step requires input. For sign-in, approval or credential entry, use the host's secure handoff or let the user enter the value directly in the intended service. Never collect secrets in a question, chat, log or screenshot.
+Use connected tools when they can do the work within scope. Ask for choices and non-sensitive confirmations, one dependent stage at a time. Resolve facts and routine choices yourself. Wait for actual answers to material decisions. If the user cannot respond, continue independent work and identify which step requires input. For sign-in, approval or credential entry, use the host's secure handoff or let the user enter the value directly in the intended service. Never collect secrets in a question, chat, log or screenshot.
 
 Verify each completed step using status or presence checks. Distinguish a completed configuration from an unverified value. Do not repeat an irreversible step after a timeout without checking its state. Continue independent steps and summarize what remains if one is blocked.
 

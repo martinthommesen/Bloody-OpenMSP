@@ -9,4 +9,4 @@ Revisit the part of the previous response that caused confusion. Check the under
 
 Start with the point in one plain sentence. Supply the missing premise, use the project's glossary when relevant and explain unfamiliar terms on first use. Use short, direct sentences and one concrete example. A small inline sketch can help if the issue is a sequence or relationship.
 
-Keep the answer proportionate. Preserve important uncertainty and distinguish what happened from what is proposed. Return the explanation in chat without repeating unrelated work or changing files. If more context is truly needed, use the native question tool for the smallest useful clarification.
+Keep the answer proportionate. Preserve important uncertainty and distinguish what happened from what is proposed. Return the explanation in the response without repeating unrelated work or changing files. If more context is truly needed, ask for the smallest useful clarification.

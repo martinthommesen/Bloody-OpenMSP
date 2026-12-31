@@ -28,7 +28,7 @@ Check a rewrite against a plausible failure. For example, use a counterexample o
 
 If production cleanup was requested, verify a helper has no remaining consumers, including exports, external callers and dynamic references. Leave it in place if uncertain.
 
-Rerun the affected suite and any relevant build or type checks after changes. Compare with the baseline, inspect the diff for lost cases and fix new failures. Summarize removals with evidence, rewrites, retained uncertainties, and any checks that failed or could not run. Link the changed files and surviving tests in Codex chat.
+Rerun the affected suite and any relevant build or type checks after changes. Compare with the baseline, inspect the diff for lost cases and fix new failures. Summarize removals with evidence, rewrites, retained uncertainties, and any checks that failed or could not run. Link the changed files and surviving tests in the response.
 
 ## Examples
 

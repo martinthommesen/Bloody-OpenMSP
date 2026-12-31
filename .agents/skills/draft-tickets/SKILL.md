@@ -17,9 +17,9 @@ Apply the OpenMSP greenfield policy. Use one contract and change all callers tog
 
 Give each ticket a stable draft ID, title, parent reference where applicable, observable outcome, acceptance checks and direct blockers. Identify only prerequisites that actually prevent work. Check for missing IDs, self-dependencies, cycles and duplicate work. Trace every in-scope requirement to at least one ticket. State which tickets can start now.
 
-For an internal breakdown requested by `$implement-spec`, return the slices and dependencies directly to that run. Skip tracker writes and leave execution with the caller.
+For an internal breakdown requested by `implement-spec`, return the slices and dependencies directly to that run. Skip tracker writes and leave execution with the caller.
 
-For a ticket draft, show a compact table in chat. Use an inline Codex diagram when a branching graph materially helps. For a substantive choice about scope or dependencies use the native question tool. Respect a breakdown the user has already approved.
+For a ticket draft, show a compact table in the response. Use a diagram when a branching graph materially helps. Ask the user about any substantive choice left open about scope or dependencies. Respect a breakdown the user has already approved.
 
 ## Save only to the requested destination
 
@@ -44,6 +44,6 @@ Returning buyers see their saved address when opening checkout.
 - [ ] A buyer with no saved address can still proceed.
 ```
 
-Read the results back. Check that the saved dependencies point in the right direction and that each acceptance check survived. Report actual links, blocked work and unverified relationships. If part of publication fails, reconcile the tracker state, finish unaffected work and retain unsaved drafts in chat. Do not switch trackers without agreement.
+Read the results back. Check that the saved dependencies point in the right direction and that each acceptance check survived. Report actual links, blocked work and unverified relationships. If part of publication fails, reconcile the tracker state, finish unaffected work and retain unsaved drafts in the response. Do not switch trackers without agreement.
 
-When the user also requests implementation, pass a single selected ticket to `$implement-change` or the complete linked set to `$implement-spec`. Drafting or publishing tickets alone leaves code unchanged.
+When the user also requests implementation, pass a single selected ticket to `implement-change` or the complete linked set to `implement-spec`. Drafting or publishing tickets alone leaves code unchanged.

@@ -17,7 +17,7 @@ Find changes that simplify real callers and make regressions easier to detect. D
 
 Respect the named area or concern. Otherwise use file history such as `git log --oneline --name-only` to find repeated changes. With missing or shallow history, follow representative call paths and tests. Explain the basis for the scope. Read relevant project guidance, the glossary for that context via `GLOSSARY-MAP.md` when present, and applicable ADRs. Missing documents do not block review.
 
-Use `$design-module` for the shared design principles. Read available skills by name or resolve the sibling skill directory when bundled together. If unavailable, apply the criteria below directly. Inspect the code yourself. A fresh independent pass is optional when useful, authorized and available.
+Use [design-module](../design-module/SKILL.md) for the shared design principles. If unavailable, apply the criteria below directly. Inspect the code yourself. A fresh independent pass is optional when useful, authorized and available.
 
 Check OpenMSP's [module boundaries](../../../docs/architecture.md#module-boundaries) from the checkout root with `blood run .agents/skills/review-architecture/layers.blood`. For each reported edge, identify the caller and callee with `blood show --callers` and the dependency map. Inspect record ownership, transaction scope and effect capabilities even when the map passes.
 
@@ -27,12 +27,12 @@ Trace a real caller and a failure case. Look for repeated policy, knowledge scat
 - **Consolidation.** Compare with leaving the design alone. Identify the caller obligations removed, the changes localized, new coupling and the test that would demonstrate improvement.
 - **Evidence.** Cite actual paths and symbols. Distinguish observed friction from a hypothesis. Flag any conflict with an ADR and only propose revisiting it when the evidence warrants it.
 
-Give each candidate a stable ID, a concrete outcome and a verification check. Group mutually exclusive alternatives under one candidate. Note prerequisites and overlaps. Preserve these IDs across the review, follow-ups and implementation. If no change is justified, give the reviewed scope, evidence and conclusion in chat. Stop without inventing a recommendation or presenting empty actions.
+Give each candidate a stable ID, a concrete outcome and a verification check. Group mutually exclusive alternatives under one candidate. Note prerequisites and overlaps. Preserve these IDs across the review, follow-ups and implementation. If no change is justified, give the reviewed scope, evidence and conclusion in the response. Stop without inventing a recommendation or presenting empty actions.
 
 ## Guided exploration
 
-Follow the [live interview policy](../interview/SKILL.md#live-interview-policy) in `$interview` for one discussion, starting with candidate selection if unclear. Consult `$model-domain` for project terminology. If the interview pauses, finish independent checks and leave the design choice open.
+Follow the [live interview policy](../interview/SKILL.md#live-interview-policy) in `interview` for one discussion, starting with candidate selection if unclear. Consult `model-domain` for project terminology. If the interview pauses, finish independent checks and leave the design choice open.
 
-Focus on material constraints, the interface, what it should hide and which failures must remain covered. For competing interfaces, use the comparison in `$design-module`. Check facts directly and revise the recommendation when the evidence changes.
+Focus on material constraints, the interface, what it should hide and which failures must remain covered. For competing interfaces, use the comparison in `design-module`. Check facts directly and revise the recommendation when the evidence changes.
 
-Keep proposals in chat. Only write settled glossary terms or ADRs when documentation was requested. Implement only the authorized selection. A later explicit request to implement the full set switches to autonomous implementation.
+Keep proposals in the response. Only write settled glossary terms or ADRs when documentation was requested. Implement only the authorized selection. A later explicit request to implement the full set switches to autonomous implementation.

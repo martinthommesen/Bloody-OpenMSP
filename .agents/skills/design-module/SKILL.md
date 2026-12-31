@@ -7,7 +7,7 @@ description: "Compare interfaces for one Blood module, including ownership, capa
 
 Compare the typed caller contract, effects and failure paths for each candidate. Show who owns the transaction and how a rejected mutation is proved to leave persisted state unchanged.
 
-Focus on a specific interface. During `$review-architecture` or `$reduce-coupling`, contribute the interface analysis to the ongoing work and reuse its scope and baseline. Show what a real caller would need to know before and after a change. During design discussion, present the recommendation in Codex chat with links to relevant code. Only change files for an implementation request.
+Focus on a specific interface. During `review-architecture` or `reduce-coupling`, contribute the interface analysis to the ongoing work and reuse its scope and baseline. Show what a real caller would need to know before and after a change. During design discussion, present the recommendation in the response with links to relevant code. Only change files for an implementation request.
 
 ## Shared vocabulary
 

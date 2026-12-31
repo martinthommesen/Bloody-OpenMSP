@@ -11,7 +11,7 @@ Make routine changes easier to localize and regressions easier to detect. Trace 
 
 Honor the requested area or concern. Trace dependencies far enough to understand them. Keep unrelated changes out of the diff. For a whole-codebase request, prioritize the areas where coupling makes changes costly and account for the areas examined. For analysis alone, return the findings and proposed fixes without editing.
 
-Comment and test cleanup are separate opt-ins. When selected, apply the relevant checks from `$audit-code-comments` or `$prune-tests` within this refactor's scope. Consult the sibling skill folder if needed. Honor choices already given. If useful, offer unresolved options together through the Codex question tool while continuing the core refactor. Leave optional cleanup out unless selected.
+Comment and test cleanup are separate opt-ins. When selected, apply the relevant checks from `audit-code-comments` or `prune-tests` within this refactor's scope. Consult the sibling skill folder if needed. Honor choices already given. If useful, offer unresolved options together while continuing the core refactor. Leave optional cleanup out unless selected.
 
 | Option | Scope |
 | --- | --- |
@@ -32,7 +32,7 @@ Keep a working [decision log](#decision-log-example) tying file locations and ev
 
 Investigate special cases such as waits, retries, disabled tests and caller-specific branches. Some encode real constraints. Preserve those constraints and prefer a single underlying fix when several symptoms share a cause.
 
-When changing an interface, use `$design-module` to compare caller obligations and failure cases. Compare each proposal with keeping the current design. Show how a typical change becomes more local, what coupling the fix adds and how to verify the result. Preserve observable behavior. Report suspected bugs separately unless fixing them is in scope.
+When changing an interface, use `design-module` to compare caller obligations and failure cases. Compare each proposal with keeping the current design. Show how a typical change becomes more local, what coupling the fix adds and how to verify the result. Preserve observable behavior. Report suspected bugs separately unless fixing them is in scope.
 
 ## Refactor and check
 
@@ -43,7 +43,7 @@ Make coherent changes within scope. Run the affected checks after each change, c
 
 Review the final diff and repeat the relevant baseline checks. An independent pass can help when delegation is available and authorized. Otherwise, review the result directly against a representative change and failure case.
 
-Finish when each in-scope finding is accounted for in the log. Link affected files in Codex chat. Identify verified fixes with their checks, retained designs with reasons, and blocked or unverified work with causes. Explain any remaining failures relative to the baseline. Do not expand the refactor to pursue unrelated findings.
+Finish when each in-scope finding is accounted for in the log. Link affected files in the response. Identify verified fixes with their checks, retained designs with reasons, and blocked or unverified work with causes. Explain any remaining failures relative to the baseline. Do not expand the refactor to pursue unrelated findings.
 
 ## Decision log example
 

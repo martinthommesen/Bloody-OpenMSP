@@ -7,11 +7,11 @@ description: "Define project vocabulary and relationships or record an architect
 
 Start with docs/agents/domain.md. Distinguish the upstream design, behavior demonstrated by this revision and proposed integrations.
 
-Use the project's language to distinguish concepts that lead to different behavior. For discussion, review or a draft in chat, keep suggested wording in the conversation. Only edit documentation the user has requested you create or update. Agreement about a term alone does not authorize a write.
+Use the project's language to distinguish concepts that lead to different behavior. For discussion, review or a draft in the response, keep suggested wording in the conversation. Only edit documentation the user has requested you create or update. Agreement about a term alone does not authorize a write.
 
 ## Find the relevant context
 
-Check the repository's documentation conventions. If `GLOSSARY-MAP.md` exists, follow it to the owning context and its glossary. Look for decisions in the context's `docs/adr/` and any applicable system-wide records. Otherwise, start with the project's existing glossary and decision log. Ask about ownership through the native question tool only if the evidence leaves a consequential ambiguity.
+Check the repository's documentation conventions. If `GLOSSARY-MAP.md` exists, follow it to the owning context and its glossary. Look for decisions in the context's `docs/adr/` and any applicable system-wide records. Otherwise, start with the project's existing glossary and decision log. Ask about ownership only if the evidence leaves a consequential ambiguity.
 
 For example, Ordering and Billing may each define an **Account** differently. A Billing decision belongs with Billing unless it changes a shared rule. A map can point to different paths than the examples in [GLOSSARY-FORMAT.md](GLOSSARY-FORMAT.md).
 
@@ -23,9 +23,9 @@ For example, Ordering and Billing may each define an **Account** differently. A 
 
 ## Interview when requested
 
-For a design interview, follow the [live interview policy](../interview/SKILL.md#live-interview-policy) in `$interview`. Combine terminology and trade-offs in one conversation. If the interview pauses, check established terms and keep disputed definitions provisional.
+For a design interview, follow the [live interview policy](../interview/SKILL.md#live-interview-policy) in `interview`. Combine terminology and trade-offs in one conversation. If the interview pauses, check established terms and keep disputed definitions provisional.
 
-If an interview or `$grill-me` challenge is already underway, contribute the domain checks to that discussion. Reuse settled answers. For a preview, return the proposed wording in chat. Agreement about a design alone grants no permission to implement it.
+If an interview or `grill-me` challenge is already underway, contribute the domain checks to that discussion. Reuse settled answers. For a preview, return the proposed wording in the response. Agreement about a design alone grants no permission to implement it.
 
 ## Record settled decisions
 
@@ -33,4 +33,4 @@ For an authorized glossary update, follow [the glossary format](GLOSSARY-FORMAT.
 
 Consider offering an ADR when the choice is hard to reverse, would surprise a future reader and involved a real trade-off. Use [the ADR format](ADR-FORMAT.md) for requested records, including decisions that supersede earlier ones. Preserve historical records and avoid unrelated cleanup.
 
-After writing, reread the changed documents in context. Check term consistency, map targets, relative links, ADR identifiers and the diff. Run applicable documentation checks when available. Link changed files in chat and report unresolved conflicts and any checks you could not complete.
+After writing, reread the changed documents in context. Check term consistency, map targets, relative links, ADR identifiers and the diff. Run applicable documentation checks when available. Link changed files in the response and report unresolved conflicts and any checks you could not complete.

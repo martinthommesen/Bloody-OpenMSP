@@ -18,4 +18,4 @@ Use a parent labeled `wayfinder:map`. Each child answers one question with `wayf
 
 ## Pull requests
 
-Follow [the repository workflow](../../AGENTS.md#change-and-verify) and [PR skill](../../.agents/skills/prepare-pr/SKILL.md). Use a semantic worktree, branch, commit and PR. Check the actual base-to-head diff. Address initial review findings, verify corrections, resolve covered threads and merge the reviewed change when authorized and ready. Never request another Codex pass after fixes.
+Follow [the repository workflow](../../AGENTS.md#change-and-verify) and [PR skill](../../.agents/skills/prepare-pr/SKILL.md). Use a semantic worktree, branch, commit and PR. Check the actual base-to-head diff. Address initial review findings, verify corrections, resolve covered threads and merge the reviewed change when authorized and ready. Never request another automated review after fixes.

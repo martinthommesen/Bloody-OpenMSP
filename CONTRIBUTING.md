@@ -57,4 +57,4 @@ blood run .agents/skills/check.blood
 - Review the diff, new files, both lockfiles and test counts. Investigate skipped or refused tests. Update the guide a reader would use for this change.
 - Use semantic commits and a title such as `fix(orders): reverse only changed services on cancellation`. Target `main`. Link the issue and use a closing keyword only when the change resolves it fully.
 - Fill in [the PR template](.github/pull_request_template.md). Include a small diagram, comparable results before and after, the limits of verification, who is affected and how to recover. Use the [domain vocabulary](GLOSSARY.md).
-- Check [CI on all three hosts](docs/development.md#what-ci-verifies) and the initial reviews. Address findings, rerun the affected checks and resolve the covered threads. Do not request another Codex review. Merge only with authorization.
+- Check [CI on all three hosts](docs/development.md#what-ci-verifies) and the initial reviews. Address findings, rerun the affected checks and resolve the covered threads. Do not request another automated review. Merge only with authorization.

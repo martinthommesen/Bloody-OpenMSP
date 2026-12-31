@@ -13,10 +13,10 @@ Prioritize terms by the decisions they unlock. For each, give a plain definition
 
 Look for a similar problem in neighboring fields. Explain what transfers, where the analogy fails and any important constraint the user has overlooked. Prefer a few terms with distinct consequences. For a broad exploration, eight to twelve terms across two or three fields can be useful when the evidence supports them.
 
-For terminology that needs primary evidence, use the source checks in `$research-topic`. Open each cited source and check the usage in context. Use the available research tools or relevant supplied material without exposing private details. Drop unverified citations. If sources are unavailable, distinguish provisional wording from confirmed terminology and say which evidence is missing.
+For terminology that needs primary evidence, use the source checks in `research-topic`. Open each cited source and check the usage in context. Use the available research tools or relevant supplied material without exposing private details. Drop unverified citations. If sources are unavailable, distinguish provisional wording from confirmed terminology and say which evidence is missing.
 
 ## Rewrite
 
-When supporting `$refine-prompt`, return the relevant terms, evidence and caveats once. Leave the final task prompt with the calling workflow and skip a second rewrite.
+When supporting `refine-prompt`, return the relevant terms, evidence and caveats once. Leave the final task prompt with the calling workflow and skip a second rewrite.
 
-For a standalone request, return a clear version of the original description in chat. Preserve the goal and unsettled choices. Label useful new questions separately. Verify that each introduced term clarifies a real decision. Keep project glossaries and decisions unchanged unless the user also requests `$model-domain` work.
+For a standalone request, return a clear version of the original description in the response. Preserve the goal and unsettled choices. Label useful new questions separately. Verify that each introduced term clarifies a real decision. Keep project glossaries and decisions unchanged unless the user also requests `model-domain` work.

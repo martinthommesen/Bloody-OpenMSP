@@ -18,4 +18,4 @@ For an authorized learning workspace, use the existing mission file or `MISSION.
 {Topics the learner chose to defer}
 ```
 
-Keep it short and specific. If a new goal conflicts with an existing mission, confirm the change with the learner through the question tool before replacing established goals. A one-off lesson can proceed independently.
+Keep it short and specific. If a new goal conflicts with an existing mission, confirm the change with the learner before replacing established goals. A one-off lesson can proceed independently.
