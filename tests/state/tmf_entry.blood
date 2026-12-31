@@ -12,8 +12,17 @@ priv const TMF_MODEL_READONLY_API: str = "/tmf-api/partyManagement/v5/organizati
 priv const TMF_MODEL_MERGE_MEDIA: str = "application/merge-patch+json"
 priv const TMF_MODEL_PATCH_MEDIA: str = "application/json-patch+json"
 
-@derive(Copy)
-priv struct TmfEntryModel {}
+priv struct TmfEntryFixture {
+    priv snapshot: DemoSnapshot
+    priv href: str
+    priv orders: str
+    priv inspection: StoreInspection
+}
+
+priv struct TmfEntryModel {
+    priv post: TmfEntryFixture
+    priv patch: TmfEntryFixture
+}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
 priv enum TmfEntryRoute { ReadOnlyCreate, CreateWork, UsageCreate, HubCreate, MergePatch, JsonPatch }
@@ -201,24 +210,48 @@ priv fn tmf_model_status(route: TmfEntryRoute, role: TmfEntryRole, query: TmfEnt
     200
 }
 
-priv fn tmf_model_case(s: TmfEntryCase) -> bool
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
-    let server = tmf_model_fixture("/tmf/entry-model")?
-    let path = ""
-    if s.route is .MergePatch | .JsonPatch {
+// Freeze only setup. Each state restores an independent closed database,
+// runs the real request and compares it to the corresponding baseline.
+priv fn freeze_tmf_entry(status: TmfEntryTenant,patch: bool) -> TmfEntryFixture
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl }
+    fails { Fault,std.json.Bad,std.Malformed,std.sys.IoError } {
+    let tenant = if status == .Suspended { "suspended" } else { "active" }
+    let method = if patch { "patch" } else { "post" }
+    let server = tmf_model_fixture("/tmf-$tenant-$method/entry.db")?
+    let href = ""
+    if patch {
         let initial = provide { Web(server.clone()) } {
             http.call_req(http.TestReq.post("$TMF_MODEL_TICKET_API?tenantId=acme")
                 .json(field("name","Initial")).bearer(TEST_OWNER))
         }
-        if initial.status != 201 { return false }
-        path = "${initial.json<Doc>()?.text("href")}${tmf_model_query(s.query)}"
+        if initial.status != 201 { fail conflict("TMF ticket fixture failed") }
+        href = initial.json<Doc>()?.require("href")?
     }
-    let before_order = tmf_orders_snapshot(server)?
-    let before_store = inspect_store(server.path,server.secret,"")?
+    if status == .Suspended {
+        let suspension = field("status","SUSPENDED")
+        suspension.number("expected_version",1)
+        let _ = test_owner(server,.UpdateTenant,suspension)?
+    }
+    let orders = tmf_orders_snapshot(server)?
+    let inspection = inspect_store(server.path,server.secret,"")?
+    TmfEntryFixture { snapshot:demo_snapshot(move server)?,href,orders,inspection }
+}
+
+priv fn tmf_entry_model(status: TmfEntryTenant) -> TmfEntryModel
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl }
+    fails { Fault,std.json.Bad,std.Malformed,std.sys.IoError } {
+    TmfEntryModel { post:freeze_tmf_entry(status,false)?,patch:freeze_tmf_entry(status,true)? }
+}
+
+priv fn tmf_model_case(f: TmfEntryFixture,s: TmfEntryCase,status: TmfEntryTenant) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl }
+    fails { Fault,std.json.Bad,std.Malformed,std.sys.IoError } {
+    let server = restore_demo(f.snapshot)?
     server.document_limits = tmf_model_limits(s.route,s.input)
     let token = tmf_model_token(s.role)
     let body = tmf_model_body(s.route,s.input)
     let suffix = tmf_model_query(s.query)
+    let path = "${f.href}${suffix}"
     let request = match s.route {
         .ReadOnlyCreate => http.TestReq.post("${TMF_MODEL_READONLY_API}${suffix}").body_text(body),
         .CreateWork => http.TestReq.post("${TMF_MODEL_TICKET_API}${suffix}").body_text(body),
@@ -231,7 +264,7 @@ priv fn tmf_model_case(s: TmfEntryCase) -> bool
     }
     let response = provide { Web(server.clone()) } { http.call_req(request.bearer(token)) }
     if response.error.is_some() { return false }
-    let expected = tmf_model_status(s.route,s.role,s.query,s.input,.Active)
+    let expected = tmf_model_status(s.route,s.role,s.query,s.input,status)
     if response.status != expected { return false }
     if expected == 400 {
         let fault = response.json<Fault>()?
@@ -253,9 +286,16 @@ priv fn tmf_model_case(s: TmfEntryCase) -> bool
         if !doc.has("id") { return false }
     }
     let after_order = tmf_orders_snapshot(server)?
-    let changed = after_order != before_order ||
-        inspect_store(server.path,server.secret,"")? != before_store
-    changed == (expected == 200 || expected == 201)
+    let after_store = inspect_store(server.path,server.secret,"")?
+    let changed = expected == 200 || expected == 201
+    (after_order != f.orders) == changed && (after_store != f.inspection) == changed
+}
+
+priv fn check_tmf_entry(m: TmfEntryModel,s: TmfEntryCase,status: TmfEntryTenant) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        if s.route is .MergePatch | .JsonPatch { return tmf_model_case(m.patch,s,status) ?? false }
+        tmf_model_case(m.post,s,status) ?? false
+    }
 }
 
 impl verify.Model<TmfEntryCase,TmfEntryStep> for TmfEntryModel {
@@ -276,10 +316,8 @@ impl verify.Model<TmfEntryCase,TmfEntryStep> for TmfEntryModel {
         }
         .Some(next)
     }
-    fn check(_m: Self,s: TmfEntryCase,mut errors: Vec<verify.FailureId>) {
-        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
-            tmf_model_case(s) ?? false
-        }
+    fn check(m: Self,s: TmfEntryCase,mut errors: Vec<verify.FailureId>) {
+        let ok = check_tmf_entry(m,s,.Active)
         if !ok { errors.push(verify.FailureId.invariant("TmfEntry",.Custom(std.text.show(s)))) }
     }
 }
@@ -293,14 +331,19 @@ impl verify.Model<TmfEntryCase,TmfEntryStep> for TmfEntryModel {
 // HTTP/router/transaction path and compares both tenant partitions and
 // inspected journal/receipt counts.
 test "model: TMF entry checks route and role before bounded document parsing" {
-    let spec = verify.spec<TmfEntryModel,TmfEntryCase,TmfEntryStep>(TmfEntryModel {})
+    let model = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        tmf_entry_model(.Active)?
+    }
+    let spec = verify.spec<TmfEntryModel,TmfEntryCase,TmfEntryStep>(model)
     let run = spec.try_explore(.{ name:"TmfEntry",deadlock:true })
     run.verdict.assert_proved()
     assert run.space.states_len() == 648 && run.space.generated_edges() == 13608
 }
 
-@derive(Copy)
-priv struct TmfTenantStatusModel {}
+priv struct TmfTenantStatusModel {
+    priv active: TmfEntryModel
+    priv suspended: TmfEntryModel
+}
 
 @derive(Copy,Eq,Hash,Show)
 priv struct TmfTenantStatusCase {
@@ -324,68 +367,6 @@ impl verify.Named<TmfTenantStatusStep> for TmfTenantStatusModel {
     fn action_name(_m: Self,a: TmfTenantStatusStep) -> str { std.text.show(a) }
 }
 
-priv fn tmf_tenant_status_case(s: TmfTenantStatusCase) -> bool
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
-    let server = tmf_model_fixture("/tmf/tenant-status-model")?
-    let path = ""
-    if s.route is .MergePatch | .JsonPatch {
-        let initial = provide { Web(server.clone()) } {
-            http.call_req(http.TestReq.post("$TMF_MODEL_TICKET_API?tenantId=acme")
-                .json(field("name","Initial")).bearer(TEST_OWNER))
-        }
-        if initial.status != 201 { return false }
-        path = "${initial.json<Doc>()?.text("href")}${tmf_model_query(s.query)}"
-    }
-    if s.tenant == .Suspended {
-        let suspension = field("status","SUSPENDED")
-        suspension.number("expected_version",1)
-        let _ = test_owner(server.clone(),.UpdateTenant,suspension)?
-    }
-    let before_order = tmf_orders_snapshot(server)?
-    let before_store = inspect_store(server.path,server.secret,"")?
-    server.document_limits = tmf_model_limits(s.route,s.input)
-    let token = tmf_model_token(s.role)
-    let body = tmf_model_body(s.route,s.input)
-    let suffix = tmf_model_query(s.query)
-    let request = match s.route {
-        .ReadOnlyCreate => http.TestReq.post("${TMF_MODEL_READONLY_API}${suffix}").body_text(body),
-        .CreateWork => http.TestReq.post("${TMF_MODEL_TICKET_API}${suffix}").body_text(body),
-        .UsageCreate => http.TestReq.post("${TMF_MODEL_USAGE_API}${suffix}").body_text(body),
-        .HubCreate => http.TestReq.post("${TMF_MODEL_HUB_API}${suffix}").body_text(body),
-        .MergePatch => http.TestReq.patch(path).header("If-Match","\"1\"")
-            .header("Content-Type",TMF_MODEL_MERGE_MEDIA).body_text(body),
-        .JsonPatch => http.TestReq.patch(path).header("If-Match","\"1\"")
-            .header("Content-Type",TMF_MODEL_PATCH_MEDIA).body_text(body),
-    }
-    let response = provide { Web(server.clone()) } { http.call_req(request.bearer(token)) }
-    if response.error.is_some() { return false }
-    let expected = tmf_model_status(s.route,s.role,s.query,s.input,s.tenant)
-    if response.status != expected { return false }
-    if expected == 400 {
-        let fault = response.json<Fault>()?
-        if fault.code != "invalid_argument" { return false }
-        let tenant_required = (s.role == .Owner || s.role == .ProviderOperator ||
-            s.role == .UnassignedProviderOperator) && s.query == .Absent &&
-            (s.route is .MergePatch | .JsonPatch || s.input is .Valid | .LimitExact)
-        if tenant_required {
-            if fault.message != "tenant_id required" { return false }
-        } else if s.input == .LimitOver && !fault.message.contains("exceeds") { return false }
-    } else if expected == 403 {
-        let fault = response.json<Fault>()?
-        if fault.code != "permission_denied" { return false }
-    } else if expected == 404 {
-        let fault = response.json<Fault>()?
-        if fault.code != "not_found" { return false }
-    } else {
-        let doc = response.json<Doc>()?
-        if !doc.has("id") { return false }
-    }
-    let after_order = tmf_orders_snapshot(server)?
-    let changed = after_order != before_order ||
-        inspect_store(server.path,server.secret,"")? != before_store
-    changed == (expected == 200 || expected == 201)
-}
-
 impl verify.Model<TmfTenantStatusCase,TmfTenantStatusStep> for TmfTenantStatusModel {
     fn init(_m: Self,mut out: Vec<TmfTenantStatusCase>) { out.push(TmfTenantStatusCase {}) }
     fn actions(_m: Self,_s: TmfTenantStatusCase,mut out: Vec<TmfTenantStatusStep>) {
@@ -406,10 +387,10 @@ impl verify.Model<TmfTenantStatusCase,TmfTenantStatusStep> for TmfTenantStatusMo
         }
         .Some(next)
     }
-    fn check(_m: Self,s: TmfTenantStatusCase,mut errors: Vec<verify.FailureId>) {
-        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
-            tmf_tenant_status_case(s) ?? false
-        }
+    fn check(m: Self,s: TmfTenantStatusCase,mut errors: Vec<verify.FailureId>) {
+        let entry = TmfEntryCase { route:s.route,role:s.role,input:s.input,query:s.query }
+        let ok = if s.tenant == .Active { check_tmf_entry(m.active,entry,s.tenant) }
+            else { check_tmf_entry(m.suspended,entry,s.tenant) }
         if !ok { errors.push(verify.FailureId.invariant("TmfTenantStatus",.Custom(std.text.show(s)))) }
     }
 }
@@ -419,7 +400,10 @@ impl verify.Model<TmfTenantStatusCase,TmfTenantStatusStep> for TmfTenantStatusMo
 // public HTTP/router/transaction path and compares both company partitions
 // plus inspected journal/receipt counts before and after.
 test "model: TMF known tenant status and route shape preserve document refusal" {
-    let spec = verify.spec<TmfTenantStatusModel,TmfTenantStatusCase,TmfTenantStatusStep>(TmfTenantStatusModel {})
+    let model = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        TmfTenantStatusModel { active:tmf_entry_model(.Active)?,suspended:tmf_entry_model(.Suspended)? }
+    }
+    let spec = verify.spec<TmfTenantStatusModel,TmfTenantStatusCase,TmfTenantStatusStep>(model)
     let run = spec.try_explore(.{ name:"TmfTenantStatus",deadlock:true })
     run.verdict.assert_proved()
     assert run.space.states_len() == 1296 && run.space.generated_edges() == 29808
