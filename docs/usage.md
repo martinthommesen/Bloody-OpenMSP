@@ -10,7 +10,7 @@ Start with a fresh tenant from the [private database example](../README.md#try-a
 
 ```sh
 ./openmsp call GenerateTenantUsageStatement '{"tenant_id":"acme","billing_period":"2026-01"}'
-./openmsp call GenerateTenantUsageStatement '{"tenant_id":"acme","billing_period":"2026-01","allow_new_revision":true}'
+./openmsp call GenerateTenantUsageStatement '{"tenant_id":"acme","billing_period":"2026-01","allow_new_revision":true,"expected_revision":1,"idempotency_key":"acme-2026-01-revision-2"}'
 ./openmsp call ListTenantUsageStatements '{"tenant_id":"acme"}'
 ```
 
@@ -20,9 +20,11 @@ In `statements`, expect `statement_revision` 2 followed by 1. A company without 
 ./openmsp call VerifyUsageStatementSignature '{"tenant_id":"acme","statement_id":"<saved-id>"}'
 ```
 
-Filter `ListTenantUsageStatements` by `billing_period` to page through one month. Pass `expected_revision` alongside `allow_new_revision` to reject a stale revision before writing.
+Filter `ListTenantUsageStatements` by `billing_period` to page through one month. By default, generating a statement again returns the latest saved revision. Set `allow_new_revision` to `true` to recompute the measurements, even if you issued the first statement after the month ended. Use a fresh [idempotency key](commands.md#retry-a-command) for each intentional revision.
 
-The first call creates the statement. Later calls for that month return the latest saved revision unless `allow_new_revision` is true. Use a fresh [idempotency key](commands.md#retry-a-command) for each intentional revision. A revision recomputes the measurements, so it also works for a month first measured after the next month began. Existing signed records stay available. Symmetric authentication requires the original secret and a trusted local database. See the [storage limits](architecture.md#storage-protection).
+The example recalculates January only if revision 1 is still current. If the statement changed, review the latest revision before trying again. Send `expected_revision` as an unsigned integer and `allow_new_revision` as a boolean, both without quotes. A fresh month with `expected_revision` conflicts (409) instead of creating a revision. A wrong type for either control, including a quoted value or `null`, returns 400 without saving a statement or receipt. Correct rejected controls and retry with the same key. `billing_period` must be an exact `YYYY-MM` string and `statement_id` must be an exact saved identifier; padded or non-string selectors return 400.
+
+Existing signed records stay available. Symmetric authentication requires the original secret and a trusted local database. See the [storage limits](architecture.md#storage-protection).
 
 ## Export verified usage
 

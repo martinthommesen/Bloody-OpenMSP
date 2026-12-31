@@ -1,0 +1,175 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct UsageRevisionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RevisionInput { Omitted, Off, On, Zero, One, Maximum, Overflow, Negative, Fraction, Quoted, Null, Array, Object }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct UsageRevisionCase {
+    priv existing: bool = false
+    priv allow: RevisionInput = .Omitted
+    priv expected: RevisionInput = .Omitted
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum UsageRevisionStep { Existing, Allow(RevisionInput), Expect(RevisionInput) }
+
+impl verify.Named<UsageRevisionStep> for UsageRevisionModel {
+    fn action_name(_m: Self,a: UsageRevisionStep) -> str { std.text.show(a) }
+}
+
+priv fn revision_input(mut q: Doc,key: str,sample: RevisionInput) fails { Fault } {
+    match sample {
+        .Omitted => {}
+        .Off | .On => q.toggle(key,sample == .On)
+        .Zero | .One => q.number(key,if sample == .One { 1 } else { 0 })
+        .Maximum => q.number(key,std.u64.MAX)
+        .Overflow => q.fields.insert(key.clone(),parse(r#"{"n":18446744073709551616}"#)?.value("n"))
+        .Negative => q.put(key,-1i64)
+        .Fraction => q.put(key,1.5f64)
+        .Quoted => q.set(key,if key == "expected_revision" { "1" } else { "true" })
+        .Null => q.fields.insert(key.clone(),.Null)
+        .Array => q.put<Vec<str>>(key,[])
+        .Object => q.put(key,Doc {})
+    }
+}
+
+priv fn check_usage_revision(s: UsageRevisionCase) -> bool fails { Fault } {
+    let t = billing_tx()
+    let first = if s.existing { monthly_statement(mut t,"2026-01")? } else { Doc {} }
+    let q = field("billing_period","2026-01")
+    q.set("idempotency_key","review")
+    revision_input(mut q,"allow_new_revision",s.allow)?
+    revision_input(mut q,"expected_revision",s.expected)?
+    let valid = (s.allow is .Omitted | .Off | .On) && (s.expected is .Omitted | .Zero | .One | .Maximum)
+    let current = s.expected == .Omitted || (s.existing && s.expected == .One)
+    let issue = Operation.GenerateTenantUsageStatement
+    if !valid || !current {
+        if !refused_command(mut t,issue,q,if valid { 409 } else { 400 }) { return false }
+        q.remove("expected_revision")
+        q.toggle("allow_new_revision",true)
+    }
+    let result = commit_test(mut t,issue,q)?
+    let row = result.read<Doc>("statement")?
+    let revision = if s.existing && (!valid || !current || s.allow == .On) { 2u64 } else { 1u64 }
+    if row.read<u64>("statement_revision")? != revision || t.all("statement").len() != revision { return false }
+    if s.existing && revision == 1 && row.ordered() != first.ordered() { return false }
+    let after = std.json.encode(t.data)
+    commit_test(mut t,issue,q)?.ordered() == result.ordered() && std.json.encode(t.data) == after
+}
+
+impl verify.Model<UsageRevisionCase,UsageRevisionStep> for UsageRevisionModel {
+    fn init(_m: Self,mut out: Vec<UsageRevisionCase>) { out.push(UsageRevisionCase {}) }
+    fn actions(_m: Self,_s: UsageRevisionCase,mut out: Vec<UsageRevisionStep>) {
+        out.push(.Existing)
+        for input in RevisionInput.values() {
+            out.push(.Allow(input))
+            out.push(.Expect(input))
+        }
+    }
+    fn step(_m: Self,s: UsageRevisionCase,a: UsageRevisionStep) -> Option<UsageRevisionCase> {
+        let next = s
+        match a {
+            .Existing => next.existing = !s.existing
+            .Allow(v) => next.allow = v
+            .Expect(v) => next.expected = v
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: UsageRevisionCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_usage_revision(s) ?? false) {
+            errors.push(verify.FailureId.invariant("UsageRevision",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: usage revisions require typed controls and a current comparison before saving a receipt" {
+    let spec = verify.spec<UsageRevisionModel,UsageRevisionCase,UsageRevisionStep>(UsageRevisionModel {})
+    let run = spec.try_explore(.{name:"UsageRevision",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 338 && run.space.generated_edges() == 9126
+}
+
+@derive(Copy)
+priv struct UsageSelectionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum UsageSelectionCase {
+    ListExactPeriod, ListPaddedPeriod, ListNumericPeriod,
+    VerifyExactStatement, VerifyPaddedStatement, VerifyNumericStatement,
+    ExportPaddedStatement, ExportPaddedPeriod,
+    GeneratePaddedPeriod, GenerateNumericPeriod
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum UsageSelectionStep { Case(UsageSelectionCase) }
+
+impl verify.Named<UsageSelectionStep> for UsageSelectionModel {
+    fn action_name(_m: Self,a: UsageSelectionStep) -> str { std.text.show(a) }
+}
+
+priv fn usage_selection_holds(case: UsageSelectionCase) -> bool fails { Fault } {
+    let t = billing_tx()
+    let first = monthly_statement(mut t,"2026-01")?
+    let id = first.require("id")?
+    let op = match case {
+        .ListExactPeriod | .ListPaddedPeriod | .ListNumericPeriod => Operation.ListTenantUsageStatements
+        .VerifyExactStatement | .VerifyPaddedStatement | .VerifyNumericStatement => Operation.VerifyUsageStatementSignature
+        .ExportPaddedStatement | .ExportPaddedPeriod => Operation.ExportTenantUsageStatements
+        .GeneratePaddedPeriod | .GenerateNumericPeriod => Operation.GenerateTenantUsageStatement
+    }
+    let q = match case {
+        .ListExactPeriod => field("billing_period","2026-01")
+        .ListPaddedPeriod | .GeneratePaddedPeriod => field("billing_period"," 2026-01")
+        .ListNumericPeriod | .GenerateNumericPeriod => field("billing_period",202601u64)
+        .VerifyExactStatement => field("statement_id",id)
+        .VerifyPaddedStatement => field("statement_id"," $id")
+        .VerifyNumericStatement => field("statement_id",42u64)
+        .ExportPaddedStatement => field("statement_id"," $id")
+        .ExportPaddedPeriod => field("billing_period"," 2026-01")
+    }
+    let data = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let accepted = case is .ListExactPeriod | .VerifyExactStatement
+    if !accepted {
+        return refused_command(mut t,op,q,400)
+    }
+    let result = commit_test(mut t,op,q)?
+    if std.json.encode(t.data) != data || std.json.encode(t.directory) != directory { return false }
+    match case {
+        .ListExactPeriod => result.items("statements").len() == 1 &&
+            result.items("statements")[0].ordered() == first.ordered()
+        .VerifyExactStatement => result.flag("digest_valid") && result.flag("signature_valid") &&
+            result.child("statement").ordered() == first.ordered()
+        _ => false
+    }
+}
+
+impl verify.Model<UsageSelectionCase,UsageSelectionStep> for UsageSelectionModel {
+    fn init(_m: Self,mut out: Vec<UsageSelectionCase>) {
+        for case in UsageSelectionCase.values() { out.push(case) }
+    }
+    fn actions(_m: Self,_s: UsageSelectionCase,mut out: Vec<UsageSelectionStep>) {
+        for case in UsageSelectionCase.values() { out.push(.Case(case)) }
+    }
+    fn step(_m: Self,_s: UsageSelectionCase,a: UsageSelectionStep) -> Option<UsageSelectionCase> {
+        match a {
+            .Case(case) => .Some(case)
+        }
+    }
+    fn check(_m: Self,s: UsageSelectionCase,mut errors: Vec<verify.FailureId>) {
+        if !(usage_selection_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("UsageSelection",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: usage selectors require exact statement identifiers and billing periods" {
+    let spec = verify.spec<UsageSelectionModel,UsageSelectionCase,UsageSelectionStep>(UsageSelectionModel {})
+    let run = spec.try_explore(.{name:"UsageSelection",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 10 && run.space.generated_edges() == 100
+    for case in UsageSelectionCase.values() { assert usage_selection_holds(case)? }
+}

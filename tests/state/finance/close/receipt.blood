@@ -4,7 +4,13 @@ namespace openmsp
 priv struct CloseEvidenceModel {}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum CloseDamage { Exact, Order, Repeat, Digest, Cost, Lines, Total, Gaps, From, Before, Cancelled, Partial }
+priv enum CloseDamage {
+    Exact, Order, Repeat, Digest, Cost, Lines, Total, Gaps, From, Before, Cancelled, Partial,
+    Source, Forged, Later, SiteCode, Currency,
+    Caller, MissingBill, WrongSiteBill, TenantSubscription, TenantCharge, Shift, Omit, GapBill, LaterHistory,
+    RowKey, NonSkipSource, TenantLiveCharge, TenantLiveAdjustment, TenantIssuedBill, BillKey, SourceKey,
+    MalformedGapBill, FutureTenantBill, UnknownTenantBill, FutureOnly
+}
 
 @derive(Copy,Eq,Hash,Show)
 priv struct CloseEvidenceCase {
@@ -20,7 +26,41 @@ impl verify.Named<CloseEvidenceStep> for CloseEvidenceModel {
 }
 
 priv fn close_evidence_holds(s: CloseEvidenceCase) -> bool fails { Fault } {
-    let m = close_office()?
+    if s.change == .FutureOnly {
+        let t = finance_tx()
+        t.now = CLOSE_MAY
+        let future = site_fixture(mut t,"","future")?
+        let empty = site_fixture(mut t,"","empty")?
+        let plan = configured_plan(mut t,"future","USD",2800)?
+        let _ = sold_contract(mut t,subscription_order(future,plan,1,CLOSE_MAY,"future-only"))?
+        if s.reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+        let before = std.json.encode(t.data)
+        let issue = bill_period(future,"2026-04")
+        issue.set("expected_digest",digest("future"))
+        issue.set("idempotency_key","future-model")
+        let group = close_selection(close_scope("2026-04"),[future.clone()])
+        let preview = group.clone()
+        group.number("expected_site_count",1)
+        group.number("expected_skipped_site_count",0)
+        group.put("expected_total_minor",0i64)
+        group.set("review_token","future")
+        group.set("idempotency_key","future-model-close")
+        return commerce_rejection(mut t,"PreviewSiteBill",bill_period(empty,"2026-04"),404) &&
+            commerce_rejection(mut t,"PreviewSiteBill",bill_period(future,"2026-04"),409) &&
+            commerce_rejection(mut t,"IssueSiteBill",issue,409) &&
+            commerce_rejection(mut t,"PreviewCompanyClose",preview,409) &&
+            commerce_rejection(mut t,"IssueCompanyBills",group,409) &&
+            std.json.encode(t.data) == before
+    }
+    let m = if s.change == .Shift { early_gap_office()? } else { close_office()? }
+    if s.change is .TenantLiveCharge | .SourceKey {
+        let _ = posted_charge(mut m.t,metered_request(m.live,CLOSE_MAY-1,1,"live-meter"))?
+    }
+    if s.change == .TenantLiveAdjustment {
+        let request = correction_request(m.live,"GOODWILL","live-credit",300,"2026-04")
+        let pending = proposed_change(mut m.t,request)?
+        let _ = correct_as_reviewer(mut m.t,pending)?
+    }
     let preview = close_preview(mut m.t,m.selection)?
     let issue = close_order(m.selection,preview)?
     let original = close_receipt(mut m.t,issue)?
@@ -29,7 +69,8 @@ priv fn close_evidence_holds(s: CloseEvidenceCase) -> bool fails { Fault } {
     let items = row.read<Vec<Doc>>("statements")?
     if items.len() != 2 || !items[0].has("skipped_from") || items[1].has("skipped_from") { return false }
     match s.change {
-        .Exact => {}
+        .FutureOnly => return false // Handled above without a historical receipt.
+        .Exact | .Caller | .LaterHistory => {}
         .Order => items.reverse()
         .Repeat => items[1] = items[0].clone()
         .Digest => items[1].set("digest","other")
@@ -41,13 +82,214 @@ priv fn close_evidence_holds(s: CloseEvidenceCase) -> bool fails { Fault } {
         .Before => items[0].set("skipped_before","2026-05")
         .Cancelled => items[0].set("last_cancellation_at","2026-03-01T00:00:00Z")
         .Partial => items[1].set("skipped_before","2026-04")
+        .Source => items[0].set("source_digest",digest("other source"))
+        .Forged => {
+            items[1].set("skipped_from","2026-03")
+            items[1].set("skipped_before","2026-04")
+            items[1].set("last_cancellation_at","2026-02-15T00:00:00Z")
+            items[1].set("source_digest",items[0].text("source_digest"))
+            row.number("skipped_site_count",2)
+        }
+        .Later => {
+            let intruder = field("id","intruder")
+            intruder.set("tenant_id","acme")
+            intruder.set("site_id",m.first)
+            intruder.set("currency","USD")
+            intruder.set("billing_period","2026-03")
+            m.t.data.rows.insert("billing_adjustment/intruder",intruder)
+        }
+        .SiteCode => items[0].set("site_code","other")
+        .Currency => row.set("currency","EUR")
+        .MissingBill => items[1].set("bill_id","missing-bill")
+        .WrongSiteBill => items[1].set("bill_id",items[0].text("bill_id"))
+        .TenantSubscription => {
+            let sale_id = m.old.require("id")?
+            let sale = m.t.get("commercial_subscription",sale_id.clone())?
+            sale.set("tenant_id","west")
+            m.t.data.rows.insert("commercial_subscription/$sale_id",sale)
+        }
+        .TenantCharge => {
+            let adjustment = m.t.find("billing_adjustment","site_id",m.first)?
+            let adjustment_id = adjustment.require("id")?
+            adjustment.set("tenant_id","west")
+            m.t.data.rows.insert("billing_adjustment/$adjustment_id",adjustment)
+        }
+        .Shift => items[0].set("skipped_from","2026-03")
+        .Omit => {
+            items[0].remove("skipped_from")
+            items[0].remove("skipped_before")
+            items[0].remove("last_cancellation_at")
+            row.number("skipped_site_count",0)
+        }
+        .GapBill => {
+            let bill = field("id","gap-bill")
+            bill.set("tenant_id","acme")
+            bill.set("site_id",m.first)
+            bill.set("currency","USD")
+            bill.set("billing_period","2026-03")
+            bill.set("period_end",stamp(CLOSE_APR))
+            m.t.data.rows.insert("site_bill/gap-bill",bill)
+        }
+        .MalformedGapBill => {
+            let march = CLOSE_APR - 31u64*86400u64
+            let bill = field("id","malformed-gap-bill")
+            bill.set("tenant_id","acme")
+            bill.set("site_id",m.first)
+            bill.set("currency","USD")
+            bill.set("billing_period","2026-03")
+            bill.set("period_start",stamp(march))
+            bill.set("period_end",stamp(march))
+            m.t.data.rows.insert("site_bill/malformed-gap-bill",bill)
+        }
+        .FutureTenantBill => {
+            let bill = field("id","future-tenant-bill")
+            bill.set("tenant_id","west")
+            bill.set("site_id",m.second)
+            bill.set("currency","USD")
+            bill.set("billing_period","2026-05")
+            bill.set("period_end",stamp(CLOSE_MAY+31u64*86400u64))
+            m.t.data.rows.insert("site_bill/future-tenant-bill",bill)
+        }
+        .UnknownTenantBill => {
+            let bill = field("id","unknown-tenant-bill")
+            bill.set("tenant_id","west")
+            bill.set("site_id",m.second)
+            bill.set("currency","USD")
+            bill.set("billing_period","unknown")
+            m.t.data.rows.insert("site_bill/unknown-tenant-bill",bill)
+        }
+        .RowKey => {
+            let duplicate = row.clone()
+            duplicate.set("id","other-valid")
+            m.t.data.rows.insert("billing_close/other-valid",duplicate)
+            row.set("id","other-valid")
+        }
+        .NonSkipSource => items[1].set("source_digest",digest("other non-skipped source"))
+        .TenantLiveCharge => {
+            let charge = m.t.find("subscription_charge","site_id",m.second)?
+            let charge_id = charge.require("id")?
+            charge.set("tenant_id","west")
+            m.t.data.rows.insert("subscription_charge/$charge_id",charge)
+        }
+        .SourceKey => {
+            let charge = m.t.find("subscription_charge","site_id",m.second)?
+            let charge_id = charge.require("id")?
+            let _ = m.t.data.rows.remove("subscription_charge/$charge_id")
+            m.t.data.rows.insert("subscription_charge/other-$charge_id",charge)
+        }
+        .TenantLiveAdjustment => {
+            let adjustment = m.t.find("billing_adjustment","site_id",m.second)?
+            let adjustment_id = adjustment.require("id")?
+            adjustment.set("tenant_id","west")
+            m.t.data.rows.insert("billing_adjustment/$adjustment_id",adjustment)
+        }
+        .TenantIssuedBill => {
+            let bill_id = items[1].text("bill_id")
+            let bill = m.t.get("site_bill",bill_id)?
+            bill.set("tenant_id","west")
+            m.t.data.rows.insert("site_bill/$bill_id",bill)
+        }
+        .BillKey => {
+            let bill_id = items[1].text("bill_id")
+            let bill = m.t.get("site_bill",bill_id)?
+            let _ = m.t.data.rows.remove("site_bill/$bill_id")
+            m.t.data.rows.insert("site_bill/other-$bill_id",bill)
+        }
     }
-    row.put("statements",items)
-    m.t.data.rows.insert("billing_close/$id",row)
+    if s.change == .Caller {
+        m.t.who = Principal { actor:"ada",role:.Admin,tenant:"acme" }
+    }
+    if s.change == .LaterHistory { later_bill_and_contract(mut m)? }
+    if s.change != .Caller && s.change != .LaterHistory {
+        row.put("statements",items)
+        m.t.data.rows.insert("billing_close/$id",row)
+    }
     if s.reload { m.t.data = std.json.decode<Partition>(std.json.encode(m.t.data)) ?? return false }
+    if s.change == .Caller {
+        let before = std.json.encode(m.t.data)
+        return commerce_rejection(mut m.t,"GetCompanyClose",field("close_id",id),403) &&
+            commerce_rejection(mut m.t,"IssueCompanyBills",issue,403) &&
+            commerce_rejection(mut m.t,"ListCompanyBilling",m.scope,403) &&
+            std.json.encode(m.t.data) == before
+    }
+    if s.change == .LaterHistory {
+        let before = std.json.encode(m.t.data)
+        return receipt_copy(mut m.t,original)?.ordered() == original.ordered() &&
+            close_receipt(mut m.t,issue)?.ordered() == original.ordered() &&
+            std.json.encode(m.t.data) == before
+    }
+    if s.change == .RowKey {
+        let before = std.json.encode(m.t.data)
+        let rejected = commerce_rejection(mut m.t,"GetCompanyClose",field("close_id",id),409) &&
+            commerce_rejection(mut m.t,"IssueCompanyBills",issue,409) &&
+            std.json.encode(m.t.data) == before
+        if !rejected { return false }
+        let second_bill = original.items("statements")[1].text("bill_id")
+        let april = billing_overview(mut m.t,m.scope)?
+        let visible = false
+        for row in april {
+            if row.text("site_id") == m.second && row.text("status") == "ISSUED" &&
+                row.text("bill_id") == second_bill && row.text("close_id") == "other-valid" {
+                visible = true
+            }
+        }
+        let march = billing_overview(mut m.t,close_scope("2026-03"))?
+        let skipped = false
+        for row in march {
+            if row.text("site_id") == m.first && row.text("status") == "SKIPPED" &&
+                row.text("close_id") == "other-valid" {
+                skipped = true
+            }
+        }
+        return visible && skipped && std.json.encode(m.t.data) == before
+    }
+    if s.change == .FutureTenantBill {
+        let before = std.json.encode(m.t.data)
+        let april = billing_overview(mut m.t,m.scope)?
+        let issued = 0u64
+        for row in april {
+            if row.text("status") == "ISSUED" && row.has("close_id") { issued += 1 }
+        }
+        return april.len() == 2 && issued == 2 &&
+            receipt_copy(mut m.t,original)?.ordered() == original.ordered() &&
+            close_receipt(mut m.t,issue)?.ordered() == original.ordered() &&
+            std.json.encode(m.t.data) == before
+    }
+    if s.change is .TenantLiveCharge | .TenantLiveAdjustment | .TenantIssuedBill | .BillKey | .SourceKey | .UnknownTenantBill {
+        let before = std.json.encode(m.t.data)
+        let rejected = commerce_rejection(mut m.t,"GetCompanyClose",field("close_id",id),409) &&
+            commerce_rejection(mut m.t,"IssueCompanyBills",issue,409) &&
+            std.json.encode(m.t.data) == before
+        if !rejected { return false }
+        let april = billing_overview(mut m.t,m.scope)?
+        let independent = false
+        let affected = false
+        for row in april {
+            if row.text("site_id") == m.first && row.text("status") == "ISSUED" { independent = true }
+            if row.text("site_id") == m.second && row.text("status") == "INVESTIGATE" { affected = true }
+        }
+        let march = billing_overview(mut m.t,close_scope("2026-03"))?
+        let no_skip = true
+        for row in march { if row.text("status") == "SKIPPED" { no_skip = false } }
+        return independent && affected && no_skip && std.json.encode(m.t.data) == before
+    }
     if s.change != .Exact {
-        return commerce_rejection(mut m.t,"GetCompanyClose",field("close_id",id),409) &&
-            commerce_rejection(mut m.t,"IssueCompanyBills",issue,409)
+        let before = std.json.encode(m.t.data)
+        let rejected = commerce_rejection(mut m.t,"GetCompanyClose",field("close_id",id),409) &&
+            commerce_rejection(mut m.t,"IssueCompanyBills",issue,409) &&
+            std.json.encode(m.t.data) == before
+        if !rejected { return false }
+        let second_bill = original.items("statements")[1].text("bill_id")
+        let april = billing_overview(mut m.t,m.scope)?
+        let visible = false
+        for row in april {
+            if row.text("site_id") == m.second && row.text("status") == "ISSUED" &&
+                row.text("bill_id") == second_bill { visible = true }
+        }
+        let march = billing_overview(mut m.t,close_scope("2026-03"))?
+        let no_skip = true
+        for row in march { if row.text("status") == "SKIPPED" { no_skip = false } }
+        return visible && no_skip && std.json.encode(m.t.data) == before
     }
     let before = std.json.encode(m.t.data)
     receipt_copy(mut m.t,original)?.ordered() == original.ordered() &&
@@ -77,5 +319,5 @@ test "model: monthly reads and retries reconcile all statement links, totals and
     let spec = verify.spec<CloseEvidenceModel,CloseEvidenceCase,CloseEvidenceStep>(CloseEvidenceModel {})
     let run = spec.try_explore(.{ name:"CloseEvidence",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 24 && run.space.generated_edges() == 312
+    assert run.space.states_len() == 74 && run.space.generated_edges() == 2812
 }
