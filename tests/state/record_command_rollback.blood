@@ -1,0 +1,101 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CommandCommit { Confirmed, Failed, Conflict, Uncertain }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CommandRefusal { Suspended, ReusedKey, Behind, QueryConflict }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CommandExit { Replay(CommandCommit), Rollback { cause: CommandRefusal,failed: bool } }
+
+// Each attempt starts from the same held alarm. A saved claim can be
+// replayed without another effect. A refusal must never reach COMMIT.
+priv fn record_exit_matches(m: RollbackTrial,exit: CommandExit) -> bool fails { Fault } {
+    let t = m.stored.clone()
+    let q = m.claim.clone()
+    let query_conflict = false
+    let completion: Result<(),openmsp.postgres.Error> = match exit {
+        .Replay(commit) => match commit {
+            .Confirmed => .Ok(())
+            .Failed => .Err(.Failed)
+            .Conflict => .Err(.Conflict(.Serialization))
+            .Uncertain => .Err(.Uncertain)
+        }
+        .Rollback { cause,failed } => {
+            match cause {
+                .Suspended => put_row(mut t.directory,"tenant","acme",field("status","SUSPENDED"))
+                .ReusedKey => q.toggle("acknowledged",false)
+                .Behind => {
+                    t.op = .ListAlarms
+                    q = field("tenant_id","acme")
+                    q.put("consistency",field("min_jetstream_seq",std.u64.MAX))
+                }
+                .QueryConflict => query_conflict = true
+            }
+            if failed { .Err(.Failed) } else { .Ok(()) }
+        }
+    }
+    let data = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let original = q.ordered()
+    if alarm_record_scope(t.who,t.op,q)? != "acme" { return false }
+    let command: Result<Doc,Fault> = if query_conflict {
+        .Err(record_problem(.Conflict(.Serialization)))
+    } else { try execute(mut t,q) }
+    let result = try record_transaction_result(command.clone(),completion)
+    if data != std.json.encode(t.data) || directory != std.json.encode(t.directory) || q.ordered() != original {
+        return false
+    }
+    match exit {
+        .Replay(commit) => {
+            if !(command is .Ok(reply) && reply.ordered() == m.reply.ordered()) { return false }
+            match commit {
+                .Confirmed => result is .Ok(answer) && answer.ordered() == m.reply.ordered()
+                .Failed => result is .Err(e) && e.status == 503 && e.code == "store_unavailable"
+                .Conflict => result is .Err(e) && e.status == 503 && e.code == "store_busy"
+                .Uncertain => result is .Err(e) && e.status == 503 && e.code == "commit_unknown"
+            }
+        }
+        .Rollback { cause,failed } => {
+            let .Err(prior) = command else { return false }
+            let .Err(answer) = result else { return false }
+            let expected = match cause {
+                .Suspended => prior.status == 403 && prior.code == "permission_denied"
+                .ReusedKey => prior.status == 409 && prior.message == "idempotency key reused with different input"
+                .Behind => prior.status == 409 && prior.message == "replica behind requested sequence"
+                .QueryConflict => prior.status == 503 && prior.code == "store_busy"
+            }
+            if !expected { return false }
+            if failed { return answer.status == 503 && answer.code == "store_unavailable" }
+            std.json.encode(prior) == std.json.encode(answer)
+        }
+    }
+}
+
+impl verify.Named<CommandExit> for RollbackTrial {
+    fn action_name(_m: Self,a: CommandExit) -> str { std.text.show(a) }
+}
+
+impl verify.Model<CommandExit,CommandExit> for RollbackTrial {
+    fn init(_m: Self,mut out: Vec<CommandExit>) { out.push(.Replay(.Confirmed)) }
+    fn actions(_m: Self,_s: CommandExit,mut out: Vec<CommandExit>) {
+        for commit in CommandCommit.values() { out.push(.Replay(commit)) }
+        for cause in CommandRefusal.values() {
+            for failed in [false,true] { out.push(.Rollback { cause,failed }) }
+        }
+    }
+    fn step(_m: Self,_s: CommandExit,a: CommandExit) -> Option<CommandExit> { .Some(a) }
+    fn check(m: Self,s: CommandExit,mut errors: Vec<verify.FailureId>) {
+        if !(record_exit_matches(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordCommandRollback",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a record reply requires commit and a refusal requires rollback" {
+    let spec = verify.spec<RollbackTrial,CommandExit,CommandExit>(rollback_trial()?)
+    let run = spec.try_explore(.{ name:"RecordCommandRollback",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 12 && run.space.generated_edges() == 144
+}

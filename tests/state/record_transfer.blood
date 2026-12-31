@@ -1,0 +1,82 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecordTransferModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum Staging { Empty, Pristine, Modified, Broken }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum StagingAction { Transfer, Interrupt, LoseReply, OtherCheckpoint, Receipt, Delivery }
+
+priv fn stage_step(s: Staging,a: StagingAction) -> Staging {
+    if s == .Broken { return .Broken }
+    let expected = sample_transfer()
+    let saved: Option<TransferHeader> = if s == .Empty { .None } else { .Some(expected.clone()) }
+    if a == .OtherCheckpoint { expected.source.snapshot_id = digest("other") }
+    let plan = transfer_plan(expected,saved)
+    if s == .Empty {
+        if plan != .Install { return .Broken }
+        // A different frozen copy is also a valid first source. Once
+        // installed, later actions name it as the current checkpoint.
+        return match a {
+            .Transfer | .LoseReply | .OtherCheckpoint => .Pristine
+            .Interrupt | .Receipt | .Delivery => .Empty
+        }
+    }
+    if a == .OtherCheckpoint {
+        if plan != .Refuse { return .Broken }
+        return s
+    }
+    if plan != .Reconcile { return .Broken }
+    let generation: u64 = if s == .Pristine { 1 } else { 2 }
+    if can_resume_transfer(plan,generation) != (s == .Pristine) { return .Broken }
+    if a is .Receipt | .Delivery { return .Modified }
+    s
+}
+
+// A pristine target can confirm the original plan. A changed target can
+// return its conflict only after the transaction has rolled back.
+priv fn confirms_stage_result(s: Staging) -> bool {
+    let header = sample_transfer()
+    let current: Option<TransferHeader> = if s == .Empty { .None } else { .Some(header.clone()) }
+    let plan = transfer_plan(header,current)
+    let attempt: Result<TransferPlan,Fault> = if s == .Modified {
+        .Err(conflict("target changed after import"))
+    } else { .Ok(plan) }
+    let failed = try record_transaction_result(attempt.clone(),.Err(.Failed))
+    if !(failed is .Err(e) && e.status == 503 && e.code == "store_unavailable") { return false }
+    let confirmed = try record_transaction_result(attempt.clone(),.Ok(()))
+    if s == .Modified {
+        return confirmed is .Err(e) && e.status == 409 && e.message == "target changed after import"
+    }
+    let lost = try record_transaction_result(move attempt,.Err(.Uncertain))
+    if !(lost is .Err(e) && e.status == 503 && e.code == "commit_unknown") { return false }
+    match s {
+        .Empty => confirmed is .Ok(.Install)
+        .Pristine => confirmed is .Ok(.Reconcile)
+        .Modified | .Broken => false
+    }
+}
+
+impl verify.Named<StagingAction> for RecordTransferModel {
+    fn action_name(_m: Self,a: StagingAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Staging,StagingAction> for RecordTransferModel {
+    fn init(_m: Self,mut out: Vec<Staging>) { out.push(.Empty) }
+    fn actions(_m: Self,_s: Staging,mut out: Vec<StagingAction>) {
+        for action in StagingAction.values() { out.push(action) }
+    }
+    fn step(_m: Self,s: Staging,a: StagingAction) -> Option<Staging> { .Some(stage_step(s,a)) }
+    fn check(_m: Self,s: Staging,mut errors: Vec<verify.FailureId>) {
+        if !confirms_stage_result(s) { errors.push(verify.FailureId.invariant("fresh import or exact reconciliation",.Custom("invalid resume"))) }
+    }
+}
+
+test "model: an interrupted transfer can restart but a committed one can only reconcile unchanged data" {
+    let spec = verify.spec<RecordTransferModel,Staging,StagingAction>(RecordTransferModel {})
+    let run = spec.try_explore(.{ name:"record transfer",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 3 && run.space.generated_edges() == 18
+}

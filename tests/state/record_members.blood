@@ -1,0 +1,106 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecordMembersModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum MemberRead {
+    Intact, MissingCount, WrongCount, MissingSelection, ExtraSelection, MissingPhysical, ExtraPhysical,
+    Omitted, Repeated, Swapped, Altered, Foreign, WrongPosition, WrongBinding
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordMemberCase {
+    priv hubs: bool
+    priv read: MemberRead = .Intact
+}
+
+priv fn reconcile_member_sample(t: Tx,groups: Map<str,Vec<u64>>,selection: str,s: RecordMemberCase)
+    fails { Fault } {
+    // Two raised alarms have four shared selections and an empty hub list.
+    // Two active subscriptions have just one selection.
+    let inventory = if s.hubs { MemberInventory { selections:1,members:2 } }
+        else { MemberInventory { selections:5,members:8 } }
+    match s.read {
+        .MissingSelection => inventory.selections -= 1
+        .ExtraSelection => inventory.selections += 1
+        .MissingPhysical => inventory.members -= 1
+        .ExtraPhysical => inventory.members += 1
+        _ => {}
+    }
+    for key in groups.keys_view() {
+        let slots = groups.get_view(key) ?? fail missing("selection")
+        let count: Option<u64> = .Some(slots.len())
+        if key == selection {
+            if s.read == .MissingCount { count = .None }
+            if s.read == .WrongCount { count = .Some(1) }
+        }
+        account_selection(mut inventory,slots.len(),count)?
+    }
+    require_complete_members(inventory)?
+
+    let family = if s.hubs { "subscription" } else { "alarm" }
+    let index = record_location(t.secret,t.tenant,RecordKey { family:"selection",id:selection.clone() })
+    let first = record_location(t.secret,t.tenant,RecordKey { family:family.clone(),id:"z/2" })
+    let position = if s.read == .WrongPosition { 1u64 } else { 0u64 }
+    let tag = member_binding(t.secret,index,if s.read == .WrongBinding { 1 } else { position },first)
+    if !validate_member(t.secret,index,first,0,position,tag) { fail conflict("misplaced selection member") }
+
+    let a = t.get(family,"z/2")?
+    let b = t.get(family,"a/1")?
+    let rows: Vec<Doc> = match s.read {
+        .Omitted => [a]
+        .Repeated => [a.clone(),a]
+        .Swapped => [b,a]
+        .Altered => { b.set("note","changed"); [a,b] }
+        .Foreign => { b.set("tenant_id","west"); [a,b] }
+        _ => [a,b]
+    }
+    let ordinals = groups.get_view(selection) ?? fail missing("selection")
+    check_member_page(t.data,ordinals,rows)?
+}
+
+priv fn member_read_agrees(s: RecordMemberCase) -> bool fails { Fault } {
+    let t = fixture()
+    let family = if s.hubs { "subscription" } else { "alarm" }
+    let row = if s.hubs { alarm_subscription() } else { field("alarm_state","RAISED") }
+    if s.hubs { row.toggle("active",true) }
+    let _ = t.save(family,"z/2",row)
+    let _ = t.save("delivery","unrelated",Doc {})
+    let _ = t.save(family,"a/1",row)
+    let before = std.json.encode(t.data)
+    let groups = expected_record_members(t.tenant,t.data)?
+    let key = if s.hubs { ALARM_HUBS.clone() } else { alarm_filter_address(alarm_filter(t,Doc {})?) }
+    let positions = groups.get_view(key) ?? return false
+    if positions.len() != 2 || positions[0] != 0 || positions[1] != 2 { return false }
+    let result = try reconcile_member_sample(t,groups,key,s)
+    if before != std.json.encode(t.data) { return false }
+    if s.read == .Intact { return result.is_ok() }
+    result is .Err(e) && e.status == 409
+}
+
+impl verify.Named<MemberRead> for RecordMembersModel {
+    fn action_name(_m: Self,a: MemberRead) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordMemberCase,MemberRead> for RecordMembersModel {
+    fn init(_m: Self,mut out: Vec<RecordMemberCase>) {
+        for hubs in [false,true] { out.push(RecordMemberCase { hubs }) }
+    }
+    fn actions(_m: Self,_s: RecordMemberCase,mut out: Vec<MemberRead>) {
+        for read in MemberRead.values() { out.push(read) }
+    }
+    fn step(_m: Self,s: RecordMemberCase,a: MemberRead) -> Option<RecordMemberCase> {
+        .Some(RecordMemberCase { hubs:s.hubs,read:a })
+    }
+    fn check(_m: Self,s: RecordMemberCase,mut errors: Vec<verify.FailureId>) {
+        if !(member_read_agrees(s) ?? false) { errors.push(verify.FailureId.invariant("record members",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only a complete ordered alarm or subscription index survives readback" {
+    let spec = verify.spec<RecordMembersModel,RecordMemberCase,MemberRead>(RecordMembersModel {})
+    let run = spec.try_explore(.{ name:"record members",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 392
+}
