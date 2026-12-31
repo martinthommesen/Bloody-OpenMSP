@@ -44,4 +44,4 @@ Connection setup, rejected TLS handshakes, requests discarded before reaching th
 sum by (surface) (rate(openmsp_http_requests_total{status="5xx"}[5m]))
 ```
 
-No metric value comes from a request path, business identifier, principal or error message. Validate new routes against the [fixed vocabulary](../observability/requests.blood). Run `blood test tests/observability tests/state/observability --engine native` for the handler and listener checks. The [socket test](../tests/observability/pair.blood) occupies each port in turn and binds both again after shutdown. The [lifetime model](../tests/state/observability/lifecycle.blood) runs both exit orders with and without failures, then checks a fresh start. A collector which cannot establish the required cryptographic profile cannot scrape this endpoint.
+The [fixed labels](../observability/requests.blood) exclude request paths, business identifiers, principals and error messages. A collector that cannot establish the required cryptographic profile cannot scrape this endpoint. The [listener checks](verification/setup.md#connect-and-observe-the-service) cover port conflicts and restart.

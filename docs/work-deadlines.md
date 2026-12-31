@@ -80,18 +80,8 @@ The private records are separate from work descriptions, timeline entries, synch
 
 ## Verify the implementation
 
-Use [the public route tests](../tests/duties/) and [the state checks](../tests/state/duties/) for clock changes. The HTTP workflow binds a customer and supplier, removes a business calendar and settles the customer incident from a different company's approved coordination workflow. The original calendar still applies and the supplier remains accountable.
+Run `blood test tests/duties tests/state/duties` from the checkout root. Blood selects the VM for generated deadline cases.
 
-| Bound | Production behavior |
-| --- | --- |
-| [Authority](../tests/state/duties/authority.blood) · 49 states and 686 edges | Seven identities across five commands, including case-linked work. |
-| [Review tokens](../tests/state/duties/review.blood) · 32 states and 320 edges | Eight changes to a reviewed assessment on initial and additional obligations, with and without a retry. |
-| [Guard conditions](../tests/state/duties/boundary.blood) · 18 states and 180 edges | Nine faults on binding and on supplier updates. |
-| [Timing](../tests/state/duties/timing.blood) · 25 states and 250 edges | Five independent progress states across five boundary instants. |
-| [Impact](../tests/state/duties/impact.blood) · 16 states and 144 edges | Eight authorization cases across manual and automatic binding. Untimed support can qualify. An active purchase alone cannot. |
-| [Atomicity](../tests/state/duties/settlement.blood) · 15 states and 120 edges | Five conditions for a second obligation across three settlement paths. |
-| [Retired schedules](../tests/state/duties/zones.blood) · 18 states and 126 edges | Active, partially and fully completed promises with available or missing host time zones across reads, polls and transitions. |
-
-The [workspace scenarios](../tests/workspace/duties/) exercise the real HTTP router with separate provider and requester sessions, a dual-path interruption and a third supplier. The [workspace models](../tests/state/workspace_duties/) cover component choices (18 states and 180 edges), work and site visibility (10 and 60), review and reporting (8 and 64), and projected deadlines through a full day of elapsed time (60 and 840). Use `blood test tests/workspace/duties tests/state/workspace_duties tests/duties tests/state/duties` and `blood test tests/workspace/duties_generated.blood --engine vm`. The first command includes a generated deadline test, so let Blood select its engine.
+The [public route tests](../tests/duties/), [duty state checks](../tests/state/duties/), [workspace scenarios](../tests/workspace/duties/) and [workspace models](../tests/state/workspace_duties/) are covered by the [deadline proofs](verification/service-desk.md#investigate-incidents-and-page-responders). The [proof limits](verification.md#what-the-proofs-cover) record the aggregate scope. The HTTP workflow binds a customer and supplier, removes a business calendar and settles the customer incident from a different company's approved coordination workflow. The original calendar still applies and the supplier remains accountable.
 
 These finite checks cannot attest supplier statements, reconstruct the topology at an earlier time or prove service recovery. Integrations must verify those facts separately.

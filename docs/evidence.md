@@ -5,7 +5,7 @@ Choose **Audit** in the organization you intend to review. Auditors have read ac
 ## Verify a change
 
 1. Open **Audit history**. The service checks the entire hash chain and all saved batch signatures and roots on every visit. The range filter narrows the displayed entries only. Both endpoints are inclusive.
-2. Open an entry to see the SHA-256 hash. The workspace identifies the operation, collection, time and tenant sequence. It omits the actor, record ID and contents.
+2. Open an entry to see the SHA-256 hash. The workspace identifies the operation, collection, time and tenant sequence. It omits the record ID and contents. It also omits the actor, except that entries made with a SCIM credential show that credential; older provisioning entries without attribution say so.
 3. For a sealed entry, select **Verify inclusion**. The service checks the batch root and signature, then verifies the leaf at the selected position. Read the sibling hashes from leaf to root. A one-entry batch needs no siblings.
 4. Open **Sealed batches** for each range and its authenticated root. **View entries** filters history to that range. A failed journal check hides the history and sealing controls. Investigate the trusted store before using any figures from it.
 
@@ -22,15 +22,5 @@ The server uses the tenant's local signing context. A successful check authentic
 5. Choose **Download revision CSV** to keep one verified snapshot. After filtering by month, choose **Download month CSV** to compare all saved revisions. Each row covers the same period. Use [the export guide](usage.md#export-verified-usage) to check the file and preserve exact counts.
 
 Retry the same submitted form when a response is lost. The saved receipt returns the original result. Loading another form starts a different request. The counts describe usage, without prices. See [monthly measurement rules](usage.md) for seat eligibility, SLA minutes, delayed observations and token attribution.
-
-## Change and verify the implementation
-
-The [workspace handlers](../workspace/evidence/) translate form fields into typed commands. The [journal](../domains/audit.blood) checks `expected_from_seq` inside the write. The [statement handler](../domains/usage.blood) checks `expected_revision` there and applies `billing_period` before list pagination. The general command and receipt boundary owns authorization and exact replay.
-
-```sh
-blood check --all-errors
-blood lint
-blood test tests/workspace/evidence.blood tests/state/evidence.blood tests/state/evidence_usage.blood tests/state/audit.blood tests/usage --engine native
-```
 
 The [proof index](verification.md#what-the-proofs-cover) gives the input bounds and exclusions.

@@ -152,6 +152,133 @@ impl verify.Model<SurfaceState,Gesture> for WorkspaceActions {
     }
 }
 
+priv layer DemoTerminal: std.sys.Tty {
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        std.sys.Winsize { rows:0u16,cols:0u16,x_pixels:0u16,y_pixels:0u16 }
+    }
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        std.sys.TtyMode { words:[0u64;9] }
+    }
+    fn restore(_fd: std.os.Fd,_mode: std.sys.TtyMode) fails { std.sys.IoError } {}
+}
+
+priv fn demo_get(url: str,cookie: str = "") -> http.ClientResponse
+    needs { http.Client } fails { http.ClientError } {
+    let options = http.RequestOptions {}
+    if !cookie.is_empty() { options.headers.push(("Cookie",cookie.clone())) }
+    http.Client.get(url,options)?
+}
+
+priv fn demo_login(origin: str,persona: str) -> str needs { http.Client } fails { http.ClientError,Fault } {
+    let options = http.RequestOptions { headers:[("Origin",origin.clone()),("Content-Type","application/x-www-form-urlencoded")] }
+    let response = http.Client.post("$origin/login",http.ClientBody.Text { data:"persona=$persona" },options)?
+    if response.status != 303 { fail denied() }
+    let header = response.header("Set-Cookie") ?? fail conflict("demo login did not issue a session")
+    header.split(";")[0].clone()
+}
+
+priv fn demo_wait_page(port: u16) -> http.ClientResponse
+    needs { http.Client,std.sys.Clock } fails { http.ClientError,Fault } {
+    let url = "http://127.0.0.1:$port/"
+    for _ in 0..400 {
+        let pending = try {
+            return demo_get(url)?
+        } catch {
+            http.ClientError.Request { kind: http.RequestError.Connect { .. }, .. } => true
+            error => fail error
+        }
+        if pending { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+    fail conflict("demo did not accept connections")
+}
+
+priv fn demo_probe(port: u16) -> bool needs { http.Client,std.sys.Clock } fails { http.ClientError,Fault } {
+    let origin = "http://127.0.0.1:$port"
+    let login = demo_wait_page(port)?
+    if login.status != 200 { return false }
+    let operator = demo_login(origin,"operator")?
+    let queue = demo_get("$origin/app/queue?tenant=northstar",operator)?
+    if queue.status != 200 { return false }
+    let queue_markup = queue.text()?
+    if !queue_markup.contains("VPN unavailable in Oslo") { return false }
+    let provider = demo_login(origin,"provider")?
+    let companies = demo_get("$origin/app/organizations?tenant=%2A",provider)?
+    if companies.status != 200 { return false }
+    let company_markup = companies.text()?
+    company_markup.contains("Frostline") && company_markup.contains("Northstar")
+}
+
+priv fn demo_probe_result(port: u16) -> Result<bool,Fault> needs { http.Client,std.sys.Clock } {
+    try {
+        .Ok(demo_probe(port)?)
+    } catch {
+        Fault { status,code,message } => .Err(Fault { status,code,message })
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } =>
+            .Err(Fault { status:502,code:"demo_probe",message:"demo probe request failed" })
+    }
+}
+
+test "demo startup ignores ambient database, credentials and session settings" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("demo-isolation")?
+        defer dir.close_quiet()
+        let sentinel = dir.join("ambient.db")?
+        let sentinel_bytes: Vec<u8> = [0u8,1u8,2u8,255u8,10u8,83u8,69u8,78u8,84u8,73u8,78u8,69u8,76u8,0u8,7u8,8u8]
+        std.sys.Fs.write(sentinel,sentinel_bytes)?
+        let before = std.sys.Fs.read(sentinel)?
+        let port = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.local_port(listener)?
+        }
+        let (probed,stopped) = provide {
+            std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemProcess,std.sys.Net.Live,
+            std.sys.Unix.Live,std.sys.Dns.Live,std.sys.Poll.Live,std.sys.Signals.Live,
+            std.sys.Env.Test,std.sys.Stdio.Null,DemoTerminal,std.sys.Random.Live,
+            std.sys.TlsRoots.Live
+        } {
+            std.sys.Env.Test.set("OPENMSP_DB",sentinel)
+            std.sys.Env.Test.set("OPENMSP_SECRET","not-the-demo-key")
+            std.sys.Env.Test.set("OPENMSP_KEYS","not-json")
+            std.sys.Env.Test.set("OPENMSP_SESSION_SECONDS","tomorrow")
+            std.sys.Env.Test.set("OPENMSP_MAX_SESSIONS","")
+            std.sys.Env.Test.set("OPENMSP_SESSIONS_PER_PRINCIPAL","2.5")
+            std.sys.Env.Test.set("OPENMSP_LOGIN_POLICY",r#"{"extra":true}"#)
+            std.sys.Env.Test.set("OPENMSP_RUNTIME_PROFILE",sentinel)
+            std.sys.Env.Test.set("OPENMSP_RUNTIME_TOKEN","invalid")
+            assert std.sys.Env.var("OPENMSP_DB") == .Some(sentinel.clone())
+            scope {
+                let stop = std.tasks.scope_token()
+                let server = fork {
+                    let outcome: Result<u8,Fault> = try { .Ok(start_demo(["demo","$port"])?) } catch { fault => .Err(fault) }
+                    outcome
+                }
+                let probed = provide { http.ClientFetch(http.ClientFetchConfig { allow_http:true,allow_private_ips:true }),http.LiteralLookup } {
+                    demo_probe_result(port)
+                }
+                stop.cancel()
+                let stopped = match std.tasks.Task.join_ok<Result<u8,Fault>>(move server) {
+                    .Ok(code) => code == 0,
+                    .Err(_) => false,
+                }
+                (probed,stopped)
+            }
+        }
+        assert stopped
+        let probed = match probed {
+            .Ok(value) => value,
+            .Err(fault) => fail fault,
+        }
+        assert probed
+        assert std.sys.Fs.read(sentinel)? == before
+        for suffix in ["-journal","-wal","-shm"] {
+            assert !std.sys.Fs.exists("$sentinel$suffix")?
+        }
+        let entries = std.sys.Fs.list(dir.path())?
+        assert entries.len() == 1 && entries[0].name == "ambient.db"
+    }
+}
+
 test "model: operational forms replay committed actions and reject stale decisions" {
     let (actions,next) = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
         let demo = demo_snapshot(desk_sample()?)?

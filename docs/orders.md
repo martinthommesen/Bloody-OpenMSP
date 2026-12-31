@@ -119,7 +119,3 @@ For a partial modification or deletion, the service stays at its previous revisi
 If the original change was fully published and reversal was refused, the journal can offer `reverse_or_retain`. An administrator who confirmed the original effect remains may submit a rejected reversal receipt with `retain_applied: true`. This ends recovery immediately as `COMPENSATION_FAILED` and releases the reservations. The original effect remains visible. A partial effect cannot be retained.
 
 Refresh the order after a version conflict and verify the provider state again before deciding. Reuse an idempotency key only when retrying an identical submission. The [workspace](workspace.md#manage-a-service-order) handles these fields for you.
-
-## Code map
-
-[Input and planning](../domains/orders/intake.blood) → [selection](../domains/orders.blood) → [dispatch](../domains/orders/dispatch.blood) → [observation](../domains/orders/observations.blood) → [publication and reversal](../domains/orders/settle.blood). [The journal](../domains/orders/journal.blood) defines typed receipts. [Evidence validation](../domains/orders/evidence.blood) applies to both workers and reviewers. [Its administrator view](../domains/orders/history.blood) shares [the review policy](../domains/orders/review.blood) with the command handler. [Target ownership](../domains/orders/targets.blood) isolates the existing service link from private provider data. Start with [the scenarios](../tests/fulfillment.blood) and [finite model](../tests/state/fulfillment.blood).

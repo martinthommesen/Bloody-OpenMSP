@@ -101,23 +101,8 @@ Work rules can read `kind`, `priority`, `severity`, `environment`, `from_state`,
 
 ## Verify a change
 
-Start with [manifest preparation](../domains/blueprints/manifest.blood), [type checking](../domains/blueprints/rule_types.blood) and the [shared rule parser](../domains/rules.blood). Follow [release planning](../domains/blueprints/release.blood) to [source ownership](../domains/blueprints/source.blood) and [revision storage](../domains/blueprints/revisions.blood). The [workspace](../workspace/catalog.blood) renders the typed sections. All five operations use the existing [command boundary](commands.md).
-
 ```sh
-blood check --all-errors
-blood lint
 blood test tests/blueprints tests/state/blueprints tests/catalog.blood tests/catalog_revision.blood tests/state/access.blood tests/operations.blood --engine native
 ```
 
-Each [finite model](verification.md) invokes the implementation, requires an exhaustive `Proved` result and asserts exact state and edge counts.
-
-| Model | Finite scope and invariant | States | Edges |
-| --- | --- | ---: | ---: |
-| [ManifestCheck](../tests/state/blueprints/validation.blood) | Twenty manifest shapes × two read commands × two ownership scopes. Rejections and valid previews leave data unchanged. | 80 | 1,760 |
-| [ReleasePlan](../tests/state/blueprints/release.blood) | Ten publication paths × post-review edit × retry. Only a matching plan can publish a permitted revision. | 40 | 480 |
-| [BlueprintSource](../tests/state/blueprints/source.blood) | Ten release cases × two ownership scopes × retry. Wrong, stale and previously released sources cannot take control. | 40 | 480 |
-| [BlueprintRules](../tests/state/blueprints/rules.blood) | Ten expressions × priority × environment. Static checks and runtime values agree for the admitted cases. | 40 | 480 |
-| [BlueprintReaders](../tests/state/blueprints/readers.blood) | Three publication states × two scopes × four roles × kind × enablement × site reservation × visibility rule. List, key, revision, effective and override reads enforce the [role matrix](catalog.md#choose-a-catalog-view). | 384 | 4,608 |
-| [BlueprintPresentation](../tests/state/blueprints/workspace.blood) | Four tenant configurations × grouping × reader role. The page and catalog agree on visibility, and the order retains grouped and ungrouped values. | 16 | 96 |
-
-The models cover the declared combinations. They do not prove every possible expression, every interleaving of concurrent database writers or correctness of a remote fulfillment service.
+The [blueprint models](../tests/state/blueprints/) and command tests cover manifest validation, release planning, source ownership, rule agreement, reader visibility, grouped workspace forms and publication paths. All five operations use the existing [command boundary](commands.md). Each finite model requires an exhaustive `Proved` result; the models do not prove every possible expression, every interleaving of concurrent database writers or correctness of a remote fulfillment service. See the [verification index](verification/orders.md) and the [role matrix](catalog.md#choose-a-catalog-view).

@@ -193,6 +193,82 @@ priv fn verify_paths(root: str,parent: str,pin: str)
     assert run.space.states_len() == 3 && run.space.generated_edges() == 12
 }
 
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReceiverCase { Good, OmittedNotice, ModifiedNotice, ManifestMismatch, ExtraEntry, LinkEntry, WrongMode, BadDigest }
+
+// Only the reviewed receiving-host block may run as a fixture. The exact
+// marker and digest keep free-form Markdown from becoming executable test code.
+priv fn receiving_host_script() -> str needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let doc = std.sys.Fs.read_text("../../docs/deployment/native.md")?
+    let marker = "```bash\nset +x\nset -euo pipefail\numask 077\n"
+    let found = std.text.split_once(doc,marker) ?? fail std.sys.io(.Invalid,"missing reviewed native receiving-host recipe")
+    let end = std.text.split_once(found.after,"\n```") ?? fail std.sys.io(.Invalid,"unterminated native receiving-host recipe")
+    let script = "set +x\nset -euo pipefail\numask 077\n"
+    script.push(end.before)
+    if text_digest(script) != "6487b04eaeb516115bb544474e956d1f05e27def5c7b41a4eafa6e6146a1ed01" {
+        fail std.sys.io(.Invalid,"review the native receiving-host recipe and update its digest")
+    }
+    script
+}
+
+priv fn text_digest(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of()))
+}
+
+priv fn write_fixture(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { Stop } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,mode) ?? fail Stop.Write
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,text) ?? fail Stop.Write
+}
+
+priv fn replace_fixture(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { Stop } {
+    let _ = std.sys.Fs.remove(path) ?? fail Stop.Write
+    write_fixture(path,text,mode)?
+}
+
+priv fn run_receiving_check(script: str, release: str, manifest: str) -> bool
+    needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command("/bin/bash")
+    for arg in ["--noprofile","--norc","-c",script.clone()] { std.sys.arg(mut cmd,arg) }
+    cmd.env = .Some(["PATH=/usr/bin:/bin","release=$release","MANIFEST_SHA256=$manifest"])
+    cmd.timeout_ns = 30000000000
+    let result = std.sys.Process.run_status(cmd) ?? fail Stop.Smoke
+    match result.status {
+        .Code { code:0 } => true
+        .Code { code:1 } => false
+        _ => fail Stop.Smoke
+    }
+}
+
+priv fn verify_receiving_host(root: str, parent: str, pin: str, script: str)
+    needs { std.sys.Fs,std.sys.Process,std.test.Asserts } fails { Stop,std.sys.IoError,std.Malformed } {
+    for case in ReceiverCase.values() {
+        let out = "$parent/receive-${std.text.show(case)}"
+        let .Ok(manifest) = attempt(root,out,pin,.Ready) else { fail Stop.Smoke }
+        let supplied = if case == .BadDigest {
+            let sums_path = "$out/SHA256SUMS"
+            let old = std.sys.Fs.read_text(sums_path)?
+            let hash = text_digest(std.sys.Fs.read_text("$out/LICENSE")?)
+            let bad = old.replace(hash,std.text.repeat("0",64))
+            replace_fixture(sums_path,bad.clone(),384)?
+            text_digest(bad)
+        } else if case == .ManifestMismatch { std.text.repeat("0",64) } else { manifest.clone() }
+        match case {
+            .Good | .ManifestMismatch | .BadDigest => {}
+            .OmittedNotice => { let _ = std.sys.Fs.remove("$out/BLOOD-WEB-NOTICE.txt") ?? fail Stop.Verify }
+            .ModifiedNotice => replace_fixture("$out/BLOOD-WEB-NOTICE.txt","altered notice",384)?
+            .ExtraEntry => write_fixture("$out/extra","unexpected",384)?
+            .LinkEntry => {
+                let _ = std.sys.Fs.remove("$out/package.lock") ?? fail Stop.Verify
+                std.sys.Fs.symlink("LICENSE","$out/package.lock") ?? fail Stop.Verify
+            }
+            .WrongMode => replace_fixture("$out/BLOOD-WEB-NOTICE.txt",std.sys.Fs.read_text("$out/BLOOD-WEB-NOTICE.txt")?,448)?
+        }
+        let accepted = run_receiving_check(script,out,supplied)?
+        assert accepted == (case == .Good)
+    }
+}
+
 test "native staging never replaces an occupied path or issues a failed installation" {
     provide { std.sys.Process.Test } {
         let ready = provide { BuildTools(.Ready) } { try smoke("/release") }
@@ -200,20 +276,22 @@ test "native staging never replaces an occupied path or issues a failed installa
         assert ready.is_ok()
         assert timed_out is .Err(.Smoke)
     }
+    provide { std.sys.Host } { let _ = receiving_host_script()? }
     if std.os.target() is .Linux {
         provide { std.sys.Host } {
-            provide { std.sys.Process.Test } {
-                let temp = std.r#test.TempDir.with_prefix("native-stage")?
-                defer temp.close_quiet()
-                let dir = std.sys.Fs.resolve(temp.path())?
+            let temp = std.r#test.TempDir.with_prefix("native-stage")?
+            defer temp.close_quiet()
+            let dir = std.sys.Fs.resolve(temp.path())?
+            let (root,parent,pin) = provide { std.sys.Process.Test } {
                 let root = "$dir/build"
                 let parent = "$dir/private"
                 std.sys.Fs.create_dir_mode(parent,448)?
                 std.sys.Fs.make_dir_all("$root/docs/deployment")?
+                std.sys.Fs.make_dir_all("$root/docs/licenses")?
                 let image = sample_image(.Pie)
                 let pin = std.enc.hex_32(std.crypto.sha256(image.view_of()))
                 std.sys.Fs.write("$root/openmsp",image)?
-                for name in ["docs/deployment/native.md","LICENSE","package.blood","package.lock","openmsp.db",".env"] {
+                for name in ["docs/deployment/native.md","docs/licenses/blood-web.txt","LICENSE","package.blood","package.lock","openmsp.db",".env"] {
                     std.sys.write_text("$root/$name",name)?
                 }
                 let out = "$parent/release"
@@ -251,14 +329,15 @@ test "native staging never replaces an occupied path or issues a failed installa
                 let .Ok(receipt) = attempt(root,installed,pin,.Ready) else { fail Stop.Smoke }
                 let sums = std.sys.Fs.read_text("$installed/SHA256SUMS")?
                 assert std.enc.hex_32(std.crypto.sha256(sums)) == receipt
-                assert std.sys.Fs.list(installed)?.len() == 7 && (std.sys.Fs.stat(installed)?.mode & 4095u16) == 448
-                for name in ["openmsp","LICENSE","INSTALL.md","package.blood","package.lock","RELEASE.json"] {
+                assert std.sys.Fs.list(installed)?.len() == 8 && (std.sys.Fs.stat(installed)?.mode & 4095u16) == 448
+                for name in ["openmsp","LICENSE","BLOOD-WEB-NOTICE.txt","INSTALL.md","package.blood","package.lock","RELEASE.json"] {
                     let data = std.sys.Fs.read("$installed/$name")?
                     let digest = std.enc.hex_32(std.crypto.sha256(data.view_of()))
                     assert sums.contains("$digest  $name\n")
                     let mode: u16 = if name == "openmsp" { 448 } else { 384 }
                     assert (std.sys.Fs.stat("$installed/$name")?.mode & 4095u16) == mode
                 }
+                assert std.sys.Fs.read("$installed/BLOOD-WEB-NOTICE.txt")? == std.sys.Fs.read("$root/docs/licenses/blood-web.txt")?
                 let release = std.sys.Fs.read_text("$installed/RELEASE.json")?
                 let info = std.json.decode<Release>(release)?
                 assert info.target == "linux-x86_64" && info.source_commit == std.text.repeat("a",40)
@@ -270,7 +349,12 @@ test "native staging never replaces an occupied path or issues a failed installa
                 std.sys.Fs.symlink("$root/original","$root/openmsp")?
                 assert attempt(root,"$parent/linked",pin,.Ready) is .Err(.Image)
                 assert !std.sys.Fs.exists("$parent/linked")?
+                (root,parent,pin)
             }
+            let _ = std.sys.Fs.remove("$root/openmsp") ?? fail Stop.Verify
+            std.sys.Fs.rename("$root/original","$root/openmsp")?
+            let script = receiving_host_script()?
+            verify_receiving_host(root,parent,pin,script)?
         }
     }
 }

@@ -12,6 +12,29 @@ priv fn reject_shift_write(path: str,enabled: bool) needs { std.sys.Fs } fails {
     let _ = db.exec(query)?
 }
 
+priv fn seal_unreadable_company(path: str,secret: str) needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let box = encrypt(secret,"west",.Partition,Partition {},[9u8;44])?
+    let _ = db.exec_params("UPDATE tenants SET state=? WHERE id='acme'",[bsqlite.OwnedVal.text(std.json.encode(box))])?
+}
+
+priv fn unreadable_denied(s: Server,reader: Principal,key: str)
+    needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let directory_before = stored_text(s.path,"_provider")?
+    let company_before = stored_text(s.path,"acme")?
+    let read = try run_command(s.path,s.secret,reader,.ListWorkItems,field("tenant_id","acme"))
+    assert read is .Err(e) && e.status == 403 && e.code == "permission_denied"
+    let write = field("tenant_id","acme")
+    write.set("kind","TROUBLE_TICKET")
+    write.set("title",key)
+    write.set("idempotency_key",key)
+    let attempt = try run_command(s.path,s.secret,reader,.CreateWorkItem,write)
+    assert attempt is .Err(e) && e.status == 403 && e.code == "permission_denied"
+    assert stored_text(s.path,"_provider")? == directory_before
+    assert stored_text(s.path,"acme")? == company_before
+}
+
 priv fn shift_vote(s: Server,reviewer: Principal) -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
     let offer = assignment_terms(wall_seconds())
     offer.set("idempotency_key","open-rotation")
@@ -63,6 +86,53 @@ test "a failed second partition rolls back shift access, its decision and receip
         let _ = run_command(s.path,s.secret,reviewer,.RevokeOperatorAssignment,stop)?
         assert reopened_operator(s,false)?
         assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}
+
+test "an active assignment opens company data while revoked access is denied before the unreadable partition" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("operator-unreadable")?
+        defer dir.close_quiet()
+        let reviewer = Principal { actor:"company",tenant:"acme",role:.Admin }
+        let reader = assigned_responder()
+
+        let active = transport_fixture(dir.join("active.db")?)?
+        let active_vote = shift_vote(active,reviewer)?
+        let _ = run_command(active.path,active.secret,reviewer,.DecideOperatorAssignment,active_vote)?
+        assert run_command(active.path,active.secret,reader,.ListWorkItems,field("tenant_id","acme"))?.items("work_items").is_empty()
+        seal_unreadable_company(active.path,active.secret)?
+        let directory_before = stored_text(active.path,"_provider")?
+        let company_before = stored_text(active.path,"acme")?
+        let listed = run_command(active.path,active.secret,reader,.ListAuthorizedTenants,Doc {})?.items("tenants")
+        assert listed.len() == 1 && listed[0].text("id") == "acme"
+        let opened = try run_command(active.path,active.secret,reader,.ListWorkItems,field("tenant_id","acme"))
+        assert opened is .Err(e) && e.status == 409 && e.code == "aborted"
+        assert stored_text(active.path,"_provider")? == directory_before
+        assert stored_text(active.path,"acme")? == company_before
+
+        let revoked = transport_fixture(dir.join("revoked.db")?)?
+        let vote = shift_vote(revoked,reviewer)?
+        let _ = run_command(revoked.path,revoked.secret,reviewer,.DecideOperatorAssignment,vote)?
+        let stop = vote.only("assignment_id")
+        stop.number("expected_version",2)
+        stop.set("reason","Shift ended")
+        stop.set("idempotency_key","end-rotation")
+        let _ = run_command(revoked.path,revoked.secret,reviewer,.RevokeOperatorAssignment,stop)?
+        seal_unreadable_company(revoked.path,revoked.secret)?
+        unreadable_denied(revoked,reader,"revoked-work")?
+    }
+}
+
+test "an expired assignment is denied before opening an unreadable company partition" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/operator/expired.db")?
+        let reviewer = Principal { actor:"company",tenant:"acme",role:.Admin }
+        let vote = shift_vote(s,reviewer)?
+        let _ = run_command(s.path,s.secret,reviewer,.DecideOperatorAssignment,vote)?
+        std.sim.ClockCtrl.advance(3600000000000)
+        seal_unreadable_company(s.path,s.secret)?
+        unreadable_denied(s,assigned_responder(),"expired-work")?
     }
 }
 

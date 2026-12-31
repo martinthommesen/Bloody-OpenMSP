@@ -1,19 +1,14 @@
 # Verify a change
 
-Use [Blood 0.0.23](toolchain.md) from the package root with the [prerequisites for your operating system](development.md). The compiler checks ownership and effects as well as types. Read the [pinned verification library](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/verify) for the distinction between a proof, a bounded walk and samples. A clean checkout needs a normal `blood check` before commands that assume a frozen compiler store.
+After [setting up Blood 0.0.23](development.md), run the application checks from the checkout root:
 
 ```sh
-blood pkg fetch
-blood check
-git diff --exit-code -- package.lock
-blood lint
-blood test tests/state --engine native
-blood test
+blood run .agents/skills/check.blood -- app
 ```
 
-The first test command runs the state suite and its companion checks with the native engine. The full suite also covers public behavior, persistence, HTTP and generated cases. Let Blood choose the engine for that run. A test that takes a `std.Tape` parameter needs the VM. A native test can still call `verify.property` with its own seed, as in the [runbook scenarios](../tests/workspace/handover/runbook_revisions.blood).
+The runner checks [module boundaries](architecture.md#module-boundaries) and [proof calls](../.agents/skills/review-architecture/proofs.blood); [Build and test](development.md#build-and-test) describes the selections and native verification. A test that takes a `std.Tape` parameter needs the VM. A native test can still call `verify.property` with its own seed, as in the [runbook scenarios](../tests/workspace/handover/runbook_revisions.blood).
 
-Inspect the picked, executed, cached, skipped and refused counts. Keep the evidence needed to reproduce a failure.
+To replay a failure:
 
 - For a test with a seed parameter, run `blood test --replay TOKEN` with the runner’s token before renaming the test.
 - For `verify.property`, add `replay: "TOKEN"` to the property options. Keep the property name unchanged and rerun its test. Remove `replay` afterward to restore the full set of trials.
@@ -25,7 +20,7 @@ Find scenarios and reviewed changes by GitHub issue number in the [first 108 rep
 
 ## Rerun unchanged tests
 
-Blood can reuse verdicts when the inputs match. For a fresh run, set the environment variable in your current shell. Close that shell to restore the default.
+For a fresh run, set the environment variable in your current shell. Close that shell to restore the default.
 
 | Shell | Command |
 | --- | --- |
@@ -36,7 +31,7 @@ Pass a directory or an explicit filename to Blood. The same command works in eit
 
 ## What the proofs cover
 
-Use the table to find a behavior, the production rule under test and the limits of the evidence. Model guides link to the Blood checks and their bounds. Operational guides name the required host, tools and fixtures. You can also run [a file from your editor](editors.md#run-tests-for-the-file-youre-editing). A count describes one finite model or a named group. Some groups include a model also discussed separately. Avoid adding totals across rows. The checks establish only the listed properties within the declared bounds.
+Use the table to find a behavior, the production rule under test and the listed scope and limits. Each guide starts with one focused test and links to native models; the test sources are the authority for exact state and edge counts. Named groups can overlap, so do not add counts across rows. You can also run [a file from your editor](editors.md#run-tests-for-the-file-youre-editing). The checks establish only the listed properties within the declared bounds.
 
 | When changing | Start with |
 | --- | --- |
@@ -81,10 +76,10 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Service maps and shared infrastructure](verification/topology.md) | Check service membership, dependency forecasts, shared evidence and reliability. |
 | [Parallel monitoring and connections](verification/parallel.md) | Compare independent observations and test topology under different evidence policies. |
 
-The [revision model](../tests/state/revisions.blood) reopens the serialized partition and runs the command boundary for each edge. Rejected transactions discard the working copy. The [database tests](../tests/database.blood) separately exercise persistent commits and rejection through SQLite.
+The [revision model](../tests/state/revisions.blood) and [database tests](../tests/database.blood) cover command-boundary replay and persistent SQLite commits; their sources define the exact cases and exclusions.
+
+The contributor package’s [changelog model](../.agents/skills/tests/guides/changelog.blood) exercises the [PR check](../.agents/skills/changelog.blood) against a fixed base. It checks new or revised Unreleased bullets and excludes Git checkout behavior, general Markdown rendering and whether the entry accurately describes the change.
 
 ## Adding a state check
 
-Choose a finite set of representative inputs or a transition system with a clear end to exploration. Specify allowed outcomes independently. Reuse a production decision or check implementation conformance, including refusal and recovery. When observing side effects, compare a typed protocol to the actual adapter in an isolated test. Include states that reach the interesting action. Check counts or a reachability condition to guard against a vacuous pass.
-
-Place application models in `tests/state` so the native command above runs them. Keep VM-only generated properties in separate scenario files. Run `verify.spec(...).try_explore(...)` in a native test and call `verdict.assert_proved()`. Bounds should allow a complete walk of the declared model. A budget stop fails this gate. Keep model assumptions, exclusions and recovery actions beside the check. Update the matching [proof guide](#what-the-proofs-cover) with the tested behavior, source link and current bounds. Link each file in `tests/state`, including shared fixtures, or link its immediate suite directory. The [guide tests](../.agents/skills/tests/guides/) flag missing references. Check the stated counts against the model when editing a proof. Add a separate generated test where input variation extends beyond that finite space.
+The [work filter example](../tests/state/work_filters.blood) is a focused command and partition check; its [index entry](verification/collection.md) gives the finite scope and exclusions. The [proof check](../.agents/skills/review-architecture/proofs.blood) reports missing calls in an exploration; only executing the model tests its assertions.

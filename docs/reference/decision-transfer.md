@@ -37,7 +37,7 @@ The following synthetic `input` compares the same monthly subscription in both r
 }
 ```
 
-Use a time inside the approved service term. `previous_until` is exclusive and `incoming_from` inclusive. Both must meet at `effective_at` for acceptance. `evidence_for` identifies the previous delivery in the incoming evidence. Missing evidence links, wrong duties, missing responders, gaps, overlaps or discrepancies in the count or exact set of carried open `case_ids` require review. Use `ListServiceCases` for the case IDs at the selected site and delivery. The server retains their private work links, revisions, assigned teams and outstanding customer deadlines. Changed cases or rosters require a fresh proposal.
+Use a time inside the approved service term. `previous_until` is exclusive and `incoming_from` inclusive. Both must meet at `effective_at` for acceptance. `evidence_for` identifies the previous delivery in the incoming evidence. Missing evidence links, wrong duties, missing responders, gaps, overlaps or discrepancies in the count or exact set of carried open `case_ids` require review. Use `ListServiceCases` for the case IDs at the selected site and delivery. The server retains their private work links, revisions, assigned teams and outstanding customer deadlines. After a case or roster change, propose a fresh mapping for operational decisions or exit. Finance can still review the signed bill.
 
 ## AuthorizeServiceChange
 

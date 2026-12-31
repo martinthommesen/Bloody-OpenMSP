@@ -32,7 +32,7 @@ Choose an open month after the original bill, through the current UTC month. App
 
 For compensation beyond the price of the service, choose **Separate goodwill credit or unbilled item**. This also lets you add a debit for an omitted service. **Correct** on a preview opens the same independent options. These proposals do not consume an issued line.
 
-Under **Corrections**, the customer can accept or dispute the proposal. Every debit needs customer acceptance. An independent provider owner can approve an accepted debit or an undisputed credit. The proposer cannot authorize their own correction. The person giving a customer decision cannot also decide as provider. Resolve a dispute by rejecting the proposal before proposing revised terms.
+Under **Corrections**, the customer can accept or dispute the proposal. Every debit needs customer acceptance. An independent provider owner can approve an accepted debit or an undisputed credit. The proposer cannot authorize their own correction. The person giving a customer decision cannot also decide as provider. A disputed correction blocks that month’s bill until a finance owner rejects it. Use a new reference for revised terms.
 
 When the month ends and every correction is decided, review the first open month's full preview. **Issue bill** freezes that statement. A concurrent change to the reviewed amount or its sources invalidates the preview. Reload before issuing again.
 

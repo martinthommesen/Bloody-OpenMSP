@@ -17,15 +17,77 @@ priv fn selection(args: Vec<str>) -> Option<Selection> {
 }
 
 priv const SKILLS: str = ".agents/skills"
-priv fn host_checks() -> Vec<str> {
-    [
-        "test", "tests/state/tls.blood", "tests/transport",
-        "tests/state/toolchain.blood", "tests/state/native_selection.blood", "tests/state/native_archives.blood",
-        "tests/state/windows_artifact.blood",
-        "tests/zones.blood", "tests/state/portable_zones.blood",
-        "tests/database_snapshot.blood", "tests/state/database_snapshot.blood",
-        "tests/database/contention.blood", "tests/readiness.blood", "--engine", "native"
-    ]
+
+priv fn pin(manifest: str) -> Option<str> {
+    let release: Option<str> = .None
+    for line in manifest.split("\n") {
+        let rest = line.trim().strip_prefix("toolchain:") ?? continue
+        if release.is_some() { return .None }
+        let version = std.json.decode<str>(rest.trim()) ?? return .None
+        if version.is_empty() { return .None }
+        release = .Some(version)
+    }
+    release
+}
+
+priv fn pinned_release() -> Option<str> needs { std.sys.Fs } {
+    let app = std.sys.Fs.read_text("package.blood") ?? return .None
+    let tools = std.sys.Fs.read_text("$SKILLS/package.blood") ?? return .None
+    let release = pin(app) ?? return .None
+    if pin(tools) != .Some(release.clone()) { return .None }
+    .Some(release)
+}
+
+priv fn compiler_version(compiler: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(compiler)
+    std.sys.arg(mut cmd,"--version")
+    cmd.timeout_ns = 10000000000
+    let result = std.sys.Process.run_status(cmd) ?? return .None
+    if result.timed_out || !(result.status is .Code { code:0 }) { return .None }
+    let line = result.stdout.split("\n").get(0) ?? return .None
+    let words = line.split_whitespace()
+    if words.len() < 2 || words[0] != "blood" { return .None }
+    .Some(words[1].clone())
+}
+
+priv fn preflight(compiler: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let release = pinned_release() ?? {
+        std.sys.Stdio.eprintln("Start in the OpenMSP checkout. Check the two package.blood toolchain pins.")
+        return 2
+    }
+    if compiler_version(compiler) != .Some(release.clone()) {
+        std.sys.Stdio.eprintln("Select Blood $release on PATH. See docs/development.md.")
+        return 2
+    }
+    0
+}
+
+priv fn lock_path(cwd: str) -> str {
+    if cwd.is_empty() { "package.lock" } else { "$cwd/package.lock" }
+}
+
+priv fn read_lock(lock: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(lock) ?? return .None
+    if text.is_empty() { return .None }
+    .Some(text)
+}
+
+priv fn lock_snapshots(steps: Vec<std.sys.Command>) -> Option<Vec<(str,str)>>
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let paths: Vec<str> = []
+    for cmd in steps {
+        let lock = lock_path(cmd.cwd)
+        if !paths.contains(lock.clone()) { paths.push(lock) }
+    }
+    let locks: Vec<(str,str)> = []
+    for path in paths {
+        let text = read_lock(path) ?? {
+            std.sys.Stdio.eprintln("Missing or unreadable $path. Start in the OpenMSP checkout.")
+            return .None
+        }
+        locks.push((path.clone(),text.clone()))
+    }
+    .Some(locks)
 }
 
 priv fn package_commands(mut steps: Vec<std.sys.Command>, compiler: str, folder: str, actions: Vec<Vec<str>>) {
@@ -44,20 +106,22 @@ priv fn plan(target: Selection, compiler: str, windows: bool) -> Vec<std.sys.Com
     let suffix = if windows { ".exe" } else { "" }
     let deps: Vec<str> = ["pkg", "fetch"]
     if target == .Host {
-        package_commands(mut steps,compiler,"",[deps,host_checks()])
+        package_commands(mut steps,compiler,"",[deps,["run","$SKILLS/suite.blood","--","--host"]])
         return steps
     }
     if target is .Application | .All {
         package_commands(mut steps,compiler,"",[
-            deps.clone(), ["check"], ["run","$SKILLS/review-architecture/layers.blood"], ["lint"],
-            ["test","tests/state","--engine","native"], ["test"],
+            deps.clone(), ["check"], ["run","$SKILLS/review-architecture/layers.blood"],
+            ["run","$SKILLS/review-architecture/proofs.blood"], ["lint"],
+            ["run","$SKILLS/suite.blood","--","--application"],
             ["build","--dev","-o","openmsp$suffix"],
             ["run","$SKILLS/guide-setup/try_store.blood"]
         ])
     }
     if target is .Skills | .All {
         package_commands(mut steps,compiler,SKILLS,[
-            deps, ["check"], ["lint"], ["test","--engine","native"],
+            deps, ["check"], ["run","review-architecture/proofs.blood"], ["lint"],
+            ["run","suite.blood","--","--engine","native"],
             ["build","--dev","-o","bin/workflows$suffix"]
         ])
     }
@@ -81,7 +145,7 @@ priv fn checked_commands(args: Vec<str>,compiler: str,windows: bool) -> Vec<std.
         .Err(_) => ("",relative)
     }
     let commands: Vec<std.sys.Command> = []
-    package_commands(mut commands,compiler,folder,[["test","--",file]])
+    package_commands(mut commands,compiler,folder,[["run",(if folder.is_empty() { "$SKILLS/suite.blood" } else { "suite.blood" }),"--","--",file]])
     commands
 }
 
@@ -91,27 +155,26 @@ priv fn unchanged(path: str, expected: str) -> bool needs { std.sys.Fs } {
 
 priv fn run_checks(steps: Vec<std.sys.Command>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } {
     if steps.is_empty() { return 2 }
+    let ready = preflight(steps[0].program.clone())
+    if ready != 0 { return ready }
+    let locks = lock_snapshots(steps) ?? return 2
     for cmd in steps {
         let location = if cmd.cwd.is_empty() { "." } else { cmd.cwd.clone() }
         let args = std.text.join(cmd.args," ")
         std.sys.Stdio.eprintln("[$location] blood $args")
-        let lock = if cmd.cwd.is_empty() { "package.lock" } else { "$location/package.lock" }
-        let before = std.sys.Fs.read_text(lock) ?? ""
-        if before.is_empty() {
-            std.sys.Stdio.eprintln("Missing or unreadable $lock. Start in the OpenMSP checkout.")
-            return 2
-        }
         let result = std.sys.Process.run_status(cmd) catch {
             problem => {
                 std.sys.Stdio.eprintln("Cannot run Blood (${std.text.show(problem)}). Check the compiler and directory.")
                 return 1
             }
         }
-        if !unchanged(lock,before) {
-            std.sys.Stdio.eprintln("Review the unexpected change in $lock before retrying.")
-            return 1
+        for (path,expected) in locks {
+            if !unchanged(path,expected) {
+                std.sys.Stdio.eprintln("Review the unexpected change in $path before retrying.")
+                return 1
+            }
         }
-        if !(result.status is .Code { code:0 }) { return 1 }
+        if result.timed_out || !(result.status is .Code { code:0 }) { return 1 }
     }
     0
 }

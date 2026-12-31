@@ -2,7 +2,7 @@
 
 Start with a user action you can repeat on a disposable store. For example, if you [cancel a service order](docs/orders.md) halfway through, which changes should the provider reverse? Describe what the requester sees and which records should stay unchanged.
 
-Search [GitHub Issues](https://github.com/martinthommesen/Bloody-OpenMSP/issues) for the same behavior. Keep sensitive reports private and follow [SECURITY.md](SECURITY.md#reporting). Read [AGENTS.md](AGENTS.md) before work or review. It covers Blood, verification and the workflows for coding agents.
+Search [GitHub Issues](https://github.com/martinthommesen/Bloody-OpenMSP/issues) for the same behavior. Follow [private reporting](SECURITY.md#reporting) for sensitive issues.
 
 ## Start a change
 
@@ -30,9 +30,19 @@ The second command should run and pass one test. If it fails, save the command a
 | --- | --- | --- |
 | A command, its permissions or a retry | [Trace a request](docs/commands.md#trace-a-request) and [follow the transaction](docs/architecture.md#from-caller-to-commit) | The original caller, another company, an exact retry and a conflicting edit |
 | A form or screen | [Workspace components](workspace/components/README.md) | Which controls appear and what the server permits on submit |
-| A guide or contributor tool | [Guide checks](docs/development.md#verify-a-guide) and [the skills package](.agents/skills/package.blood) | Run the edited example from the specified directory |
+| A guide or contributor tool | [Guide checks](docs/development.md#verify-a-guide) and [the contributor package](.agents/skills/package.blood) | Run the edited example from the specified directory |
 
-Use [the proof guide](docs/verification.md#what-the-proofs-cover) to pick a model for your change. For a bug, show the failure on the base revision. Add a Blood test at the user-visible boundary and cover the decision with an exhaustive, nonempty state check. Include rejection and recovery. Use synthetic data and isolated peers. Keep secrets out of fixtures, output and screenshots.
+The [proof index](docs/verification.md#what-the-proofs-cover) lists each model’s scope and what remains untested.
+
+## Update the changelog
+
+Every pull request to `main` needs a new or revised entry in [CHANGELOG.md](CHANGELOG.md), including changes to guides, tests and CI. Add one `- ` bullet per outcome on a single line under the matching heading in `## [Unreleased]`: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` or `Security`. Name who is affected and what changes. For example: “Cancelling an order now stops queued work before the next supplier call.” Explain any action needed for a breaking change, link a public issue or PR when available, keep the `## [Unreleased]` heading undated and keep sensitive details private.
+
+CI runs [the changelog check](.agents/skills/changelog.blood) against the PR base; reviewers still check accuracy and preservation of earlier entries. Verify your entry locally from the repository root in Bash or Zsh against a freshly fetched `origin/main` (or replace `origin/main` with the PR base commit):
+
+```sh
+(set -o pipefail; git show origin/main:CHANGELOG.md | blood run .agents/skills/changelog.blood)
+```
 
 ## Prepare a pull request
 
@@ -42,7 +52,4 @@ Run the [full checks](docs/development.md#build-and-test) from the new worktree.
 blood run .agents/skills/check.blood
 ```
 
-- Review the diff, new files, both lockfiles and test counts. Investigate skipped or refused tests. Update the guide a reader would use for this change.
-- Use semantic commits and a title such as `fix(orders): reverse only changed services on cancellation`. Target `main`. Link the issue and use a closing keyword only when the change resolves it fully.
-- Fill in [the PR template](.github/pull_request_template.md). Include a small diagram, comparable results before and after, the limits of verification, who is affected and how to recover. Use the [domain vocabulary](GLOSSARY.md).
-- Check [CI on all three hosts](docs/development.md#what-ci-verifies) and the initial reviews. Address findings, rerun the affected checks and resolve the covered threads. Do not request another Codex review. Merge only with authorization.
+Open a pull request against `main` with the [PR template](.github/pull_request_template.md). A title such as `fix(orders): reverse only changed services on cancellation` tells reviewers who is affected.

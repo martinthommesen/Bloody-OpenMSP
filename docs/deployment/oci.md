@@ -24,7 +24,7 @@ socket=$(realpath "${DOCKER_SOCKET:?select a local Unix socket}")
 test -S "$socket"
 trial=$(mktemp -d "$HOME/openmsp-image.XXXXXXXX")
 mkdir "$trial/context" "$trial/client"
-for name in openmsp LICENSE package.blood package.lock INSTALL.md RELEASE.json SHA256SUMS
+for name in openmsp LICENSE BLOOD-WEB-NOTICE.txt package.blood package.lock INSTALL.md RELEASE.json SHA256SUMS
 do
     cp -- "${release:?select the staged release}/$name" "$trial/context/$name"
 done
@@ -46,7 +46,7 @@ image=$(cat "$trial/image.id")
 
 The empty client configuration and environment prevent a saved context or builder selection from redirecting this build. Install Buildx as a trusted system plugin. The default builder must use the selected local daemon's Docker driver.
 
-The build checks the manifest and all six files, verifies the package list and installs all eleven pinned packages, and runs the installed binary as UID and GID 10001. Keep the generated image ID with the build record. Check the builder and release evidence before running it. Avoid publishing a development build.
+The build checks the manifest and all seven files, verifies the package list and installs all eleven pinned packages, and runs the installed binary as UID and GID 10001. Keep the generated image ID with the build record. Check the builder and release evidence before running it. Avoid publishing a development build.
 
 ## Run the checks
 
@@ -79,4 +79,4 @@ cd .agents/skills
 blood test guide-setup/container_model.blood --engine native
 ```
 
-The [model](../../.agents/skills/guide-setup/container_model.blood) requires an exhaustive `Proved` result over 45 states and 405 transitions. It varies five steps and nine process outcomes, checks that failures prevent the next step or a success receipt, and permits a fresh attempt. The native cases also check the arguments and image configuration. These simulated outcomes do not establish daemon access, image provenance or host resource enforcement.
+The [model](../../.agents/skills/guide-setup/container_model.blood) checks that failures prevent the next step or a success receipt, and permits a fresh attempt. The native cases also check the arguments and image configuration. These simulated outcomes do not establish daemon access, image provenance or host resource enforcement.

@@ -73,15 +73,7 @@ The optional [performance summary](performance-history.md) keeps exact statistic
 
 Updates and reads replay retained transitions in O(history length) time with bounded storage. [Integrity checks](../domains/telemetry/integrity.blood) validate the first retained checkpoint after eviction, but cannot reconstruct discarded facts. Authenticated storage and a stable series binding remain essential. The [native performance test](../tests/telemetry/performance.blood) enforces zero heap allocations and zero buffer copies during status, append with eviction, retry and aggregation on warmed 256-point series. This budget excludes growth, JSON, adapters and persistence. It gives no wall-clock guarantee.
 
-Run `blood test tests/telemetry tests/state/telemetry --engine native`. [Scenarios](../tests/telemetry/) include record codec round trips, near-maximum values, nonfinite input, clock reversal and fractional rates. [Blood models](../tests/state/telemetry/) require exhaustive `Proved` results and exact counts.
-
-| Model | Finite scope and invariant | States | Edges |
-| --- | --- | ---: | ---: |
-| TelemetryAlarms | Three reports from five bands, both directions, initial alarm states and one or two confirmations. Only uninterrupted qualifying evidence toggles the alarm. | 1,000 | 18,000 |
-| TelemetryCounters | Nine evidence variants, three intervals and two arrival delays. Rate, continuity and retry outcomes agree. | 54 | 702 |
-| TelemetryWindow | Two kinds, three retention sizes, five range starts and three traces. Statistics match the selected readings. | 90 | 1,080 |
-| TelemetryInterfaces | Two formats, twelve payload variants and two link states. Selection and normalized evidence agree. | 48 | 720 |
-| TelemetryIntegrity | Seventeen state variants, two kinds and two retention cases. Reject invalid persisted state before mutation. | 68 | 1,292 |
+Run `blood test tests/telemetry tests/state/telemetry --engine native`. [Scenarios](../tests/telemetry/) include record codec round trips, near-maximum values, nonfinite input, clock reversal and fractional rates. The [telemetry proof synopsis](verification/collection.md#measure-and-retain-performance) and [state checks](../tests/state/telemetry/) cover the finite model scope.
 
 For a shadow comparison, replay paired synthetic reports offline with identical policies, source times and receipt times. Disable notifications and external writes. Compare quality, streak, latched alarm, transition and exact window fractions after every event, including retries, missing data, reset, restart and staleness. Investigate mismatches at the first divergent point before enabling effects. These finite checks do not cover device behavior, transport, authorization or crash recovery. See [verification](verification.md) for the wider gates.
 
@@ -89,10 +81,8 @@ For a shadow comparison, replay paired synthetic reports offline with identical 
 
 The live [series](../domains/telemetry/types.blood) contains typed samples and the decisions the alert rules made when each reading arrived. A query still returns a list of points with units, observation and receipt times, quality and the exact reading. A missing measurement, a measured zero and a counter with no baseline are different observations.
 
-The [monitor registry](../domains/monitoring/registry.blood) stores the series in the `state` field of its encrypted record. `store_series` calls `openmsp.telemetry.retain(series)` and sets the field only after validation succeeds. The result is a single string with [one column per property](../domains/telemetry/columnar.blood). This avoids building thousands of nested objects when a request needs another record from the same company.
+The [monitor registry](../domains/monitoring/registry.blood) stores the series in the `state` field of its encrypted record as a single string with [one column per property](../domains/telemetry/columnar.blood). A missing field, a nested `Series` object or malformed columns cause a 409 conflict after reload. The [restart test](../tests/telemetry/restart.blood) and [command model](../tests/state/monitoring/restart.blood) cover reload rejection and recovery; see the [proof limits](verification/collection.md#measure-and-retain-performance).
 
-After a reload, `recorded_series` passes the string to `openmsp.telemetry.restore`. A missing field, a nested `Series` object or malformed columns cause a 409 conflict. The [restart test](../tests/telemetry/restart.blood) follows a pending threshold through a retry, a second reading and eviction. The [command model](../tests/state/monitoring/restart.blood) checks rejection without writes and recovery from a valid partition. See the [proof limits](verification/collection.md#measure-and-retain-performance).
-
-OpenMSP checks column lengths before indexing, preserves every recorded decision and replays the policy before trusting a saved history. The first point in a truncated series may depend on a discarded predecessor. The [integrity checks](../domains/telemetry/integrity.blood) validate that checkpoint using the evidence still available.
+The first point in a truncated series may depend on a discarded predecessor. The [integrity checks](../domains/telemetry/integrity.blood) validate the checkpoint using the evidence still available but cannot reconstruct discarded facts.
 
 Use a [fresh database and key](architecture.md#storage-protection) for this format. [Verify a restored store](store-recovery.md) before using it. The verifier also checks series for older monitor revisions. Summary records, counter precision and the public history response retain their independent contracts.

@@ -143,9 +143,9 @@ An earlier run with individual writes missed the six-second receipt deadline und
 
 ## How evidence is stored
 
-Each comparison keeps its reference and candidate histories separate. The [storage module](../domains/shadow/storage.blood) groups up to 32 consecutive intervals for a single entity and lane. It stores only populated positions and uses absolute indexes so a missing interval stays missing. The reader checks every column length, slot order and receipt time. It also verifies each observation against the comparison schedule. The store check links each block to its plan, entity, lane and last changed interval.
+Each comparison keeps its reference and candidate histories separate. The [storage contract](../domains/shadow/storage.blood) groups up to 32 consecutive intervals per entity and lane into sparse blocks: only populated positions are stored, using absolute indexes, so a missing interval stays missing. A comparison covers at most 4,096 scheduled intervals. Malformed or inconsistent blocks fail as invalid evidence needing reconciliation rather than appearing as gaps; each block links to its plan, entity, lane and last changed interval.
 
-Each first observation or newly recorded anomaly changes one block revision and appends one journal entry. Each [audit entry](reference/evidence.md#listauditentries) keeps the absolute interval in `seal.member_index`, even after another write to the block. An exact command retry reuses its receipt. To count observations, read the interval pairs or the cancellation totals. The row count in `verify-store` includes the physical blocks.
+Each first observation or newly recorded anomaly changes one block revision and appends one journal entry. Each [audit entry](reference/evidence.md#listauditentries) retains the absolute interval in `seal.member_index`, even after another write to the block. An exact command retry reuses its receipt. To count observations, read the interval pairs or the cancellation totals. The row count in `verify-store` includes the physical blocks. The [format history](store-formats.md#what-changed-in-each-format) records this sparse-block contract.
 
 ## Seal and investigate
 
@@ -181,17 +181,15 @@ The [native scenarios](../tests/shadow/enrolled.blood) also exercise mixed refer
 
 ### Exercise two enrolled poll workers
 
-Run `blood test tests/shadow/gateways tests/state/shadow/enrolled_poll.blood --engine native`. The [gateway fixture](../tests/shadow/gateways/) opens two ephemeral loopback listeners. Each has its own post-quantum transport identity, bearer fixture, worker and pinned monitor. Both workers have only a monitor destination, with orders, actions and timers disabled. Wall time advances in five-second steps while network deadlines use the live monotonic clock.
+Run `blood test tests/shadow/gateways tests/state/shadow/enrolled_poll.blood --engine native`. The [gateway fixture](../tests/shadow/gateways/) drives two synthetic enrolled poll workers over ephemeral loopback listeners. Each has its own post-quantum transport identity, bearer fixture, worker and pinned monitor. Both workers have only a monitor destination, with orders, actions and timers disabled. Business time advances in five-second steps while network deadlines use the live monotonic clock.
 
-An OpenConfig response with the wrong profile revision records a failed poll before the run. Both workers then acquire five aligned intervals from synthetic IETF and OpenConfig sources. The test checks every slot, the two retained histories, independent review, the report after reopening the encrypted database and the audit chain. Both streams still share the Blood evaluator. The [lease model](../tests/state/shadow/enrolled_poll.blood) separately checks disagreement and missing evidence without sending network traffic.
+The run covers five aligned intervals from synthetic IETF and OpenConfig sources and a failed poll before collection. Both streams still share the Blood evaluator, so agreement does not establish an independent implementation. The [enrolled poll model](../tests/state/shadow/enrolled_poll.blood) covers lease, replay and missing-evidence boundaries without network traffic.
 
 ### Compare four monitored ports
 
-Run `blood test tests/shadow/gateways/rehearsal.blood tests/state/shadow/grouped.blood --engine native`. The [collector rehearsal](../tests/shadow/gateways/rehearsal.blood) uses one authenticated loopback listener with distinct IETF and OpenConfig paths and credentials. Each device serves ports named east and west. Four leases share two [RESTCONF reads](restconf.md#share-one-device-reading) per round. There are six rounds, five simulated seconds apart.
+Run `blood test tests/shadow/gateways/rehearsal.blood tests/state/shadow/grouped.blood --engine native`. The [collector rehearsal](../tests/shadow/gateways/rehearsal.blood) uses one authenticated loopback listener with distinct IETF and OpenConfig paths and credentials. Each device serves ports named east and west. Four leases share two [RESTCONF reads](restconf.md#share-one-device-reading) per round over six rounds, five simulated seconds apart.
 
-The devices lose the two ports in opposite orders. The independent reference worker uses a fixed timetable. It submits all four expected conditions together before collection in even rounds and afterwards in odd rounds, then repeats each submission. With two consecutive observations required to change state, the IETF east and OpenConfig west alarms start at 10 seconds and clear at 20 seconds. The other two start at 15 seconds and clear at 25 seconds.
-
-Check all 24 interval pairs against the retained histories. A separate reviewer can confirm the 30-second exercise. The default hour of evidence is still missing. The timetable checks the collector against known outcomes. It does not measure a second vendor’s evaluator or real device latency.
+The devices lose the two ports in opposite orders while an independent reference worker reports a fixed timetable. With two consecutive observations required to change state, the IETF east and OpenConfig west alarms start at 10 seconds and clear at 20 seconds. The other two start at 15 seconds and clear at 25 seconds. A separate reviewer can confirm the 30-second exercise, but the default hour of evidence is still missing. The timetable checks the collector against known outcomes; it does not measure a second vendor’s evaluator or real device latency. The [grouped outcomes model](../tests/state/shadow/grouped.blood) covers missing and missed readings across four ports.
 
 ### Repeat at higher port counts
 
@@ -250,28 +248,9 @@ A schedule can establish whether the comparison counts known transitions correct
 
 ## Verify the rules
 
-Start with [the schedule and assessment engine](../domains/shadow/) and its [transaction adapters](../domains/shadow/workflow/). Run `blood test tests/shadow tests/state/shadow tests/monitoring tests/state/monitored_health.blood tests/state/reference.blood --engine native`. The [scenarios](../tests/shadow/) exercise real monitor transitions, source changes, rollback, retries, paging and independent review. The [models](../tests/state/shadow/) call the same production transitions and require exhaustive `Proved` results and exact counts.
+Run `blood test tests/shadow tests/state/shadow tests/monitoring tests/state/monitored_health.blood tests/state/reference.blood --engine native` from the checkout root.
 
-| Model | Finite scope and invariant | States | Edges |
-| --- | --- | ---: | ---: |
-| DeliveryTrial | Twelve service changes across one or two pages and restart. Evaluate live health, signed coverage, tracking revisions and proof age before reporting complete evidence. | 48 | 672 |
-| MonitoringCriteria | Eight criteria forms across two roles and two pages. Reject unexpected filters, preserve valid time windows and enforce staff access. | 32 | 320 |
-| ConditionCoverage | A monitor in 12 review, replacement and time states, with and without a filter and restart. Only current, confirmed evidence counts. | 48 | 672 |
-| ShadowScope | Two lanes, sixteen plan variants. Only distinct and bounded sources can enroll. | 32 | 544 |
-| GroupedOutcomes | All combinations of four port outcomes. A missing reading on either side makes the run insufficient while a missed alarm stays visible on the affected port. | 256 | 4,096 |
-| ReferenceFrame | Two assigned readings and a second actor. Reject incomplete or mixed intervals, preserve separate times and recheck authority after restart. | 88 | 2,112 |
-| [EvidenceBlocks](../tests/state/shadow/storage.blood) | Six interval positions through slot 4,095, either lane, both anomaly flags, both arrival orders and restart. The first value persists and adjacent gaps stay empty. | 192 | 2,112 |
-| ShadowCapture | Five prior slot states, seven submissions. The initial reading survives every retry. | 35 | 420 |
-| ShadowPatterns | All pairs of four-interval binary traces. Quiet, disagreement and exercised agreement stay distinct. | 256 | 8,192 |
-| ShadowEvidence | Twelve changes in each of five slots on both sides. Bad evidence cannot pass. | 120 | 2,160 |
-| ShadowLatency | Four eligibility states, either lane delayed, four onset and four recovery delays. Timing boundaries are inclusive. | 128 | 1,664 |
-| ShadowAdmission | Ten source conditions and four receipt times. Only a currently bound source can write. | 40 | 560 |
-| ShadowCancellation | Four actors, three observation phases and two revisions. Cancellation preserves evidence without a verdict. | 24 | 192 |
-| ParallelPoll | Four leased poll outcomes across uninterrupted and restarted trials. A failed poll leaves a gap and retries cannot fill two slots. | 8 | 40 |
-| ShadowReview | Eight actor settings, complete or absent evidence and both dispositions. Review never replaces a report. | 32 | 320 |
-| EnrolledScope | Twenty-four source and metric choices before and after reload. Both workers and signal definitions are pinned. Enrolled sources cannot submit manual evidence. | 48 | 1,200 |
-| EnrolledCycle | Nine trial outcomes, either worker arriving first, restart and both decisions. Extra readings continue updating alarms. Gaps, conflicts and drift cannot earn confirmation. | 72 | 864 |
-| EnrolledPoll | Seven delivery scenarios in both arrival orders, with and without reloading during a lease. A failed poll leaves its own lane empty. Replays, stale revisions and other workers cannot edit the result. | 28 | 252 |
+The [shadow scenarios](../tests/shadow/) and [state models](../tests/state/shadow/) are covered by the [parallel monitoring proofs](verification/parallel.md#compare-independent-collectors). The [proof limits](verification.md#what-the-proofs-cover) record the aggregate scope.
 
 An equipment alarm is distinct from a customer notification. This workflow compares collector transitions. It does not assess topology freshness, maintenance suppression or downstream notification delivery. The [maintenance scenario](../tests/shadow/maintenance.blood) checks that suppression and expired topology cannot erase raw disagreement. Test customer impact and routing separately before any operational decision.
 

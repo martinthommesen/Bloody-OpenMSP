@@ -116,30 +116,8 @@ A tie, recognized problem report, negation, removal request or absent match sugg
 
 ## Verify or change the implementation
 
-[Reference OpenMSP search](https://github.com/martinthommesen/openmsp/blob/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba/internal/server/knowledge_search.go) can combine full-text retrieval with an embedding provider. This local implementation uses exact word and spelling evidence. The [command dispatcher](../domains/knowledge.blood) delegates article eligibility to [articles](../domains/knowledge/articles.blood), publication to [publication](../domains/knowledge/publication.blood), withdrawal to [withdrawal](../domains/knowledge/withdrawal.blood), text and offsets to [features](../domains/knowledge/features.blood), scoring to [retrieval](../domains/knowledge/retrieval.blood) and selection to [intent](../domains/knowledge/intent.blood). Keep article visibility ahead of every scoring channel. Never pass a search score to order admission.
+[Reference OpenMSP search](https://github.com/martinthommesen/openmsp/blob/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba/internal/server/knowledge_search.go) can combine full-text retrieval with an embedding provider. This local implementation uses exact word and spelling evidence.
 
-After [setting up Blood](../README.md#build), run the focused native tests and [state checks](verification.md).
-
-```sh
-blood check --all-errors
-blood lint
-blood test tests/knowledge tests/state/knowledge tests/workspace/article.blood tests/workspace/runbooks.blood tests/state/workspace.blood tests/state/catalog_choices.blood --engine native
-blood test tests/workspace/knowledge_filter.blood tests/analysis/preview.blood tests/state/workspace/incident_citation.blood --engine native
-```
-
-Require exhaustive `Proved` verdicts and the exact counts below. The [workspace requests](../tests/workspace/knowledge_filter.blood) check a requester’s results and follow a filtered citation through an edit and a preferences submission. The [incident test](../tests/analysis/preview.blood) checks that a narrower search can succeed after an oversized one fails. See [incident verification](analysis.md#verify-the-behavior) for the citation model.
-
-| Model | Finite scope and invariant | States | Edges |
-| --- | --- | ---: | ---: |
-| [ArticleFilterModel](../tests/state/knowledge/filter.blood) | Eight type inputs × four visits. A substitute reader checks the list and search commands. Stale pages and appearance changes keep the selection. Invalid input and denied reads fail. See the [workspace proof limits](verification/workspace.md#send-files-and-browse-records). | 32 | 128 |
-| [ArticleBoundary](../tests/state/knowledge/access.blood) | Four reader roles × ten origin, identity and audience cases. List, detail, search and intent agree. | 40 | 480 |
-| [ArticlePublication](../tests/state/knowledge/publication.blood) | Seven review cases × two source audiences × retry. An edit preserves omitted visibility and only current, reviewed copies publish once. | 28 | 252 |
-| [Withdrawal](../tests/state/knowledge/withdrawal.blood) | Seventeen command and record conditions × two source states. Withdrawal requires a reviewed provider copy and a visible reason. Only a fresh promotion can publish another copy. | 34 | 612 |
-| [RunbookReview](../tests/state/knowledge/review.blood) | Two workspace actions × six review variants. Only complete, explicit owner confirmation at the current revision changes the provider library. | 12 | 84 |
-| [ArticleRanking](../tests/state/knowledge/ranking.blood) | Five passages × four weight choices × spelling × script × result limit. Search and intent quote the same UTF-8 span without double-counting repeated triples. | 160 | 1,760 |
-| [RetrievalBoundary](../tests/state/knowledge/settings.blood) | Ten request shapes × two commands. Both validate settings without changing data. | 20 | 220 |
-| [Recommendation](../tests/state/knowledge/intent.blood) | Ten offering states × four utterances × five confirmation cases. Only a current, supported, unambiguous choice accepts valid pinned input. | 200 | 3,600 |
-| [ConfirmedChoices](../tests/state/knowledge/choices.blood) | Four choice lists × six supplied or omitted values × required or optional. Ready drafts retain each explicit value through ordering and retry. | 48 | 432 |
-| [ArticleSource](../tests/state/knowledge/detach.blood) | Seven source edits × two roles × current or stale version. Only a current, authorized edit can unlink a ticket. Omitted service links survive. | 28 | 224 |
+The [knowledge state models](../tests/state/knowledge/), [search checks](../tests/knowledge/) and [workspace requests](../tests/workspace/knowledge_filter.blood) are covered by the [knowledge and catalog proofs](verification/orders.md#review-releases-and-handle-delayed-replies). The [proof limits](verification.md#what-the-proofs-cover) record the aggregate scope.
 
 These proofs cover the declared data and actions. They do not measure retrieval accuracy on real customer text, guarantee removal of sensitive details or prove correctness for arbitrary languages and catalogs.

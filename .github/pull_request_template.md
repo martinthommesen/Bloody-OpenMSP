@@ -1,19 +1,15 @@
-## Summary
+## Outcome
 
-<!-- Show the change with one short call tree, component tree or diff sketch.
-Link the issue. Use a closing keyword only for a complete fix. -->
+What can someone do now? Link the issue if relevant.
 
-## Evidence
+## Deliverables
 
-- **Before:** <!-- Describe the observed behavior and revision. -->
-  **After:** <!-- Repeat the observation. Include the Blood test, state check, results and limits. -->
+What changed to make that possible?
 
-<!-- Use synthetic examples. Omit secrets and private reports. -->
+## Acceptance criteria and evidence
 
-## Merge Danger
+| Expected behavior | Check and observed result |
+| --- | --- |
+| | |
 
-**Door:** <!-- one-way or two-way. Explain rollback or recovery if needed. -->
-
-**Blast Radius:** <!-- Name the affected area in one word. -->
-
-<!-- Who could see a change, and what could go wrong? -->
+## Material risks and recovery

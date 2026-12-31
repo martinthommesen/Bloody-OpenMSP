@@ -184,11 +184,11 @@ Set up the database in [Bash](../README.md#try-a-private-local-database) or [Pow
 
 [Runtime settings](runtime.md#settings) cover the listener, database key, access bindings, session duration and capacity. The demo ignores private store settings.
 
-Each login gets a fresh handle, a separate submission token and a fixed expiry. The server stores a digest of the handle and the principal in memory. Sign-out invalidates the handle. A restart ends all sessions. Browser writes require both a valid form token and the configured origin, except sign-in which verifies origin before a session exists. The browser never needs to read the session cookie. Command API callers still use bearer credentials.
+Each login gets a fresh handle, a separate submission token and a fixed expiry. Sign-out invalidates the handle. A restart ends all sessions. Browser writes require both a valid form token and the configured origin, except sign-in which verifies origin before a session exists. The browser never needs to read the session cookie. Command API callers still use bearer credentials.
 
 A private process admits up to 512 sessions by default, with up to eight for one tenant, actor and role across all devices. The same actor name at another company has a separate allowance. Set [both limits](runtime.md#settings) for your deployment. A process with one slot can serve just one signed-in user at a time.
 
-Sign in again from the same active session to replace it without using another slot. A failed replacement leaves that session usable. Switching users or roles requires a free slot. A successful switch ends this browser’s previous session, so forms from an earlier role stop working. We check both limits under the session lock, after removing expired sessions. A full process returns 503. If there is space but you have reached your own limit, you get 429. In either case, sign out on another device or wait for an existing session to expire. Closing the tab leaves the session active.
+Sign in again from the same active session to replace it without using another slot. A failed replacement leaves that session usable. Switching users or roles requires a free slot. A successful switch ends this browser’s previous session, so forms from an earlier role stop working. A full process returns 503. If there is space but you have reached your own limit, you get 429. In either case, sign out on another device or wait for an existing session to expire. Closing the tab leaves the session active. See [workspace verification](verification/workspace.md) for session, origin and capacity checks.
 
 | Identity | Starting page and access |
 | --- | --- |
@@ -207,9 +207,9 @@ If a local sign-in returns you to the form, open the exact `http://127.0.0.1` ad
 
 If you see **Sign-in failed** (401), check your access key. Ask your administrator for help if it still fails. A 429 with `Retry-After` tells you how many seconds to wait, rounded up. Trying early never extends the wait. You can retry as soon as the wait ends. Your open sessions keep working.
 
-Each private server process counts failed sign-ins across all browsers. By default, five failures pause sign-ins for 30 seconds, even if you change browsers or clear cookies. The server also counts failures for each browser with a recognized retry cookie. Reaching either limit starts the same pause. The application receives no trusted client address from the listener, so everyone using that process can experience the pause.
+Each private server process counts failed sign-ins across all browsers. By default, five failures pause sign-ins for 30 seconds, even if you change browsers or clear cookies. The server also counts failures for each browser with a recognized retry cookie. Reaching either limit starts the same pause. Everyone using that process can experience the pause.
 
-The random, secure, HTTP-only retry cookie grants no access. The server stores a digest, a count and deadlines. It never indexes failures by the submitted key. Successful authentication clears only the caller’s live retry record and leaves the process count and other browsers’ records intact. An already-expired record can remain, bounded by capacity, for lazy reuse until a later sign-in reuses its slot. Each count expires after five idle minutes by default. The process and the browser that started a pause can count from zero at its deadline. Other browsers keep their own counts until success or idle expiry.
+The random, secure, HTTP-only retry cookie grants no access. The server never indexes failures by the submitted key. Successful authentication clears only the caller’s live retry record and leaves the process count and other browsers’ records intact. Each count expires after five idle minutes by default. The process and the browser that started a pause can count from zero at its deadline. Other browsers keep their own counts until success or idle expiry. See [sign-in retry checks](verification/workspace.md).
 
 Viewing the form alone cannot reserve a slot indefinitely. If every slot has a recent failure, a browser without a recognized cookie gets a 429 before the server checks the key. This adds no failures. Tracked browsers can still sign in unless a pause is active. A successful sign-in or an expired count frees room. Reload the sign-in page when the wait ends.
 
@@ -223,21 +223,13 @@ Open **Directory** to set the portal name and color, change approval rules, orga
 
 **Assign to me** puts the signed-in actor on the current work item. The browser supplies the work reference and the version the operator saw. The application gets the actor from the session.
 
-1. [The HTTP adapter](../workspace/http.blood) verifies the origin, session and submitted token. [Form rules](../workspace/http/forms.blood) select the field count, byte limit and upload type. [Navigation](../workspace/navigation.blood) checks access to the screen and the selected company.
-2. [The work form](../workspace/work.blood) chooses `UpdateWorkItem`. [FormActions](../workspace/commands.blood) supplies the session actor, selected company and submitted action key. [The command boundary](../application/command.blood) checks authority before replay. [The domain](../domains/work.blood) checks record visibility and revision. [Storage](../adapters/database/transactions.blood) commits the change with its receipt and journal entry or rolls back the transaction.
+1. The request must pass the origin, session and submitted-token checks. The screen’s form rules set the field count, byte limit and upload type; navigation checks access to the screen and selected company. See [workspace checks](verification/workspace.md).
+2. The work form submits `UpdateWorkItem` with the session actor, selected company and submitted action key. Authority is checked before replay, then record visibility and revision. The change commits with its receipt and journal entry or rolls back. See [workspace command checks](../tests/state/workspace_commands.blood), [command retries](../tests/state/retry.blood) and the [execution path](architecture.md#from-caller-to-commit).
 3. A 303 response sends the browser to a fresh read. [The queue](../domains/queue.blood) computes counts **after** visibility and search filters, **before** slicing the current page. Select **Mine** to see the newly assigned work.
 
 The [screen handler](../workspace/http/screens.blood) keeps submissions, attachments and report downloads separate from rendering. Only a page read can redirect a responder to **Support access** after the server confirms that the company requires a ticket. A failed download or update keeps its error.
 
-To change this behavior, run `blood test tests/state/workspace.blood tests/state/screen_policy.blood --engine native` and `blood test tests/workspace.blood tests/workspace/ticket_access.blood` from the repository root. The [finite models](verification.md) include typed role checks and the real HTTP router. Add a new transition case before changing a rule. Use [Blood's restricted HTML element builder](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/html) for options inside a select. The [Choice renderer](../workspace/components/elements.blood) keeps the option values and labels escaped.
-
-The [help workflow](../workspace/help/protocol.blood) submits questions by POST. It asks `RouteConversationalIntent` for a suggestion, then sends the chosen ID, revision digest and explicit field values for review. [Article links](../workspace/components/help/views.blood) carry the cited version. [Order review](../workspace/components/help/review.blood) displays typed inputs and sends their original strings to the ordinary catalog form. Tickets use the existing new-work form. Keep both final writes on these authorized paths so a retry keeps its original intent.
-
-The [guided HTTP scenarios](../tests/workspace/guided.blood) exercise both roles, article updates, stale service choices and personal settings. To verify a change, run the [state models](verification.md) with the HTTP cases.
-
-```sh
-blood test tests/workspace/guided.blood tests/state/guided tests/state/workspace.blood tests/catalog/forms.blood tests/state/catalog_choices.blood --engine native
-```
+The [help workflow](../workspace/help/protocol.blood) submits questions by POST. It obtains a suggestion, then sends the chosen ID, revision digest and explicit field values for review. [Article links](../workspace/components/help/views.blood) carry the cited version. [Order review](../workspace/components/help/review.blood) sends the original strings to the catalog form. Tickets use the new-work form. The [HTTP scenarios](../tests/workspace/guided.blood) cover stale choices, draft edits and retries.
 
 ## Operating limits
 

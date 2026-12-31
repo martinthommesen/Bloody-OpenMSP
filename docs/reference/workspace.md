@@ -34,7 +34,9 @@ Pass `id_or_display_key` to read one visible `work_item`. Running timers reflect
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `work_items`. Narrow the result with `search_query`, `kinds`, `lifecycle_states`, assignment, requester, impacted service or `only_sla_breached`. Use arrays for both classification filters. Omission and empty arrays leave that filter open. For queue counts and priority filtering, choose `queue` from `open`, `mine`, `unassigned` and `closed`. Then `sort` accepts `priority` (default), `newest`, `updated` or `deadline`.
+Returns a page of `work_items`. `search_query`, `assigned_team_id`, `assignee_pseudonym_id`, `requester_pseudonym_id` and `impacted_cfs_uri` take strings. An empty string leaves that filter open. `only_sla_breached` takes a Boolean and defaults to `false`. A supplied `null` or wrong type returns `400 invalid_argument` even when no records match.
+
+Use arrays for `kinds` and `lifecycle_states`. Omission and empty arrays leave that filter open. For queue counts and priority filtering, choose `queue` from `open`, `mine`, `unassigned` and `closed`. Then `sort` accepts `priority` (default), `newest`, `updated` or `deadline`.
 
 ## UpdateWorkItem
 
@@ -89,7 +91,7 @@ Remove one relationship by `link_id`. The operation checks both work items and p
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-Supply `work_item_id`, `filename`, `visibility` and standard base64 `data`. Add `content_type` if known. Use `MSP_INTERNAL` for a provider ticket linked to a service case. The server checks size, file format and any supplied digest before saving. For a controller log beginning with `BMC`, specify `text/plain` and supply UTF-8 text. Returns `attachment_id` and the verified `upload_status`.
+Supply `work_item_id`, `filename`, `visibility` and standard base64 `data`. Add `content_type` if known. Use `MSP_INTERNAL` for a provider ticket linked to a service case. The server checks size, file format and any supplied digest before saving. For a `BMC` controller log, send UTF-8 text as `.log` or `.txt`; the service stores it as `text/plain`. Returns `attachment_id` and the verified `upload_status`.
 
 ## CreateAttachmentUploadUrl
 

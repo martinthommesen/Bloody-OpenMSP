@@ -17,6 +17,26 @@ priv fn evidence_fixture() -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Ra
     s
 }
 
+priv fn append_legacy_provisioning(s: Server) -> str needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let key = std.crypto.SipKey.random() ?? fail conflict("missing test entropy")
+    let db = bsqlite.Database.open_rw_with_key(s.path,key)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let data = read_partition(mut db,s.secret,"acme")?
+    let previous = if data.journal.is_empty() { data.archived.head.clone() } else { data.journal[data.journal.len()-1].hash.clone() }
+    let change = Change {
+        tenant_id:"acme",tenant_seq:data.sequence()+1,occurred_at:1800000000,
+        actor:digest("retired synthetic credential"),operation:Operation.ProvisionGroup.wire(),
+        collection:"group",entity_id:"legacy-private-id",deleted:false,
+        payload_hash:digest("legacy synthetic payload"),previous_hash:previous
+    }
+    let hash = digest(std.json.encode(change))
+    data.journal.push(Entry { change:change,hash:hash.clone() })
+    write_partition(mut db,s.secret,"acme",data)?
+    let _ = db.exec("COMMIT")?
+    hash
+}
+
 priv fn evidence_login(account: str) -> str needs { http.App } fails { Fault } {
     form_cookie(http.call_req(form_request("/login","key=$account")))?
 }
@@ -90,6 +110,29 @@ test "workspace audit verifies journal ranges, seals only reviewed entries and i
             let closed = visit(EVIDENCE_HOME,manager).body_text()?
             assert closed.contains("No entries waiting") && !closed.contains("seal-batch")
             assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+        }
+    }
+}
+
+test "audit summary shows only public attribution and omits private row, SCIM and legacy credential material" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = evidence_fixture()?
+        let credential = test_owner(s,.CreateScimToken,field("ttl_seconds",60u64))?
+        let token = credential.require("plaintext_bearer_token")?
+        let token_id = credential.require("token_id")?
+        let legacy_hash = append_legacy_provisioning(s)?
+        provide { Web(s.clone()) } {
+            let account = parse(r#"{"userName":"audit-private-login","externalId":"audit-private-external"}"#)?
+            let created = http.call_req(http.TestReq.post("/scim/v2/Users").json(account).bearer(token))
+            assert created.error.is_none() && created.status == 201
+            let user_id = created.json<Doc>()?.require("id")?
+            let reviewer = evidence_login("reviewer-login")?
+            let page = visit(EVIDENCE_HOME,reviewer).body_text()?
+            assert page.contains("ProvisionUser") && page.contains("SCIM credential") && page.contains(token_id)
+            assert page.contains("ProvisionGroup") && page.contains("Credential attribution unavailable for this entry.") && page.contains(legacy_hash)
+            assert !page.contains(token) && !page.contains(digest(token)) && !page.contains(user_id) && !page.contains("audit-private-login") && !page.contains("audit-private-external")
+            assert !page.contains(digest("retired synthetic credential")) && !page.contains("legacy-private-id") && !page.contains(digest("legacy synthetic payload"))
         }
     }
 }
