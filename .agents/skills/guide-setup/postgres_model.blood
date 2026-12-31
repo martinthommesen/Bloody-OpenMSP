@@ -222,6 +222,175 @@ test "fresh alarm entry control requires two uncached direct passes and the live
         assert !entry_passed(bad)
     }
 }
+@derive(Copy,Eq,Hash,Show)
+priv enum ControlRaw {
+    NoToken, Success, Valid(ControlFailure), Unknown, Malformed, Duplicate, Conflict, Oversized
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ControlDiagnosticCase {
+    priv present: bool = true
+    priv exit_zero: bool = true
+    priv raw: ControlRaw = .Valid(.ControlPreflight)
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ControlDiagnosticStep { Present, ExitZero, Choose(ControlRaw) }
+
+@derive(Copy)
+priv struct ControlDiagnosticModel {}
+
+priv fn control_raw_values() -> Vec<ControlRaw> {
+    let out: Vec<ControlRaw> = []
+    out.push(.NoToken)
+    out.push(.Success)
+    for failure in ControlFailure.values() { out.push(.Valid(failure)) }
+    out.push(.Unknown)
+    out.push(.Malformed)
+    out.push(.Duplicate)
+    out.push(.Conflict)
+    out.push(.Oversized)
+    out
+}
+
+priv fn control_raw_text(raw: ControlRaw) -> str {
+    match raw {
+        .NoToken => "query-v2 test scope=reaching\nopenmsp.fresh alarm commands check qualification before selecting a pre-existing scope (depth 0, Direct) native\n  fail cases=1\n"
+        .Success => entry_fixture()
+        .Valid(failure) => "query-v2 test scope=reaching\n${QUALIFICATION_FAILURE_PREFIX}${control_failure_token(failure)}\n"
+        .Unknown => "${QUALIFICATION_FAILURE_PREFIX}UNKNOWN\n"
+        .Malformed => "${QUALIFICATION_FAILURE_PREFIX}CONTROL_PREFLIGHT \n"
+        .Duplicate => "${QUALIFICATION_FAILURE_PREFIX}CONTROL_PREFLIGHT\n${QUALIFICATION_FAILURE_PREFIX}CONTROL_PREFLIGHT\n"
+        .Conflict => "${QUALIFICATION_FAILURE_PREFIX}CONTROL_PREFLIGHT\n${QUALIFICATION_FAILURE_PREFIX}OWNER_SQL\n"
+        .Oversized => {
+            let text = "${QUALIFICATION_FAILURE_PREFIX}CONTROL_PREFLIGHT\n"
+            text.push(std.text.repeat("x",CONTROL_DIAGNOSTIC_LIMIT))
+            text
+        }
+    }
+}
+
+priv fn expected_control_result(c: ControlDiagnosticCase) -> ControlResultClass {
+    if !c.present { return .ChildFailed }
+    if c.exit_zero {
+        match c.raw {
+            .Success => .Success
+            _ => .ReceiptMismatch
+        }
+    } else {
+        match c.raw {
+            .Valid(failure) => .Stage(failure)
+            _ => .ChildFailed
+        }
+    }
+}
+
+priv fn control_diagnostic_agrees(c: ControlDiagnosticCase) -> bool {
+    let raw = control_raw_text(c.raw)
+    let status: std.sys.Exit = if c.exit_zero { .Code {code:0} } else { .Code {code:1} }
+    let output: Option<std.sys.Output> = if c.present {
+        .Some(std.sys.Output { status,stdout:raw,stderr:"",timed_out:false })
+    } else { .None }
+    let actual = control_classification(output)
+    if actual != expected_control_result(c) { return false }
+    match actual {
+        .Success => control_failure_message(actual).is_none()
+        .Stage(failure) => control_failure_message(actual) == .Some("PostgreSQL alarm entry qualification failed at ${control_failure_token(failure)}.")
+        .ChildFailed => control_failure_message(actual) == .Some(CONTROL_CHILD_FAILED.clone())
+        .ReceiptMismatch => control_failure_message(actual) == .Some(CONTROL_RECEIPT_MISMATCH.clone())
+    }
+}
+
+impl verify.Named<ControlDiagnosticStep> for ControlDiagnosticModel {
+    fn action_name(_m: Self,a: ControlDiagnosticStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ControlDiagnosticCase,ControlDiagnosticStep> for ControlDiagnosticModel {
+    fn init(_m: Self,mut out: Vec<ControlDiagnosticCase>) { out.push(ControlDiagnosticCase {}) }
+    fn actions(_m: Self,_s: ControlDiagnosticCase,mut out: Vec<ControlDiagnosticStep>) {
+        out.push(.Present)
+        out.push(.ExitZero)
+        for raw in control_raw_values() { out.push(.Choose(raw)) }
+    }
+    fn step(_m: Self,s: ControlDiagnosticCase,a: ControlDiagnosticStep) -> Option<ControlDiagnosticCase> {
+        let next = s
+        match a {
+            .Present => next.present = !s.present
+            .ExitZero => next.exit_zero = !s.exit_zero
+            .Choose(raw) => next.raw = raw
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ControlDiagnosticCase,mut errors: Vec<verify.FailureId>) {
+        if !control_diagnostic_agrees(s) {
+            errors.push(verify.FailureId.invariant("PostgresControlDiagnostic",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "qualification failure parser accepts only one exact closed token and reports fixed diagnostics" {
+    let prefix = QUALIFICATION_FAILURE_PREFIX
+    let first = ControlFailure.ControlPreflight
+    let second = ControlFailure.OwnerSql
+    for failure in ControlFailure.values() {
+        let token = control_failure_token(failure)
+        let line = "$prefix$token"
+        assert qualification_failure(line) == .Some(failure)
+        assert qualification_failure("header\n$line\ntrailer") == .Some(failure)
+        assert qualification_failure("header\n$line\n") == .Some(failure)
+        assert classify_control(true,false,"$line\n") == .Stage(failure)
+        assert classify_control(true,true,"$line\n") == .ReceiptMismatch
+        assert control_failure_message(.Stage(failure)) == .Some("PostgreSQL alarm entry qualification failed at $token.")
+        assert control_failure_from_token(token) == .Some(failure)
+    }
+    let line = "$prefix${control_failure_token(first)}"
+    let other = "$prefix${control_failure_token(second)}"
+    assert qualification_failure("$prefix\n") == .None
+    assert qualification_failure("$prefix UNKNOWN\n") == .None
+    assert qualification_failure("$line\n$line\n") == .None
+    assert qualification_failure("$line\n$other\n") == .None
+    assert qualification_failure("$line extra\n") == .None
+    assert qualification_failure("$line\r\n") == .None
+    assert qualification_failure("  $line\n") == .None
+    assert qualification_failure("prefix$line\n") == .None
+    assert qualification_failure(control_raw_text(.Oversized)) == .None
+    let boundary = "$line\n${std.text.repeat("x",CONTROL_DIAGNOSTIC_LIMIT-line.len()-1)}"
+    assert boundary.len() == 65536 && classify_control(true,false,boundary) == .Stage(first)
+    assert classify_control(true,false,"${boundary}x") == .ChildFailed
+    let large = std.text.repeat("noise\n",5000)
+    assert qualification_failure("${large}${line}\n${large}") == .Some(first)
+    assert control_classification(.None) == .ChildFailed
+    assert classify_control(true,false,"") == .ChildFailed
+    assert classify_control(true,true,entry_fixture()) == .Success
+    assert classify_control(true,true,entry_fixture().replace("=2","=1")) == .ReceiptMismatch
+    assert classify_control(true,false,entry_fixture()) == .ChildFailed
+    assert control_failure_message(.Success).is_none()
+    assert control_failure_message(.ChildFailed) == .Some(CONTROL_CHILD_FAILED.clone())
+    assert control_failure_message(.ReceiptMismatch) == .Some(CONTROL_RECEIPT_MISMATCH.clone())
+}
+
+test "qualification failure tokens align with the Linux test source" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("../../tests/postgres/qualification.blood")?
+        assert source.contains("OPENMSP_QUALIFICATION_FAILURE=")
+        for failure in ControlFailure.values() {
+            assert source.contains(control_failure_token(failure))
+        }
+        for call in ["qualification_failure(.ControlPreflight)","qualification_failure(.OwnerSql)","qualification_failure(.Direct409)","qualification_failure(.TenantScope)","qualification_failure(.TenantReset)","qualification_failure(.DirectoryScope)","qualification_failure(.DirectoryReset)","qualification_failure(.EmptyTenantScope)","qualification_failure(.EmptyTenantReset)","qualification_failure(.EmptyDirectoryScope)","qualification_failure(.EmptyDirectoryReset)","qualification_failure(.Supported409)","qualification_failure(.PostEmpty)","qualification_failure(.FinalGate)","qualification_failure(.Profile)"] {
+            assert source.contains(call)
+        }
+        let after_gate = source.split("openmsp.postgres.control_final_gate").get(1) ?? ""
+        assert after_gate.contains("PostgreSQL alarm entry qualification verified.")
+    }
+}
+
+test "model: closed qualification failure parser accepts one exact token and fixed diagnostics" {
+    let spec = verify.spec<ControlDiagnosticModel,ControlDiagnosticCase,ControlDiagnosticStep>(ControlDiagnosticModel {})
+    let run = spec.try_explore(.{ name:"PostgresControlDiagnostic",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 88 && run.space.generated_edges() == 2112
+}
+
 
 priv fn measured_fixture(last_v25_us: u64 = 12,last_record_us: u64 = 12) -> str {
     let report = Measurements {

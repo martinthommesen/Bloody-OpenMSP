@@ -281,6 +281,14 @@ priv fn output(cmd: std.sys.Command,deadline: u64,stop: std.sync.Atomic<u64>,
     if !trimmed { return .Some(result.stdout) }
     .Some(result.stdout.trim().clone())
 }
+priv fn control_output(cmd: std.sys.Command,deadline: u64,stop: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>) -> Option<std.sys.Output>
+    needs { std.sys.Process,std.sys.Clock,std.sys.Signals } {
+    let result = run_bounded(cmd,deadline,stop,watch) ?? return .None
+    if result.timed_out || !result.stderr.is_empty() { return .None }
+    .Some(result)
+}
+
 
 priv fn supported_pair(source: str,target: str) -> bool {
     (source == "17.12" && (target == "17.12" || target == "18.7")) ||
@@ -601,6 +609,105 @@ priv fn entry_passed(raw: str) -> bool {
     let expected = "${header}PostgreSQL alarm entry qualification verified.\n\n$summary"
     raw == expected || raw == "$expected\n"
 }
+priv const QUALIFICATION_FAILURE_PREFIX: str = "OPENMSP_QUALIFICATION_FAILURE="
+priv const CONTROL_DIAGNOSTIC_LIMIT: u64 = 65536u64
+priv const CONTROL_CHILD_FAILED: str = "PostgreSQL alarm entry qualification child failed without a closed stage diagnostic."
+priv const CONTROL_RECEIPT_MISMATCH: str = "PostgreSQL alarm entry qualification output receipt mismatch."
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ControlFailure {
+    ControlPreflight, OwnerSql, Direct409, TenantScope, TenantReset,
+    DirectoryScope, DirectoryReset, EmptyTenantScope, EmptyTenantReset,
+    EmptyDirectoryScope, EmptyDirectoryReset, Supported409, PostEmpty, FinalGate, Profile
+}
+
+priv fn control_failure_token(failure: ControlFailure) -> str {
+    match failure {
+        .ControlPreflight => "CONTROL_PREFLIGHT"
+        .OwnerSql => "OWNER_SQL"
+        .Direct409 => "DIRECT_409"
+        .TenantScope => "TENANT_SCOPE"
+        .TenantReset => "TENANT_RESET"
+        .DirectoryScope => "DIRECTORY_SCOPE"
+        .DirectoryReset => "DIRECTORY_RESET"
+        .EmptyTenantScope => "EMPTY_TENANT_SCOPE"
+        .EmptyTenantReset => "EMPTY_TENANT_RESET"
+        .EmptyDirectoryScope => "EMPTY_DIRECTORY_SCOPE"
+        .EmptyDirectoryReset => "EMPTY_DIRECTORY_RESET"
+        .Supported409 => "SUPPORTED_409"
+        .PostEmpty => "POST_EMPTY"
+        .FinalGate => "FINAL_GATE"
+        .Profile => "PROFILE"
+    }
+}
+
+priv fn control_failure_from_token(token: str) -> Option<ControlFailure> {
+    match token {
+        "CONTROL_PREFLIGHT" => .Some(.ControlPreflight)
+        "OWNER_SQL" => .Some(.OwnerSql)
+        "DIRECT_409" => .Some(.Direct409)
+        "TENANT_SCOPE" => .Some(.TenantScope)
+        "TENANT_RESET" => .Some(.TenantReset)
+        "DIRECTORY_SCOPE" => .Some(.DirectoryScope)
+        "DIRECTORY_RESET" => .Some(.DirectoryReset)
+        "EMPTY_TENANT_SCOPE" => .Some(.EmptyTenantScope)
+        "EMPTY_TENANT_RESET" => .Some(.EmptyTenantReset)
+        "EMPTY_DIRECTORY_SCOPE" => .Some(.EmptyDirectoryScope)
+        "EMPTY_DIRECTORY_RESET" => .Some(.EmptyDirectoryReset)
+        "SUPPORTED_409" => .Some(.Supported409)
+        "POST_EMPTY" => .Some(.PostEmpty)
+        "FINAL_GATE" => .Some(.FinalGate)
+        "PROFILE" => .Some(.Profile)
+        _ => .None
+    }
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ControlResultClass { Success, Stage(ControlFailure), ChildFailed, ReceiptMismatch }
+
+priv fn qualification_failure(raw: str) -> Option<ControlFailure> {
+    if raw.len() > CONTROL_DIAGNOSTIC_LIMIT { return .None }
+    let found: Option<ControlFailure> = .None
+    let count: u64 = 0
+    for line in raw.split("\n") {
+        let token = line.strip_prefix(QUALIFICATION_FAILURE_PREFIX) ?? continue
+        count += 1
+        if count != 1 { return .None }
+        let parsed = control_failure_from_token(token) ?? return .None
+        found = .Some(parsed)
+    }
+    if count != 1 { return .None }
+    found
+}
+
+priv fn classify_control(present: bool,exit_zero: bool,raw: str) -> ControlResultClass {
+    if !present { return .ChildFailed }
+    if exit_zero {
+        if entry_passed(raw) { return .Success }
+        return .ReceiptMismatch
+    }
+    match qualification_failure(raw) {
+        .Some(failure) => .Stage(failure)
+        .None => .ChildFailed
+    }
+}
+
+priv fn control_classification(result: Option<std.sys.Output>) -> ControlResultClass {
+    match result {
+        .None => .ChildFailed
+        .Some(output) => classify_control(true,(output.status is .Code {code:0}),output.stdout)
+    }
+}
+
+priv fn control_failure_message(outcome: ControlResultClass) -> Option<str> {
+    match outcome {
+        .Success => .None
+        .Stage(failure) => .Some("PostgreSQL alarm entry qualification failed at ${control_failure_token(failure)}.")
+        .ChildFailed => .Some(CONTROL_CHILD_FAILED.clone())
+        .ReceiptMismatch => .Some(CONTROL_RECEIPT_MISMATCH.clone())
+    }
+}
+
 
 // The opt-in test prints timings. Re-encode a closed result so command
 // diagnostics, database values and extra fields cannot reach the caller.
@@ -675,6 +782,7 @@ priv struct Inventory {
 priv struct Progress {
     priv baseline: Option<Inventory> = .None
     priv report: str = ""
+    priv control_failure: Option<ControlResultClass> = .None
 }
 
 priv fn inventory(raw: str,identity: str,tests: u64) -> Option<Inventory> {
@@ -697,6 +805,14 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64
     for stage in Stage.values() {
         if !needed(phase,stage) { continue }
         if trial_stopped(deadline,stop,watch) { fail stage }
+        if stage == .Control {
+            let result = control_output(stage_command(t,phase,stage),deadline,stop,watch)
+            if trial_stopped(deadline,stop,watch) { fail stage }
+            let outcome = control_classification(result)
+            if outcome is .Success { continue }
+            progress.control_failure = .Some(outcome)
+            fail stage
+        }
         let raw = output(stage_command(t,phase,stage),deadline,stop,watch,
             !(stage is .Controls | .Control | .Live | .Rollback | .Dump | .Restore)) ?? fail stage
         if trial_stopped(deadline,stop,watch) { fail stage }
@@ -799,6 +915,16 @@ priv fn run_phase(t: Trial,phase: Phase,mut progress: Progress,deadline: u64,
         qualification(t,phase,mut progress,deadline,halt,watch) catch {
             stage => {
                 std.sys.Stdio.eprintln("PostgreSQL alarm comparison failed at ${std.text.show(phase)} ${std.text.show(stage)}.")
+                if stage == .Control {
+                    match progress.control_failure {
+                        .Some(outcome) => {
+                            if control_failure_message(outcome) is .Some(message) {
+                                std.sys.Stdio.eprintln(message)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
                 0u64
             }
         }
