@@ -1,0 +1,79 @@
+namespace openmsp
+
+priv fn compare_reopened_carrier(mut t: Tx,c: CarrierControl,changed: bool)
+    needs { std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts,std.sim.ClockCtrl } fails { Fault,bsqlite.Error,std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("carrier-control")?
+    defer dir.close_quiet()
+    std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+    let server = transport_fixture(dir.join("service.db")?)?
+    flush_segment_fixture(server.path,t.data)?
+    let attempts = c.meter.read<Vec<Doc>>("supplier_claim_attempts")?
+    assert attempts.len() == 5
+    t.who = period_owner("alternate")
+    let first = Doc {}
+    let saved = Doc {}
+    for event in attempts {
+        let b = controlled_branch(c,event.require("site")?)?
+        t.now = event.time("at")?
+        std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+        let input = event.read<Doc>("input")?
+        let key = event.require("idempotency_key")?
+        let repeat = event.text("attempt_id") == "claim-retry-same-key"
+        let q = if repeat { first.clone() } else { decision_request(mut t,b.site,b.period,input)? }
+        q.set("idempotency_key",key)
+        assert q.child("input").ordered() == input.ordered()
+        let before = std.json.encode(reopen_segment_fixture(server.path,.Complete)?)
+        let result = try run_command(server.path,server.secret,t.who,.ProposePeriodRemedy,q)
+        t.data = reopen_segment_fixture(server.path,.Complete)?
+        if event.text("attempt_id") == "claim-first" {
+            let .Ok(reply) = result else { fail conflict("the warehouse claim was refused") }
+            first = q
+            saved = reply
+        } else {
+            if repeat {
+                assert q.ordered() == first.ordered() && result is .Ok(reply) && reply.ordered() == saved.ordered()
+            } else {
+                assert result is .Err(e) && e.status == event.read<u64>("http_status")?
+            }
+            assert std.json.encode(t.data) == before
+        }
+    }
+    let mismatches = Doc {}
+    for site in c.sites {
+        let code = site.require("code")?
+        let b = controlled_branch(c,code)?
+        let q = field("site_id",b.site)
+        q.set("decision_id",b.period)
+        let view = test_owner(server,.GetServiceDecision,q)?.child("decision")
+        assert view.require("site_id")? == b.site && view.require("service_id")? == b.delivery.require("id")?
+        mismatches.toggle(code,!carrier_matches(view,c.expected.read<Doc>(code)?)?)
+        if changed && code == "store" {
+            assert view.text("status") == "UNRESOLVED" && view.child("details").text("comparison") == "CONTRADICTORY"
+            assert !view.child("details").has("selected") && view.items("finance").is_empty()
+        }
+    }
+    let expected = if changed { c.variation.child("expected").read<Doc>("mismatch_by_site")? }
+        else { parse(r#"{"warehouse":false,"store":false,"clinic":false,"depot":false}"#)? }
+    assert mismatches.ordered() == expected.ordered()
+    assert t.all("site_bill").is_empty() && test_owner(server,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+}
+
+test "independent April carrier reports match the answer key after reopen with one supplier claim" {
+    provide { std.sys.Host } {
+        let t = period_base()
+        let c = carrier_network(mut t)?
+        feed_carrier(mut t,c,false)?
+        carrier_review(mut t,c,false)?
+        provide { std.sim.SimClockStore,std.sim.SimClock } { compare_reopened_carrier(mut t,c,false)? }
+    }
+}
+
+test "moving only the witness end by one minute flags only the reopened store and withholds its credit" {
+    provide { std.sys.Host } {
+        let t = period_base()
+        let c = carrier_network(mut t)?
+        feed_carrier(mut t,c,true)?
+        carrier_review(mut t,c,true)?
+        provide { std.sim.SimClockStore,std.sim.SimClock } { compare_reopened_carrier(mut t,c,true)? }
+    }
+}

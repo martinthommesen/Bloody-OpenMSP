@@ -73,7 +73,9 @@ After period end, the provider records its permitted source's summary. Use the s
 
 Use half-open intervals on the agreed grid. Each list can contain up to 128 intervals. The server rejects overlap, including any claim that a missing interval was unavailable. A quiet report has no losses. An exact-minute report needs complete coverage. Partial sample reports need the agreed minimum and identified gaps accounting for every missing sample. Only a permitted, separately evidenced maintenance interval inside the reported loss can be considered for exclusion. A reference retains its purpose across corrections. Changing a maintenance window requires a higher notice revision, even if a later report omitted the notice.
 
-A report observed before completion or received beyond the agreed delay stays stale. A delayed correction cannot overwrite the original revision. A new report clears the previous selection and vote, leaves an open repair in place and voids a pending customer credit proposal. An authorization or receipt needs separate reconciliation.
+Use `causal_source_id` to identify the original probe or meter behind a report, even if another system relays it. Use the evidence reference syntax. If either report supplies this field, both reports must identify different origins. A missing counterpart or shared origin returns `NOT_INDEPENDENT` on comparison and leaves availability unknown. Corrections must keep identifying the origin. The decision view hides these IDs. Verify the provenance of supplied IDs separately; the service cannot detect an undisclosed shared feed.
+
+A report observed before completion or received beyond the agreed delay stays stale. An initial stale report can document a gap. A stale correction to a valid report returns 409 and leaves the accepted report and review in place. An accepted correction clears the previous selection and vote, leaves an open repair in place and voids a pending customer credit proposal. An authorization or receipt needs separate reconciliation.
 
 ## SubmitPeriodWitness
 

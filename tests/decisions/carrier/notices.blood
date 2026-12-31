@@ -1,0 +1,135 @@
+namespace openmsp
+
+test "a later carrier notice clears the vote and pending credit while preserving the earlier result" {
+    provide { std.sys.Host } {
+        let t = period_base()
+        let c = carrier_network(mut t)?
+        feed_carrier(mut t,c,false)?
+        let b = controlled_branch(c,"store")?
+        let events = c.meter.read<Vec<Doc>>("notice_and_dispute_inputs")?
+        assert events.len() == 3
+        let schedule = carrier_input("expected_answers")?.read<Doc>("recovery_notice_timing")?
+        let original = carrier_message(c.meter,"store")?.child("maintenance")
+        let updated = events[0].child("maintenance")
+        for i in 0..2 {
+            let notice = if i == 0 { original } else { updated }
+            let pin = schedule.read<Doc>(if i == 0 { "notice_v1" } else { "notice_v2" })?
+            assert notice.require("reference")? == pin.require("reference")?
+            assert notice.read<u64>("source_version")? == pin.read<u64>("source_version")?
+            assert "${notice.text("starts_at")}/${notice.text("ends_at")}" == pin.require("window")?
+            assert notice.time("ends_at")?-notice.time("starts_at")? == pin.read<u64>("duration_seconds")?
+        }
+        assert original.text("starts_at") != updated.text("starts_at")
+        t.who = agreement_owner()
+        let wrong = carrier_observation(events[0])
+        wrong.number("source_version",1)
+        let stale = decision_request(mut t,b.site,b.period,wrong)?
+        assert refused_command(mut t,.RecordPeriodEvidence,stale,409)
+        // Alternate review before the correction arrives: there is now a
+        // proposed credit to invalidate, with no external settlement.
+        carrier_review(mut t,c,false)?
+        t.who = agreement_owner()
+        let old = decision_get(mut t,b.site,b.period)?
+        assert old.items("finance")[0].text("status") == "PROPOSED"
+        t.now = events[0].time("received_at")?
+        let revised = period_request(mut t,b.site,b.period,events[0].require("action")?,carrier_observation(events[0]))?
+        let details = revised.child("details")
+        assert !details.has("review") && !details.has("selected") && !details.has("resolution")
+        assert revised.items("finance")[0].text("status") == "VOIDED"
+        let expected = c.expected.child("store")
+        assert carrier_amounts_match(details.child("count_all"),expected.child("baseline_calculation"))?
+        assert carrier_amounts_match(details.child("with_exclusion"),expected.child("alternative_exact_exclusion"))?
+        let prior = service_decision_at(t,b.site,b.period,old.read<u64>("version")?)?
+        assert prior.finance[0].status == .Proposed
+        let historic = period_details(t,prior,decision_audience(t,b.site)?)?
+        assert carrier_amounts_match(historic.child("selected"),expected.child("baseline_calculation"))?
+        assert historic.has("review")
+        t.now = events[1].time("received_at")?
+        let reuse = decision_request(mut t,b.site,b.period,carrier_observation(events[1]))?
+        assert refused_command(mut t,.RecordPeriodEvidence,reuse,events[1].read<u64>("http_status")?)
+        let downgrade = carrier_observation(events[1])
+        downgrade.remove("maintenance")
+        downgrade.remove("causal_source_id")
+        let missing_source = decision_request(mut t,b.site,b.period,downgrade)?
+        assert refused_command(mut t,.RecordPeriodEvidence,missing_source,409)
+        assert verify_journal(t).flag("chain_intact")
+    }
+}
+
+test "an equally long maintenance window outside the interruption cannot reduce the store loss" {
+    provide { std.sys.Host } {
+        let t = period_base()
+        let c = carrier_network(mut t)?
+        feed_carrier(mut t,c,false)?
+        let b = controlled_branch(c,"store")?
+        let events = c.meter.read<Vec<Doc>>("notice_and_dispute_inputs")?
+        let pin = carrier_input("expected_answers")?.child("recovery_notice_timing").child("disputed_outside_loss_window")
+        let times = pin.require("window")?.split("/")
+        assert times.len() == 2 && !pin.flag("eligible_exclusion")
+        assert exact_second(times[1])?-exact_second(times[0])? == pin.read<u64>("duration_seconds")?
+        let notice = field("reference",pin.require("reference")?)
+        notice.set("starts_at",times[0])
+        notice.set("ends_at",times[1])
+        notice.number("source_version",1)
+        let reading = carrier_observation(events[0])
+        reading.put("maintenance",notice)
+        t.now = events[0].time("received_at")?
+        t.who = agreement_owner()
+        let invalid = decision_request(mut t,b.site,b.period,reading)?
+        assert refused_command(mut t,.RecordPeriodEvidence,invalid,400)
+        reading.remove("maintenance")
+        let updated = period_request(mut t,b.site,b.period,"RecordPeriodEvidence",reading)?
+        assert !updated.child("details").has("with_exclusion")
+        t.who = b.buyer.clone()
+        let _ = period_request(mut t,b.site,b.period,"ReviewServicePeriod",period_note("CHALLENGE","buyer/window"))?
+        t.who = period_owner()
+        let dispute = events[2]
+        let note = period_note(dispute.require("decision")?,dispute.require("evidence_reference")?)
+        let reject = decision_request(mut t,b.site,b.period,note)?
+        assert refused_command(mut t,.ResolveServicePeriod,reject,dispute.read<u64>("http_status")?)
+        let result = period_request(mut t,b.site,b.period,"ResolveServicePeriod",period_note("COUNT_ALL","inspection/window"))?
+        assert carrier_amounts_match(result.child("details").child("selected"),c.expected.child("store").child("baseline_calculation"))?
+        assert result.items("finance").is_empty() && verify_journal(t).flag("chain_intact")
+    }
+}
+
+test "the carrier deadlines separate escalation, evidence freshness and a supplier filing" {
+    provide { std.sys.Host } {
+        let t = period_base()
+        let c = carrier_network(mut t)?
+        feed_carrier(mut t,c,false)?
+        let b = controlled_branch(c,"store")?
+        let timing = carrier_input("expected_answers")?.read<Doc>("recovery_notice_timing")?
+        t.now = timing.time("challenge_by")?-1
+        assert period_tick(mut t)?.num("decision_escalations") == 0
+        t.now += 1
+        assert period_tick(mut t)?.num("decision_escalations") == c.sites.len()
+        assert period_tick(mut t)?.num("decision_escalations") == 0
+        t.who = period_owner()
+        for site in c.branches {
+            let view = decision_get(mut t,site.site,site.period)?
+            assert t.get("period_escalation",site.period)?.text("assigned_to") == "pager-1"
+            assert !view.child("details").has("selected") && !view.child("details").has("review")
+            assert view.items("finance").is_empty()
+        }
+        t.now = timing.time("report_accept_through_received_at")?
+        let input = carrier_observation(c.meter.items("notice_and_dispute_inputs")[0])
+        t.who = agreement_owner()
+        let accepted = period_request(mut t,b.site,b.period,"RecordPeriodEvidence",input)?
+        assert accepted.child("details").text("comparison") == "MATCHED"
+        t.now = timing.time("report_stale_at_or_after_received_at")?
+        input.number("source_version",3)
+        let expired = decision_request(mut t,b.site,b.period,input)?
+        assert refused_command(mut t,.RecordPeriodEvidence,expired,409)
+        t.who = period_owner("alternate")
+        let claim = c.meter.items("supplier_claim_attempts")[0].read<Doc>("input")?
+        t.now = timing.time("supplier_file_before")?-1
+        let earlier = t.clone()
+        let offered = period_request(mut earlier,b.site,b.period,"ProposePeriodRemedy",claim)?
+        assert offered.items("finance")[0].num("amount_minor") == 3500
+        t.now += 1
+        let late = decision_request(mut t,b.site,b.period,claim)?
+        assert refused_command(mut t,.ProposePeriodRemedy,late,409)
+        assert verify_journal(t).flag("chain_intact")
+    }
+}

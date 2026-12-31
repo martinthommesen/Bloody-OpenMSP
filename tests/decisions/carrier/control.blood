@@ -1,0 +1,188 @@
+namespace openmsp
+
+/// The application assigns IDs. Join by the branch code and check the assigned
+/// service at every read. Nothing here derives a loss from the answer key.
+priv struct CarrierControl {
+    priv sites: Vec<Doc>
+    priv branches: Vec<CarrierBranch>
+    priv meter: Doc
+    priv witness: Doc
+    priv variation: Doc
+    priv expected: Doc
+}
+
+priv fn controlled_branch(c: CarrierControl,code: str) -> CarrierBranch fails { Fault } {
+    for i in 0..c.sites.len() {
+        if c.sites[i].text("code") == code { return c.branches[i].clone() }
+    }
+    fail missing("carrier site")
+}
+
+priv fn carrier_network(mut t: Tx) -> CarrierControl needs { std.sys.Fs,std.test.Asserts } fails { Fault } {
+    let sites = carrier_input("carrier_network")?.read<Vec<Doc>>("sites")?
+    let terms = carrier_input("carrier_contract")?
+    let buyer = terms.read<Doc>("customer_agreement")?
+    let supplier = terms.read<Doc>("supplier_agreement")?
+    let period = terms.read<Doc>("period")?
+    let start = period.time("starts_at")?
+    let approval = buyer.child("schedule_approval").time("approved_at")?
+    t.now = approval-600
+    let base = period_fixture(mut t)?
+    let carrier = t.find("service_resource","monitor_id",base.activation.primary)?
+    let rule = carrier_terms(mut t,base,start,supplier.require("clause_id")?)?
+    rule.set("boundary",buyer.require("duty")?)
+    rule.merge(period,"starts_at ends_at unit step_secs")
+    rule.merge(buyer,"credit_basis_minor credit_bps target_ppm")
+    rule.merge(buyer.child("measurement"),"provider_source witness_source resolver min_coverage_bps fresh_for_secs allow_maintenance challenge_by")
+    let standing = rule.child("standing")
+    standing.merge(supplier,"standing_reference standing_version file_before maximum_minor")
+    rule.put("standing",standing)
+    assert sites.len() == 4 && sites[0].text("code") == "warehouse" && sites[1].text("code") == "store"
+    let store = sites[1]
+    let sign = site_permission(t,store.require("buyer")?,"site_id",base.site,["VIEW","SIGN_OFF","APPROVE","BILLING","SUBSCRIPTIONS"])
+    let probe = site_permission(t,store.require("witness_actor")?,"site_id",base.site,["VIEW","SIGN_OFF"])
+    for permission in [sign,probe] {
+        let grant = permission.clone()
+        grant.set("ends_at",stamp(start+180*86400))
+        let _ = scoped_call(mut t,"GrantSiteAccess",grant)?
+    }
+    rule.set("witness_actor",store.require("witness_actor")?)
+    t.now = approval-1
+    let warehouse = carrier_branch(mut t,base,base.activation.office.outside,"warehouse",carrier,rule)?
+    assert t.now == approval && warehouse.buyer.actor == buyer.child("schedule_approval").require("approved_by")?
+    let shop = carrier_period(mut t,base.site,base.activation.delivery,base.activation.primary,site_principal(store.require("buyer")?),rule,carrier)?
+    let branches: Vec<CarrierBranch> = [warehouse,shop]
+    for name in ["clinic","depot"] {
+        let site = site_fixture(mut t,"",name)?
+        branches.push(carrier_branch(mut t,base,site,name,carrier,rule)?)
+    }
+    let failed = exact_second("2027-04-14T10:00:00Z")?
+    t.now = failed
+    for i in 0..sites.len() {
+        let b = branches[i]
+        let site = sites[i]
+        assert b.buyer.actor == site.require("buyer")? && b.witness.actor == site.require("witness_actor")?
+        if site.text("code") == "clinic" { continue }
+        let _ = monitor_sample(mut t,b.monitor,"DECLARED",site.child("backup").flag("protects_service"))?
+    }
+    for i in 0..sites.len() {
+        assert map_status(mut t,branches[i].delivery,start)?.text("status") == sites[i].require("service_state_during_outage")?
+    }
+    t.now = exact_second("2027-04-14T11:00:00Z")?
+    for b in branches { let _ = monitor_sample(mut t,b.monitor,"DECLARED",true)? }
+    for b in branches { assert map_status(mut t,b.delivery,failed)?.flag("recovery_ready") }
+    t.now = period.time("ends_at")?
+    CarrierControl {
+        sites,branches,meter:carrier_input("operator_stream")?,witness:carrier_input("witness_stream")?,
+        variation:carrier_input("changed_input")?,expected:carrier_input("expected_answers")?.read<Doc>("expected_by_site")?
+    }
+}
+
+priv fn feed_carrier(mut t: Tx,c: CarrierControl,changed: bool) needs { std.test.Asserts } fails { Fault } {
+    for witness in [false,true] {
+        let stream = if witness { c.witness } else { c.meter }
+        assert stream.items("missing_observations").len() == 1 && stream.items("missing_observations")[0].text("site") == "clinic"
+        let events = stream.read<Vec<Doc>>("baseline_reports")?
+        assert events.len() == 3
+        for event in events {
+            let code = event.require("site")?
+            let branch = controlled_branch(c,code)?
+            let command = if witness { "SubmitPeriodWitness" } else { "RecordPeriodEvidence" }
+            assert event.text("action") == command && (!witness || event.text("actor") == branch.witness.actor)
+            assert event.time("received_at")? >= t.now
+            t.now = event.time("received_at")?
+            t.who = if witness { branch.witness.clone() } else { agreement_owner() }
+            let input = carrier_observation(event)
+            if changed && witness && code == "store" {
+                // Keep even the request reference and source revision fixed.
+                let span = input.strings("losses")[0].split("/")
+                assert span.len() == 2 && span[1] == c.variation.require("before")?
+                let moved = "${span[0]}/${c.variation.require("after")?}"
+                assert c.variation.child("changed_input").strings("losses")[0] == moved
+                input.put<Vec<str>>("losses",[moved])
+            }
+            let row = period_request(mut t,branch.site,branch.period,command,input)?
+            assert !row.child("details").has("selected") && row.items("finance").is_empty()
+            assert !row.ordered().contains(input.require("causal_source_id")?)
+        }
+    }
+}
+
+priv fn carrier_review(mut t: Tx,c: CarrierControl,changed: bool) needs { std.test.Asserts } fails { Fault } {
+    for site in c.sites {
+        let code = site.require("code")?
+        let b = controlled_branch(c,code)?
+        let disputed = changed && code == "store"
+        let unknown = disputed || code == "clinic" || code == "depot"
+        t.who = b.buyer.clone()
+        let view = decision_get(mut t,b.site,b.period)?
+        let comparison = if disputed { "CONTRADICTORY" } else { c.expected.child(code).require("comparison")? }
+        assert view.child("details").text("comparison") == comparison
+        assert view.items("finance").is_empty() && !view.child("details").has("selected")
+        if unknown {
+            assert !view.child("details").has("count_all") && !view.child("details").has("with_exclusion")
+            let agree = decision_request(mut t,b.site,b.period,period_note("AGREE"))?
+            assert refused_command(mut t,.ReviewServicePeriod,agree,409)
+        }
+        let vote = if code == "store" { "CHALLENGE" } else if unknown { "UNAVAILABLE" } else { "AGREE" }
+        let _ = period_request(mut t,b.site,b.period,"ReviewServicePeriod",period_note(vote,"buyer/$code"))?
+        let decision = if unknown { "UNRESOLVED" } else if code == "store" { "COUNT_ALL" } else { "CLOSE_NO_REMEDY" }
+        let finding = period_note(decision,"inspection/$code")
+        let self_review = decision_request(mut t,b.site,b.period,finding)?
+        assert refused_command(mut t,.ResolveServicePeriod,self_review,403)
+        t.who = period_owner()
+        if unknown {
+            for action in ["CLOSE_NO_REMEDY","COUNT_ALL","APPLY_EXCLUSION"] {
+                let attempt = decision_request(mut t,b.site,b.period,period_note(action,"inspection/invalid"))?
+                assert refused_command(mut t,.ResolveServicePeriod,attempt,409)
+            }
+        }
+        if code == "store" && !disputed {
+            let alternate = t.clone()
+            let adjusted = period_request(mut alternate,b.site,b.period,"ResolveServicePeriod",period_note("APPLY_EXCLUSION","inspection/notice"))?
+            let expected = c.expected.child(code).child("alternative_exact_exclusion")
+            assert adjusted.text("status") == expected.require("status")?
+            assert carrier_amounts_match(adjusted.child("details").child("selected"),expected)?
+        }
+        let resolved = period_request(mut t,b.site,b.period,"ResolveServicePeriod",finding)?
+        assert resolved.items("finance").is_empty()
+        t.who = period_owner("alternate")
+        let credit = field("kind","CUSTOMER_CREDIT")
+        let q = decision_request(mut t,b.site,b.period,credit)?
+        if code != "store" || disputed {
+            assert refused_command(mut t,.ProposePeriodRemedy,q,409)
+        } else {
+            assert resolved.text("status") == c.expected.child(code).require("baseline_status")?
+            let offered = commit_test(mut t,.ProposePeriodRemedy,q)?
+            let seq = t.seq()
+            assert commit_test(mut t,.ProposePeriodRemedy,q)?.ordered() == offered.ordered() && t.seq() == seq
+        }
+    }
+}
+
+priv fn carrier_amounts_match(result: Doc,answer: Doc) -> bool fails { Fault } {
+    result.read<u64>("eligible")? == answer.read<u64>("eligible_minutes")? &&
+        result.read<u64>("unavailable")? == answer.read<u64>("unavailable_minutes")? &&
+        result.require("availability")? == answer.require("availability_percent")? &&
+        result.read<bool>("target_met")? == answer.read<bool>("target_met")? &&
+        result.read<u64>("proposed_minor")? == answer.read<u64>("proposed_credit_minor")?
+}
+
+priv fn carrier_matches(view: Doc,answer: Doc) -> bool fails { Fault } {
+    let details = view.read<Doc>("details")?
+    if details.require("comparison")? != answer.require("comparison")? { return false }
+    let status = if answer.has("baseline_calculation") { "CREDIT_PROPOSED" } else { answer.require("status")? }
+    if view.require("status")? != status { return false }
+    let calculation = if answer.has("baseline_calculation") { answer.child("baseline_calculation") } else { answer.child("calculation") }
+    if calculation.has("eligible_minutes") {
+        if !details.has("selected") || !carrier_amounts_match(details.child("selected"),calculation)? { return false }
+    } else if details.has("selected") { return false }
+    let offers = view.items("finance")
+    let expected = answer.read<Vec<Doc>>("finance")?
+    if offers.len() != expected.len() { return false }
+    for i in 0..offers.len() {
+        let keys = "kind currency amount_minor status"
+        if offers[i].only(keys).ordered() != expected[i].only(keys).ordered() || offers[i].has("authorized_export") { return false }
+    }
+    true
+}
