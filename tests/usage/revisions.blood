@@ -1,0 +1,106 @@
+namespace openmsp
+
+priv fn usage_revision_owner() -> Principal {
+    Principal { actor:"owner",role:.Owner,tenant:"*" }
+}
+
+test "usage revision controls reject malformed input, reuse corrected keys, preserve history and reopen" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(JAN_15.to_i64()*1000000000)
+        let s = transport_fixture("/usage/revisions.db")?
+        let admin = fixture().who
+        let owner = usage_revision_owner()
+        let bravo = Principal { actor:"bravo-admin",role:.Admin,tenant:"bravo" }
+        let _ = run_command(s.path,s.secret,owner,.CreateTenant,parse(r#"{"slug":"bravo","display_name":"Bravo"}"#)?)?
+        let bravo_statement = run_command(s.path,s.secret,bravo,.GenerateTenantUsageStatement,
+            field("billing_period","2026-01"))?.read<Doc>("statement")?
+        let bravo_bytes = stored_text(s.path,"bravo")?
+
+        let issue = Operation.GenerateTenantUsageStatement
+        let q = field("billing_period","2026-01")
+        let first = run_command(s.path,s.secret,admin,issue,q)?.read<Doc>("statement")?
+        assert first.read<u64>("statement_revision")? == 1 && first.read<u64>("work_items_total")? == 0
+        let incident = parse(r#"{"kind":"TROUBLE_TICKET","title":"Network","priority":1}"#)?
+        let _ = run_command(s.path,s.secret,admin,.CreateWorkItem,incident)?
+
+        q.set("idempotency_key","recalculate")
+        q.number("expected_revision",1)
+        q.set("allow_new_revision","true")
+        let before = std.sys.Fs.read(s.path)?
+        let rejected = try run_command(s.path,s.secret,admin,issue,q)
+        assert rejected is .Err(e) && e.status == 400
+        assert std.sys.Fs.read(s.path)? == before
+        q.toggle("allow_new_revision",true)
+        let saved = run_command(s.path,s.secret,admin,issue,q)?
+        let second = saved.read<Doc>("statement")?
+        assert second.read<u64>("statement_revision")? == 2 && second.read<u64>("work_items_total")? == 1
+        let after = std.sys.Fs.read(s.path)?
+        let acme_after = stored_text(s.path,"acme")?
+        assert run_command(s.path,s.secret,admin,issue,q)?.ordered() == saved.ordered()
+        assert std.sys.Fs.read(s.path)? == after
+
+        let stale = field("billing_period","2026-01")
+        stale.set("idempotency_key","stale-revision")
+        stale.number("expected_revision",1)
+        stale.toggle("allow_new_revision",true)
+        let stale_result = try run_command(s.path,s.secret,admin,issue,stale)
+        assert stale_result is .Err(e) && e.status == 409
+        assert std.sys.Fs.read(s.path)? == after
+        q.number("expected_revision",2)
+        let changed_result = try run_command(s.path,s.secret,admin,issue,q)
+        assert changed_result is .Err(e) && e.status == 409
+        assert std.sys.Fs.read(s.path)? == after
+
+        let fresh = field("billing_period","2026-02")
+        fresh.set("idempotency_key","fresh-malformed")
+        fresh.set("expected_revision","1")
+        let malformed_fresh = try run_command(s.path,s.secret,admin,issue,fresh)
+        assert malformed_fresh is .Err(e) && e.status == 400
+        assert std.sys.Fs.read(s.path)? == after
+        let fresh_stale = field("billing_period","2026-02")
+        fresh_stale.set("idempotency_key","fresh-stale")
+        fresh_stale.number("expected_revision",1)
+        let stale_fresh = try run_command(s.path,s.secret,admin,issue,fresh_stale)
+        assert stale_fresh is .Err(e) && e.status == 409
+        assert std.sys.Fs.read(s.path)? == after
+        let fresh_list = run_command(s.path,s.secret,admin,.ListTenantUsageStatements,
+            field("billing_period","2026-02"))?
+        assert fresh_list.items("statements").is_empty()
+
+        let padded_period = try run_command(s.path,s.secret,admin,.ListTenantUsageStatements,
+            field("billing_period"," 2026-01"))
+        assert padded_period is .Err(e) && e.status == 400
+        let numeric_period = try run_command(s.path,s.secret,admin,.ListTenantUsageStatements,
+            field("billing_period",202601u64))
+        assert numeric_period is .Err(e) && e.status == 400
+        let padded_generate = try run_command(s.path,s.secret,admin,issue,
+            field("billing_period"," 2026-01"))
+        assert padded_generate is .Err(e) && e.status == 400
+        assert stored_text(s.path,"acme")? == acme_after && stored_text(s.path,"bravo")? == bravo_bytes
+
+        let listed = run_command(s.path,s.secret,admin,.ListTenantUsageStatements,
+            field("billing_period","2026-01"))?
+        let rows = listed.items("statements")
+        assert rows.len() == 2 && rows[0].ordered() == second.ordered() && rows[1].ordered() == first.ordered()
+        let verify_first = run_command(s.path,s.secret,admin,.VerifyUsageStatementSignature,
+            field("statement_id",first.require("id")?))?
+        assert verify_first.flag("digest_valid") && verify_first.flag("signature_valid") &&
+            verify_first.child("statement").ordered() == first.ordered()
+        let padded_id = try run_command(s.path,s.secret,admin,.VerifyUsageStatementSignature,
+            field("statement_id"," ${first.require("id")?}"))
+        assert padded_id is .Err(e) && e.status == 400
+        let numeric_id = try run_command(s.path,s.secret,admin,.VerifyUsageStatementSignature,
+            field("statement_id",42u64))
+        assert numeric_id is .Err(e) && e.status == 400
+        let reopened = run_command(s.path,s.secret,admin,.ListTenantUsageStatements,
+            field("billing_period","2026-01"))?
+        assert reopened.items("statements")[0].ordered() == second.ordered() &&
+            reopened.items("statements")[1].ordered() == first.ordered()
+        assert stored_text(s.path,"bravo")? == bravo_bytes
+        let bravo_verify = run_command(s.path,s.secret,bravo,.VerifyUsageStatementSignature,
+            field("statement_id",bravo_statement.require("id")?))?
+        assert bravo_verify.flag("signature_valid") && bravo_verify.flag("digest_valid") &&
+            bravo_verify.child("statement").ordered() == bravo_statement.ordered()
+        assert stored_text(s.path,"acme")? == acme_after && stored_text(s.path,"bravo")? == bravo_bytes
+    }
+}

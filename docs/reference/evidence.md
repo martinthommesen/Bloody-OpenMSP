@@ -64,24 +64,28 @@ Pass a covered `tenant_seq`. Returns `anchor`, the entry and leaf hashes, `proof
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Choose `billing_period` in `YYYY-MM` format or omit it for the current UTC month. Supply both `period_start` and `period_end` to select an exact UTC month by its boundaries. An equivalent offset or all-zero fraction is valid. Returns the latest saved `statement` or issues one if absent. For an intentional recalculation set `allow_new_revision` to true and supply `expected_revision` to reject a changed statement.
+Choose `billing_period` as an exact `YYYY-MM` string or omit it for the current UTC month. Supply both `period_start` and `period_end` to select an exact UTC month by its boundaries. An equivalent offset or all-zero fraction is valid.
+
+The first call issues a `statement`. Later calls for the same month return the latest saved statement unless you set `allow_new_revision` to `true` to recalculate it. This optional JSON boolean defaults to `false`.
+
+To check the latest revision before retrieval or recalculation, supply `expected_revision` as an unsigned 64-bit integer. If no statement exists or its latest revision differs, the command returns 409. On a fresh request, a wrong type for either control, including a quoted value or `null`, returns 400. Neither error saves a statement or retry receipt.
 
 ## ListTenantUsageStatements
 
 Read · Access `audit` · Scope `tenant` · Retry `read_only`
 
-Read a page of saved `statements` in reverse creation order. Filter by `billing_period` before paging. Check `statement_revision` to select the intended copy.
+Read a page of saved `statements` in reverse creation order. Filter by an exact `billing_period` in `YYYY-MM` before paging; padded or non-string values return 400. Check `statement_revision` to select the intended copy.
 
 ## VerifyUsageStatementSignature
 
 Read · Access `audit` · Scope `tenant` · Retry `read_only`
 
-Supply `statement_id` to recompute `computed_sha256` and verify the saved `statement`. Check both `digest_valid` and `signature_valid`. This verifies the record's integrity and authenticity within the deployment.
+Supply an exact `statement_id` to recompute `computed_sha256` and verify the saved `statement`; padded or non-string values return 400. Check both `digest_valid` and `signature_valid`. This verifies the record's integrity and authenticity within the deployment.
 
 ## ExportTenantUsageStatements
 
 Read · Access `audit` · Scope `tenant` · Retry `read_only`
 
-Supply `statement_id` for one saved revision. Optionally add `billing_period` in `YYYY-MM` to require that exact UTC month. Supply only `billing_period` for all its saved revisions in ascending order. The [usage CSV](../usage.md#export-verified-usage) includes the signed counters, generation time and verification evidence. Returns `billing_period`, `row_count`, `filename`, `content_type`, `sha256` and the UTF-8 CSV in `content`.
+Supply an exact `statement_id` for one saved revision. Optionally add an exact `billing_period` in `YYYY-MM` to require that exact UTC month. Supply only `billing_period` for all its saved revisions in ascending order. The [usage CSV](../usage.md#export-verified-usage) includes the signed counters, generation time and verification evidence. Returns `billing_period`, `row_count`, `filename`, `content_type`, `sha256` and the UTF-8 CSV in `content`.
 
 A missing selector or a paging option returns 400. An empty month, a missing ID or a revision in a different month returns 404. Failed verification, a gap in the selected month’s revision sequence or more than 500 revisions in a monthly export returns 409. No partial file is returned. Use the individual revision selector for larger histories.

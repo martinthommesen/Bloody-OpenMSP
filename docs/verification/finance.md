@@ -24,6 +24,8 @@ blood test tests/state/subscription_charges.blood --engine native
 
 ## Check monthly billing and exports
 
+The [period model](../../tests/state/finance/billing_period.blood) compares site bills, meter imports and company closes for six currencies or malformed values, six month inputs and two actors. [Receipt cases](../../tests/finance/close/receipt.blood) exercise the evidence behind each skipped interval, independent sites, later activity and mismatched record keys. They use synthetic records, including deliberately inconsistent copies.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Billable months](../../tests/state/billing_capacity/model.blood) | Cover ten [billing actions](../../tests/state/billing_capacity/scenarios.blood), three positions around the signed limit and optional reopening. Check rejection without mutation, exact amounts and receipt replay. [Regression cases](../../tests/subscriptions/capacity/) exercise offsets, one-second differences and distant terms. [Generated rentals](../../tests/billing_horizon.blood) compare the finite horizon with a six-year scan. | Other rates, schedules and arbitrary combinations of corrections |
@@ -39,6 +41,8 @@ blood test tests/state/subscription_charges.blood --engine native
 | [Spreadsheet output](../../tests/state/billing_csv.blood) | Parse the actual CSV writer's output for ten kinds of prefix with and without embedded delimiters and quotes. | Behavior of individual spreadsheet applications |
 
 ## Report usage and service levels
+
+The [usage models](../../tests/state/usage/revisions.blood) vary the revision flag and expected revision with zero or one issued statement. They also check exact period and statement selectors. [Native scenarios](../../tests/usage/revisions.blood) verify the earlier signature and the saved response across a retry and reopen. These checks exclude concurrent writers and independent billing systems.
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |

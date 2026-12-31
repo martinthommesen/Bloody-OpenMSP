@@ -1,18 +1,13 @@
 namespace openmsp
 
-priv struct BillScope {
-    priv site: str
-    priv currency: str
-    priv period: str
-    priv month: UsageMonth
-}
-
 @derive(Copy,Eq)
 priv enum BillSource { Contract, Charge, Adjustment, Statement }
 
 /// Contracts can span months. Charges, adjustments and issued statements
 /// contribute to one period. Sort by ID so reloading cannot change a digest.
-priv fn bill_sources(t: Tx,scope: BillScope,source: BillSource) -> Vec<str> {
+/// Only rows in the requested site, currency and period are validated; a
+/// contract may additionally be bounded by its start instant for a window.
+priv fn bill_sources(t: Tx,scope: BillScope,source: BillSource,starts_before: u64 = std.u64.MAX) -> Vec<str> fails { Fault } {
     let table = match source {
         .Contract => "commercial_subscription"
         .Charge => "subscription_charge"
@@ -20,29 +15,63 @@ priv fn bill_sources(t: Tx,scope: BillScope,source: BillSource) -> Vec<str> {
         .Statement => "site_bill"
     }
     let ids: Vec<str> = []
-    t.data.visit(table) { row =>
+    t.data.scan { kind,key,row =>
+        if kind != table { return }
         if row.text("site_id") != scope.site || row.text("currency") != scope.currency { return }
-        if source != .Contract && row.text("billing_period") != scope.period { return }
-        ids.push(row.text("id"))
-    }
+        if source == .Contract {
+            if starts_before != std.u64.MAX {
+                let start = row.time("starts_at") catch { _ => fail conflict("Reconcile the billing sources.") }
+                if start >= starts_before { return }
+            }
+            billing_record_owned(t,key,scope.site,scope.currency,row)?
+        } else {
+            let month = billing_month(row,"Reconcile the billing sources.")?
+            if month.start != scope.month.start { return }
+            billing_record_owned(t,key,scope.site,scope.currency,row)?
+            if source == .Statement { bill_period_bounds(row,month,"Reconcile the billing sources.")? }
+        }
+        ids.push(key.to_owned())
+    }?
     ids.sort()
     ids
+}
+
+priv fn site_contract_exists(t: Tx,scope: BillScope) -> bool fails { Fault } {
+    let found = false
+    t.data.scan { kind,key,row =>
+        if kind != "commercial_subscription" { return }
+        if row.text("site_id") != scope.site || row.text("currency") != scope.currency { return }
+        let start = row.time("starts_at") catch { _ => fail conflict("Reconcile the billing sources.") }
+        if start >= scope.month.end && row.text("tenant_id") != t.tenant { return }
+        billing_record_owned(t,key,scope.site,scope.currency,row)?
+        found = true
+    }?
+    found
 }
 
 /// Close a contiguous calendar for each site and currency. Skipping a
 /// month would lock unreviewed service and pending corrections forever.
 priv fn next_bill_start(t: Tx,scope: BillScope,sales: Vec<str>) -> u64 fails { Fault } {
-    if sales.is_empty() { fail missing("subscription in this currency") }
+    if sales.is_empty() {
+        if site_contract_exists(t,scope)? { fail conflict("That month is closed or predates the subscription.") }
+        fail missing("subscription in this currency")
+    }
     let first = std.u64.MAX
     for id in sales {
-        let row = t.get("commercial_subscription",id)?
-        first = std.num.min(first,row.time("starts_at")?)
+        let row = t.get("commercial_subscription",id) ?? fail conflict("Reconcile the billing sources.")
+        billing_record_owned(t,id,scope.site,scope.currency,row)?
+        let start = row.time("starts_at") catch { _ => fail conflict("Reconcile the billing sources.") }
+        first = std.num.min(first,start)
     }
     let next = usage_month(first).start
-    t.data.visit("site_bill") { bill =>
-        if bill.text("site_id") == scope.site && bill.text("currency") == scope.currency {
-            next = std.num.max(next,bill.time("period_end")?)
-        }
+    t.data.scan { kind,key,bill =>
+        if kind != "site_bill" { return }
+        if bill.text("site_id") != scope.site || bill.text("currency") != scope.currency { return }
+        let month = billing_month(bill,"Reconcile the billing sources.")?
+        if month.start >= scope.month.end && bill.text("tenant_id") != t.tenant { return }
+        bill_period_bounds(bill,month,"Reconcile the billing sources.")?
+        billing_record_owned(t,key,scope.site,scope.currency,bill)?
+        next = std.num.max(next,month.end)
     }?
     next
 }
@@ -63,17 +92,24 @@ priv fn price_bill(t: Tx,scope: BillScope,sales: Vec<str>,basis: BillCalculation
     }
     for id in sales {
         if basis is .Contract(draft) && draft.id == id { continue }
-        let row = t.get("commercial_subscription",id)?
+        let row = t.get("commercial_subscription",id) ?? fail conflict("Reconcile the billing sources.")
+        billing_record_owned(t,id,scope.site,scope.currency,row)?
         rate_subscription(mut result,row.require("id")?,contract_history(row)?,scope.month)?
     }
-    for id in bill_sources(t,scope,.Charge) {
-        append_charge(mut result,posted_line(t.get("subscription_charge",id)?)?)?
+    for id in bill_sources(t,scope,.Charge)? {
+        let row = t.get("subscription_charge",id) ?? fail conflict("Reconcile the billing sources.")
+        billing_record_owned(t,id,scope.site,scope.currency,row)?
+        if row.text("billing_period") != scope.period { fail conflict("Reconcile the billing sources.") }
+        append_charge(mut result,posted_line(row)?)?
     }
-    for id in bill_sources(t,scope,.Adjustment) {
+    for id in bill_sources(t,scope,.Adjustment)? {
+        let row = t.get("billing_adjustment",id) ?? fail conflict("Reconcile the billing sources.")
+        billing_record_owned(t,id,scope.site,scope.currency,row)?
+        if row.text("billing_period") != scope.period { fail conflict("Reconcile the billing sources.") }
         if basis is .Correction(proposal) && proposal.entry.source_id == id {
             append_charge(mut result,proposal)?
         } else {
-            rate_adjustment(mut result,t.get("billing_adjustment",id)?)?
+            rate_adjustment(mut result,row)?
         }
     }
     result
@@ -113,10 +149,9 @@ priv fn prepare_site_bill(mut t: Tx,q: Doc) -> Doc fails { Fault } {
     if issue { require_finance(t)? }
     let fields = "site_id currency billing_period"
     service_input(q,if issue { "$fields expected_digest" } else { fields.clone() })?
-    let scope = BillScope {
-        site:billing_site(t,q)?,currency:billing_currency(q)?,period:q.require("billing_period")?,month:commercial_month(q)?
-    }
-    let sales = bill_sources(t,scope,.Contract)
+    let site = billing_site(t,q)?
+    let scope = bill_scope(move site,billing_period(q)?)
+    let sales = bill_sources(t,scope,.Contract,scope.month.end)?
     let next = next_bill_start(t,scope,sales)?
     if scope.month.start < next { fail conflict("That month is closed or predates the subscription.") }
     let bill = site_bill_quote(t,scope,next,sales)?
