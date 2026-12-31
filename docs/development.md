@@ -311,7 +311,7 @@ The [host selection model](../tests/state/native_selection.blood) exercises the 
 
 The [release model](../tests/state/native_archives.blood) runs the reviewed archive checks with a disposable tar file on macOS and Linux and a ZIP file on Windows. Seven states and 49 transitions cover the accepted tree, a wrong digest, excessive expansion, a missing tool or store and a directory in place of the compiler. The [Linux model](../tests/state/toolchain.blood) also checks twelve ownership and mode scenarios over 144 transitions. Both models require a nonempty exhaustive result. The real release and the ABI are exercised separately by each build job.
 
-A new commit on a pull request supersedes that request’s earlier Blood run. Each push to `main` has an independent run.
+For a pull request, Linux checks the [Unreleased entry](../CONTRIBUTING.md#update-the-changelog) against the base of the proposed merge. A new commit on a pull request supersedes that request’s earlier Blood run. Each push to `main` has an independent run.
 
 ## Verify a guide
 

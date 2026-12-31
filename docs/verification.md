@@ -70,6 +70,8 @@ Use the table to find a behavior, the production rule under test and the limits 
 
 The [revision model](../tests/state/revisions.blood) reopens the serialized partition and runs the command boundary for each edge. Rejected transactions discard the working copy. The [database tests](../tests/database.blood) separately exercise persistent commits and rejection through SQLite.
 
+The contributor package’s [changelog model](../.agents/skills/tests/guides/changelog.blood) exercises the [PR check](../.agents/skills/changelog.blood) against a fixed base. Across 14 edits and 196 transitions, only a new or revised Unreleased bullet passes. The model covers malformed sections, duplicate or moved text, whitespace, older releases, rejection and retry. It excludes Git checkout behavior, general Markdown rendering and whether the entry accurately describes the change.
+
 ## Adding a state check
 
 Choose a finite set of representative inputs or a transition system with a clear end to exploration. Specify allowed outcomes independently. Reuse a production decision or check implementation conformance, including refusal and recovery. When observing side effects, compare a typed protocol to the actual adapter in an isolated test. Include states that reach the interesting action. Check counts or a reachability condition to guard against a vacuous pass.
