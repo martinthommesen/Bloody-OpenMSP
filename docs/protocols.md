@@ -39,7 +39,7 @@ Compare `id` and `externalId` exactly, including letter case. Name and email fil
 
 ### Document limits
 
-For every user and group POST, PUT or PATCH, the [JSON reader](../adapters/document_limits.blood) measures the whole document before decoding a resource. A limit includes its endpoint.
+For every user and group POST, PUT or PATCH, the [JSON reader](../kernel/document_limits.blood) measures the whole document before decoding a resource. A limit includes its endpoint.
 
 | Limit | What counts |
 | --- | --- |
@@ -49,11 +49,11 @@ For every user and group POST, PUT or PATCH, the [JSON reader](../adapters/docum
 | 4,096 items | Count the elements of each array separately. |
 | 256 bytes | Count the UTF-8 bytes of each decoded key, including any schema prefix. |
 
-The reader counts nested edits, metadata and ignored extension data. The adapter accepts core attribute names without regard to ASCII case and rejects duplicate names after normalization. It skips top-level `urn:` extension data and read-only fields such as `id` and `meta` on resource writes. A PATCH envelope carries `Operations` and optional `schemas`. An unsupported top-level attribute or an exceeded limit returns HTTP 400 with a SCIM error and leaves the directory unchanged.
+The reader counts nested edits, metadata and ignored extension data, rejects malformed UTF-8 and unpaired UTF-16 surrogates, and rejects duplicate decoded member names before decoding a resource. SCIM duplicate matching applies the existing `scim_name` normalization through the named SCIM preflight adapter before resource decoding; a duplicate decoded member found during the bounded walk is reported before trailing data, including nested normalized matches inside ignored extensions. The adapter accepts core attribute names without regard to ASCII case and preserves its canonical attribute spellings. It skips top-level `urn:` extension data and read-only fields such as `id` and `meta` on resource writes. A PATCH envelope carries `Operations` and optional `schemas`. An unsupported top-level attribute or an exceeded limit returns HTTP 400 with a SCIM error and leaves the directory unchanged.
 
 ### Provision or edit a profile
 
-The [directory adapter](../adapters/scim_http.blood) supports the SCIM 2.0 core user and group subset. There is no bulk endpoint, password storage, nested groups or general extension processing. A configuration probe validates a scoped token without opening profiles.
+The [directory adapter](../adapters/scim_http.blood) supports the SCIM 2.0 core user and group subset. There is no bulk endpoint, password storage, nested groups or general extension processing. A configuration probe validates a scoped token and active company from the read-only provider and tenant snapshot without opening profiles.
 
 The [PATCH interpreter](../domains/directory/patch.blood) checks each of up to 256 operations against the result of the previous one. If any step is invalid, no profile, role, team or journal change commits. Attribute names, including those inside PATCH values, ignore ASCII case. Submitting the same name twice with different capitalization returns 400.
 
@@ -91,7 +91,7 @@ blood test domains/scim_filter.blood tests/scim tests/state/scim tests/state/dir
 
 For local comparisons with earlier builds, select a [fresh database](architecture.md#storage-protection) before starting the server.
 
-POST a structured CloudEvents 1.0 JSON object to `/ingest/v1/cloudevents`. For example, an authenticated ingestion worker for one tenant can send this event.
+POST a structured CloudEvents 1.0 JSON object to `/ingest/v1/cloudevents`. The entry authenticates the bearer, checks `Operation.IngestAlarm.route().access` with `Principal.allows` (a wrong-role caller receives 403 before body limits) and then measures the complete body with the [shared document reader](../kernel/document_limits.blood); trailing data, decoded duplicate names and unpaired surrogates return 400 without an alarm or receipt. A refused event consumes no event ID: retrying the corrected event with the same source and ID creates one alarm and one receipt, and an identical reordered replay returns the same result without another receipt or effect. Full tenant, JIT, SCIM identity, assignment and retry checks remain transactional in `run_command`. For example, an authenticated ingestion worker for one tenant can send this event.
 
 ```json
 {"specversion":"1.0","source":"urn:monitor:site-a","type":"network.unavailable","id":"event-42","subject":"sid:link-oslo","data":{"severity":"major","summary":"Link down"}}
@@ -165,7 +165,7 @@ Send the last detail `ETag` as `If-None-Match` on GET. Only an authorized read c
 
 ### Write a resource
 
-Creation, hub registration, merge patch and ordered JSON Patch share the [document limits](#document-limits). The complete input counts, including discarded creation fields, nested service characteristics and all patch operations. A size error returns 400 before a write. A rejected creation leaves the retry key available for the corrected request.
+Creation, hub registration, merge patch and ordered JSON Patch share the [document limits](#document-limits). The complete input counts, including discarded creation fields, nested service characteristics and all patch operations. The shared reader also rejects malformed UTF-8, unpaired surrogates and decoded duplicate names in discarded fields and nested extensions. A size or document error returns 400 before a write. A rejected creation leaves the retry key available for the corrected request.
 
 On creation, the adapter ignores unrecognized fields. An edit to an unknown field returns 400. Each add or replace must supply the field’s expected type even if a later edit overwrites it. Use a priority from 1 through 5. A JSON Patch array takes 1–100 operations. A failed test returns 409. Service characteristics retain array order and exact JSON numbers until the catalog validates the selected schema.
 

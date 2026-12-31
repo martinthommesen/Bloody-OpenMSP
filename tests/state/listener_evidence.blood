@@ -1,0 +1,522 @@
+namespace openmsp
+
+// Finite acceptance model for typed listener measurement evidence. The
+// measurement wrapper records one observed sample per inner http.App.handle
+// call; a 413 refused before handle is a displaced record with no sample.
+// This model binds the same listener_evidence_valid/net/measured predicates
+// used by the native listener tests. It proves only the typed acceptance
+// rules and excludes actual allocation counts, transport work, scheduling,
+// latency and arbitrary payloads.
+
+@derive(Copy)
+priv struct ListenerEvidenceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ListenerEvidenceClass { Accepted, ParserRefused, Denied, TransportRefused }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ListenerEvidenceSamples { Zero, One, Cap, OverCap }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ListenerEvidenceDelta { Zero, Positive, Underflow }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ListenerEvidenceCase {
+    priv listener: ListenerKind = .Loopback
+    priv gate: EvidenceGate = .Observed
+    priv class: ListenerEvidenceClass = .Accepted
+    priv samples: ListenerEvidenceSamples = .One
+    priv delta: ListenerEvidenceDelta = .Zero
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ListenerEvidenceStep {
+    Listener(ListenerKind),
+    Gate(EvidenceGate),
+    Class(ListenerEvidenceClass),
+    Samples(ListenerEvidenceSamples),
+    Delta(ListenerEvidenceDelta),
+}
+
+impl verify.Named<ListenerEvidenceStep> for ListenerEvidenceModel {
+    fn action_name(_m: Self,a: ListenerEvidenceStep) -> str { std.text.show(a) }
+}
+
+priv fn listener_model_status(class: ListenerEvidenceClass) -> u16 {
+    match class {
+        .Accepted => 201,
+        .ParserRefused => 400,
+        .Denied => 403,
+        .TransportRefused => 413,
+    }
+}
+
+priv fn listener_model_samples(samples: ListenerEvidenceSamples) -> u64 {
+    match samples {
+        .Zero => 0u64,
+        .One => 1u64,
+        .Cap => LISTENER_SAMPLE_CAP,
+        .OverCap => LISTENER_SAMPLE_CAP + 1u64,
+    }
+}
+
+priv fn listener_model_evidence(c: ListenerEvidenceCase) -> ListenerEvidenceSample {
+    let base = 16u64
+    let allocs = match c.delta {
+        .Zero => if c.gate == .Displaced { 0u64 } else { base },
+        .Positive => base + 1u64,
+        .Underflow => base - 1u64,
+    }
+    let bytes = match c.delta {
+        .Zero => if c.gate == .Displaced { 0u64 } else { base },
+        .Positive => base + 2u64,
+        .Underflow => base,
+    }
+    let baseline = if c.gate == .Displaced { 0u64 } else { base }
+    ListenerEvidenceSample {
+        listener:c.listener, gate:c.gate, status:listener_model_status(c.class),
+        samples:listener_model_samples(c.samples), max_samples:LISTENER_SAMPLE_CAP,
+        allocs, bytes, baseline_allocs:baseline, baseline_bytes:baseline
+    }
+}
+
+priv fn listener_model_expected(c: ListenerEvidenceCase) -> bool {
+    let observed = c.gate == .Observed && c.class != .TransportRefused &&
+        c.samples == .One && c.delta != .Underflow
+    let displaced = c.gate == .Displaced && c.class == .TransportRefused &&
+        c.samples == .Zero && c.delta == .Zero
+    observed || displaced
+}
+
+priv fn listener_model_holds(c: ListenerEvidenceCase) -> bool {
+    let e = listener_model_evidence(c)
+    let valid = listener_evidence_valid(e)
+    if valid != listener_model_expected(c) { return false }
+    if valid && e.gate == .Observed {
+        if !listener_evidence_measured(e) { return false }
+        let zero = c.delta == .Zero
+        if (listener_evidence_net_allocs(e) == 0) != zero ||
+            (listener_evidence_net_bytes(e) == 0) != zero { return false }
+    }
+    if e.gate == .Displaced && listener_evidence_measured(e) { return false }
+    true
+}
+
+impl verify.Model<ListenerEvidenceCase,ListenerEvidenceStep> for ListenerEvidenceModel {
+    fn init(_m: Self,mut out: Vec<ListenerEvidenceCase>) { out.push(ListenerEvidenceCase {}) }
+    fn actions(_m: Self,_s: ListenerEvidenceCase,mut out: Vec<ListenerEvidenceStep>) {
+        for x in ListenerKind.values() { out.push(.Listener(x)) }
+        for x in EvidenceGate.values() { out.push(.Gate(x)) }
+        for x in ListenerEvidenceClass.values() { out.push(.Class(x)) }
+        for x in ListenerEvidenceSamples.values() { out.push(.Samples(x)) }
+        for x in ListenerEvidenceDelta.values() { out.push(.Delta(x)) }
+    }
+    fn step(_m: Self,s: ListenerEvidenceCase,a: ListenerEvidenceStep) -> Option<ListenerEvidenceCase> {
+        let next = s
+        match a {
+            .Listener(x) => next.listener = x
+            .Gate(x) => next.gate = x
+            .Class(x) => next.class = x
+            .Samples(x) => next.samples = x
+            .Delta(x) => next.delta = x
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ListenerEvidenceCase,mut errors: Vec<verify.FailureId>) {
+        if !listener_model_holds(s) {
+            errors.push(verify.FailureId.invariant("ListenerEvidence",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: listener evidence accepts observed zero and rejects displaced masquerade" {
+    let spec = verify.spec<ListenerEvidenceModel,ListenerEvidenceCase,ListenerEvidenceStep>(ListenerEvidenceModel {})
+    let run = spec.try_explore(.{ name:"ListenerEvidence",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 288 && run.space.generated_edges() == 4608
+}
+
+@derive(Copy)
+priv struct ListenerObservationModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ListenerObservationCase {
+    ObservedExact, ObservedGatewayExact, ObservedPositive, ObservedGatewayPositive,
+    ObservedUnderflow, ObservedGatewayUnderflow, ObservedBytesUnderflow,
+    ObservedZeroSamples, ObservedMultipleSamples, ObservedOverCapSamples,
+    ObservedWrongListenerBaseline, ObservedGatewayWrongListenerBaseline,
+    ObservedInvalidStatusBaseline, ObservedInvalidSamplesBaseline,
+    ObservedInvalidCapBaseline, ObservedCallsZero, ObservedCallsMany, ObservedStatusMismatch,
+    DisplacedExact, DisplacedNonZeroTuple, DisplacedWrongStatus,
+    AggregateExact, AggregateGatewayExact, AggregateDisplacedExact,
+    AggregateDisplacedNonZeroBaseline, AggregateGatewayDisplacedBaseline,
+    AggregateDisplacedChangedBaseline, AggregateGatewayPositive, AggregateGatewayUnderflow,
+    AggregateGatewayWrongListenerBaseline, AggregateChangedBaseline, AggregateWrongListenerBaseline,
+    AggregateInvalidStatusBaseline, AggregateInvalidSamplesBaseline, AggregateInvalidCapBaseline,
+    AggregateAttemptsAtCap, AggregateSamplesExceedAttempts, AggregateTotalAllocsOverflow,
+    AggregateTotalBytesOverflow, AggregateMultipleSamples, AggregateWrongStatus,
+    AggregateWrongGate, AggregateWrongListener, AggregateBaselineMismatch,
+    AggregateCapMismatch, AggregateInvalidTuple, AggregateMinMaxRange, AggregateMinMaxInversion
+}
+
+impl verify.Named<ListenerObservationCase> for ListenerObservationModel {
+    fn action_name(_m: Self,a: ListenerObservationCase) -> str { std.text.show(a) }
+}
+
+priv fn listener_observation_book(calls: u64,status: u64,allocs: u64,bytes: u64) -> ListenerEvidenceBook {
+    let book = listener_book_new()
+    book.calls.store(calls,.SeqCst)
+    book.status.store(status,.SeqCst)
+    book.allocs.store(allocs,.SeqCst)
+    book.bytes.store(bytes,.SeqCst)
+    book
+}
+
+priv fn listener_observation_baseline(listener: ListenerKind,status: u16,samples: u64,
+    max_samples: u64,allocs: u64,bytes: u64) -> ListenerEvidenceBaseline {
+    ListenerEvidenceBaseline { listener,status,samples,max_samples,allocs,bytes }
+}
+
+priv fn listener_observation_case_holds(item: ListenerObservationCase) -> bool {
+    let gateway = item == .ObservedGatewayExact || item == .ObservedGatewayPositive ||
+        item == .ObservedGatewayUnderflow || item == .ObservedGatewayWrongListenerBaseline
+    let listener: ListenerKind = if gateway { .Gateway } else { .Loopback }
+    let book = listener_observation_book(1,200,16,16)
+    defer listener_book_close(move book)
+    let reply_status: u16 = 200
+    let baseline = listener_observation_baseline(listener,200,1,LISTENER_SAMPLE_CAP,16,16)
+    match item {
+        .ObservedPositive | .ObservedGatewayPositive => {
+            book.allocs.store(17,.SeqCst)
+            book.bytes.store(18,.SeqCst)
+        }
+        .ObservedUnderflow | .ObservedGatewayUnderflow => { book.allocs.store(15,.SeqCst) }
+        .ObservedBytesUnderflow => { book.bytes.store(15,.SeqCst) }
+        .ObservedWrongListenerBaseline | .ObservedGatewayWrongListenerBaseline => {
+            baseline.listener = if listener == .Loopback { .Gateway } else { .Loopback }
+        }
+        .ObservedInvalidStatusBaseline => { baseline.status = 201 }
+        .ObservedInvalidSamplesBaseline => { baseline.samples = 2 }
+        .ObservedInvalidCapBaseline => { baseline.max_samples = 3 }
+        .ObservedCallsZero => { book.calls.store(0,.SeqCst) }
+        .ObservedCallsMany => { book.calls.store(2,.SeqCst) }
+        .ObservedStatusMismatch => { book.status.store(201,.SeqCst) }
+        .DisplacedExact => {
+            book.calls.store(0,.SeqCst)
+            book.status.store(413,.SeqCst)
+            book.allocs.store(0,.SeqCst)
+            book.bytes.store(0,.SeqCst)
+            reply_status = 413
+        }
+        .DisplacedWrongStatus => {
+            book.calls.store(0,.SeqCst)
+            book.status.store(400,.SeqCst)
+            reply_status = 400
+        }
+        _ => {}
+    }
+    let calls_before = book.calls.load(.SeqCst)
+    let status_before = book.status.load(.SeqCst)
+    let allocs_before = book.allocs.load(.SeqCst)
+    let bytes_before = book.bytes.load(.SeqCst)
+    let baseline_before = baseline
+    let sample = listener_evidence_sample(listener,book,reply_status,baseline,LISTENER_SAMPLE_CAP)
+    match item {
+        .ObservedZeroSamples => { sample.samples = 0 }
+        .ObservedMultipleSamples => { sample.samples = 2 }
+        .ObservedOverCapSamples => { sample.samples = LISTENER_SAMPLE_CAP+1 }
+        .DisplacedNonZeroTuple => { sample.allocs = 1 }
+        _ => {}
+    }
+    let unchanged = book.calls.load(.SeqCst) == calls_before &&
+        book.status.load(.SeqCst) == status_before && book.allocs.load(.SeqCst) == allocs_before &&
+        book.bytes.load(.SeqCst) == bytes_before && baseline == baseline_before
+    let valid = listener_evidence_valid(sample)
+    let measured = listener_evidence_measured(sample)
+    let net_allocs = listener_evidence_net_allocs(sample)
+    let net_bytes = listener_evidence_net_bytes(sample)
+    if !unchanged { return false }
+    match item {
+        .ObservedExact | .ObservedGatewayExact => valid && measured && sample.gate == .Observed &&
+            sample.samples == 1 && net_allocs == 0 && net_bytes == 0
+        .ObservedPositive | .ObservedGatewayPositive => valid && measured && net_allocs > 0 && net_bytes > 0
+        .ObservedUnderflow | .ObservedGatewayUnderflow | .ObservedBytesUnderflow => !valid && !measured &&
+            sample.gate == .Observed && net_allocs == 0 && net_bytes == 0
+        .ObservedZeroSamples | .ObservedMultipleSamples | .ObservedOverCapSamples |
+        .DisplacedNonZeroTuple => !valid && !measured
+        .ObservedWrongListenerBaseline | .ObservedGatewayWrongListenerBaseline |
+        .ObservedInvalidStatusBaseline | .ObservedInvalidSamplesBaseline |
+        .ObservedInvalidCapBaseline | .ObservedCallsZero | .ObservedCallsMany | .ObservedStatusMismatch |
+        .DisplacedWrongStatus => !valid && !measured && sample.gate == .Invalid
+        .DisplacedExact => valid && !measured && sample.gate == .Displaced && sample.samples == 0 &&
+            sample.allocs == 0 && sample.bytes == 0 &&
+            sample.baseline_allocs == baseline_before.allocs &&
+            sample.baseline_bytes == baseline_before.bytes && net_allocs == 0 && net_bytes == 0
+        _ => false
+    }
+}
+
+priv fn listener_observation_aggregate_holds(item: ListenerObservationCase) -> bool {
+    let gateway = item == .AggregateGatewayExact || item == .AggregateGatewayPositive ||
+        item == .AggregateGatewayUnderflow || item == .AggregateGatewayWrongListenerBaseline ||
+        item == .AggregateGatewayDisplacedBaseline
+    let listener: ListenerKind = if gateway { .Gateway } else { .Loopback }
+    let displaced = item == .AggregateDisplacedExact || item == .AggregateDisplacedNonZeroBaseline ||
+        item == .AggregateDisplacedChangedBaseline || item == .AggregateGatewayDisplacedBaseline
+    let zero_baseline = item == .AggregateDisplacedExact
+    let book = listener_observation_book(if displaced { 0 } else { 1 },if displaced { 413 } else { 200 },
+        if displaced { 0 } else { 16 },if displaced { 0 } else { 16 })
+    let baseline = listener_observation_baseline(listener,200,1,LISTENER_SAMPLE_CAP,
+        if zero_baseline { 0 } else { 16 },if zero_baseline { 0 } else { 16 })
+    let sample = listener_evidence_sample(listener,book,if displaced { 413 } else { 200 },baseline,LISTENER_SAMPLE_CAP)
+    listener_book_close(move book)
+    let agg = ListenerEvidenceAggregate {}
+    if item == .AggregateMultipleSamples { sample.samples = 2 }
+    if item == .AggregateInvalidTuple { sample.gate = .Invalid }
+    if item == .AggregateGatewayPositive {
+        sample.allocs = 17
+        sample.bytes = 18
+    }
+    if item == .AggregateGatewayUnderflow { sample.allocs = 15 }
+    let sample_before = sample
+    let baseline_before = baseline
+    let result = match item {
+        .AggregateExact | .AggregateGatewayExact | .AggregateDisplacedExact |
+        .AggregateDisplacedNonZeroBaseline | .AggregateGatewayDisplacedBaseline |
+        .AggregateGatewayPositive => {
+            let first = listener_evidence_aggregate_add(agg,sample,baseline) ?? return false
+            let second = listener_evidence_aggregate_add(first,sample,baseline) ?? return false
+            listener_evidence_aggregate_add(second,sample,baseline)
+        }
+        .AggregateGatewayUnderflow => listener_evidence_aggregate_add(agg,sample,baseline)
+        .AggregateMinMaxRange => {
+            let low = sample
+            let mid = sample
+            mid.allocs = 17
+            mid.bytes = 17
+            let high = sample
+            high.allocs = 18
+            high.bytes = 18
+            let first = listener_evidence_aggregate_add(agg,mid,baseline) ?? return false
+            let second = listener_evidence_aggregate_add(first,low,baseline) ?? return false
+            listener_evidence_aggregate_add(second,high,baseline)
+        }
+        .AggregateChangedBaseline => {
+            let first = listener_evidence_aggregate_add(agg,sample,baseline) ?? return false
+            let changed = baseline
+            changed.allocs = 17
+            listener_evidence_aggregate_add(first,sample,changed)
+        }
+        .AggregateDisplacedChangedBaseline => {
+            let changed = baseline
+            changed.allocs = 17
+            listener_evidence_aggregate_add(agg,sample,changed)
+        }
+        .AggregateWrongListenerBaseline | .AggregateGatewayWrongListenerBaseline => {
+            let wrong = baseline
+            wrong.listener = if listener == .Loopback { .Gateway } else { .Loopback }
+            listener_evidence_aggregate_add(agg,sample,wrong)
+        }
+        .AggregateInvalidStatusBaseline => {
+            let bad = baseline
+            bad.status = 201
+            listener_evidence_aggregate_add(agg,sample,bad)
+        }
+        .AggregateInvalidSamplesBaseline => {
+            let bad = baseline
+            bad.samples = 2
+            listener_evidence_aggregate_add(agg,sample,bad)
+        }
+        .AggregateInvalidCapBaseline => {
+            let bad = baseline
+            bad.max_samples = 3
+            listener_evidence_aggregate_add(agg,sample,bad)
+        }
+        .AggregateAttemptsAtCap => {
+            agg.listener = listener
+            agg.gate = sample.gate
+            agg.status = sample.status
+            agg.baseline_allocs = sample.baseline_allocs
+            agg.baseline_bytes = sample.baseline_bytes
+            agg.attempts = LISTENER_SAMPLE_CAP
+            listener_evidence_aggregate_add(agg,sample,baseline)
+        }
+        .AggregateSamplesExceedAttempts => {
+            agg.listener = listener
+            agg.gate = sample.gate
+            agg.status = sample.status
+            agg.baseline_allocs = sample.baseline_allocs
+            agg.baseline_bytes = sample.baseline_bytes
+            agg.attempts = 1
+            agg.samples = 2
+            listener_evidence_aggregate_add(agg,sample,baseline)
+        }
+        .AggregateTotalAllocsOverflow => {
+            agg.listener = listener
+            agg.gate = sample.gate
+            agg.status = sample.status
+            agg.baseline_allocs = sample.baseline_allocs
+            agg.baseline_bytes = sample.baseline_bytes
+            agg.attempts = 1
+            agg.total_allocs = std.u64.MAX
+            listener_evidence_aggregate_add(agg,sample,baseline)
+        }
+        .AggregateTotalBytesOverflow => {
+            agg.listener = listener
+            agg.gate = sample.gate
+            agg.status = sample.status
+            agg.baseline_allocs = sample.baseline_allocs
+            agg.baseline_bytes = sample.baseline_bytes
+            agg.attempts = 1
+            agg.total_bytes = std.u64.MAX
+            listener_evidence_aggregate_add(agg,sample,baseline)
+        }
+        .AggregateMultipleSamples => listener_evidence_aggregate_add(agg,sample,baseline)
+        .AggregateWrongStatus => {
+            agg.listener = listener
+            agg.gate = sample.gate
+            agg.baseline_allocs = sample.baseline_allocs
+            agg.baseline_bytes = sample.baseline_bytes
+            agg.attempts = 1
+            agg.status = sample.status+1
+            listener_evidence_aggregate_add(agg,sample,baseline)
+        }
+        .AggregateWrongGate => {
+            agg.listener = listener
+            agg.status = sample.status
+            agg.baseline_allocs = sample.baseline_allocs
+            agg.baseline_bytes = sample.baseline_bytes
+            agg.attempts = 1
+            agg.gate = .Invalid
+            listener_evidence_aggregate_add(agg,sample,baseline)
+        }
+        .AggregateWrongListener => {
+            agg.gate = sample.gate
+            agg.status = sample.status
+            agg.baseline_allocs = sample.baseline_allocs
+            agg.baseline_bytes = sample.baseline_bytes
+            agg.attempts = 1
+            agg.listener = if listener == .Loopback { .Gateway } else { .Loopback }
+            listener_evidence_aggregate_add(agg,sample,baseline)
+        }
+        .AggregateBaselineMismatch => {
+            agg.listener = listener
+            agg.gate = sample.gate
+            agg.status = sample.status
+            agg.baseline_bytes = sample.baseline_bytes
+            agg.attempts = 1
+            agg.baseline_allocs = sample.baseline_allocs+1
+            listener_evidence_aggregate_add(agg,sample,baseline)
+        }
+        .AggregateCapMismatch => {
+            agg.max_samples = 3
+            listener_evidence_aggregate_add(agg,sample,baseline)
+        }
+        .AggregateMinMaxInversion => {
+            agg.listener = listener
+            agg.gate = sample.gate
+            agg.status = sample.status
+            agg.baseline_allocs = sample.baseline_allocs
+            agg.baseline_bytes = sample.baseline_bytes
+            agg.attempts = 1
+            agg.min_allocs = 2
+            agg.max_allocs = 1
+            agg.min_bytes = 2
+            agg.max_bytes = 1
+            listener_evidence_aggregate_add(agg,sample,baseline)
+        }
+        .AggregateInvalidTuple => listener_evidence_aggregate_add(agg,sample,baseline)
+        _ => return false
+    }
+    let unchanged = sample == sample_before && baseline == baseline_before
+    if !unchanged { return false }
+    match item {
+        .AggregateExact | .AggregateGatewayExact => {
+            result is .Some(a) && a.listener == listener && a.gate == .Observed && a.status == 200 &&
+                a.attempts == 3 && a.samples == 3 && a.total_allocs == 48 && a.total_bytes == 48 &&
+                a.min_allocs == 16 && a.max_allocs == 16 && a.min_bytes == 16 && a.max_bytes == 16 &&
+                a.baseline_allocs == 16 && a.baseline_bytes == 16
+        }
+        .AggregateGatewayPositive => {
+            result is .Some(a) && a.listener == .Gateway && a.gate == .Observed && a.status == 200 &&
+                a.attempts == 3 && a.samples == 3 && a.total_allocs == 51 && a.total_bytes == 54 &&
+                a.min_allocs == 17 && a.max_allocs == 17 && a.min_bytes == 18 && a.max_bytes == 18 &&
+                a.baseline_allocs == 16 && a.baseline_bytes == 16
+        }
+        .AggregateMinMaxRange => {
+            result is .Some(a) && a.listener == .Loopback && a.gate == .Observed && a.status == 200 &&
+                a.attempts == 3 && a.samples == 3 && a.total_allocs == 51 && a.total_bytes == 51 &&
+                a.min_allocs == 16 && a.max_allocs == 18 && a.min_bytes == 16 && a.max_bytes == 18 &&
+                a.baseline_allocs == 16 && a.baseline_bytes == 16
+        }
+        .AggregateDisplacedExact => {
+            result is .Some(a) && a.listener == listener && a.gate == .Displaced && a.status == 413 &&
+                a.attempts == 3 && a.samples == 0 && a.total_allocs == 0 && a.total_bytes == 0 &&
+                a.min_allocs == 0 && a.max_allocs == 0 && a.min_bytes == 0 && a.max_bytes == 0 &&
+                a.baseline_allocs == 0 && a.baseline_bytes == 0
+        }
+        .AggregateDisplacedNonZeroBaseline | .AggregateGatewayDisplacedBaseline => {
+            result is .Some(a) && a.listener == listener && a.gate == .Displaced && a.status == 413 &&
+                a.attempts == 3 && a.samples == 0 && a.total_allocs == 0 && a.total_bytes == 0 &&
+                a.min_allocs == 0 && a.max_allocs == 0 && a.min_bytes == 0 && a.max_bytes == 0 &&
+                a.baseline_allocs == 16 && a.baseline_bytes == 16
+        }
+        _ => result.is_none()
+    }
+}
+
+priv fn listener_observation_holds(item: ListenerObservationCase) -> bool {
+    match item {
+        .AggregateExact | .AggregateGatewayExact | .AggregateDisplacedExact |
+        .AggregateDisplacedNonZeroBaseline | .AggregateGatewayDisplacedBaseline |
+        .AggregateDisplacedChangedBaseline | .AggregateGatewayPositive | .AggregateGatewayUnderflow |
+        .AggregateGatewayWrongListenerBaseline | .AggregateChangedBaseline |
+        .AggregateWrongListenerBaseline | .AggregateInvalidStatusBaseline |
+        .AggregateInvalidSamplesBaseline | .AggregateInvalidCapBaseline | .AggregateAttemptsAtCap |
+        .AggregateSamplesExceedAttempts | .AggregateTotalAllocsOverflow |
+        .AggregateTotalBytesOverflow | .AggregateMultipleSamples | .AggregateWrongStatus |
+        .AggregateWrongGate | .AggregateWrongListener | .AggregateBaselineMismatch |
+        .AggregateCapMismatch | .AggregateInvalidTuple | .AggregateMinMaxRange |
+        .AggregateMinMaxInversion => listener_observation_aggregate_holds(item)
+        _ => listener_observation_case_holds(item)
+    }
+}
+
+impl verify.Model<ListenerObservationCase,ListenerObservationCase> for ListenerObservationModel {
+    fn init(_m: Self,mut out: Vec<ListenerObservationCase>) { out.push(.ObservedExact) }
+    fn actions(_m: Self,_s: ListenerObservationCase,mut out: Vec<ListenerObservationCase>) {
+        for item in ListenerObservationCase.values() { out.push(item) }
+    }
+    fn step(_m: Self,_s: ListenerObservationCase,a: ListenerObservationCase) -> Option<ListenerObservationCase> { .Some(a) }
+    fn check(_m: Self,s: ListenerObservationCase,mut errors: Vec<verify.FailureId>) {
+        if !listener_observation_holds(s) {
+            errors.push(verify.FailureId.invariant("ListenerObservation",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: listener observation and aggregation bind raw counters baseline identity and invalid tuples" {
+    let spec = verify.spec<ListenerObservationModel,ListenerObservationCase,ListenerObservationCase>(ListenerObservationModel {})
+    let run = spec.try_explore(.{ name:"ListenerObservation",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 2304
+}
+
+test "listener probes bind buffer zeroization, response bound, millisecond deadlines and single-line connect errors" {
+    provide { std.sys.Host } {
+        let main = std.sys.Fs.read_text("tests/listener_evidence.blood")?
+        assert main.contains("priv const LISTENER_CLIENT_TIMEOUT_MS: u64 = 5000u64")
+        assert main.contains("http.read_deadline(std.sys.Clock.now(),LISTENER_CLIENT_TIMEOUT_MS)")
+        assert main.contains("std.sys.poll_timespec(.Some(LISTENER_CLIENT_TIMEOUT_MS * 1_000_000u64))")
+        assert !main.contains("5000000000u64")
+        assert main.contains("defer std.text.zeroize(mut request)")
+        assert main.contains("defer std.text.zeroize(mut head)")
+        assert main.contains("defer wire.zeroize()")
+        assert main.contains("defer rx.zeroize()")
+        assert main.contains("if rx.len() > 1048576u64 { fail conflict(\"loopback reply too large\") }")
+        assert main.contains("?? fail conflict(\"loopback connect failed\")")
+        let probe = std.sys.Fs.read_text("tests/transport/listener_probe.blood")?
+        assert probe.contains("defer std.text.zeroize(mut head)")
+        assert probe.contains("defer wire.zeroize()")
+    }
+}

@@ -1,0 +1,167 @@
+namespace openmsp
+
+priv struct CommandRetryModel { priv checked: Vec<CommandRetryCase> }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RetrySurface { CliLocal, Rpc, Events }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RetryStage { Start, Refused, Corrected, Replayed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CommandRetryCase {
+    priv surface: RetrySurface = .CliLocal
+    priv stage: RetryStage = .Start
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CommandRetryStep { Surface(RetrySurface), Stage(RetryStage) }
+
+impl verify.Named<CommandRetryStep> for CommandRetryModel {
+    fn action_name(_m: Self,a: CommandRetryStep) -> str { std.text.show(a) }
+}
+
+priv fn command_retry_holds(s: CommandRetryCase) -> bool
+    needs { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks } fails { Fault,std.json.Bad,std.Malformed } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,std.sys.Env.Test,std.sys.Stdio.Capture } {
+        let path = match s.surface {
+            .CliLocal => command_entry_db("entry-retry-model-cli.db")
+            .Rpc => "/entry-retry-model-rpc.db"
+            .Events => "/entry-retry-model-events.db"
+        }
+        let server = transport_fixture(path)?
+        if s.surface == .CliLocal {
+            std.sys.Env.Test.set("OPENMSP_DB",server.path)
+            std.sys.Env.Test.set("OPENMSP_SECRET",server.secret)
+        }
+        if s.surface == .Events { server.keys.insert("source",Principal { role:.Worker,tenant:"acme",actor:"monitor" }) }
+        let initial = inspect_store(server.path,server.secret,"")?
+        if s.stage == .Start {
+            let stored = order_storage(server)?
+            return inspect_store(server.path,server.secret,"")? == initial &&
+                stored.all("work_item").is_empty() && stored.all("alarm").is_empty()
+        }
+        let refused = match s.surface {
+            .CliLocal => {
+                let result = try cli(["call","CreateWorkItem",command_entry_retry_malformed_body()])
+                match result {
+                    .Err(e) => e.status == 400 && e.code == "invalid_argument" && e.message == "duplicate JSON member" &&
+                        std.sys.Stdio.Capture.stdout_bytes().is_empty() && inspect_store(server.path,server.secret,"")? == initial
+                    .Ok(_) => false
+                }
+            }
+            .Rpc => {
+                let response = command_entry_request(server.clone(),"/rpc/CreateWorkItem",command_entry_retry_malformed_body(),TEST_CLIENT)
+                if response.error.is_some() || response.status != 400 { return false }
+                let fault = response.json<Fault>()?
+                fault.status == 400 && fault.code == "invalid_argument" && fault.message == "duplicate JSON member" &&
+                    inspect_store(server.path,server.secret,"")? == initial
+            }
+            .Events => {
+                let response = command_entry_request(server.clone(),"/ingest/v1/cloudevents",command_entry_retry_malformed_event(),"source")
+                if response.error.is_some() || response.status != 400 { return false }
+                let fault = response.json<Fault>()?
+                fault.status == 400 && fault.code == "invalid_argument" && fault.message == "duplicate JSON member" &&
+                    inspect_store(server.path,server.secret,"")? == initial
+            }
+        }
+        if !refused { return false }
+        if s.stage == .Refused { return true }
+        match s.surface {
+            .CliLocal => {
+                let corrected = try cli(["call","CreateWorkItem",command_entry_retry_corrected_body()])
+                let code = match corrected { .Ok(value) => value, .Err(_) => return false }
+                if code != 0 { return false }
+                let first = parse(std.sys.Stdio.Capture.stdout_text()?)?
+                let after_corrected = inspect_store(server.path,server.secret,"")?
+                if after_corrected.receipts != initial.receipts+1 ||
+                    after_corrected.journal_entries != initial.journal_entries+1 ||
+                    after_corrected.rows != initial.rows+1 { return false }
+                let stored = order_storage(server)?
+                if stored.all("work_item").len() != 1 || stored.all("work_item")[0].text("title") != "Retry corrected" ||
+                    stored.all("work_item")[0].text("id") != first.child("work_item").text("id") { return false }
+                if s.stage == .Corrected { return true }
+                std.sys.Stdio.Capture.clear_stdout()
+                let replay_result = try cli(["call","CreateWorkItem",command_entry_retry_reordered_body()])
+                let replay_code = match replay_result { .Ok(value) => value, .Err(_) => return false }
+                if replay_code != 0 { return false }
+                let replay = parse(std.sys.Stdio.Capture.stdout_text()?)?
+                replay.ordered() == first.ordered() && inspect_store(server.path,server.secret,"")? == after_corrected &&
+                    order_storage(server)?.all("work_item").len() == 1
+            }
+            .Rpc => {
+                let corrected = command_entry_request(server.clone(),"/rpc/CreateWorkItem",command_entry_retry_corrected_body(),TEST_CLIENT)
+                if corrected.error.is_some() || corrected.status != 200 { return false }
+                let first = corrected.json<Doc>()?
+                let after_corrected = inspect_store(server.path,server.secret,"")?
+                if after_corrected.receipts != initial.receipts+1 ||
+                    after_corrected.journal_entries != initial.journal_entries+1 ||
+                    after_corrected.rows != initial.rows+1 { return false }
+                let stored = order_storage(server)?
+                if stored.all("work_item").len() != 1 || stored.all("work_item")[0].text("title") != "Retry corrected" ||
+                    stored.all("work_item")[0].text("id") != first.child("work_item").text("id") { return false }
+                if s.stage == .Corrected { return true }
+                let replay = command_entry_request(server.clone(),"/rpc/CreateWorkItem",command_entry_retry_reordered_body(),TEST_CLIENT)
+                if replay.error.is_some() || replay.status != 200 { return false }
+                replay.json<Doc>()?.ordered() == first.ordered() && inspect_store(server.path,server.secret,"")? == after_corrected &&
+                    order_storage(server)?.all("work_item").len() == 1
+            }
+            .Events => {
+                let corrected = command_entry_request(server.clone(),"/ingest/v1/cloudevents",command_entry_retry_corrected_event(),"source")
+                if corrected.error.is_some() || corrected.status != 202 { return false }
+                let first = corrected.json<Doc>()?
+                if first.flag("deduplicated") { return false }
+                let after_corrected = inspect_store(server.path,server.secret,"")?
+                if after_corrected.receipts != initial.receipts+1 ||
+                    after_corrected.journal_entries != initial.journal_entries+2 ||
+                    after_corrected.rows != initial.rows+2 { return false }
+                let stored = order_storage(server)?
+                if stored.all("alarm").len() != 1 || stored.all("work_item").len() != 1 || !stored.all("page").is_empty() ||
+                    stored.all("alarm")[0].text("id") != first.text("alarmId") ||
+                    stored.all("alarm")[0].text("external_alarm_id") != "retry-event" ||
+                    stored.all("work_item")[0].text("id") != first.text("correlatedWorkItemId") { return false }
+                if s.stage == .Corrected { return true }
+                let replay = command_entry_request(server.clone(),"/ingest/v1/cloudevents",command_entry_retry_reordered_event(),"source")
+                if replay.error.is_some() || replay.status != 202 { return false }
+                let repeated = order_storage(server)?
+                replay.json<Doc>()?.ordered() == first.ordered() && inspect_store(server.path,server.secret,"")? == after_corrected &&
+                    repeated.all("alarm").len() == 1 && repeated.all("work_item").len() == 1 && repeated.all("page").is_empty()
+            }
+        }
+    }
+}
+
+impl verify.Model<CommandRetryCase,CommandRetryStep> for CommandRetryModel {
+    fn init(_m: Self,mut out: Vec<CommandRetryCase>) { out.push(CommandRetryCase {}) }
+    fn actions(_m: Self,_s: CommandRetryCase,mut out: Vec<CommandRetryStep>) {
+        for x in RetrySurface.values() { out.push(.Surface(x)) }
+        for x in RetryStage.values() { out.push(.Stage(x)) }
+    }
+    fn step(_m: Self,s: CommandRetryCase,a: CommandRetryStep) -> Option<CommandRetryCase> {
+        let next = s
+        match a {
+            .Surface(x) => next.surface = x
+            .Stage(x) => next.stage = x
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: CommandRetryCase,mut errors: Vec<verify.FailureId>) {
+        if !m.checked.contains(s) { errors.push(verify.FailureId.invariant("CommandRetry",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: refusal keeps the same key usable and reordered replay adds no store effects" {
+    let checked: Vec<CommandRetryCase> = []
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        for surface in RetrySurface.values() {
+            for stage in RetryStage.values() {
+                let probe = CommandRetryCase { surface,stage }
+                if command_retry_holds(probe)? { checked.push(probe) }
+            }
+        }
+    }
+    let spec = verify.spec<CommandRetryModel,CommandRetryCase,CommandRetryStep>(CommandRetryModel { checked })
+    let run = spec.try_explore(.{ name:"CommandRetry",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 12 && run.space.generated_edges() == 84
+}

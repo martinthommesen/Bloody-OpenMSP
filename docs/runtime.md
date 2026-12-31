@@ -27,7 +27,7 @@ Run `./openmsp --help` for the forms the executable recognizes. In the table, om
 | `worker PROFILE [--once]` | Process [one tenant](worker.md) on the database host and print a JSON summary each cycle. |
 | `edge PROFILE [--once]` | Pull [reviewed actions for one zone](edge.md) through the gateway. This process needs no local store. |
 
-To pass a JSON object on standard input, use `-` in the body position. Omission supplies `{}`. The CLI reads up to 4 MiB from standard input. An individual transport or domain can impose a smaller limit. For example, with the private sample tenant configured, read the queue with the following command.
+To pass a JSON object on standard input, use `-` in the body position. Omission supplies `{}`. For local commands, the CLI validates `OPENMSP_SECRET` before resolving the method or reading the body: a missing or invalid secret returns the 400 secret fault even for an unknown method. With a valid secret, local `call` resolves the method before reading the body and applies the [shared command body limits](commands.md#check-command-bodies) before decoding. `request` resolves the method, profile and `OPENMSP_TOKEN` before reading the body, applies the same default preflight to the body it sends, and keeps gateway reply and error decoding unchanged. The CLI reads up to 4 MiB from standard input. An individual transport or domain can impose a smaller limit. For example, with the private sample tenant configured, read the queue with the following command.
 
 ```sh
 printf '%s\n' '{"tenant_id":"acme"}' | ./openmsp call ListWorkItems -

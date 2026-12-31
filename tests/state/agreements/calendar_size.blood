@@ -1,0 +1,193 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct CalendarSizeModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CalendarPattern {
+    SharedRepeated, DistinctWithin, DistinctOver, MapOverheadOver, RevisedStale, RevisedCurrent
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CalendarRole { Owner, Admin }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CalendarAttempt { Fresh, Retry }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CalendarSizeCase {
+    priv pattern: CalendarPattern = .SharedRepeated
+    priv role: CalendarRole = .Owner
+    priv attempt: CalendarAttempt = .Fresh
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CalendarSizeStep { Pattern(CalendarPattern), Role(CalendarRole), Attempt(CalendarAttempt) }
+
+impl verify.Named<CalendarSizeStep> for CalendarSizeModel {
+    fn action_name(_m: Self,a: CalendarSizeStep) -> str { std.text.show(a) }
+}
+
+priv fn calendar_size_create(mut t: Tx,label: str,padding: u64) -> Doc fails { Fault } {
+    let shift = field("name","Calendar $label")
+    shift.set("iana_timezone","UTC")
+    shift.set("weekly_windows_json","[${std.text.repeat(" ",padding)}]")
+    agreement_call(mut t,"UpsertBusinessCalendar",shift)?.child("calendar")
+}
+
+priv fn calendar_size_clause(party: str,site: str,id: str,calendar_id: str,version: u64) -> Doc {
+    let term = repair_term(party,site)
+    term.set("id",id)
+    let clock = field("metric_kind","resolution")
+    clock.number("target_duration_secs",3600)
+    clock.set("calendar_id",calendar_id)
+    clock.number("calendar_version",version)
+    term.put<Vec<Doc>>("clocks",[clock])
+    term
+}
+
+priv fn calendar_size_offer(clauses: Vec<Doc>) -> Doc {
+    let offer = field("code","operations")
+    offer.set("name","Operations")
+    offer.set("reason","Signed terms")
+    offer.put<Vec<Doc>>("clauses",clauses)
+    offer.set("idempotency_key","calendar-size")
+    offer
+}
+
+priv fn calendar_size_case(s: CalendarSizeCase) -> bool fails { Fault } {
+    let t = agreement_tx()
+    let site = agreement_call(mut t,"RegisterSite",site_input("","market"))?.child("site").require("id")?
+    let provider = agreement_party_id(mut t,"operations","PROVIDER")?
+    let clauses: Vec<Doc> = []
+    let expected_accept = false
+    let expected_status = 0u64
+    let expected_calendars = 0u64
+    match s.pattern {
+        .SharedRepeated => {
+            let calendar = calendar_size_create(mut t,"shared",60000)?
+            let id = calendar.require("id")?
+            let version = calendar.num("version")
+            for i in 0..6 {
+                clauses.push(calendar_size_clause(provider,site,"shared-$i",id,version))
+            }
+            expected_accept = true
+            expected_calendars = 1
+        }
+        .DistinctWithin => {
+            for i in 0..2 {
+                let calendar = calendar_size_create(mut t,"within-$i",90000)?
+                clauses.push(calendar_size_clause(provider,site,"within-$i",calendar.require("id")?,calendar.num("version")))
+            }
+            expected_accept = true
+            expected_calendars = 2
+        }
+        .DistinctOver => {
+            for i in 0..3 {
+                let calendar = calendar_size_create(mut t,"over-$i",90000)?
+                clauses.push(calendar_size_clause(provider,site,"over-$i",calendar.require("id")?,calendar.num("version")))
+            }
+            expected_status = 400
+        }
+        .MapOverheadOver => {
+            let calendar = calendar_size_create(mut t,"map",0)?
+            let id = calendar.require("id")?
+            let version = calendar.num("version")
+            let snapshot = calendar.only("id version iana_timezone weekly_windows_json holiday_iso_dates")
+            let single = Map.new<str,Doc>()
+            single.insert(id.clone(),snapshot)
+            let base = std.json.encode(single).len()
+            let extra = 262145-base
+            let update = field("name","Calendar map")
+            update.set("calendar_id",id.clone())
+            update.number("expected_version",version)
+            update.set("iana_timezone","UTC")
+            update.set("weekly_windows_json","[${std.text.repeat(" ",extra)}]")
+            let current = agreement_call(mut t,"UpsertBusinessCalendar",update)?.child("calendar")
+            clauses.push(calendar_size_clause(provider,site,"map",id,current.num("version")))
+            expected_status = 400
+        }
+        .RevisedStale | .RevisedCurrent => {
+            let calendar = calendar_size_create(mut t,"revised",1000)?
+            let id = calendar.require("id")?
+            let first = calendar.num("version")
+            let update = field("name","Calendar revised")
+            update.set("calendar_id",id.clone())
+            update.number("expected_version",first)
+            update.set("iana_timezone","UTC")
+            update.set("weekly_windows_json","[${std.text.repeat(" ",1100)}]")
+            let current = agreement_call(mut t,"UpsertBusinessCalendar",update)?.child("calendar")
+            let version = if s.pattern == .RevisedStale { first } else { current.num("version") }
+            clauses.push(calendar_size_clause(provider,site,"revised",id,version))
+            expected_accept = s.pattern == .RevisedCurrent
+            expected_status = if s.pattern == .RevisedStale { 409u64 } else { 0u64 }
+            expected_calendars = if expected_accept { 1u64 } else { 0u64 }
+        }
+    }
+    let clause_count = clauses.len()
+    let offer = calendar_size_offer(clauses)
+    let before = std.json.encode(t.data)
+    t.who = if s.role == .Owner { agreement_owner() } else {
+        Principal { actor:"admin",role:.Admin,tenant:"acme" }
+    }
+    let first = try agreement_call(mut t,"PublishAgreement",offer)
+    if s.role == .Admin {
+        if !(first is .Err(e) && e.status == 403) || std.json.encode(t.data) != before { return false }
+        if s.attempt == .Retry {
+            let again = try agreement_call(mut t,"PublishAgreement",offer)
+            if !(again is .Err(e) && e.status == 403) || std.json.encode(t.data) != before { return false }
+        }
+        return true
+    }
+    if !expected_accept {
+        if !(first is .Err(e) && e.status == expected_status) || std.json.encode(t.data) != before { return false }
+        if s.attempt == .Retry {
+            let again = try agreement_call(mut t,"PublishAgreement",offer)
+            if !(again is .Err(e) && e.status == expected_status) || std.json.encode(t.data) != before { return false }
+        }
+        return true
+    }
+    let .Ok(signed) = first else { return false }
+    if signed.child("agreement").num("version") != 1 { return false }
+    let agreement_id = signed.child("agreement").require("id")?
+    let view = agreement_call(mut t,"GetAgreement",field("agreement_id",agreement_id))?
+    let publication = view.child("publication")
+    if publication.child("revision").items("clauses").len() != clause_count ||
+        publication.child("calendars").fields.len() != expected_calendars { return false }
+    if s.attempt == .Retry {
+        let saved = std.json.encode(t.data)
+        let replay = agreement_call(mut t,"PublishAgreement",offer)?
+        if replay.ordered() != signed.ordered() || std.json.encode(t.data) != saved { return false }
+    }
+    true
+}
+
+impl verify.Model<CalendarSizeCase,CalendarSizeStep> for CalendarSizeModel {
+    fn init(_m: Self,mut out: Vec<CalendarSizeCase>) { out.push(CalendarSizeCase {}) }
+    fn actions(_m: Self,_s: CalendarSizeCase,mut out: Vec<CalendarSizeStep>) {
+        for pattern in CalendarPattern.values() { out.push(.Pattern(pattern)) }
+        for role in CalendarRole.values() { out.push(.Role(role)) }
+        for attempt in CalendarAttempt.values() { out.push(.Attempt(attempt)) }
+    }
+    fn step(_m: Self,s: CalendarSizeCase,a: CalendarSizeStep) -> Option<CalendarSizeCase> {
+        let next = s
+        match a {
+            .Pattern(pattern) => next.pattern = pattern
+            .Role(role) => next.role = role
+            .Attempt(attempt) => next.attempt = attempt
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CalendarSizeCase,mut errors: Vec<verify.FailureId>) {
+        if !(calendar_size_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("CalendarSize",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: agreement publication charges unique serialized calendar snapshots once and refuses true over-limit or stale calendars" {
+    let spec = verify.spec<CalendarSizeModel,CalendarSizeCase,CalendarSizeStep>(CalendarSizeModel {})
+    let run = spec.try_explore(.{ name:"CalendarSize",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 240
+}

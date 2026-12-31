@@ -21,6 +21,8 @@ blood test tests/state/receipt_modes.blood --engine native
 
 ## Retry, recover and verify the store
 
+Before a command reaches the store, the [document model](../../tests/state/document_limits.blood) checks Unicode and duplicate names, including normalized SCIM attributes. The [entry](../../tests/state/command_entry.blood), [authority](../../tests/state/command_roles.blood) and [retry](../../tests/state/command_retries.blood) models exercise local commands, remote requests, RPC and events. They check refusal order, unchanged state and reuse of a corrected key. The [listener measurements](listener-evidence.md) describe native work separately. These models exclude arbitrary document shapes, production load and concurrent clients.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Command retries](../../tests/state/retry.blood) | Submit, reorder or change a request, hide or restore the ticket, send a bad key or suspend the tenant; only a matching, still visible request can replay. | Full range of records, external side effects and concurrent writers |
