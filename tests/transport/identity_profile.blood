@@ -1,0 +1,385 @@
+namespace openmsp.transport
+
+priv layer DispatchCounter(calls: std.sync.Atomic<u64>): http.App,ClientSource {
+    fn capacity_client(_request: http.Request) -> Option<Client> { .Some(.Guest) }
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post,"/exchange",1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let _ = calls.fetch_add(1u64,.SeqCst)
+        if req.route_id != 1 { return http.Response.status(400) }
+        http.Response.ok("authorized")
+    }
+}
+
+priv fn profile_identity(dir: str,root: str,leaf: str,key: str,peer: str) -> Identity {
+    Identity {
+        trust_root:"$dir/$root",
+        certificate:"$dir/$leaf",
+        private_key:"$dir/$key",
+        peer_name:peer.clone()
+    }
+}
+
+priv fn profile_extensions(leaf: bool,key_usage: str,san: str,eku: str) -> str {
+    let text = if leaf { "basicConstraints=critical,CA:FALSE\n" } else { "basicConstraints=critical,CA:TRUE\n" }
+    if !key_usage.is_empty() { text.push("keyUsage=$key_usage\n") }
+    if !san.is_empty() { text.push("subjectAltName=$san\n") }
+    if !eku.is_empty() { text.push("extendedKeyUsage=$eku\n") }
+    text
+}
+
+priv fn profile_leaf(dir: str,name: str,serial: str,extensions: str,algorithm: str)
+    needs { std.sys.Process,std.sys.Fs } fails { Problem } {
+    std.sys.write_text("$dir/$name.ext",extensions) ?? fail Problem.File
+    openssl(dir,["req","-new","-newkey",algorithm.clone(),"-noenc","-keyout","$name.key","-out","$name.csr","-subj","/CN=$name.test"])?
+    openssl(dir,["x509","-req","-in","$name.csr","-CA","ca.pem","-CAkey","ca.key","-set_serial",serial.clone(),
+        "-out","$name.der","-outform","DER","-days","1","-extfile","$name.ext"])?
+    openssl(dir,["pkey","-in","$name.key","-outform","DER","-out","$name.key.der"])?
+}
+
+priv fn profile_root(dir: str,name: str,serial: str,extensions: Vec<str>)
+    needs { std.sys.Process,std.sys.Fs } fails { Problem } {
+    let ext = "[root]\n"
+    for extension in extensions { ext.push("$extension\n") }
+    std.sys.write_text("$dir/$name.ext",ext) ?? fail Problem.File
+    openssl(dir,["req","-new","-newkey","ML-DSA-87","-noenc","-keyout","$name.key","-out","$name.csr","-subj","/CN=$name Root"])?
+    openssl(dir,["x509","-req","-in","$name.csr","-signkey","$name.key","-set_serial",serial.clone(),
+        "-out","$name.pem","-days","1","-extfile","$name.ext","-extensions","root"])?
+    openssl(dir,["x509","-in","$name.pem","-outform","DER","-out","$name.der"])?
+}
+
+priv fn profile_ca_db(dir: str) needs { std.sys.Fs } fails { Problem } {
+    if std.sys.Fs.exists("$dir/ca-db") ?? false { return }
+    std.sys.Fs.create_dir_mode("$dir/ca-db",0o700) ?? fail Problem.File
+    std.sys.Fs.create_dir_mode("$dir/ca-db/newcerts",0o700) ?? fail Problem.File
+    std.sys.write_text("$dir/ca-db/index.txt","") ?? fail Problem.File
+    std.sys.write_text("$dir/ca-db/serial","1000\n") ?? fail Problem.File
+    std.sys.write_text("$dir/ca-db/crlnumber","1000\n") ?? fail Problem.File
+    let config = "[ ca ]\ndefault_ca = CA_default\n\n[ CA_default ]\ndir = $dir/ca-db\ndatabase = $dir/ca-db/index.txt\nnew_certs_dir = $dir/ca-db/newcerts\ncertificate = $dir/ca.pem\nprivate_key = $dir/ca.key\nserial = $dir/ca-db/serial\ncrlnumber = $dir/ca-db/crlnumber\ndefault_md = default\npolicy = policy_any\nx509_extensions = usr_cert\ncopy_extensions = none\nunique_subject = no\n\n[ policy_any ]\ncommonName = supplied\n\n[ usr_cert ]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature\nsubjectAltName = DNS:placeholder.test\nextendedKeyUsage = serverAuth\n"
+    std.sys.write_text("$dir/ca.cnf",config) ?? fail Problem.File
+}
+
+priv fn profile_dated_cert(dir: str,name: str,extensions: str,start: str,end: str)
+    needs { std.sys.Process,std.sys.Fs } fails { Problem } {
+    profile_ca_db(dir)?
+    std.sys.write_text("$dir/$name.ext","[ usr_cert ]\n$extensions") ?? fail Problem.File
+    openssl(dir,["req","-new","-newkey","ML-DSA-87","-noenc","-keyout","$name.key","-out","$name.csr","-subj","/CN=$name.test"])?
+    openssl(dir,["ca","-batch","-config","$dir/ca.cnf","-in","$name.csr","-out","$name.pem",
+        "-extfile","$name.ext","-extensions","usr_cert","-startdate",start.clone(),"-enddate",end.clone(),"-notext"])?
+    openssl(dir,["x509","-in","$name.pem","-outform","DER","-out","$name.der"])?
+    openssl(dir,["pkey","-in","$name.key","-outform","DER","-out","$name.key.der"])?
+}
+
+priv fn profile_matrix_identities(dir: str) needs { std.sys.Process,std.sys.Fs } fails { Problem } {
+    generate_identities(dir)?
+    profile_leaf(dir,"server_ca","10",
+        profile_extensions(false,"critical,digitalSignature","DNS:server.test","serverAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"server_no_bc","11",
+        "keyUsage=critical,digitalSignature\nsubjectAltName=DNS:server.test\nextendedKeyUsage=serverAuth\n","ML-DSA-87")?
+    profile_leaf(dir,"server_no_ku","12",
+        "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:server.test\nextendedKeyUsage=serverAuth\n","ML-DSA-87")?
+    profile_leaf(dir,"server_encipher","13",
+        profile_extensions(true,"critical,keyEncipherment","DNS:server.test","serverAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"server_extra_ku","14",
+        profile_extensions(true,"critical,digitalSignature,keyCertSign","DNS:server.test","serverAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"server_wrong_eku","15",
+        profile_extensions(true,"critical,digitalSignature","DNS:server.test","clientAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"server_both_eku","16",
+        profile_extensions(true,"critical,digitalSignature","DNS:server.test","serverAuth,clientAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"server_any_eku","17",
+        profile_extensions(true,"critical,digitalSignature","DNS:server.test","anyExtendedKeyUsage"),"ML-DSA-87")?
+    profile_leaf(dir,"server_extra_eku","18",
+        profile_extensions(true,"critical,digitalSignature","DNS:server.test","serverAuth,codeSigning"),"ML-DSA-87")?
+    profile_leaf(dir,"server_unknown_eku","19",
+        profile_extensions(true,"critical,digitalSignature","DNS:server.test","codeSigning"),"ML-DSA-87")?
+    profile_leaf(dir,"server_no_eku","21",
+        profile_extensions(true,"critical,digitalSignature","DNS:server.test",""),"ML-DSA-87")?
+    profile_leaf(dir,"server_no_san","22",
+        profile_extensions(true,"critical,digitalSignature","","serverAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"server_wildcard","23",
+        profile_extensions(true,"critical,digitalSignature","DNS:*.server.test","serverAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"server_multi_san","24",
+        profile_extensions(true,"critical,digitalSignature","DNS:server.test,DNS:other.test","serverAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"server_ip_san","25",
+        profile_extensions(true,"critical,digitalSignature","IP:127.0.0.1","serverAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"server_wrong_san","26",
+        profile_extensions(true,"critical,digitalSignature","DNS:other.test","serverAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"server_control_san","27",
+        profile_extensions(true,"critical,digitalSignature","DNS:server\u{0001}test","serverAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"server_highbit_san","28",
+        profile_extensions(true,"critical,digitalSignature","DNS:server\u{00e9}test","serverAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"server_backslash_san","29",
+        profile_extensions(true,"critical,digitalSignature","DNS:server\\test","serverAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"server_ml_dsa_65","30",
+        profile_extensions(true,"critical,digitalSignature","DNS:server.test","serverAuth"),"ML-DSA-65")?
+    profile_leaf(dir,"client_wrong_san","40",
+        profile_extensions(true,"critical,digitalSignature","DNS:other.test","clientAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"client_wrong_eku","41",
+        profile_extensions(true,"critical,digitalSignature","DNS:client.test","serverAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"client_extra_ku","42",
+        profile_extensions(true,"critical,digitalSignature,keyCertSign","DNS:client.test","clientAuth"),"ML-DSA-87")?
+    profile_leaf(dir,"client_extra_eku","43",
+        profile_extensions(true,"critical,digitalSignature","DNS:client.test","clientAuth,codeSigning"),"ML-DSA-87")?
+    profile_leaf(dir,"client_control_san","44",
+        profile_extensions(true,"critical,digitalSignature","DNS:client\u{0001}test","clientAuth"),"ML-DSA-87")?
+    profile_root(dir,"root_no_ca","50",["keyUsage=critical,keyCertSign"])?
+    profile_root(dir,"root_no_keycertsign","51",["basicConstraints=critical,CA:TRUE"])?
+    profile_root(dir,"root_other_usage","52",["basicConstraints=critical,CA:TRUE","keyUsage=critical,digitalSignature"])?
+    profile_root(dir,"root_extra_usage","53",["basicConstraints=critical,CA:TRUE","keyUsage=critical,keyCertSign,digitalSignature"])?
+    profile_dated_cert(dir,"server_expired",
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nsubjectAltName=DNS:server.test\nextendedKeyUsage=serverAuth\n",
+        "20200101000000Z","20200102000000Z")?
+    profile_dated_cert(dir,"server_not_yet",
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nsubjectAltName=DNS:server.test\nextendedKeyUsage=serverAuth\n",
+        "20990101000000Z","20990102000000Z")?
+    profile_dated_cert(dir,"root_expired",
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n",
+        "20200101000000Z","20200102000000Z")?
+    profile_dated_cert(dir,"root_not_yet",
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n",
+        "20990101000000Z","20990102000000Z")?
+    std.sys.Fs.create_dir_mode("$dir/other",0o700) ?? fail Problem.File
+    generate_identities("$dir/other")?
+}
+
+priv fn profile_accepts(identity: Identity,side: Side) -> bool
+    needs { NativeTls, std.sys.Fs } {
+    let open = context(identity,side) ?? return false
+    open.close()
+    true
+}
+
+priv fn profile_expect_local(identity: Identity,side: Side,expected: Problem) -> bool
+    needs { NativeTls, std.sys.Fs } {
+    let result = try context(identity,side)
+    match move result {
+        .Ok(open) => { open.close(); false }
+        .Err(problem) => problem == expected
+    }
+}
+
+priv fn profile_gateway_refuses(g: Gateway,expected: Problem) -> bool
+    needs { NativeTls, std.sys.Fs } {
+    let result = try server_context(g)
+    match move result {
+        .Ok(open) => { open.close(); false }
+        .Err(problem) => problem == expected
+    }
+}
+
+priv fn profile_outbound_refuses(identity: Identity,expected: Problem) -> bool
+    needs { NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Problem } {
+    let bind = std.sys.SocketAddr.parse("127.0.0.1:0") ?? fail Problem.Socket
+    let listener = std.sys.Net.listen(bind,std.sys.ListenOptions {}) ?? fail Problem.Socket
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? fail Problem.Socket
+    let address = std.sys.SocketAddr.parse("127.0.0.1:$port") ?? fail Problem.Socket
+    std.sys.Net.set_nonblocking(listener,true) ?? fail Problem.Socket
+    let poll = std.sys.Poll.open() ?? fail Problem.Socket
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token { raw:1 },std.sys.Interest.of(.Readable)) ?? fail Problem.Socket
+    let endpoint = Endpoint { address:address.text(), identity:identity.clone(), timeout_ms:1000 }
+    let result = try endpoint.send(.Post,"/exchange","","probe")
+    match move result {
+        .Ok(_) => return false
+        .Err(problem) => if problem != expected { return false }
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+    (std.sys.Poll.wait(mut poll,mut events,.Some(0)) ?? fail Problem.Socket) == 0
+}
+
+priv fn profile_call(identity: Identity,address: std.sys.SocketAddr) -> bool
+    needs { NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Problem } {
+    let endpoint = Endpoint { address:address.text(), identity:identity.clone(), timeout_ms:5000 }
+    let reply = endpoint.send(.Post,"/exchange","","probe")?
+    reply.status == 200 && (std.text.from_utf8(reply.body) ?? "") == "authorized"
+}
+
+priv fn report_profile_runtime() needs { NativeTls, std.sys.Stdio } {
+    let platform = match std.os.target() {
+        .Linux => "linux"
+        .MacOs => "macos"
+        .Windows => "windows"
+        .Wasm => "wasm"
+    }
+    let version = NativeTls.version().to_u64()
+    let capability = if supported_version(version) { "supported" } else { "unsupported" }
+    std.sys.Stdio.eprintln("certificate profile matrix: platform=$platform openssl=$version capability=$capability")
+}
+
+priv fn profile_exchange(g: Gateway,client_identity: Identity) -> bool
+    needs { NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,http.App } fails { Problem } {
+    let server = server_context(g) catch {
+        failure => {
+            std.sys.Stdio.eprintln("certificate profile matrix: startup=${std.text.show(failure)}")
+            fail failure
+        }
+    }
+    defer server.close()
+    let router = http.compile_app() ?? fail Problem.Protocol
+    let bind = std.sys.SocketAddr.parse("127.0.0.1:0") ?? fail Problem.Socket
+    let listener = std.sys.Net.listen(bind,std.sys.ListenOptions {}) ?? fail Problem.Socket
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? fail Problem.Socket
+    let address = std.sys.SocketAddr.parse("127.0.0.1:$port") ?? fail Problem.Socket
+    std.sys.Net.set_nonblocking(listener,true) ?? fail Problem.Socket
+    let poll = std.sys.Poll.open() ?? fail Problem.Socket
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token { raw:1 },std.sys.Interest.of(.Readable)) ?? fail Problem.Socket
+    scope {
+        let task = fork { try profile_call(client_identity,address) }
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+        let error: Option<Problem> = .Some(.Timeout)
+        if (std.sys.Poll.wait(mut poll,mut events,.Some(5000000000)) ?? 0) == 1 {
+            let accepted = try std.sys.Net.accept(listener)
+            match move accepted {
+                .Ok(fd) => {
+                    error = .None
+                    serve_connection(server,move fd,router,std.sys.Clock.now() + 5000000000,5000) catch {
+                        reason => { error = .Some(reason) }
+                    }
+                }
+                .Err(_) => { error = .Some(.Socket) }
+            }
+        }
+        let client = std.tasks.Task.join_ok<Result<bool,Problem>>(move task)
+        // A rejected certificate can cause a reset at the other end.
+        // Require a positive identity/handshake refusal on at least one side.
+        let client_refused = client is .Err(reason) && profile_refusal(reason)
+        let server_refused = error is .Some(reason) && profile_refusal(reason)
+        std.sys.Stdio.eprintln("certificate profile matrix: server=${std.text.show(error)} client=${std.text.show(client)}")
+        if server_refused || client_refused {
+            if client is .Ok(_) { fail Problem.Protocol }
+            return false
+        }
+        if error is .Some(reason) { fail reason }
+        let valid = client?
+        if !valid { fail Problem.Protocol }
+        true
+    }
+}
+
+priv fn profile_refusal(reason: Problem) -> bool {
+    reason is .Handshake | .Chain | .Name | .Certificate
+}
+
+priv fn counted_exchange(g: Gateway,identity: Identity,calls: std.sync.Atomic<u64>) -> bool
+    needs { NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks } fails { Problem } {
+    calls.store(0,.SeqCst)
+    provide { DispatchCounter(calls) } { profile_exchange(g,identity)? }
+}
+
+test "pure provider version and name screening rejects unsupported runtimes and names without listeners" {
+    assert supported_version(0x30500000) && supported_version(0x3fffffff)
+    assert !supported_version(0x304fffff) && !supported_version(0x40000000)
+    assert exact_name("server.test") && !exact_name("*.server.test")
+}
+
+test "native certificate profile matrix refuses invalid identities and dates before startup or dispatch" {
+    provide { std.sys.Host, NativeTls } {
+        report_profile_runtime()
+        assert supported() && NativeTls.version().to_u64() >= 0x30500000
+        let dir = std.r#test.TempDir.with_prefix("tls-profile")?
+        defer dir.close_quiet()
+        let root = dir.path().clone()
+        profile_matrix_identities(root)?
+        let valid_server = profile_identity(root,"ca.der","server.der","server.key.der","client.test")
+        let valid_client = profile_identity(root,"ca.der","client.der","client.key.der","server.test")
+        assert profile_accepts(valid_server,.Server)
+        assert profile_accepts(valid_client,.Client)
+        let unrelated_server = profile_identity(root,"ca.der","other/server.der","other/server.key.der","client.test")
+        let unrelated_client = profile_identity(root,"ca.der","other/client.der","other/client.key.der","server.test")
+        assert profile_expect_local(unrelated_server,.Server,.Certificate)
+        assert profile_expect_local(unrelated_client,.Client,.Certificate)
+        let other_server = profile_identity("$root/other","ca.der","server.der","server.key.der","client.test")
+        let other_client = profile_identity("$root/other","ca.der","client.der","client.key.der","server.test")
+        assert profile_accepts(other_server,.Server)
+        assert profile_accepts(other_client,.Client)
+        let mismatch = Gateway { address:"127.0.0.1:443",server_name:"different.test",identity:valid_server.clone(),workers:1 }
+        assert profile_gateway_refuses(mismatch,.Name)
+        for root_name in ["root_no_ca.der","root_no_keycertsign.der","root_other_usage.der",
+            "root_extra_usage.der","root_expired.der","root_not_yet.der"] {
+            let identity = profile_identity(root,root_name,"server.der","server.key.der","client.test")
+            assert profile_expect_local(identity,.Server,.Certificate)
+        }
+        for leaf in ["server_ca","server_no_bc","server_no_ku","server_encipher","server_extra_ku",
+            "server_wrong_eku","server_both_eku","server_any_eku","server_extra_eku",
+            "server_unknown_eku","server_no_eku","server_no_san",
+            "server_multi_san","server_ip_san","server_ml_dsa_65","server_expired","server_not_yet"] {
+            let identity = profile_identity(root,"ca.der","$leaf.der","$leaf.key.der","client.test")
+            assert profile_expect_local(identity,.Server,.Certificate)
+        }
+        for leaf in ["server_wildcard","server_control_san","server_highbit_san","server_backslash_san"] {
+            let identity = profile_identity(root,"ca.der","$leaf.der","$leaf.key.der","client.test")
+            assert profile_expect_local(identity,.Server,.Name)
+        }
+        for leaf in ["client_wrong_eku","client_extra_ku","client_extra_eku"] {
+            let identity = profile_identity(root,"ca.der","$leaf.der","$leaf.key.der","server.test")
+            assert profile_expect_local(identity,.Client,.Certificate)
+        }
+        let client_control = profile_identity(root,"ca.der","client_control_san.der","client_control_san.key.der","server.test")
+        assert profile_expect_local(client_control,.Client,.Name)
+        let wrong_san = profile_identity(root,"ca.der","server_wrong_san.der","server_wrong_san.key.der","client.test")
+        assert profile_accepts(wrong_san,.Server)
+        let wrong_name = Gateway { address:"127.0.0.1:443",server_name:"server.test",identity:wrong_san,workers:1 }
+        assert profile_gateway_refuses(wrong_name,.Name)
+        let mismatched_server_key = profile_identity(root,"ca.der","server.der","client.key.der","client.test")
+        assert profile_expect_local(mismatched_server_key,.Server,.Key)
+        let mismatched_client_key = profile_identity(root,"ca.der","client.der","server.key.der","server.test")
+        assert profile_expect_local(mismatched_client_key,.Client,.Key)
+        let invalid_leaf = Gateway { address:"127.0.0.1:443",server_name:"server.test",
+            identity:profile_identity(root,"ca.der","server_ca.der","server_ca.key.der","client.test"),workers:1 }
+        assert profile_gateway_refuses(invalid_leaf,.Certificate)
+        let mismatched_gateway_key = Gateway { address:"127.0.0.1:443",server_name:"server.test",
+            identity:profile_identity(root,"ca.der","server.der","client.key.der","client.test"),workers:1 }
+        assert profile_gateway_refuses(mismatched_gateway_key,.Key)
+    }
+}
+
+test "native loopback exchanges matching-trust profiles for both roles and stops refusals before dispatch" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, NativeTls } {
+        report_profile_runtime()
+        let dir = std.r#test.TempDir.with_prefix("tls-profile-loop")?
+        defer dir.close_quiet()
+        let root = dir.path().clone()
+        profile_matrix_identities(root)?
+        let server_identity = profile_identity(root,"ca.der","server.der","server.key.der","client.test")
+        let client_identity = profile_identity(root,"ca.der","client.der","client.key.der","server.test")
+        let g = Gateway { address:"127.0.0.1:443",server_name:"server.test",identity:server_identity.clone(),workers:1 }
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        assert counted_exchange(g,client_identity,calls)?
+        assert calls.load(.SeqCst) == 1
+        assert profile_gateway_refuses(Gateway { address:"127.0.0.1:443",server_name:"server.test",
+            identity:profile_identity(root,"ca.der","other/server.der","other/server.key.der","client.test"),workers:1 },.Certificate)
+        assert profile_gateway_refuses(Gateway { address:"127.0.0.1:443",server_name:"server.test",
+            identity:profile_identity(root,"ca.der","server_extra_ku.der","server_extra_ku.key.der","client.test"),workers:1 },.Certificate)
+        assert profile_gateway_refuses(Gateway { address:"127.0.0.1:443",server_name:"server.test",
+            identity:profile_identity(root,"ca.der","server_extra_eku.der","server_extra_eku.key.der","client.test"),workers:1 },.Certificate)
+        assert profile_gateway_refuses(Gateway { address:"127.0.0.1:443",server_name:"server.test",
+            identity:profile_identity(root,"ca.der","server_control_san.der","server_control_san.key.der","client.test"),workers:1 },.Name)
+        assert profile_gateway_refuses(Gateway { address:"127.0.0.1:443",server_name:"server.test",
+            identity:profile_identity(root,"ca.der","server.der","client.key.der","client.test"),workers:1 },.Key)
+        assert profile_outbound_refuses(profile_identity(root,"ca.der","other/client.der","other/client.key.der","server.test"),.Certificate)?
+        assert profile_outbound_refuses(profile_identity(root,"ca.der","client_wrong_eku.der","client_wrong_eku.key.der","server.test"),.Certificate)?
+        assert profile_outbound_refuses(profile_identity(root,"ca.der","client_extra_ku.der","client_extra_ku.key.der","server.test"),.Certificate)?
+        assert profile_outbound_refuses(profile_identity(root,"ca.der","client_extra_eku.der","client_extra_eku.key.der","server.test"),.Certificate)?
+        assert profile_outbound_refuses(profile_identity(root,"ca.der","client_control_san.der","client_control_san.key.der","server.test"),.Name)?
+        assert profile_outbound_refuses(profile_identity(root,"ca.der","client.der","server.key.der","server.test"),.Key)?
+        let mismatch_client = profile_identity(root,"ca.der","client_wrong_san.der","client_wrong_san.key.der","server.test")
+        assert !counted_exchange(g,mismatch_client,calls)?
+        assert calls.load(.SeqCst) == 0
+        let wrong_root_client = profile_identity("$root/other","ca.der","client.der","client.key.der","server.test")
+        assert !counted_exchange(g,wrong_root_client,calls)?
+        assert calls.load(.SeqCst) == 0
+        let wrong_server = Gateway { address:"127.0.0.1:443",server_name:"other.test",
+            identity:profile_identity(root,"ca.der","server_wrong_san.der","server_wrong_san.key.der","client.test"),workers:1 }
+        assert !counted_exchange(wrong_server,client_identity,calls)?
+        assert calls.load(.SeqCst) == 0
+        let wrong_server_root = Gateway { address:"127.0.0.1:443",server_name:"server.test",
+            identity:profile_identity("$root/other","ca.der","server.der","server.key.der","client.test"),workers:1 }
+        assert !counted_exchange(wrong_server_root,client_identity,calls)?
+        assert calls.load(.SeqCst) == 0
+    }
+}
