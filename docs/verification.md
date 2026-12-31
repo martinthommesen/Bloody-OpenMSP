@@ -45,6 +45,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Verified source](verification/source.md) | Read a frozen snapshot in order and reject an incomplete transfer. |
 | [PostgreSQL client](verification/postgres.md) | Check the peer identity and the outcome of a database transaction. |
 | [PostgreSQL preflight](verification/postgres-preflight.md) | Verify the local peer, restricted login and read-only transaction before loading a fixture. |
+| [Sealed record envelope](verification/record-encryption.md) | Check record identity, revision binding and separation from v25 storage contexts. |
 | [Toolchains and connections](verification/setup.md) | Check local setup, portable clocks, native cryptography and process metrics. |
 | [Companies, delegated access and sites](verification/organization.md) | Check company boundaries, temporary access, staffing and site visibility. |
 | [Workspace and self-service](verification/workspace.md) | Verify forms, account changes, attachments, navigation and customer access. |

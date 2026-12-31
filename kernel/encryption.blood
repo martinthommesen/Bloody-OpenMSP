@@ -3,6 +3,7 @@ namespace openmsp
 /// One AEAD key per write. The authenticated context binds the row to a
 /// tenant and schema. Salt and nonce are independent OS random bytes.
 priv const FORMAT: str = "openmsp/v25/aes-256-gcm"
+priv const RECORD_FORMAT: str = "openmsp/record/v1/aes-256-gcm"
 
 @derive(std.Json)
 priv struct Envelope {
@@ -28,23 +29,47 @@ priv fn envelope_key(secret: str, salt: [u8], info: str) -> std.crypto.Secret<Ve
     std.crypto.Secret.from_mut(mut bytes)
 }
 
-priv enum Purpose { Partition, Profile(str), JournalSegment(u64), ReceiptPage(str) }
+/// Supply the expected address independently of the envelope. Encode compound
+/// keys with encode_parts and use revision zero for unversioned records.
+priv struct RecordBinding {
+    priv schema: str
+    priv collection: str
+    priv key: str
+    priv revision: u64
+}
 
-priv fn encryption_context(tenant: str, purpose: Purpose) -> str {
-    match purpose {
+priv enum Purpose { Partition, Profile(str), JournalSegment(u64), ReceiptPage(str), Record(RecordBinding) }
+
+priv struct EncryptionContext {
+    priv format: str
+    priv info: str
+}
+
+priv fn encryption_context(tenant: str, purpose: Purpose) -> EncryptionContext fails { Fault } {
+    let info = match purpose {
         .Partition => encode_parts([FORMAT, tenant.clone(), "partition"])
         .JournalSegment(start) => encode_parts([FORMAT, tenant.clone(), "journal", "$start"])
         .ReceiptPage(slot) => encode_parts([FORMAT, tenant.clone(), "receipt", slot.clone()])
         .Profile(id) => encode_parts([FORMAT, tenant.clone(), "profile", id.clone()])
+        .Record(row) => {
+            if (tenant != "_provider" && !valid_slug(tenant)) || row.schema.is_empty() ||
+                row.collection.is_empty() || row.key.is_empty() { fail conflict("invalid record identity") }
+            return EncryptionContext {
+                format: RECORD_FORMAT
+                info: encode_parts([RECORD_FORMAT, tenant.clone(), row.schema.clone(),
+                    row.collection.clone(), row.key.clone(), "${row.revision}"])
+            }
+        }
     }
+    EncryptionContext { format: FORMAT, info }
 }
 
 priv fn encrypt<T: std.Json>(secret: str, tenant: str, purpose: Purpose, data: T, random: [u8]) -> Envelope fails { Fault } {
     if random.len != 44 { fail conflict("insufficient entropy") }
     let salt = random[0..32]
     let nonce = random[32..44]
-    let info = encryption_context(tenant, purpose)
-    let key = envelope_key(secret, salt, info)?
+    let context = encryption_context(tenant, purpose)?
+    let key = envelope_key(secret, salt, context.info)?
     defer std.crypto.Secret.wipe(move key)
     let text = std.json.encode(data)
     defer std.text.zeroize(mut text)
@@ -52,9 +77,9 @@ priv fn encrypt<T: std.Json>(secret: str, tenant: str, purpose: Purpose, data: T
     // a tree that would exceed the decoder's limit on the next read.
     std.json.check_depth_at(text,0,0) ?? fail invalid("stored data exceeds the JSON depth limit")
     let encrypted = std.bytes.Bytes.new()
-    std.crypto.aes_gcm_seal(key.expose_bytes(), nonce, info, text, mut encrypted) ?? fail conflict("data encryption failed")
+    std.crypto.aes_gcm_seal(key.expose_bytes(), nonce, context.info, text, mut encrypted) ?? fail conflict("data encryption failed")
     Envelope {
-        format: FORMAT
+        format: context.format
         salt: std.enc.hex_str(salt)
         nonce: std.enc.hex_str(nonce)
         ciphertext: std.enc.base64_str(encrypted, .Standard)
@@ -62,17 +87,20 @@ priv fn encrypt<T: std.Json>(secret: str, tenant: str, purpose: Purpose, data: T
 }
 
 priv fn decrypt<T: std.Json>(secret: str, tenant: str, purpose: Purpose, box: Envelope) -> T fails { Fault } {
-    if box.format != FORMAT { fail conflict("unsupported store format, select a new OPENMSP_DB") }
+    let context = encryption_context(tenant, purpose)?
+    if box.format != context.format {
+        if purpose is .Record(_) { fail conflict("unsupported record format") }
+        fail conflict("unsupported store format, select a new OPENMSP_DB")
+    }
     if box.salt.len() != 64 || box.nonce.len() != 24 { fail conflict("invalid encryption envelope") }
-    let info = encryption_context(tenant, purpose)
     let salt = std.enc.hex_decode_vec(box.salt) ?? fail conflict("invalid salt")
     let nonce = std.enc.hex_decode_vec(box.nonce) ?? fail conflict("invalid nonce")
-    let key = envelope_key(secret, salt, info)?
+    let key = envelope_key(secret, salt, context.info)?
     defer std.crypto.Secret.wipe(move key)
     let ciphertext = std.enc.base64_decode_vec(box.ciphertext, .Standard) ?? fail conflict("invalid ciphertext")
     let plain = std.bytes.Bytes.new()
     defer plain.zeroize()
-    std.crypto.aes_gcm_open(key.expose_bytes(), nonce, info, ciphertext, mut plain) ?? fail conflict("sealed data authentication failed")
+    std.crypto.aes_gcm_open(key.expose_bytes(), nonce, context.info, ciphertext, mut plain) ?? fail conflict("sealed data authentication failed")
     // Decode from the buffer covered by the deferred wipe.
     std.bytes.validate_utf8(plain) ?? fail conflict("invalid sealed text")
     std.json.decode_bytes<T>(plain) ?? fail conflict("invalid sealed data schema")
