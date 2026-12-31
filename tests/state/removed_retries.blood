@@ -1,0 +1,113 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RemovedRetryModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RemovedChild { File, Link }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RemovalChange { None, HideFirst, HideSecond, Missing, WrongKind, ChangedInput, Recreated, ForeignParent }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RemovedRetryCase {
+    priv child: RemovedChild = .File
+    priv change: RemovalChange = .None
+    priv reopen: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RemovedRetryStep { Toggle, Reopen, Change(RemovalChange) }
+
+impl verify.Named<RemovedRetryStep> for RemovedRetryModel {
+    fn action_name(_m: Self,a: RemovedRetryStep) -> str { std.text.show(a) }
+}
+
+priv fn check_removed_retry(s: RemovedRetryCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let ticket = parse(r#"{"kind":"TROUBLE_TICKET","title":"Port change"}"#)?
+    let first = commit_test(mut t,.CreateWorkItem,ticket)?.child("work_item")
+    let second = commit_test(mut t,.CreateWorkItem,ticket)?.child("work_item")
+    let file = s.child == .File
+    let kind = if file { "attachment" } else { "link" }
+    let op = if file { Operation.DeleteAttachment } else { Operation.UnlinkWorkItems }
+    let q = if file {
+        t.who = retry_client()
+        let upload = projection_upload(first.require("id")?,"upload")
+        upload.remove("idempotency_key")
+        commit_test(mut t,.UploadAttachment,upload)?.only("attachment_id")
+    } else {
+        let row = commit_test(mut t,.LinkWorkItems,removal_link()?)?.child("link")
+        t.who = retry_client()
+        field("link_id",row.require("id")?)
+    }
+    let id = q.require("${kind}_id")?
+    let child = t.get(kind,id)?
+    q.set("idempotency_key","removed")
+    let original = commit_test(mut t,op,q)?
+    if t.data.has(kind,id) || t.data.receipts.len() != 1 { return false }
+    match s.change {
+        .None => {}
+        .HideFirst | .HideSecond | .ForeignParent => {
+            let work = if s.change == .HideSecond { second.clone() } else { first.clone() }
+            if s.change == .ForeignParent { work.set("tenant_id","other") }
+            else { work.set("visibility","MSP_INTERNAL") }
+            t.data.rows.insert("work_item/${work.require("id")?}",work)
+        }
+        .Missing | .WrongKind => {
+            let identity = request_identity(t,q,"")? ?? fail missing("identity")
+            let receipt = (t.data.receipts.get_view(identity.key) ?? fail missing("receipt")).to_owned()
+            receipt.removed = .None
+            if s.change == .WrongKind {
+                receipt.removed = .Some(.Knowledge(KnowledgeReplayEvidence {
+                    tenant_id:"acme",knowledge_entry_id:id.clone(),audience:.PublicRequester
+                }))
+            }
+            t.data.receipts.insert(identity.key.clone(),receipt)
+        }
+        .ChangedInput => q.set("${kind}_id","different")
+        .Recreated => t.data.rows.insert("$kind/$id",child)
+    }
+    if s.reopen { reopen_knowledge(mut t)? }
+    let data = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let result = try execute(mut t,q)
+    let matches = match s.change {
+        .None => result is .Ok(reply) && reply.ordered() == original.ordered()
+        .HideSecond => if file { result is .Ok(reply) && reply.ordered() == original.ordered() }
+            else { result is .Err(e) && e.status == 404 }
+        .HideFirst | .ForeignParent => result is .Err(e) && e.status == 404
+        .Missing | .WrongKind | .ChangedInput | .Recreated => result is .Err(e) && e.status == 409
+    }
+    matches && replay_state_unchanged(t,data,directory,1)
+}
+
+impl verify.Model<RemovedRetryCase,RemovedRetryStep> for RemovedRetryModel {
+    fn init(_m: Self,mut out: Vec<RemovedRetryCase>) { out.push(RemovedRetryCase {}) }
+    fn actions(_m: Self,_s: RemovedRetryCase,mut out: Vec<RemovedRetryStep>) {
+        out.push(.Toggle)
+        out.push(.Reopen)
+        for change in RemovalChange.values() { out.push(.Change(change)) }
+    }
+    fn step(_m: Self,s: RemovedRetryCase,a: RemovedRetryStep) -> Option<RemovedRetryCase> {
+        let next = s
+        match a {
+            .Toggle => next.child = if s.child == .File { .Link } else { .File }
+            .Reopen => next.reopen = !s.reopen
+            .Change(change) => next.change = change
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RemovedRetryCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_removed_retry(s) ?? false) {
+            errors.push(verify.FailureId.invariant("RemovedRetry",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: removed file and link receipts require exactly their surviving parents" {
+    let spec = verify.spec<RemovedRetryModel,RemovedRetryCase,RemovedRetryStep>(RemovedRetryModel {})
+    let run = spec.try_explore(.{ name:"RemovedRetry",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 320
+}
