@@ -1,0 +1,294 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct AttachmentPrincipalModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PrincipalFileViewer {
+    Uploader,
+    SameActorStaff,
+    SameActorClient,
+    OtherTenantAdmin,
+    UnrelatedStaff,
+    UnrelatedClient
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PrincipalFileCondition { Live, Expired, PrivateWork }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PrincipalFileCase {
+    priv viewer: PrincipalFileViewer = .Uploader
+    priv status: AttachmentStatus = .PendingUpload
+    priv audience: AttachmentAudience = .PublicRequester
+    priv condition: PrincipalFileCondition = .Live
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PrincipalFileStep {
+    Switch(PrincipalFileViewer),
+    Status(AttachmentStatus),
+    Share(AttachmentAudience),
+    Condition(PrincipalFileCondition),
+    Restart
+}
+
+impl verify.Named<PrincipalFileStep> for AttachmentPrincipalModel {
+    fn action_name(_m: Self,a: PrincipalFileStep) -> str { std.text.show(a) }
+}
+
+priv fn principal_file_viewer(v: PrincipalFileViewer) -> Principal {
+    match v {
+        .Uploader => Principal { actor:"ada",role:.Admin,tenant:"acme" }
+        .SameActorStaff => Principal { actor:"ada",role:.Operator,tenant:"acme" }
+        .SameActorClient => Principal { actor:"ada",role:.Client,tenant:"acme" }
+        .OtherTenantAdmin => Principal { actor:"ada",role:.Admin,tenant:"other" }
+        .UnrelatedStaff => Principal { actor:"sam",role:.Operator,tenant:"acme" }
+        .UnrelatedClient => Principal { actor:"lee",role:.Client,tenant:"acme" }
+    }
+}
+
+priv fn principal_model_request(path: str) -> Doc fails { Fault } {
+    let parts = path.split("/")
+    if parts.len() != 6 || parts[1] != "objects" { fail invalid("expected signed object link") }
+    let q = field("tenant_id",parts[2])
+    q.set("attachment_id",parts[3])
+    q.set("expires",parts[4])
+    q.set("signature",parts[5])
+    q
+}
+
+priv fn principal_file_holds(s: PrincipalFileCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let work = commit_test(mut t,.CreateWorkItem,
+        parse(r#"{"kind":"TROUBLE_TICKET","title":"Principal model","visibility":"PUBLIC_REQUESTER","requester_pseudonym_id":"pat"}"#)?)?.child("work_item")
+    let work_id = work.require("id")?
+    let uploader = t.who.clone()
+    let intent_q = parse(r#"{"work_item_id":"INC-1","filename":"work.log","byte_size":3,"idempotency_key":"intent"}"#)?
+    intent_q.put("visibility",s.audience)
+    intent_q.set("sha256_digest",digest("abc"))
+    let intent = commit_test(mut t,.CreateAttachmentUploadUrl,intent_q.clone())?
+    let id = intent.require("attachment_id")?
+    let put = principal_model_request(intent.require("presigned_put_url")?)?
+    put.set("data","YWJj")
+    put.set("idempotency_key","put")
+    let _ = commit_test(mut t,.PutAttachment,put.clone())?
+    let request = field("attachment_id",id)
+    let confirm_q = request.clone()
+    confirm_q.set("idempotency_key","confirm")
+    let confirmed = Doc {}
+    if s.status == .Verified { confirmed = commit_test(mut t,.ConfirmAttachmentUpload,confirm_q.clone())? }
+    let old_link = Doc {}
+    if s.status == .Verified {
+        let download = commit_test(mut t,.CreateAttachmentDownloadUrl,request.clone())?
+        if download.child("attachment").has("uploaded_by") ||
+            download.child("attachment").text("uploaded_by_pseudonym_id") != uploader.actor { return false }
+        old_link = principal_model_request(download.require("presigned_get_url")?)?
+    }
+    if s.condition == .Expired { t.now += 300 }
+    if s.condition == .PrivateWork {
+        let update = field("tenant_id","acme")
+        update.set("work_item_id",work_id.clone())
+        update.number("expected_version",1)
+        update.set("visibility","MSP_INTERNAL")
+        let _ = commit_test(mut t,.UpdateWorkItem,update)?
+    }
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("reopen failed") }
+    let _ = inspect_partition(t)?
+
+    let viewer = principal_file_viewer(s.viewer)
+    if s.viewer == .OtherTenantAdmin {
+        t.tenant = "other"
+        t.directory.rows.insert("tenant/other",field("status","ACTIVE"))
+    }
+    t.who = viewer.clone()
+    let tenant_ok = s.viewer != .OtherTenantAdmin
+    let internal = (viewer.role is .Owner | .Admin | .Worker) || viewer.role.operator()
+    let work_visible = tenant_ok && (internal || s.condition != .PrivateWork)
+    let audience_ok = internal || s.audience != .MspInternal
+    let owner = s.viewer == .Uploader
+    let visible_verified = work_visible && audience_ok
+    let deletable = visible_verified && (owner || internal)
+    let before = std.json.encode(t.data)
+
+    let list_q = field("work_item_id","INC-1")
+    if !work_visible {
+        if !refused_command(mut t,.ListAttachments,list_q,404) { return false }
+    } else {
+        let page = commit_test(mut t,.ListAttachments,list_q)?
+        let rows = page.items("attachments")
+        let expected_rows = if s.status == .PendingUpload {
+            if owner { 1u64 } else { 0u64 }
+        } else {
+            if visible_verified { 1u64 } else { 0u64 }
+        }
+        if rows.len() != expected_rows { return false }
+        let expected_delete = if s.status == .PendingUpload { owner } else { deletable }
+        if page.strings("deletable_attachment_ids").contains(id) != expected_delete { return false }
+        if expected_rows == 1 {
+            let row = rows[0]
+            if row.has("uploaded_by") || row.text("uploaded_by_pseudonym_id") != uploader.actor ||
+                row.read<AttachmentStatus>("upload_status")? != s.status { return false }
+            if s.status == .Verified && !row.has("presigned_get_url") { return false }
+        }
+        if std.json.encode(t.data) != before { return false }
+    }
+
+    if s.status == .PendingUpload {
+        let download_status = if !work_visible { 404 } else if !audience_ok { 403 } else if !owner { 404 } else { 409 }
+        if !refused_command(mut t,.CreateAttachmentDownloadUrl,request.clone(),download_status) { return false }
+
+        let expired_owner = owner && s.status == .PendingUpload && s.condition == .Expired
+        let put_ok = owner && work_visible && audience_ok && s.condition != .Expired
+        if put_ok {
+            let put_tx = t.clone()
+            let stored = commit_test(mut put_tx,.PutAttachment,put.clone())?
+            if !stored.flag("stored") || put_tx.get("blob",id)?.text("data") != "YWJj" { return false }
+            let _ = inspect_partition(put_tx)?
+        } else if expired_owner {
+            let fresh_put = put.clone()
+            fresh_put.set("idempotency_key","put-expired")
+            if !refused_command(mut t,.PutAttachment,fresh_put,403) { return false }
+        } else {
+            let put_status = if s.viewer == .OtherTenantAdmin { 403 } else if !work_visible { 404 } else if !audience_ok { 403 } else if !owner { 404 } else { 403 }
+            if !refused_command(mut t,.PutAttachment,put.clone(),put_status) { return false }
+        }
+
+        let confirm_ok = owner && work_visible && audience_ok && s.condition != .Expired
+        if confirm_ok {
+            let confirm_tx = t.clone()
+            let saved = commit_test(mut confirm_tx,.ConfirmAttachmentUpload,request.clone())?
+            if saved.child("attachment").read<AttachmentStatus>("upload_status")? != .Verified ||
+                saved.child("attachment").has("uploaded_by") ||
+                saved.child("attachment").text("uploaded_by_pseudonym_id") != uploader.actor { return false }
+            let _ = inspect_partition(confirm_tx)?
+        } else {
+            let confirm_status = if !work_visible { 404 } else if !audience_ok { 403 } else if !owner { 404 } else { 409 }
+            if !refused_command(mut t,.ConfirmAttachmentUpload,request.clone(),confirm_status) { return false }
+        }
+
+        let delete_ok = owner && work_visible && audience_ok
+        if delete_ok {
+            let delete_tx = t.clone()
+            let removed = commit_test(mut delete_tx,.DeleteAttachment,request.clone())?
+            if removed.flag("cleanup_pending") || delete_tx.data.has("attachment",id) ||
+                delete_tx.data.has("blob",id) { return false }
+            let _ = inspect_partition(delete_tx)?
+        } else {
+            let delete_status = if !work_visible { 404 } else if !audience_ok { 403 } else { 404 }
+            if !refused_command(mut t,.DeleteAttachment,request.clone(),delete_status) { return false }
+        }
+
+        if owner {
+            if s.condition == .Expired {
+                if !refused_command(mut t,.CreateAttachmentUploadUrl,intent_q.clone(),409) { return false }
+            } else {
+                let replay = commit_test(mut t,.CreateAttachmentUploadUrl,intent_q.clone())?
+                if replay.text("presigned_put_url") != intent.text("presigned_put_url") ||
+                    std.json.encode(t.data) != before { return false }
+            }
+        }
+    } else {
+        if owner && s.status == .Verified {
+            if !refused_command(mut t,.CreateAttachmentUploadUrl,intent_q.clone(),409) { return false }
+        }
+        if visible_verified {
+            let download = commit_test(mut t,.CreateAttachmentDownloadUrl,request.clone())?
+            let link = principal_model_request(download.require("presigned_get_url")?)?
+            if commit_test(mut t,.ReadAttachment,link)?.text("data") != "YWJj" ||
+                std.json.encode(t.data) != before { return false }
+        } else {
+            let download_status = if !work_visible { 404 } else { 403 }
+            if !refused_command(mut t,.CreateAttachmentDownloadUrl,request.clone(),download_status) { return false }
+        }
+
+        let old_ok = owner && s.condition != .Expired
+        if old_ok {
+            if commit_test(mut t,.ReadAttachment,old_link.clone())?.text("data") != "YWJj" ||
+                std.json.encode(t.data) != before { return false }
+        } else {
+            let read_status = if s.viewer == .OtherTenantAdmin { 403 } else if !work_visible { 404 } else { 403 }
+            if !refused_command(mut t,.ReadAttachment,old_link.clone(),read_status) { return false }
+        }
+
+        if deletable {
+            let delete_tx = t.clone()
+            let removed = commit_test(mut delete_tx,.DeleteAttachment,request.clone())?
+            if removed.flag("cleanup_pending") || delete_tx.data.has("attachment",id) ||
+                delete_tx.data.has("blob",id) { return false }
+            let _ = inspect_partition(delete_tx)?
+        } else {
+            let delete_status = if !work_visible { 404 } else { 403 }
+            if !refused_command(mut t,.DeleteAttachment,request.clone(),delete_status) { return false }
+        }
+    }
+
+    if owner {
+        if s.status == .PendingUpload && s.condition == .Expired {
+            if !refused_command(mut t,.PutAttachment,put.clone(),409) { return false }
+        } else {
+            let replay = commit_test(mut t,.PutAttachment,put.clone())?
+            if !replay.flag("stored") || std.json.encode(t.data) != before { return false }
+        }
+        if s.status == .Verified {
+            let replay = commit_test(mut t,.ConfirmAttachmentUpload,confirm_q.clone())?
+            if replay.child("attachment").has("uploaded_by") || replay.ordered() != confirmed.ordered() ||
+                std.json.encode(t.data) != before { return false }
+        }
+    } else {
+        let put_status = if s.viewer == .OtherTenantAdmin { 403 } else if !work_visible { 404 } else if !audience_ok { 403 } else if s.status == .PendingUpload { 404 } else { 403 }
+        if !refused_command(mut t,.PutAttachment,put.clone(),put_status) { return false }
+        let confirm_status = if !work_visible { 404 } else if !audience_ok { 403 } else if s.status == .PendingUpload { 404 } else { 403 }
+        if !refused_command(mut t,.ConfirmAttachmentUpload,confirm_q.clone(),confirm_status) { return false }
+    }
+
+    if std.json.encode(t.data) != before { return false }
+    let row_after = t.get("attachment",id)?
+    if row_after.read<Principal>("uploaded_by")? != uploader ||
+        row_after.text("uploaded_by_pseudonym_id") != uploader.actor ||
+        row_after.read<AttachmentStatus>("upload_status")? != s.status ||
+        t.get("blob",id)?.text("data") != "YWJj" { return false }
+    if s.restart {
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("reopen failed")
+        let reopened = t.get("attachment",id)?
+        if reopened.read<Principal>("uploaded_by")? != uploader || t.get("blob",id)?.text("data") != "YWJj" {
+            return false
+        }
+    }
+    true
+}
+
+impl verify.Model<PrincipalFileCase,PrincipalFileStep> for AttachmentPrincipalModel {
+    fn init(_m: Self,mut out: Vec<PrincipalFileCase>) { out.push(PrincipalFileCase {}) }
+    fn actions(_m: Self,_s: PrincipalFileCase,mut out: Vec<PrincipalFileStep>) {
+        for viewer in PrincipalFileViewer.values() { out.push(.Switch(viewer)) }
+        for status in AttachmentStatus.values() { out.push(.Status(status)) }
+        for audience in AttachmentAudience.values() { out.push(.Share(audience)) }
+        for condition in PrincipalFileCondition.values() { out.push(.Condition(condition)) }
+        out.push(.Restart)
+    }
+    fn step(_m: Self,s: PrincipalFileCase,a: PrincipalFileStep) -> Option<PrincipalFileCase> {
+        let next = s
+        match a {
+            .Switch(value) => next.viewer = value
+            .Status(value) => next.status = value
+            .Share(value) => next.audience = value
+            .Condition(value) => next.condition = value
+            .Restart => next.restart = !s.restart
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PrincipalFileCase,mut errors: Vec<verify.FailureId>) {
+        if !(principal_file_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("AttachmentPrincipal",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: attachment ownership uses the full principal across pending and verified lifecycle" {
+    let spec = verify.spec<AttachmentPrincipalModel,PrincipalFileCase,PrincipalFileStep>(AttachmentPrincipalModel {})
+    let run = spec.try_explore(.{ name:"AttachmentPrincipal",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 216 && run.space.generated_edges() == 3240
+}

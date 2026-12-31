@@ -91,37 +91,39 @@ Remove one relationship by `link_id`. The operation checks both work items and p
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
+Owners, admins, operators, provider operators, clients and requesters can upload files to work they may access.
+
 Supply `work_item_id`, `filename`, `visibility` and standard base64 `data`. Add `content_type` if known. Use `MSP_INTERNAL` for a provider ticket linked to a service case. The server checks size, file format and any supplied digest before saving. For a `BMC` controller log, send UTF-8 text as `.log` or `.txt`; the service stores it as `text/plain`. Returns `attachment_id` and the verified `upload_status`.
 
 ## CreateAttachmentUploadUrl
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-To stage a file, pass `work_item_id`, `filename`, `visibility`, `byte_size` and the hexadecimal `sha256_digest`. A ticket linked to a service case accepts `MSP_INTERNAL` files only. Returns `attachment_id`, `presigned_put_url` and `upload_expires_at`. Use the same identity to upload raw bytes and confirm before the five-minute window closes.
+To stage a file, pass `work_item_id`, `filename`, `visibility`, `byte_size` and the hexadecimal `sha256_digest`. A ticket linked to a service case accepts `MSP_INTERNAL` files only. Returns `attachment_id`, `presigned_put_url` and `upload_expires_at`. The attachment privately stores the uploader's complete principal binding (tenant, role and actor); use that exact same principal to upload raw bytes, list or remove the pending file and confirm before the five-minute window closes. Another role or tenant with the same actor name is not the uploader. A deadline or grant expiry that would overflow an unsigned 64-bit value is refused with 409 and no state change; an atomic upload has no upload window.
 
 ## PutAttachment
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-The authenticated PUT route supplies `attachment_id`, `expires` and `signature` from the upload URL and encodes the bytes as base64 `data`; the raw HTTP PUT carries no command key, so each raw PUT is a fresh request. A fresh `PutAttachment` returns `stored` after checking the pending file's format, size and digest. Before the deadline, the uploader may send another fresh `PutAttachment` to replace staged bytes with the exact declared bytes; invalid bytes return 400 and leave prior staged bytes unchanged. An invalid or expired grant, an already-verified upload, or a pending upload past its deadline returns 403 `access denied`. A keyed `PutAttachment` replay with the same key and input returns its saved receipt after current attachment, work visibility and audience checks and cannot rewrite bytes; use a fresh PUT or new command key before expiry to correct staged bytes. Confirmation must follow before readers can download it.
+The authenticated PUT route supplies `attachment_id`, `expires` and `signature` from the upload URL and encodes the bytes as base64 `data`; the raw HTTP PUT carries no command key, so each raw PUT is a fresh request. A fresh `PutAttachment` returns `stored` after checking the pending file's format, size and digest. Before the deadline, the uploader may send another fresh `PutAttachment` to replace staged bytes with the exact declared bytes; invalid bytes return 400 and leave prior staged bytes unchanged. An invalid or expired grant, an already-verified upload, or a pending upload past its deadline returns 403 `access denied`. A keyed `PutAttachment` replay with the same key and input returns its saved receipt after current attachment, work visibility, audience and exact uploader checks and cannot rewrite bytes; an expired pending retry returns 409 `upload window ended`. Use a fresh PUT or new command key before expiry to correct staged bytes. Confirmation must follow before readers can download it.
 
 ## ConfirmAttachmentUpload
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-As the uploader, supply `attachment_id` after the PUT finishes. Before the five-minute deadline, the first confirmation of a pending upload verifies the stored file against its declaration and returns the verified `attachment`. Missing bytes return 404 `blob not found`; a mismatch returns 409 `stored file does not match its attachment` and leaves the upload pending for a corrected `PutAttachment` before the deadline. An expired pending upload returns 409 `upload window ended`. An already-verified confirmation returns saved metadata; a keyed retry repeats current attachment lookup, work visibility and audience checks and replays the saved receipt. Neither rechecks the body. Pending uploads are hidden from non-uploaders with 404 `attachment not found`; a verified non-uploader confirmation returns 403 `access denied` after prechecks. See the [remediation matrix](../verification/attachment-evidence.md#rejections-and-remediation).
+As the exact uploader principal (tenant, role and actor), supply `attachment_id` after the PUT finishes. Before the five-minute deadline, the first confirmation of a pending upload verifies the stored file against its declaration and returns the verified `attachment` with public metadata (the display pseudonym only). Missing bytes return 404 `blob not found`; a mismatch returns 409 `stored file does not match its attachment` and leaves the upload pending for a corrected `PutAttachment` before the deadline. An expired pending upload returns 409 `upload window ended`. An already-verified confirmation returns saved public metadata; a keyed retry repeats current attachment lookup, work visibility, audience and exact uploader checks and replays the projected saved receipt. Neither rechecks the body. Pending uploads are hidden from non-uploaders with 404 `attachment not found`; a verified non-uploader confirmation returns 403 `access denied` after prechecks. See the [remediation matrix](../verification/attachment-evidence.md#rejections-and-remediation).
 
 ## ListAttachments
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Pass `work_item_id` to get visible `attachments`, `deletable_attachment_ids`, `upload_visibilities` and `max_upload_bytes`. Only the uploader sees pending files. Verified entries carry short-lived download links.
+Pass `work_item_id` to get visible `attachments`, `deletable_attachment_ids`, `upload_visibilities` and `max_upload_bytes`. Public rows keep the v25 shape: the display pseudonym is in `uploaded_by_pseudonym_id` and the private `uploaded_by` binding is never returned. The stored row still requires the full principal binding; old or partial rows without it fail closed. Only the exact uploader principal (tenant, role and actor) sees pending files; other roles or tenants using the same actor name do not. Verified entries carry short-lived download links and remain visible under the documented work/audience policy, with separate verified-file staff removal permission.
 
 ## CreateAttachmentDownloadUrl
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Pass a verified `attachment_id` for the file metadata, `presigned_get_url` and `expires_at`. Fetch with the same identity. Request a fresh link after five minutes. A pending upload returns 409 `unverified attachment` for its uploader and is hidden from non-uploaders with 404 `attachment not found`.
+Pass a verified `attachment_id` for the public file metadata (display pseudonym only), `presigned_get_url` and `expires_at`. Fetch with the same identity. Request a fresh link after five minutes. A pending upload returns 409 `unverified attachment` for its uploader and is hidden from non-uploaders with 404 `attachment not found`.
 
 ## ReadAttachment
 
@@ -133,7 +135,7 @@ The authenticated GET route passes `attachment_id`, `expires` and `signature` fr
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-Supply `attachment_id` and, optionally, `work_item_id` as a guard. The uploader may remove their file. Provider staff can remove verified files they can see. Removes metadata and bytes together and returns `cleanup_pending` as false.
+Supply `attachment_id` and, optionally, `work_item_id` as a guard. The exact uploader principal may remove their pending or verified file. Other internal staff can remove verified files they can see under the current work and audience policy; pending files remain hidden from them. Removes metadata and bytes together and returns `cleanup_pending` as false. Rows lacking the persisted full uploader principal fail closed instead of inferring ownership from the pseudonym.
 
 ## Tick
 

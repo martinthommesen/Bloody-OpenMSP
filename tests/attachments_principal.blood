@@ -1,0 +1,297 @@
+namespace openmsp
+
+// Base-compatible principal tests: only symbols already present at 1d20e438
+// are named. They exercise supported commands and workspace routes.
+
+priv fn principal_file_request(path: str) -> Doc fails { Fault } {
+    let parts = path.split("/")
+    if parts.len() != 6 || parts[1] != "objects" { fail invalid("expected signed object link") }
+    let q = field("tenant_id",parts[2])
+    q.set("attachment_id",parts[3])
+    q.set("expires",parts[4])
+    q.set("signature",parts[5])
+    q
+}
+
+priv fn principal_upload(work: str,visibility: str,key: str) -> Doc {
+    let q = field("work_item_id",work)
+    q.set("filename","principal.log")
+    q.set("content_type","text/x-log")
+    q.set("visibility",visibility)
+    q.set("data","YWJj")
+    q.set("idempotency_key",key)
+    q
+}
+
+priv fn principal_stage(work: str,visibility: str,key: str) -> Doc {
+    let q = field("work_item_id",work)
+    q.set("filename","principal.log")
+    q.set("content_type","text/x-log")
+    q.set("visibility",visibility)
+    q.number("byte_size",3)
+    q.set("sha256_digest",digest("abc"))
+    q.set("idempotency_key",key)
+    q
+}
+
+test "pending upload rights require the exact tenant role and actor" {
+    let t = trial_tx()
+    let work = commit_test(mut t,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Pending principal","visibility":"PUBLIC_REQUESTER","requester_pseudonym_id":"pat"}"#)?)?.child("work_item")
+    let work_id = work.require("id")?
+    let intent_q = principal_stage(work_id.clone(),"PUBLIC_REQUESTER","pending-intent")
+    let intent = commit_test(mut t,.CreateAttachmentUploadUrl,intent_q.clone())?
+    let id = intent.require("attachment_id")?
+    let put = principal_file_request(intent.require("presigned_put_url")?)?
+    put.set("data","YWJj")
+    put.set("idempotency_key","pending-put")
+    let stored = commit_test(mut t,.PutAttachment,put.clone())?
+    assert stored.flag("stored")
+    let request = field("attachment_id",id)
+    let before = std.json.encode(t.data)
+
+    let listing = commit_test(mut t,.ListAttachments,field("work_item_id","INC-1"))?
+    assert listing.items("attachments").len() == 1 && listing.strings("deletable_attachment_ids").contains(id)
+    assert refused_command(mut t,.CreateAttachmentDownloadUrl,request.clone(),409)
+    let replay_intent = commit_test(mut t,.CreateAttachmentUploadUrl,intent_q.clone())?
+    assert replay_intent.text("presigned_put_url") == intent.text("presigned_put_url") && std.json.encode(t.data) == before
+    let replay_put = commit_test(mut t,.PutAttachment,put.clone())?
+    assert replay_put.flag("stored") && std.json.encode(t.data) == before
+
+    let confirm_tx = t.clone()
+    let confirm_q = request.clone()
+    confirm_q.set("idempotency_key","pending-confirm")
+    let confirmed = commit_test(mut confirm_tx,.ConfirmAttachmentUpload,confirm_q.clone())?
+    assert confirmed.child("attachment").read<AttachmentStatus>("upload_status")? == .Verified
+    let confirmed_download = commit_test(mut confirm_tx,.CreateAttachmentDownloadUrl,request.clone())?
+    let confirmed_link = principal_file_request(confirmed_download.require("presigned_get_url")?)?
+    assert commit_test(mut confirm_tx,.ReadAttachment,confirmed_link)?.text("data") == "YWJj"
+    assert commit_test(mut confirm_tx,.ConfirmAttachmentUpload,confirm_q)?.ordered() == confirmed.ordered()
+    let delete_tx = t.clone()
+    let deleted = commit_test(mut delete_tx,.DeleteAttachment,request.clone())?
+    assert !deleted.flag("cleanup_pending") && !delete_tx.data.has("attachment",id) && !delete_tx.data.has("blob",id)
+    let _ = inspect_partition(delete_tx)?
+
+    let viewers: Vec<Principal> = [
+        Principal { actor:"ada",role:.Operator,tenant:"acme" },
+        Principal { actor:"ada",role:.Client,tenant:"acme" },
+        Principal { actor:"sam",role:.Operator,tenant:"acme" },
+        Principal { actor:"lee",role:.Client,tenant:"acme" },
+    ]
+    for viewer in viewers {
+        let copy = t.clone()
+        copy.who = viewer.clone()
+        let snapshot = std.json.encode(copy.data)
+        let list = commit_test(mut copy,.ListAttachments,field("work_item_id","INC-1"))?
+        assert list.items("attachments").is_empty() && list.strings("deletable_attachment_ids").is_empty() &&
+            std.json.encode(copy.data) == snapshot
+        assert refused_command(mut copy,.CreateAttachmentDownloadUrl,request,404)
+        assert refused_command(mut copy,.PutAttachment,put,404)
+        assert refused_command(mut copy,.ConfirmAttachmentUpload,request,404)
+        assert refused_command(mut copy,.DeleteAttachment,request,404)
+        let keyed_confirm = request.clone()
+        keyed_confirm.set("idempotency_key","other-confirm")
+        assert refused_command(mut copy,.ConfirmAttachmentUpload,keyed_confirm,404)
+        assert std.json.encode(copy.data) == snapshot
+    }
+
+    let other = t.clone()
+    other.tenant = "other"
+    other.who = Principal { actor:"ada",role:.Admin,tenant:"other" }
+    other.directory.rows.insert("tenant/other",field("status","ACTIVE"))
+    let other_before = std.json.encode(other.data)
+    assert refused_command(mut other,.ListAttachments,field("work_item_id","INC-1"),404)
+    assert refused_command(mut other,.CreateAttachmentDownloadUrl,request.clone(),404)
+    assert refused_command(mut other,.PutAttachment,put.clone(),403)
+    assert refused_command(mut other,.ConfirmAttachmentUpload,request.clone(),404)
+    assert refused_command(mut other,.DeleteAttachment,request.clone(),404)
+    assert std.json.encode(other.data) == other_before
+    assert std.json.encode(t.data) == before
+}
+
+test "expired pending upload retries and grants fail closed unchanged" {
+    let t = trial_tx()
+    let work = commit_test(mut t,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Expired principal","visibility":"PUBLIC_REQUESTER","requester_pseudonym_id":"pat"}"#)?)?.child("work_item")
+    let work_id = work.require("id")?
+    let intent_q = principal_stage(work_id.clone(),"PUBLIC_REQUESTER","expire-intent")
+    let intent = commit_test(mut t,.CreateAttachmentUploadUrl,intent_q.clone())?
+    let id = intent.require("attachment_id")?
+    let put = principal_file_request(intent.require("presigned_put_url")?)?
+    put.set("data","YWJj")
+    put.set("idempotency_key","expire-put")
+    let _ = commit_test(mut t,.PutAttachment,put.clone())?
+    let request = field("attachment_id",id)
+    t.now += 300
+    let before = std.json.encode(t.data)
+    let fresh_put = put.clone()
+    fresh_put.set("idempotency_key","expire-put-fresh")
+    assert refused_command(mut t,.CreateAttachmentUploadUrl,intent_q.clone(),409)
+    assert refused_command(mut t,.PutAttachment,fresh_put,403)
+    assert refused_command(mut t,.PutAttachment,put.clone(),409)
+    assert refused_command(mut t,.ConfirmAttachmentUpload,request.clone(),409)
+    assert refused_command(mut t,.CreateAttachmentDownloadUrl,request.clone(),409)
+    assert std.json.encode(t.data) == before
+    let pending = commit_test(mut t,.ListAttachments,field("work_item_id","INC-1"))?
+    assert pending.items("attachments").len() == 1 &&
+        pending.items("attachments")[0].read<AttachmentStatus>("upload_status")? == .PendingUpload
+    let deleted = commit_test(mut t,.DeleteAttachment,request.clone())?
+    assert !deleted.flag("cleanup_pending") && !t.data.has("attachment",id) && !t.data.has("blob",id)
+    let _ = inspect_partition(t)?
+}
+
+test "verified files preserve audience visibility and staff removal policy" {
+    for audience in ["PUBLIC_REQUESTER","TENANT_INTERNAL","MSP_INTERNAL"] {
+        let t = trial_tx()
+        let work = commit_test(mut t,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Verified policy","visibility":"PUBLIC_REQUESTER","requester_pseudonym_id":"pat"}"#)?)?.child("work_item")
+        let work_id = work.require("id")?
+        let upload = principal_upload(work_id.clone(),audience,"verified-upload")
+        let saved = commit_test(mut t,.UploadAttachment,upload)?
+        let id = saved.require("attachment_id")?
+        let request = field("attachment_id",id)
+        let before = std.json.encode(t.data)
+        let download = commit_test(mut t,.CreateAttachmentDownloadUrl,request.clone())?
+        let old_link = principal_file_request(download.require("presigned_get_url")?)?
+        assert commit_test(mut t,.ReadAttachment,old_link.clone())?.text("data") == "YWJj"
+        assert std.json.encode(t.data) == before
+        let listing = commit_test(mut t,.ListAttachments,field("work_item_id","INC-1"))?
+        assert listing.items("attachments").len() == 1 && listing.strings("deletable_attachment_ids").contains(id)
+
+        let staff = t.clone()
+        staff.who = Principal { actor:"ada",role:.Operator,tenant:"acme" }
+        let staff_before = std.json.encode(staff.data)
+        let staff_list = commit_test(mut staff,.ListAttachments,field("work_item_id","INC-1"))?
+        assert staff_list.items("attachments").len() == 1 && staff_list.strings("deletable_attachment_ids").contains(id)
+        assert refused_command(mut staff,.ReadAttachment,old_link.clone(),403)
+        assert refused_command(mut staff,.ConfirmAttachmentUpload,request.clone(),403)
+        assert refused_command(mut staff,.PutAttachment,request.clone(),403)
+        assert std.json.encode(staff.data) == staff_before
+        let staff_delete = staff.clone()
+        let deleted_staff = commit_test(mut staff_delete,.DeleteAttachment,request.clone())?
+        assert !deleted_staff.flag("cleanup_pending") && !staff_delete.data.has("attachment",id)
+
+        let client_visible = audience != "MSP_INTERNAL"
+        let client = t.clone()
+        client.who = Principal { actor:"ada",role:.Client,tenant:"acme" }
+        let client_before = std.json.encode(client.data)
+        let client_list = commit_test(mut client,.ListAttachments,field("work_item_id","INC-1"))?
+        assert client_list.items("attachments").len() == (if client_visible { 1u64 } else { 0u64 }) &&
+            client_list.strings("deletable_attachment_ids").is_empty()
+        if client_visible {
+            assert commit_test(mut client,.CreateAttachmentDownloadUrl,request.clone())?.has("presigned_get_url")
+        } else {
+            assert refused_command(mut client,.CreateAttachmentDownloadUrl,request.clone(),403)
+        }
+        assert refused_command(mut client,.ReadAttachment,old_link.clone(),403)
+        assert refused_command(mut client,.DeleteAttachment,request.clone(),403)
+        assert std.json.encode(client.data) == client_before
+
+        let unrelated = t.clone()
+        unrelated.who = Principal { actor:"sam",role:.Operator,tenant:"acme" }
+        let unrelated_before = std.json.encode(unrelated.data)
+        assert refused_command(mut unrelated,.ReadAttachment,old_link.clone(),403)
+        let unrelated_delete = unrelated.clone()
+        let deleted_unrelated = commit_test(mut unrelated_delete,.DeleteAttachment,request.clone())?
+        assert !deleted_unrelated.flag("cleanup_pending")
+        assert std.json.encode(unrelated.data) == unrelated_before
+
+        let stranger = t.clone()
+        stranger.who = Principal { actor:"lee",role:.Client,tenant:"acme" }
+        let stranger_before = std.json.encode(stranger.data)
+        let stranger_list = commit_test(mut stranger,.ListAttachments,field("work_item_id","INC-1"))?
+        assert stranger_list.items("attachments").len() == (if client_visible { 1u64 } else { 0u64 }) &&
+            stranger_list.strings("deletable_attachment_ids").is_empty()
+        assert refused_command(mut stranger,.DeleteAttachment,request.clone(),403)
+        assert std.json.encode(stranger.data) == stranger_before
+
+        let update = field("tenant_id","acme")
+        update.set("work_item_id",work_id.clone())
+        update.number("expected_version",1)
+        update.set("visibility","MSP_INTERNAL")
+        let _ = commit_test(mut t,.UpdateWorkItem,update)?
+        let private_before = std.json.encode(t.data)
+        let client_private = t.clone()
+        client_private.who = Principal { actor:"ada",role:.Client,tenant:"acme" }
+        assert refused_command(mut client_private,.ListAttachments,field("work_item_id","INC-1"),404)
+        assert refused_command(mut client_private,.DeleteAttachment,request.clone(),404)
+        assert std.json.encode(client_private.data) == private_before
+        let requester_private = t.clone()
+        requester_private.who = Principal { actor:"pat",role:.Requester,tenant:"acme" }
+        assert refused_command(mut requester_private,.ListAttachments,field("work_item_id","INC-1"),404)
+
+        t.now += 300
+        let expired_before = std.json.encode(t.data)
+        assert refused_command(mut t,.ReadAttachment,old_link.clone(),403)
+        assert std.json.encode(t.data) == expired_before
+        let fresh = commit_test(mut t,.CreateAttachmentDownloadUrl,request.clone())?
+        let fresh_link = principal_file_request(fresh.require("presigned_get_url")?)?
+        assert commit_test(mut t,.ReadAttachment,fresh_link)?.text("data") == "YWJj"
+        let _ = inspect_partition(t)?
+    }
+}
+
+test "only upload-eligible roles may create or own attachments" {
+    let t = trial_tx()
+    let work = commit_test(mut t,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Role eligibility","visibility":"PUBLIC_REQUESTER","requester_pseudonym_id":"ada"}"#)?)?.child("work_item")
+    let work_id = work.require("id")?
+    let upload = principal_upload(work_id.clone(),"PUBLIC_REQUESTER","role-upload")
+    let saved = commit_test(mut t,.UploadAttachment,upload.clone())?
+    let id = saved.require("attachment_id")?
+    let stored = t.get("attachment",id)?
+    assert stored.read<Principal>("uploaded_by")? == t.who
+    let worker = t.clone()
+    worker.who = Principal { actor:"ada",role:.Worker,tenant:"acme" }
+    assert refused_command(mut worker,.UploadAttachment,upload,403)
+    let direct = t.clone()
+    direct.who = Principal { actor:"ada",role:.Worker,tenant:"acme" }
+    direct.op = .CreateAttachmentUploadUrl
+    let direct_q = principal_stage(work_id.clone(),"PUBLIC_REQUESTER","direct-worker")
+    let direct_before = std.json.encode(direct.data)
+    let attempt = try create_attachment(mut direct,direct_q)
+    assert attempt is .Err(e) && e.status == 403 && std.json.encode(direct.data) == direct_before
+    let ineligible = t.clone()
+    let row = ineligible.get("attachment",id)?
+    row.put("uploaded_by",Principal { actor:"ada",role:.Worker,tenant:"acme" })
+    let _ = ineligible.save("attachment",id,row)
+    assert (try inspect_partition(ineligible)) is .Err(e) && e.status == 409
+    let list_q = field("work_item_id",work_id)
+    assert refused_command(mut ineligible,.ListAttachments,list_q,409)
+    assert refused_command(mut ineligible,.DeleteAttachment,field("attachment_id",id),409)
+}
+
+test "expiry arithmetic overflow refuses staged upload and grants unchanged" {
+    let t = trial_tx()
+    let work = commit_test(mut t,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Expiry overflow","visibility":"PUBLIC_REQUESTER","requester_pseudonym_id":"pat"}"#)?)?.child("work_item")
+    let work_id = work.require("id")?
+    let saved = commit_test(mut t,.UploadAttachment,principal_upload(work_id.clone(),"PUBLIC_REQUESTER","overflow-upload"))?
+    let id = saved.require("attachment_id")?
+    let stage = principal_stage(work_id.clone(),"PUBLIC_REQUESTER","overflow-stage")
+    let list_q = field("work_item_id",work_id.clone())
+    let download_q = field("attachment_id",id)
+    t.now = std.u64.MAX - 299
+    let before = std.json.encode(t.data)
+    assert refused_command(mut t,.CreateAttachmentUploadUrl,stage.clone(),409)
+    assert refused_command(mut t,.ListAttachments,list_q,409)
+    assert refused_command(mut t,.CreateAttachmentDownloadUrl,download_q,409)
+    assert std.json.encode(t.data) == before
+    let atomic = principal_upload(work_id,"PUBLIC_REQUESTER","overflow-atomic")
+    let late = commit_test(mut t,.UploadAttachment,atomic)?
+    assert late.has("attachment_id") && !late.has("uploaded_by")
+}
+
+test "workspace hides pending files from the same actor under another role" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let s = file_server()?
+        s.keys.insert("same-actor-role",Principal { actor:"client",role:.Client,tenant:"acme" })
+        provide { Web(s.clone()) } {
+            let q = parse(r#"{"tenant_id":"acme","work_item_id":"INC-1","filename":"pending-principal.txt","visibility":"PUBLIC_REQUESTER","content_type":"text/plain","idempotency_key":"workspace-pending"}"#)?
+            q.number("byte_size",3)
+            q.set("sha256_digest",digest("abc"))
+            let created = http.call_req(http.TestReq.post("/rpc/CreateAttachmentUploadUrl").body_json(std.json.encode(q)).bearer(TEST_CLIENT))
+            assert created.status == 200
+            let same_actor = form_cookie(http.call_req(form_request("/login","key=same-actor-role")))?
+            let page = visit(FILE_DETAIL,same_actor).body_text()?
+            assert !page.contains("pending-principal.txt")
+            let owner = form_cookie(http.call_req(form_request("/login","key=$TEST_CLIENT")))?
+            assert visit(FILE_DETAIL,owner).body_text()?.contains("pending-principal.txt")
+        }
+    }
+}
