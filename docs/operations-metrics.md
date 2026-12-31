@@ -28,6 +28,8 @@ The listener selects the company and window at startup. It never reads `OPENMSP_
 | 401 | Check the dedicated bearer and rotation time. |
 | 503 | Treat the data as unavailable. Check the selected company, support policy and local store. Never substitute zero or combine a stale reading with a fresh one. |
 
+Follow the [launch and rotation checklist](runtime-metrics.md#check-each-launch) for each process. Use separate company and runtime metrics ports, trust roots, names, keys and bearer values. Keep the application key map out of the company reader's environment. Compare those bindings privately in the deployment system before starting or rotating a collector.
+
 ## Interpret the gauges
 
 All names begin with `openmsp_`. Label values come from fixed categories. The report omits company names, user identities, addresses, messages and resource IDs. Give each collector target a distinct identity in your monitoring configuration. Count a single snapshot once even if multiple collectors read it.

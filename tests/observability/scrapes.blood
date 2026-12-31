@@ -1,0 +1,150 @@
+namespace openmsp
+
+priv fn read_counter(client: openmsp.transport.Endpoint,token: str,incorrect: str,metric: str) -> bool
+    needs { openmsp.transport.NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    let headers = "Authorization: Bearer $token\r\n"
+    let reply = client.send(.Get,"/metrics",headers,"") ?? return false
+    let text = std.text.from_utf8(reply.body) ?? return false
+    if reply.status != 200 || !text.contains(metric) || text.contains("acme") ||
+        text.contains(token) || text.contains(incorrect) || text.contains(client.identity.peer_name) { return false }
+    let denied = client.send(.Get,"/metrics","Authorization: Bearer $incorrect\r\n","") ?? return false
+    let isolated = client.send(.Post,"/rpc/GetTenant",headers,"{}") ?? return false
+    denied.status == 401 && isolated.status == 404
+}
+
+priv fn isolated_scrape(g: openmsp.transport.Gateway,client: openmsp.transport.Endpoint,listener: std.os.Fd,
+    token: str,incorrect: str,metric: str) -> bool
+    needs { std.tasks.Tasks,openmsp.transport.NativeTls,std.sys.Fs,std.sys.Net,std.sys.Clock,std.sys.Poll,http.App } {
+    scope {
+        let reader = fork { read_counter(client,token,incorrect,metric) }
+        let served = (try openmsp.transport.accept_configured(g,listener,3)).is_ok()
+        let received = std.tasks.Task.join_ok<bool>(move reader)
+        served && received
+    }
+}
+
+test "independent collectors scrape process and company metrics over their own TLS profiles" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host,openmsp.transport.NativeTls } {
+        let first = std.r#test.TempDir.with_prefix("counters")?
+        defer first.close_quiet()
+        let second = std.r#test.TempDir.with_prefix("gauges")?
+        defer second.close_quiet()
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move b)
+        let (runtime,reader) = openmsp.transport.test_scraper(first.path(),"runtime",std.sys.Net.local_port(a)?)?
+        let (company,collector) = openmsp.transport.test_scraper(second.path(),"company",std.sys.Net.local_port(b)?)?
+        let path = first.join("runtime.json")?
+        let profile = RuntimeProfile { metrics:runtime.clone() }
+        std.sys.write_text(path,std.json.encode(profile))?
+        let s = transport_fixture(second.join("company.db")?)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("OPENMSP_RUNTIME_PROFILE",path)
+            std.sys.Env.Test.set("OPENMSP_RUNTIME_TOKEN",RUNTIME_TEST_KEY)
+            std.sys.Env.Test.set("OPENMSP_KEYS","deliberately invalid and unused")
+            company_metrics_setup(company,SCRAPE_TEST_KEY,s.secret)?
+            let reused = try company_metrics_setup(company,RUNTIME_TEST_KEY,s.secret)
+            assert reused is .Err(e) && e.status == 400
+            let same = try company_metrics_setup(runtime,SCRAPE_TEST_KEY,s.secret)
+            assert same is .Err(e) && e.status == 400
+        }
+        provide { openmsp.observability.ProcessCounters,RuntimeEndpoint(RUNTIME_TEST_KEY.clone()) } {
+            assert isolated_scrape(runtime,reader,a,RUNTIME_TEST_KEY,SCRAPE_TEST_KEY,"openmsp_http_request_duration_seconds_count 0\n")
+        }
+        let source = MetricsSource { path:s.path,secret:s.secret,tenant:"acme",window:73 }
+        provide { MetricsEndpoint(move source,SCRAPE_TEST_KEY.clone()) } {
+            assert isolated_scrape(company,collector,b,SCRAPE_TEST_KEY,RUNTIME_TEST_KEY,"openmsp_deadline_window_seconds 73\n")
+        }
+    }
+}
+
+test "copied TLS material cannot pass separation using different profile paths" {
+    provide { std.sys.Host,openmsp.transport.NativeTls } {
+        let a = std.r#test.TempDir.with_prefix("profile-one")?
+        defer a.close_quiet()
+        let b = std.r#test.TempDir.with_prefix("profile-two")?
+        defer b.close_quiet()
+        let app = openmsp.transport.test_listener(a.path())?
+        let (metrics,_) = openmsp.transport.test_scraper(b.path(),"counters",4502)?
+        assert independent_profile(app,metrics)
+        assert openmsp.transport.independent_listeners(app,metrics)?
+        for leaf in [true,false] {
+            let copy = b.join("copy.der")?
+            let bytes = if leaf { std.sys.Fs.read(app.identity.certificate)? } else { std.sys.Fs.read(app.identity.trust_root)? }
+            std.sys.Fs.write(copy,bytes)?
+            let alias = metrics.clone()
+            if leaf { alias.identity.certificate = copy }
+            else { alias.identity.trust_root = copy }
+            assert independent_profile(app,alias)
+            assert !openmsp.transport.independent_listeners(app,alias)?
+            let refused = try separate_credentials(app,alias)
+            assert refused is .Err(e) && e.status == 400 && !e.message.contains(b.path())
+        }
+    }
+}
+
+test "metrics launches reject visible bearer conflicts before binding and keep configuration out of diagnostics" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("launch-conflicts")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("company.db")?)?
+        let metrics = scrape_profile()
+        let path = dir.join("company.json")?
+        std.sys.write_text(path,std.json.encode(metrics.metrics))?
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("OPENMSP_DB",s.path)
+            std.sys.Env.Test.set("OPENMSP_SECRET",s.secret)
+            std.sys.Env.Test.set("OPENMSP_KEYS","unread application binding")
+            std.sys.Env.Test.set("OPENMSP_METRICS_TOKEN",SCRAPE_TEST_KEY)
+            for name in ["OPENMSP_TOKEN","OPENMSP_RUNTIME_TOKEN"] {
+                std.sys.Env.Test.set(name,SCRAPE_TEST_KEY)
+                let result = try cli(["metrics-gateway","acme",path.clone(),"73"])
+                assert result is .Err(e) && e.status == 400 && e.message == "Use a dedicated OPENMSP_METRICS_TOKEN from generate-key."
+                std.sys.Env.Test.unset(name)
+            }
+            for socket in [ApplicationSocket.Gateway(command_gateway()),ApplicationSocket.Loopback(4501)] {
+                for name in ["OPENMSP_TOKEN","OPENMSP_METRICS_TOKEN"] {
+                    std.sys.Env.Test.set(name,RUNTIME_TEST_KEY)
+                    let result = try serve_measured(s.clone(),socket,metrics,RUNTIME_TEST_KEY)
+                    assert result is .Err(e) && e.status == 400 && e.message == "Use a dedicated runtime token from generate-key."
+                    std.sys.Env.Test.unset(name)
+                }
+            }
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+}
+
+test "a standalone company listener ignores application bindings and returns its address after a failed start" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("company-launch")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("isolated.db")?)?
+        let path = dir.join("company.json")?
+        let port = {
+            let busy = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move busy)
+            let number = std.sys.Net.local_port(busy)?
+            let (company,_) = openmsp.transport.test_scraper(dir.path(),"company",number)?
+            std.sys.write_text(path,std.json.encode(company))?
+            provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("OPENMSP_DB",s.path)
+                std.sys.Env.Test.set("OPENMSP_SECRET",s.secret)
+                std.sys.Env.Test.set("OPENMSP_KEYS","malformed")
+                std.sys.Env.Test.set("OPENMSP_METRICS_TOKEN",s.secret)
+                let shared = try cli(["metrics-gateway","acme",path.clone(),"73"])
+                assert shared is .Err(e) && e.status == 400 && !e.message.contains(s.secret)
+                std.sys.Env.Test.set("OPENMSP_METRICS_TOKEN",SCRAPE_TEST_KEY)
+                let conflict = try cli(["metrics-gateway","acme",path,"73"])
+                assert conflict is .Err(e) && e.status == 502 && e.code == "transport" &&
+                    !e.message.contains("acme") && !e.message.contains(company.address) && !e.message.contains(dir.path())
+                assert std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+            }
+            number
+        }
+        let released = std.sys.Net.listen(std.sys.SocketAddr.localhost(port),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move released)
+    }
+}
