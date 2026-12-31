@@ -1,0 +1,359 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct IncidentStorageModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum IncidentStorageAction { Failed, Resolve, SerializedReplay, Stale, Conflict, OtherActor, Foreign, WestResolve }
+
+@derive(Eq,Hash,Show)
+priv struct IncidentStorageState {
+    priv acme: str
+    priv west: str
+    priv resolved: bool = false
+    priv west_resolved: bool = false
+    priv reply: str = ""
+    priv west_reply: str = ""
+    priv acme_delivery_id: str = ""
+    priv west_delivery_id: str = ""
+    priv initial_seq: u64 = 0
+    priv broken: str = ""
+}
+
+impl verify.Named<IncidentStorageAction> for IncidentStorageModel {
+    fn action_name(_m: Self,a: IncidentStorageAction) -> str { std.text.show(a) }
+}
+
+priv fn incident_storage_model_tx(tenant: str) -> Tx {
+    let t = trial_tx()
+    t.tenant = tenant.clone()
+    t.who = incident_storage_owner()
+    t.directory.rows.insert("tenant/acme", field("status","ACTIVE"))
+    t.directory.rows.insert("tenant/west", field("status","ACTIVE"))
+    t
+}
+
+priv fn incident_storage_model_seed(tenant: str) -> Tx fails { Fault } {
+    let t = incident_storage_model_tx(tenant)
+    let policy = commit_test(mut t,.UpsertSlaPolicy,
+        incident_storage_policy_request(tenant))?.child("sla_policy").require("id")?
+    // The hub is registered before creation, so CreateWorkItem already queues
+    // one TMF621 work upsert. The model pins that creation delivery in its
+    // baseline and requires it to remain unchanged after resolution.
+    let _ = commit_test(mut t,.RegisterHubSubscription,incident_storage_hub_request(tenant))?
+    t.who = incident_storage_staff(tenant)
+    let _ = commit_test(mut t,.CreateWorkItem,
+        incident_storage_create_request(tenant,policy))?.child("work_item").require("id")?
+    t
+}
+
+// The model serializes Tx.data directly. Its saved receipt therefore stays in
+// Partition.receipts as an open receipt; it does not exercise the adapter's
+// closed receipt_pages reopen or a restored store.
+priv fn incident_storage_model_partition_tx(tenant: str, snapshot: str) -> Tx fails { Fault } {
+    let t = incident_storage_model_tx(tenant)
+    t.op = .GetWorkItem
+    t.now = INCIDENT_STORAGE_INITIAL_TIME
+    t.data = std.json.decode<Partition>(snapshot) ?? fail conflict("corrupt incident snapshot")
+    t
+}
+
+priv fn incident_storage_model_broken(s: IncidentStorageState, reason: str) -> IncidentStorageState {
+    IncidentStorageState {
+        acme:s.acme.clone(), west:s.west.clone(), resolved:s.resolved,
+        west_resolved:s.west_resolved, reply:s.reply.clone(), west_reply:s.west_reply.clone(),
+        acme_delivery_id:s.acme_delivery_id.clone(), west_delivery_id:s.west_delivery_id.clone(),
+        initial_seq:s.initial_seq, broken:reason.clone()
+    }
+}
+
+priv fn incident_storage_model_delivery_holds(row: Doc, subscription: str, tenant: str, work_id: str,
+    version: u64, lifecycle: str, journal_hash: str, jetstream_seq: u64, event_time: str) -> bool fails { Fault } {
+    if row.text("subscription_id") != subscription || row.text("status") != "pending" ||
+        row.num("attempt_count") != 0 || row.num("jetstream_seq") != jetstream_seq { return false }
+    let payload = parse(row.require("payload")?)?
+    if payload.text("eventType") != "io.openmsp.v1.work_item.upserted" ||
+        payload.text("eventId") != journal_hash || payload.text("eventTime") != event_time { return false }
+    let event = payload.child("event")
+    event.text("id") == work_id && event.text("tenant_id") == tenant &&
+        event.num("version") == version && event.text("lifecycle_state") == lifecycle
+}
+
+priv fn incident_storage_model_partition_holds(tenant: str, snapshot: str, resolved: bool, reply: str,
+    creation_delivery_id: str, initial_seq: u64, receipts: u64) -> bool fails { Fault } {
+    let t = incident_storage_model_partition_tx(tenant,snapshot)?
+    let work = work_by_ref(t,"INC-1")?
+    if work.text("tenant_id") != tenant || work.text("display_key") != "INC-1" ||
+        !verify_journal(t).flag("chain_intact") { return false }
+    let timers = work.items("sla_timers")
+    if timers.len() != 1 || timers[0].text("metric_kind") != "resolution" { return false }
+    let timer = timers[0].clone()
+    let timeline = t.all("timeline")
+    let deliveries = t.all("delivery")
+    let subscriptions = t.all("subscription")
+    if subscriptions.len() != 1 || initial_seq < 3 { return false }
+    let subscription_id = subscriptions[0].text("id")
+    let creation_hash = t.data.journal[initial_seq-2].hash.clone()
+    if resolved {
+        if work.num("version") != 2 || work.text("lifecycle_state") != "RESOLVED" ||
+            work.time("resolved_at")? != INCIDENT_STORAGE_RESOLUTION_TIME ||
+            work.time("status_changed_at")? != INCIDENT_STORAGE_RESOLUTION_TIME ||
+            timer.num("accumulated_active_secs") != INCIDENT_STORAGE_ACTIVE_SECONDS ||
+            timer.flag("clock_running") || timer.flag("breached") ||
+            timer.text("completed_at") != stamp(INCIDENT_STORAGE_RESOLUTION_TIME) { return false }
+        if timeline.len() != 1 {
+            return false
+        }
+        let entry = timeline[0].clone()
+        if entry.text("work_item_id") != work.text("id") || entry.text("visibility") != "PUBLIC_REQUESTER" ||
+            entry.text("entry_type") != "status_change" || entry.text("from_lifecycle_state") != "OPEN" ||
+            entry.text("to_lifecycle_state") != "RESOLVED" ||
+            entry.text("body_tokenized_md") != "Service restored and verified by the shift lead." ||
+            entry.text("author_pseudonym_id") != "responder" || entry.text("author_kind") != "operator" {
+            return false
+        }
+        if t.seq() != initial_seq+3 || t.data.receipts.len() != receipts || receipts != 1 ||
+            t.data.receipt_pages.len() != 0 { return false }
+        let delta: Vec<str> = []
+        for i in initial_seq..t.seq() { delta.push(t.data.journal[i].change.collection.clone()) }
+        let expected_delta: Vec<str> = ["timeline","work_item","delivery"]
+        if delta != expected_delta || deliveries.len() != 2 { return false }
+        let creation_count = 0u64
+        let resolution_count = 0u64
+        for row in deliveries {
+            if row.text("id") == creation_delivery_id {
+                let creation_ok = incident_storage_model_delivery_holds(row,subscription_id,tenant,
+                    work.text("id"),1,"OPEN",creation_hash,initial_seq-1,
+                    stamp(INCIDENT_STORAGE_INITIAL_TIME))?
+                if !creation_ok { return false }
+                creation_count += 1
+            } else {
+                let resolution_ok = incident_storage_model_delivery_holds(row,subscription_id,tenant,
+                    work.text("id"),2,"RESOLVED",t.data.journal[initial_seq+1].hash,initial_seq+2,
+                    stamp(INCIDENT_STORAGE_RESOLUTION_TIME))?
+                if !resolution_ok { return false }
+                resolution_count += 1
+            }
+        }
+        if creation_count != 1 || resolution_count != 1 { return false }
+        let keys = t.data.receipts.keys_view()
+        if keys.len() != 1 { return false }
+        let key = keys[0].clone()
+        let saved = t.data.receipts.get(key) ?? return false
+        if !digest_text(saved.fingerprint) { return false }
+        return saved.result.ordered() == parse(reply)?.ordered()
+    } else {
+        if work.num("version") != 1 || work.text("lifecycle_state") != "OPEN" || work.has("resolved_at") ||
+            work.time("status_changed_at")? != INCIDENT_STORAGE_INITIAL_TIME ||
+            timer.num("accumulated_active_secs") != 0 || !timer.flag("clock_running") ||
+            timer.flag("breached") || !timer.text("completed_at").is_empty() { return false }
+        if timeline.len() != 0 || deliveries.len() != 1 || t.seq() != initial_seq ||
+            t.data.receipts.len() != 0 || receipts != 0 || t.data.receipt_pages.len() != 0 { return false }
+        let creation = deliveries[0].clone()
+        let delivery_ok = incident_storage_model_delivery_holds(creation,subscription_id,tenant,
+            work.text("id"),1,"OPEN",creation_hash,initial_seq-1,
+            stamp(INCIDENT_STORAGE_INITIAL_TIME))?
+        return creation.text("id") == creation_delivery_id && delivery_ok
+    }
+}
+
+priv fn incident_storage_model_holds(s: IncidentStorageState) -> bool fails { Fault } {
+    if !s.broken.is_empty() { return false }
+    let acme_receipts: u64 = if s.resolved { 1 } else { 0 }
+    let west_receipts: u64 = if s.west_resolved { 1 } else { 0 }
+    let acme_ok = incident_storage_model_partition_holds("acme",s.acme,s.resolved,s.reply,
+        s.acme_delivery_id,s.initial_seq,acme_receipts)?
+    let west_ok = incident_storage_model_partition_holds("west",s.west,s.west_resolved,
+        s.west_reply,s.west_delivery_id,s.initial_seq,west_receipts)?
+    acme_ok && west_ok
+}
+
+priv fn incident_storage_model_step(s: IncidentStorageState, a: IncidentStorageAction) -> IncidentStorageState fails { Fault } {
+    let next = IncidentStorageState {
+        acme:s.acme.clone(), west:s.west.clone(), resolved:s.resolved,
+        west_resolved:s.west_resolved, reply:s.reply.clone(), west_reply:s.west_reply.clone(),
+        acme_delivery_id:s.acme_delivery_id.clone(), west_delivery_id:s.west_delivery_id.clone(),
+        initial_seq:s.initial_seq
+    }
+    match a {
+        .Failed => {
+            let t = incident_storage_model_partition_tx("acme",s.acme)?
+            t.who = incident_storage_staff("acme")
+            t.op = .TransitionWorkItem
+            t.now = INCIDENT_STORAGE_INITIAL_TIME
+            let before = std.json.encode(t.data)
+            let q = incident_storage_transition_request("acme","INC-1",1,"CLOSED",
+                "Premature close","failed-close")
+            let attempt = try execute(mut t,q)
+            if !(attempt is .Err(e) && e.status == 409) || std.json.encode(t.data) != before {
+                return incident_storage_model_broken(s,"failed transition changed state")
+            }
+        }
+        .Resolve => {
+            let t = incident_storage_model_partition_tx("acme",s.acme)?
+            t.who = incident_storage_staff("acme")
+            t.op = .TransitionWorkItem
+            t.now = INCIDENT_STORAGE_RESOLUTION_TIME
+            let before_seq = t.seq()
+            let q = incident_storage_transition_request("acme","INC-1",1,"RESOLVED",
+                "Verified service recovery","resolve-incident")
+            let attempt = try execute(mut t,q)
+            match attempt {
+                .Ok(reply) => {
+                    if t.seq() != before_seq+3 {
+                        return incident_storage_model_broken(s,"resolution journal size changed")
+                    }
+                    next.acme = std.json.encode(t.data)
+                    next.resolved = true
+                    next.reply = std.json.encode(reply)
+                }
+                .Err(_) => return incident_storage_model_broken(s,"resolution refused")
+            }
+        }
+        .SerializedReplay => {
+            let t = incident_storage_model_partition_tx("acme",s.acme)?
+            t.who = incident_storage_staff("acme")
+            t.op = .TransitionWorkItem
+            t.now = INCIDENT_STORAGE_RESOLUTION_TIME+60
+            let before = std.json.encode(t.data)
+            let q = incident_storage_transition_request("acme","INC-1",1,"RESOLVED",
+                "Verified service recovery","resolve-incident")
+            let attempt = try execute(mut t,q)
+            match attempt {
+                .Ok(reply) => {
+                    if reply.ordered() != parse(s.reply)?.ordered() || std.json.encode(t.data) != before {
+                        return incident_storage_model_broken(s,"serialized replay changed state or reply")
+                    }
+                }
+                .Err(_) => return incident_storage_model_broken(s,"serialized replay refused")
+            }
+        }
+        .Stale => {
+            let t = incident_storage_model_partition_tx("acme",s.acme)?
+            t.who = incident_storage_staff("acme")
+            t.op = .TransitionWorkItem
+            t.now = INCIDENT_STORAGE_RESOLUTION_TIME+60
+            let before = std.json.encode(t.data)
+            let q = incident_storage_transition_request("acme","INC-1",1,"RESOLVED",
+                "Verified service recovery","stale-incident")
+            let attempt = try execute(mut t,q)
+            if !(attempt is .Err(e) && e.status == 409) || std.json.encode(t.data) != before {
+                return incident_storage_model_broken(s,"stale retry changed state")
+            }
+        }
+        .Conflict => {
+            let t = incident_storage_model_partition_tx("acme",s.acme)?
+            t.who = incident_storage_staff("acme")
+            t.op = .TransitionWorkItem
+            t.now = INCIDENT_STORAGE_RESOLUTION_TIME+60
+            let before = std.json.encode(t.data)
+            let q = incident_storage_transition_request("acme","INC-1",2,"RESOLVED",
+                "Different resolution reason","resolve-incident")
+            let attempt = try execute(mut t,q)
+            if !(attempt is .Err(e) && e.status == 409) || std.json.encode(t.data) != before {
+                return incident_storage_model_broken(s,"conflicting retry changed state")
+            }
+        }
+        .OtherActor => {
+            let t = incident_storage_model_partition_tx("acme",s.acme)?
+            t.who = incident_storage_other_staff("acme")
+            t.op = .TransitionWorkItem
+            t.now = INCIDENT_STORAGE_RESOLUTION_TIME+60
+            let before = std.json.encode(t.data)
+            let q = incident_storage_transition_request("acme","INC-1",1,"RESOLVED",
+                "Verified service recovery","resolve-incident")
+            let attempt = try execute(mut t,q)
+            if !(attempt is .Err(e) && e.status == 409) || std.json.encode(t.data) != before {
+                return incident_storage_model_broken(s,"another actor replayed a saved receipt")
+            }
+        }
+        .Foreign => {
+            let t = incident_storage_model_partition_tx("acme",s.acme)?
+            t.who = incident_storage_staff("acme")
+            t.op = .TransitionWorkItem
+            t.now = INCIDENT_STORAGE_INITIAL_TIME
+            let before = std.json.encode(t.data)
+            let q = incident_storage_transition_request("west","INC-1",1,"RESOLVED",
+                "Verified service recovery","foreign")
+            let attempt = try execute(mut t,q)
+            if !(attempt is .Err(e) && e.status == 403) || std.json.encode(t.data) != before {
+                return incident_storage_model_broken(s,"foreign tenant was accepted")
+            }
+        }
+        .WestResolve => {
+            let t = incident_storage_model_partition_tx("west",s.west)?
+            t.who = incident_storage_staff("west")
+            t.op = .TransitionWorkItem
+            t.now = INCIDENT_STORAGE_RESOLUTION_TIME
+            let before = std.json.encode(t.data)
+            let q = incident_storage_transition_request("west","INC-1",1,"RESOLVED",
+                "Verified service recovery","west-resolve")
+            let attempt = try execute(mut t,q)
+            match attempt {
+                .Ok(reply) => {
+                    if s.west_resolved {
+                        if reply.ordered() != parse(s.west_reply)?.ordered() || std.json.encode(t.data) != before {
+                            return incident_storage_model_broken(s,"west replay changed state or reply")
+                        }
+                    } else {
+                        next.west = std.json.encode(t.data)
+                        next.west_resolved = true
+                        next.west_reply = std.json.encode(reply)
+                    }
+                }
+                .Err(_) => return incident_storage_model_broken(s,"west resolution refused")
+            }
+        }
+    }
+    next
+}
+
+impl verify.Model<IncidentStorageState,IncidentStorageAction> for IncidentStorageModel {
+    fn init(_m: Self,mut out: Vec<IncidentStorageState>) {
+        let acme = incident_storage_model_seed("acme") ?? return
+        let west = incident_storage_model_seed("west") ?? return
+        let acme_deliveries = acme.all("delivery")
+        let west_deliveries = west.all("delivery")
+        let acme_delivery_id = if acme_deliveries.len() == 1 { acme_deliveries[0].text("id") } else { "" }
+        let west_delivery_id = if west_deliveries.len() == 1 { west_deliveries[0].text("id") } else { "" }
+        let initial_seq = acme.seq()
+        out.push(IncidentStorageState {
+            acme:std.json.encode(acme.data), west:std.json.encode(west.data),
+            acme_delivery_id, west_delivery_id, initial_seq
+        })
+    }
+    fn actions(_m: Self,s: IncidentStorageState,mut out: Vec<IncidentStorageAction>) {
+        out.push(.Foreign)
+        out.push(.WestResolve)
+        if s.resolved {
+            out.push(.Stale)
+            out.push(.Conflict)
+            out.push(.OtherActor)
+            out.push(.SerializedReplay)
+        } else {
+            out.push(.Failed)
+            out.push(.Resolve)
+        }
+    }
+    fn step(_m: Self,s: IncidentStorageState,a: IncidentStorageAction) -> Option<IncidentStorageState> {
+        let fallback = IncidentStorageState {
+            acme:s.acme.clone(), west:s.west.clone(), resolved:s.resolved,
+            west_resolved:s.west_resolved, reply:s.reply.clone(), west_reply:s.west_reply.clone(),
+            acme_delivery_id:s.acme_delivery_id.clone(), west_delivery_id:s.west_delivery_id.clone(),
+            initial_seq:s.initial_seq, broken:"step fault"
+        }
+        .Some(incident_storage_model_step(s,a) ?? fallback)
+    }
+    fn check(_m: Self,s: IncidentStorageState,mut errors: Vec<verify.FailureId>) {
+        if !(incident_storage_model_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("IncidentStorage",.Custom("incident storage invariant")))
+        }
+    }
+}
+
+test "model: incident resolution keeps two tenants isolated and replays one durable receipt across retries" {
+    let spec = verify.spec<IncidentStorageModel,IncidentStorageState,IncidentStorageAction>(IncidentStorageModel {})
+    let run = spec.try_explore(.{ name:"incident storage", deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 4 && run.space.generated_edges() == 20
+}

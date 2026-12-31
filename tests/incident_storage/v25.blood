@@ -1,0 +1,135 @@
+namespace openmsp
+
+test "a keyed incident resolution keeps one durable receipt across fresh store opens and rejects stale conflicting and foreign retries on v25" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(INCIDENT_STORAGE_WALL_BASE.to_i64())
+        let f = incident_storage_fixture("/incident-storage/v25-resolution.db")?
+        let acme_before = incident_storage_baseline(f,"acme",f.acme_incident)?
+        let west_before = incident_storage_baseline(f,"west",f.west_incident)?
+        assert incident_storage_initial_baseline_holds(acme_before,"acme",f.acme_incident)
+        assert incident_storage_initial_baseline_holds(west_before,"west",f.west_incident)
+        let acme_bytes = stored_text(f.path,"acme")?
+        let west_bytes = stored_text(f.path,"west")?
+        let provider_bytes = stored_text(f.path,"_provider")?
+        let store_before = inspect_store(f.path,f.secret,"")?
+        assert store_before.receipts == 0 && store_before.receipt_pages == 0
+        let failed = incident_storage_transition_request("acme",f.acme_incident,1,"CLOSED",
+            "Premature close","failed-close")
+        let failed_result = try run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,failed)
+        assert failed_result is .Err(e) && e.status == 409
+        assert inspect_store(f.path,f.secret,"")? == store_before
+        assert stored_text(f.path,"acme")? == acme_bytes && stored_text(f.path,"west")? == west_bytes &&
+            stored_text(f.path,"_provider")? == provider_bytes
+        assert incident_storage_tenant_unchanged(f,"acme",f.acme_incident,acme_before)?
+        assert incident_storage_tenant_unchanged(f,"west",f.west_incident,west_before)?
+
+        std.sim.ClockCtrl.advance(7000000000)
+        let request = incident_storage_transition_request("acme",f.acme_incident,1,"RESOLVED",
+            "Verified service recovery","resolve-incident")
+        // The caller discards the reply. Only the server's durable receipt survives.
+        let original = run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,request)?
+        let after_commit = inspect_store(f.path,f.secret,"")?
+        assert after_commit.receipts == store_before.receipts+1 &&
+            after_commit.receipt_pages == store_before.receipt_pages+1 &&
+            after_commit.journal_entries == store_before.journal_entries+3
+        // Reopen the adapter after commit: the receipt must be a closed page, not an open row.
+        let acme_closed = incident_storage_partition(f.path,f.secret,"acme")?
+        assert acme_closed.receipts.is_empty() && acme_closed.receipt_pages.len() == 1
+        let west_closed = incident_storage_partition(f.path,f.secret,"west")?
+        assert west_closed.receipts.is_empty() && west_closed.receipt_pages.len() == 0
+        let expected = incident_storage_resolved_expectation("acme",f.acme_incident,acme_before,
+            INCIDENT_STORAGE_RESOLUTION_TIME,INCIDENT_STORAGE_ACTIVE_SECONDS,acme_before.receipts+1)
+        let observed = incident_storage_observe(f,"acme",f.acme_incident,acme_before)?
+        assert incident_storage_observation_matches(observed,expected)
+        assert stored_text(f.path,"west")? == west_bytes && stored_text(f.path,"_provider")? == provider_bytes
+        assert incident_storage_tenant_unchanged(f,"west",f.west_incident,west_before)?
+
+        let acme_after = stored_text(f.path,"acme")?
+        let west_request = incident_storage_transition_request("west",f.west_incident,1,"RESOLVED",
+            "Verified service recovery","west-resolve")
+        let west_original = run_command(f.path,f.secret,f.west_staff,.TransitionWorkItem,west_request)?
+        assert stored_text(f.path,"acme")? == acme_after && stored_text(f.path,"_provider")? == provider_bytes
+        let west_expected = incident_storage_resolved_expectation("west",f.west_incident,west_before,
+            INCIDENT_STORAGE_RESOLUTION_TIME,INCIDENT_STORAGE_ACTIVE_SECONDS,after_commit.receipts+1)
+        let west_observed = incident_storage_observe(f,"west",f.west_incident,west_before)?
+        assert incident_storage_observation_matches(west_observed,west_expected)
+        let after_both = inspect_store(f.path,f.secret,"")?
+        assert after_both.receipts == after_commit.receipts+1 &&
+            after_both.receipt_pages == after_commit.receipt_pages+1 &&
+            after_both.journal_entries == after_commit.journal_entries+3
+        let west_closed_after = incident_storage_partition(f.path,f.secret,"west")?
+        assert west_closed_after.receipts.is_empty() && west_closed_after.receipt_pages.len() == 1
+
+        std.sim.ClockCtrl.advance(60000000000)
+        // Each run_command opens, decrypts and closes the SQLite store.
+        let replay = run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,request)?
+        assert replay.ordered() == original.ordered()
+        assert inspect_store(f.path,f.secret,"")? == after_both
+        let acme_reopened = incident_storage_partition(f.path,f.secret,"acme")?
+        assert acme_reopened.receipts.is_empty() && acme_reopened.receipt_pages.len() == 1
+        let west_replay = run_command(f.path,f.secret,f.west_staff,.TransitionWorkItem,west_request)?
+        assert west_replay.ordered() == west_original.ordered()
+        assert inspect_store(f.path,f.secret,"")? == after_both
+
+        let stale = incident_storage_transition_request("acme",f.acme_incident,1,"RESOLVED",
+            "Verified service recovery","stale-incident")
+        let stale_result = try run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,stale)
+        assert stale_result is .Err(e) && e.status == 409
+        assert inspect_store(f.path,f.secret,"")? == after_both
+        let conflict = incident_storage_transition_request("acme",f.acme_incident,2,"RESOLVED",
+            "Different resolution reason","resolve-incident")
+        let conflict_result = try run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,conflict)
+        assert conflict_result is .Err(e) && e.status == 409
+        assert inspect_store(f.path,f.secret,"")? == after_both
+        let other = incident_storage_other_staff("acme")
+        let other_result = try run_command(f.path,f.secret,other,.TransitionWorkItem,request)
+        assert other_result is .Err(e) && e.status == 409
+        assert inspect_store(f.path,f.secret,"")? == after_both
+        let foreign = incident_storage_transition_request("west",f.west_incident,1,"RESOLVED",
+            "Verified service recovery","foreign")
+        let foreign_result = try run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,foreign)
+        assert foreign_result is .Err(e) && e.status == 403
+        assert inspect_store(f.path,f.secret,"")? == after_both
+    }
+}
+
+test "a keyed public reply persists one timeline entry and receipt without touching another tenant on v25" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(INCIDENT_STORAGE_WALL_BASE.to_i64())
+        let f = incident_storage_fixture("/incident-storage/v25-reply.db")?
+        let baseline = incident_storage_baseline(f,"acme",f.acme_incident)?
+        let west_before = incident_storage_baseline(f,"west",f.west_incident)?
+        assert incident_storage_initial_baseline_holds(baseline,"acme",f.acme_incident)
+        assert incident_storage_initial_baseline_holds(west_before,"west",f.west_incident)
+        let west_bytes = stored_text(f.path,"west")?
+        let provider_bytes = stored_text(f.path,"_provider")?
+        let before_store = inspect_store(f.path,f.secret,"")?
+        let request = incident_storage_reply_request("acme",f.acme_incident,"reply-once")
+        let reply = run_command(f.path,f.secret,f.acme_staff,.AppendTimelineEntry,request)?
+        let expected = incident_storage_reply_expectation("acme",f.acme_incident,baseline,0,1)
+        let observed = incident_storage_observe(f,"acme",f.acme_incident,baseline)?
+        assert incident_storage_observation_matches(observed,expected)
+        assert stored_text(f.path,"west")? == west_bytes && stored_text(f.path,"_provider")? == provider_bytes
+        assert incident_storage_tenant_unchanged(f,"west",f.west_incident,west_before)?
+        let committed = inspect_store(f.path,f.secret,"")?
+        assert committed.receipts == before_store.receipts+1 &&
+            committed.receipt_pages == before_store.receipt_pages+1 &&
+            committed.journal_entries == before_store.journal_entries+1
+        let closed = incident_storage_partition(f.path,f.secret,"acme")?
+        assert closed.receipts.is_empty() && closed.receipt_pages.len() == 1
+
+        // Each run_command opens, decrypts and closes the SQLite store.
+        let replay = run_command(f.path,f.secret,f.acme_staff,.AppendTimelineEntry,request)?
+        assert replay.ordered() == reply.ordered()
+        assert inspect_store(f.path,f.secret,"")? == committed
+        let conflict = incident_storage_reply_request("acme",f.acme_incident,"reply-once")
+        conflict.set("body_md","Changed public reply")
+        let conflict_result = try run_command(f.path,f.secret,f.acme_staff,.AppendTimelineEntry,conflict)
+        assert conflict_result is .Err(e) && e.status == 409
+        assert inspect_store(f.path,f.secret,"")? == committed
+        let foreign = incident_storage_reply_request("west",f.west_incident,"foreign-reply")
+        let foreign_result = try run_command(f.path,f.secret,f.acme_staff,.AppendTimelineEntry,foreign)
+        assert foreign_result is .Err(e) && e.status == 403
+        assert inspect_store(f.path,f.secret,"")? == committed
+    }
+}
