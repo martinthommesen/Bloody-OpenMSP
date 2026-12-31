@@ -57,7 +57,12 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Toolchains and connections](verification/setup.md) | Check local setup, portable clocks, native cryptography and process metrics. |
 | [Companies, delegated access and sites](verification/organization.md) | Check company boundaries, temporary access, staffing and site visibility. |
 | [Workspace and self-service](verification/workspace.md) | Verify forms, account changes, attachments, navigation and customer access. |
+| [Strict workspace embedded JSON](verification/workspace-json.md) | Check embedded workspace payload limits, publication-only agreement value ceiling and entry alignment, duty defaults and production handler refusals. |
+| [Strict domain embedded JSON](verification/embedded-input.md) | Check command-visible domain embedded payload limits, preserved domain diagnostics, stored-reader separation, corrected retries and deferred envelope/binding joins. |
 | [Subject resolution](verification/subject-resolution.md) | Check ID and email selection, page boundaries and the visibility of personal data. |
+| [TM Forum entry and identity](verification/tmf-entry.md) | Check route role before query decoding, explicit-query provider assignment, known-tenant status, tenant precheck, document bounds and PATCH replay on the TM Forum HTTP adapter. |
+| [Query and form budgets](verification/query-budgets.md) | Bound decoded query and form names, pair counts, duplicate ordering and SCIM normalization before field maps. |
+| [Listener exercise and allocation evidence](verification/listener-evidence.md) | Exercise strict inputs on real loopback and mutual-PQ gateway listeners and collect bounded, baseline-correlated allocation evidence around `http.App.handle`. |
 | [Identity, integrations and external APIs](verification/provisioning.md) | Exercise SCIM, TM Forum resources, connectors and subscription delivery. |
 | [Worker delivery outcomes and callback roots](verification/worker-outcomes.md) | Check offline receiver outcomes, retirement cleanup and root callback normalization. |
 | [Requests, incidents and response times](verification/service-desk.md) | Exercise ticket changes, prioritization, duty clocks, paging and technician schedules. |

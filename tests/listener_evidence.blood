@@ -1,0 +1,1062 @@
+namespace openmsp
+
+// Listener-level checks for the #586 strict input work. The loopback test owns
+// an ephemeral 127.0.0.1 descriptor and serves the production Web app through
+// http.serve_on with the same tick options used by gateway/listeners.blood.
+// The gateway test uses the existing synthetic identities, receiver_client and
+// accept_for_test under the production Web app. The measurement layer wraps
+// the real http.App.handle and reads the pinned per-thread monotonic heap
+// counters on the same server thread. Transport/TLS/framing and 413 route-cap
+// refusals before App.handle are excluded and marked displaced, never zero.
+
+priv const LISTENER_TMF_TICKET: str = "/tmf-api/troubleTicket/v5/troubleTicket?tenantId=acme"
+priv const LISTENER_TMF_USAGE: str = "/tmf-api/usageManagement/v5/usage?tenantId=acme"
+priv const LISTENER_ORIGIN: str = "http://127.0.0.1:3000"
+priv const LISTENER_SAMPLE_CAP: u64 = 4
+priv const LISTENER_REPETITIONS: u64 = 3
+priv const LISTENER_CLIENT_TIMEOUT_MS: u64 = 5000u64
+priv const LISTENER_MEASURE_ENV: str = "OPENMSP_LISTENER_MEASURE"
+priv const LISTENER_MEASURE_CASES: u64 = 11
+priv const LISTENER_GATEWAY_TMF_REQUESTS: u64 = 6
+priv const LISTENER_GATEWAY_CAP_REQUESTS: u64 = 5
+priv const LISTENER_GATEWAY_MEASURE_REQUESTS: u64 = 1 + LISTENER_MEASURE_CASES * LISTENER_REPETITIONS
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ListenerKind { Loopback, Gateway }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EvidenceGate { Observed, Displaced, Invalid }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ListenerEvidenceSample {
+    priv listener: ListenerKind = .Loopback
+    priv gate: EvidenceGate = .Observed
+    priv status: u16 = 0
+    priv samples: u64 = 0
+    priv max_samples: u64 = 0
+    priv allocs: u64 = 0
+    priv bytes: u64 = 0
+    priv baseline_allocs: u64 = 0
+    priv baseline_bytes: u64 = 0
+}
+
+// A baseline is a separate typed value, not a zero sample passed through the
+// ordinary constructor. It is created only from a real /livez observation with
+// one call, status 200, one sample and the fixed cap.
+@derive(Copy,Eq,Hash,Show)
+priv struct ListenerEvidenceBaseline {
+    priv listener: ListenerKind = .Loopback
+    priv status: u16 = 200
+    priv samples: u64 = 1
+    priv max_samples: u64 = LISTENER_SAMPLE_CAP
+    priv allocs: u64 = 0
+    priv bytes: u64 = 0
+}
+
+priv fn listener_evidence_baseline_valid(baseline: ListenerEvidenceBaseline) -> bool {
+    baseline.status == 200 && baseline.samples == 1 && baseline.max_samples == LISTENER_SAMPLE_CAP
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ListenerEvidenceAggregate {
+    priv listener: ListenerKind = .Loopback
+    priv gate: EvidenceGate = .Observed
+    priv status: u16 = 0
+    priv attempts: u64 = 0
+    priv samples: u64 = 0
+    priv max_samples: u64 = LISTENER_SAMPLE_CAP
+    priv baseline_allocs: u64 = 0
+    priv baseline_bytes: u64 = 0
+    priv total_allocs: u64 = 0
+    priv total_bytes: u64 = 0
+    priv min_allocs: u64 = 0
+    priv max_allocs: u64 = 0
+    priv min_bytes: u64 = 0
+    priv max_bytes: u64 = 0
+}
+
+/// Fixed counters: no collection, no allocation in the measurement
+/// window and no unbounded side state. Atomics are inline and shareable.
+priv struct ListenerEvidenceBook {
+    priv calls: std.sync.Atomic<u64>
+    priv status: std.sync.Atomic<u64>
+    priv allocs: std.sync.Atomic<u64>
+    priv bytes: std.sync.Atomic<u64>
+    priv body_bytes: std.sync.Atomic<u64>
+}
+
+priv fn listener_kind_label(kind: ListenerKind) -> str {
+    match kind { .Loopback => "loopback", .Gateway => "gateway" }
+}
+
+priv fn evidence_gate_label(gate: EvidenceGate) -> str {
+    match gate { .Observed => "observed", .Displaced => "displaced", .Invalid => "invalid" }
+}
+
+priv fn listener_book_new() -> ListenerEvidenceBook {
+    ListenerEvidenceBook {
+        calls:std.sync.Atomic.new(0u64), status:std.sync.Atomic.new(0u64),
+        allocs:std.sync.Atomic.new(0u64), bytes:std.sync.Atomic.new(0u64), body_bytes:std.sync.Atomic.new(0u64)
+    }
+}
+
+priv fn listener_book_close(move book: ListenerEvidenceBook) {
+    let ListenerEvidenceBook { calls, status, allocs, bytes, body_bytes } = move book
+    let _ = std.sync.Atomic.into_inner(move calls)
+    let _ = std.sync.Atomic.into_inner(move status)
+    let _ = std.sync.Atomic.into_inner(move allocs)
+    let _ = std.sync.Atomic.into_inner(move bytes)
+    let _ = std.sync.Atomic.into_inner(move body_bytes)
+}
+
+priv fn listener_evidence_reset(book: ListenerEvidenceBook) {
+    book.calls.store(0u64,.SeqCst)
+    book.status.store(0u64,.SeqCst)
+    book.allocs.store(0u64,.SeqCst)
+    book.bytes.store(0u64,.SeqCst)
+    book.body_bytes.store(0u64,.SeqCst)
+}
+
+/// Count wrapper around the real http.App.handle. std.perf.heap_allocs and
+/// heap_bytes are cumulative per-thread counters in pinned Blood; the before
+/// and after reads run on the same server thread with only the inner handle in
+/// the window. The atomic stores happen after both reads and are not attributed.
+priv layer ListenerMeasuredApp(
+    calls: std.sync.Atomic<u64>,
+    status: std.sync.Atomic<u64>,
+    allocs: std.sync.Atomic<u64>,
+    bytes: std.sync.Atomic<u64>,
+    body_bytes: std.sync.Atomic<u64>
+): http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let received = req.body_bytes().len
+        let before_allocs = std.perf.heap_allocs()
+        let before_bytes = std.perf.heap_bytes()
+        let answer = http.App.handle(mut req)
+        let after_allocs = std.perf.heap_allocs()
+        let after_bytes = std.perf.heap_bytes()
+        status.store(answer.status.to_u64(),.SeqCst)
+        allocs.store(after_allocs - before_allocs,.SeqCst)
+        bytes.store(after_bytes - before_bytes,.SeqCst)
+        body_bytes.store(received,.SeqCst)
+        let _ = calls.fetch_add(1u64,.SeqCst)
+        answer
+    }
+    ..
+}
+
+priv fn listener_evidence_valid(e: ListenerEvidenceSample) -> bool {
+    if e.max_samples != LISTENER_SAMPLE_CAP || e.samples > e.max_samples { return false }
+    match e.gate {
+        .Observed => e.status != 413 && e.samples == 1 &&
+            e.allocs >= e.baseline_allocs && e.bytes >= e.baseline_bytes,
+        .Displaced => e.status == 413 && e.samples == 0 && e.allocs == 0 && e.bytes == 0,
+        .Invalid => false,
+    }
+}
+
+priv fn listener_evidence_measured(e: ListenerEvidenceSample) -> bool {
+    listener_evidence_valid(e) && e.gate == .Observed
+}
+
+priv fn listener_evidence_net_allocs(e: ListenerEvidenceSample) -> u64 {
+    if e.allocs >= e.baseline_allocs { e.allocs - e.baseline_allocs } else { 0u64 }
+}
+
+priv fn listener_evidence_net_bytes(e: ListenerEvidenceSample) -> u64 {
+    if e.bytes >= e.baseline_bytes { e.bytes - e.baseline_bytes } else { 0u64 }
+}
+
+priv fn listener_evidence_livez_baseline(listener: ListenerKind,book: ListenerEvidenceBook,status: u16)
+    -> Option<ListenerEvidenceBaseline> {
+    if status != 200 || book.calls.load(.SeqCst) != 1 || book.status.load(.SeqCst) != 200 {
+        return .None
+    }
+    let allocs = book.allocs.load(.SeqCst)
+    let bytes = book.bytes.load(.SeqCst)
+    // Re-read after the counters so a second call cannot be mixed into the
+    // baseline between the first call check and the raw counter reads.
+    if book.calls.load(.SeqCst) != 1 || book.status.load(.SeqCst) != 200 { return .None }
+    .Some(ListenerEvidenceBaseline { listener, status:200, samples:1, max_samples:LISTENER_SAMPLE_CAP, allocs, bytes })
+}
+
+priv fn listener_evidence_sample(listener: ListenerKind, book: ListenerEvidenceBook, status: u16,
+    baseline: ListenerEvidenceBaseline, max_samples: u64) -> ListenerEvidenceSample {
+    let calls = book.calls.load(.SeqCst)
+    if calls == 0 {
+        if status == 413 && book.calls.load(.SeqCst) == 0 {
+            return ListenerEvidenceSample {
+                listener, gate:.Displaced, status, samples:0, max_samples,
+                allocs:0, bytes:0, baseline_allocs:baseline.allocs, baseline_bytes:baseline.bytes
+            }
+        }
+        return ListenerEvidenceSample {
+            listener, gate:.Invalid, status, samples:0, max_samples,
+            allocs:0, bytes:0, baseline_allocs:0, baseline_bytes:0
+        }
+    }
+    if calls != 1 || status == 413 || max_samples != LISTENER_SAMPLE_CAP ||
+        !listener_evidence_baseline_valid(baseline) || baseline.listener != listener ||
+        baseline.max_samples != max_samples || book.status.load(.SeqCst) != status.to_u64() {
+        return ListenerEvidenceSample {
+            listener, gate:.Invalid, status, samples:0, max_samples,
+            allocs:0, bytes:0, baseline_allocs:0, baseline_bytes:0
+        }
+    }
+    let allocs = book.allocs.load(.SeqCst)
+    let bytes = book.bytes.load(.SeqCst)
+    // A second measured call or a changed status invalidates the observation;
+    // never combine raw counters from different calls into one sample.
+    if book.calls.load(.SeqCst) != 1 || book.status.load(.SeqCst) != status.to_u64() {
+        return ListenerEvidenceSample {
+            listener, gate:.Invalid, status, samples:0, max_samples,
+            allocs:0, bytes:0, baseline_allocs:0, baseline_bytes:0
+        }
+    }
+    ListenerEvidenceSample {
+        listener, gate:.Observed, status, samples:1, max_samples,
+        allocs, bytes, baseline_allocs:baseline.allocs, baseline_bytes:baseline.bytes
+    }
+}
+
+priv fn listener_evidence_aggregate_add(a: ListenerEvidenceAggregate,
+    e: ListenerEvidenceSample,baseline: ListenerEvidenceBaseline) -> Option<ListenerEvidenceAggregate> {
+    if !listener_evidence_valid(e) || !listener_evidence_baseline_valid(baseline) ||
+        baseline.listener != e.listener || baseline.max_samples != LISTENER_SAMPLE_CAP ||
+        e.max_samples != LISTENER_SAMPLE_CAP || e.baseline_allocs != baseline.allocs ||
+        e.baseline_bytes != baseline.bytes || a.max_samples != LISTENER_SAMPLE_CAP ||
+        a.attempts >= a.max_samples || a.samples > a.attempts ||
+        a.min_allocs > a.max_allocs || a.min_bytes > a.max_bytes {
+        return .None
+    }
+    let next = a
+    if a.attempts == 0 {
+        next.listener = e.listener
+        next.gate = e.gate
+        next.status = e.status
+        next.baseline_allocs = e.baseline_allocs
+        next.baseline_bytes = e.baseline_bytes
+        next.min_allocs = e.allocs
+        next.max_allocs = e.allocs
+        next.min_bytes = e.bytes
+        next.max_bytes = e.bytes
+    } else {
+        if e.listener != a.listener || e.gate != a.gate || e.status != a.status ||
+            e.baseline_allocs != a.baseline_allocs || e.baseline_bytes != a.baseline_bytes { return .None }
+        if e.allocs < a.min_allocs { next.min_allocs = e.allocs }
+        if e.allocs > a.max_allocs { next.max_allocs = e.allocs }
+        if e.bytes < a.min_bytes { next.min_bytes = e.bytes }
+        if e.bytes > a.max_bytes { next.max_bytes = e.bytes }
+    }
+    next.attempts = a.attempts.checked_add(1) ?? return .None
+    if e.gate == .Observed {
+        next.samples = a.samples.checked_add(e.samples) ?? return .None
+        next.total_allocs = a.total_allocs.checked_add(e.allocs) ?? return .None
+        next.total_bytes = a.total_bytes.checked_add(e.bytes) ?? return .None
+    }
+    .Some(next)
+}
+
+priv fn listener_evidence_print(label: str, a: ListenerEvidenceAggregate, body_bytes: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("OPENMSP_LISTENER_EVIDENCE listener=${listener_kind_label(a.listener)} case=$label gate=${evidence_gate_label(a.gate)} status=${a.status} body_bytes=$body_bytes attempts=${a.attempts} samples=${a.samples} baseline_allocs=${a.baseline_allocs} baseline_bytes=${a.baseline_bytes} total_allocs=${a.total_allocs} total_bytes=${a.total_bytes} min_allocs=${a.min_allocs} max_allocs=${a.max_allocs} min_bytes=${a.min_bytes} max_bytes=${a.max_bytes}")
+}
+
+priv fn listener_fixture(path: str) -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let server = transport_fixture(path)?
+    server.keys.insert("listener-worker",Principal { role:.Worker, tenant:"acme", actor:"listener-worker" })
+    server.keys.insert("listener-admin",Principal { role:.Admin, tenant:"acme", actor:"listener-admin" })
+    move server
+}
+
+priv fn listener_json_headers(token: str,key: str) -> str {
+    let headers = "Authorization: Bearer $token\r\nContent-Type: application/json\r\n"
+    if !key.is_empty() { headers.push("Idempotency-Key: $key\r\n") }
+    headers
+}
+
+priv fn listener_bearer_headers(token: str) -> str {
+    "Authorization: Bearer $token\r\n"
+}
+
+priv fn listener_form_headers(cookie: str = "") -> str {
+    let headers = "Origin: $LISTENER_ORIGIN\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+    if !cookie.is_empty() { headers.push("Cookie: $cookie\r\n") }
+    headers
+}
+
+priv fn listener_cookie_headers(cookie: str) -> str {
+    "Cookie: $cookie\r\n"
+}
+
+priv fn listener_cookie_from_reply(reply: http.Reply) -> str fails { Fault } {
+    let header = http.reply_header(reply,"Set-Cookie") ?? fail conflict("listener login cookie")
+    header.split(";")[0].clone()
+}
+
+priv fn listener_nested_value(wraps: u64) -> str {
+    let value = "{\"leaf\":0}"
+    for _ in 0..wraps { value = "{\"child\":${value}}" }
+    value
+}
+
+/// Root depth 1 plus 14 value objects places the leaf scalar at depth 16.
+/// The one-past case adds one wrap and places it at depth 17.
+priv fn listener_tmf_nested(wraps: u64) -> str {
+    "{\"name\":\"Deep\",\"extra\":${listener_nested_value(wraps)}}"
+}
+
+priv fn listener_tmf_wide(fields: u64) -> str {
+    let raw = "{\"name\":\"Wide\""
+    for i in 1..fields { raw.push(",\"f$i\":0") }
+    raw.push("}")
+    raw
+}
+
+/// The root, name, four arrays and their elements count even though the
+/// ticket projection drops all four arrays. Only the final array changes.
+priv fn listener_tmf_values(over: bool) -> str {
+    let full = std.text.repeat("0,",4095)
+    let tail = std.text.repeat("0,",if over { 4090u64 } else { 4089u64 })
+    "{\"name\":\"Values\",\"a\":[${full}0],\"b\":[${full}0],\"c\":[${full}0],\"ignored\":[${tail}0]}"
+}
+
+priv fn listener_large_tmf_body() -> str {
+    let pad = std.text.repeat("a",1048600u64)
+    "{\"name\":\"Large\",\"extra\":\"$pad\"}"
+}
+
+priv fn listener_files_body(size: u64) -> str {
+    std.text.repeat("a",size)
+}
+
+priv fn listener_fault(reply: http.Reply, status: u16, code: str) -> bool {
+    if reply.status != status { return false }
+    let body = http.body_text(reply) ?? return false
+    let fault = std.json.decode<Fault>(body) ?? return false
+    fault.status == status.to_u64() && fault.code == code
+}
+
+priv fn listener_scim_duplicate(reply: http.Reply) -> bool {
+    if reply.status != 400 { return false }
+    let body = http.body_text(reply) ?? return false
+    let doc = std.json.decode<Doc>(body) ?? return false
+    doc.text("detail") == "duplicate SCIM parameter"
+}
+
+priv fn listener_loopback_reply(port: u16, method: http.Method, target: str, headers: str, body: str)
+    -> http.Reply needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Fault } {
+    let deadline = http.read_deadline(std.sys.Clock.now(),LISTENER_CLIENT_TIMEOUT_MS)
+    let url = http.Url { scheme:.Http, host:"127.0.0.1", port, target:target.clone() }
+    let request = http.request_text(method,url,headers,body) ?? fail invalid("loopback request")
+    defer std.text.zeroize(mut request)
+    let wire = std.bytes.of_str(request)
+    defer wire.zeroize()
+    let address = std.sys.SocketAddr.parse("127.0.0.1:$port") ?? fail invalid("loopback address")
+    let fd = std.sys.Net.connect(address,std.sys.poll_timespec(.Some(LISTENER_CLIENT_TIMEOUT_MS * 1_000_000u64))) ?? fail conflict("loopback connect failed")
+    let socket = http.Socket.from_fd(move fd) ?? fail conflict("loopback socket failed")
+    defer socket.close_before(0u64)
+    socket.write_all(wire.view_of(),deadline) ?? fail conflict("loopback write failed")
+    let rx = std.bytes.Bytes.new()
+    defer rx.zeroize()
+    loop {
+        let n = socket.read(mut rx,16384u64,deadline) ?? fail conflict("loopback read failed")
+        if rx.len() > 1048576u64 { fail conflict("loopback reply too large") }
+        if n == 0u64 { break }
+    }
+    http.parse_reply_bounded(rx.view_of(),false,1048576u64) ?? fail conflict("loopback reply failed")
+}
+
+priv fn listener_gateway_reply(client: openmsp.transport.Endpoint, method: http.Method, target: str,
+    headers: str, body: str) -> http.Reply
+    needs { openmsp.transport.NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Fault } {
+    client.send(method,target,headers,body) ?? fail conflict("gateway request failed")
+}
+
+priv fn listener_loopback_head_only_reply(port: u16, method: http.Method, target: str, headers: str, body_len: u64)
+    -> http.Reply needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Fault } {
+    let deadline = http.read_deadline(std.sys.Clock.now(),LISTENER_CLIENT_TIMEOUT_MS)
+    let url = http.Url { scheme:.Http, host:"127.0.0.1", port, target:target.clone() }
+    let head = http.format_request_head(method,url,"*/*",headers,body_len,false) ?? fail invalid("loopback head")
+    defer std.text.zeroize(mut head)
+    let wire = std.bytes.of_str(head)
+    defer wire.zeroize()
+    let address = std.sys.SocketAddr.parse("127.0.0.1:$port") ?? fail invalid("loopback address")
+    let fd = std.sys.Net.connect(address,std.sys.poll_timespec(.Some(LISTENER_CLIENT_TIMEOUT_MS * 1_000_000u64))) ?? fail conflict("loopback connect failed")
+    let socket = http.Socket.from_fd(move fd) ?? fail conflict("loopback socket failed")
+    defer socket.close_before(0u64)
+    socket.write_all(wire.view_of(),deadline) ?? fail conflict("loopback write failed")
+    let rx = std.bytes.Bytes.new()
+    defer rx.zeroize()
+    loop {
+        let n = socket.read(mut rx,16384u64,deadline) ?? fail conflict("loopback read failed")
+        if rx.len() > 1048576u64 { fail conflict("loopback reply too large") }
+        if n == 0u64 { break }
+    }
+    http.parse_reply_bounded(rx.view_of(),false,1048576u64) ?? fail conflict("loopback reply failed")
+}
+
+priv fn listener_gateway_head_only_reply(client: openmsp.transport.Endpoint, method: http.Method, target: str,
+    headers: str, body_len: u64) -> http.Reply
+    needs { openmsp.transport.NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Fault } {
+    openmsp.transport.head_only_request(client,method,target,headers,body_len) ?? fail conflict("gateway head request failed")
+}
+
+priv fn listener_loopback_measured(port: u16, book: ListenerEvidenceBook, baseline: ListenerEvidenceBaseline,
+    method: http.Method, target: str, headers: str, body: str) -> (http.Reply, ListenerEvidenceSample)
+    needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Fault } {
+    listener_evidence_reset(book)
+    let reply = listener_loopback_reply(port,method,target,headers,body)?
+    let sample = listener_evidence_sample(.Loopback,book,reply.status,baseline,LISTENER_SAMPLE_CAP)
+    (reply,sample)
+}
+
+priv fn listener_gateway_measured(client: openmsp.transport.Endpoint, book: ListenerEvidenceBook,
+    baseline: ListenerEvidenceBaseline, method: http.Method, target: str, headers: str, body: str)
+    -> (http.Reply, ListenerEvidenceSample)
+    needs { openmsp.transport.NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Fault } {
+    listener_evidence_reset(book)
+    let reply = listener_gateway_reply(client,method,target,headers,body)?
+    let sample = listener_evidence_sample(.Gateway,book,reply.status,baseline,LISTENER_SAMPLE_CAP)
+    (reply,sample)
+}
+
+priv fn listener_baseline_loopback(port: u16, book: ListenerEvidenceBook) -> ListenerEvidenceBaseline
+    needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Fault } {
+    listener_evidence_reset(book)
+    let reply = listener_loopback_reply(port,.Get,"/livez","","")?
+    listener_evidence_livez_baseline(.Loopback,book,reply.status) ?? fail conflict("loopback baseline failed")
+}
+
+priv fn listener_baseline_gateway(client: openmsp.transport.Endpoint, book: ListenerEvidenceBook)
+    -> ListenerEvidenceBaseline
+    needs { openmsp.transport.NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Fault } {
+    listener_evidence_reset(book)
+    let reply = listener_gateway_reply(client,.Get,"/livez","","")?
+    listener_evidence_livez_baseline(.Gateway,book,reply.status) ?? fail conflict("gateway baseline failed")
+}
+
+priv fn listener_loopback_tmf_client(port: u16, server: Server, book: ListenerEvidenceBook) -> bool
+    needs { std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let baseline = listener_baseline_loopback(port,book)?
+    let before_order = std.json.encode(order_storage(server)?)
+    let before_store = inspect_store(server.path,server.secret,"")?
+    let denied_headers = listener_json_headers("listener-worker","listener-denied")
+    let (denied,denied_sample) = listener_loopback_measured(port,book,baseline,.Post,LISTENER_TMF_USAGE,
+        denied_headers,r#"{"billingPeriod":"#)?
+    if !listener_fault(denied,403,"permission_denied") || !listener_evidence_measured(denied_sample) { return false }
+    if std.json.encode(order_storage(server)?) != before_order ||
+        inspect_store(server.path,server.secret,"")? != before_store { return false }
+
+    let key = "listener-loopback-retry"
+    let headers = listener_json_headers(TEST_OWNER,key)
+    let duplicate = r#"{"name":"A","extra":{"id":1,"\u0069d":2}}"#
+    let (duplicate_reply,duplicate_sample) = listener_loopback_measured(port,book,baseline,.Post,LISTENER_TMF_TICKET,headers,duplicate)?
+    if !listener_fault(duplicate_reply,400,"invalid_argument") || !listener_evidence_measured(duplicate_sample) { return false }
+    if std.json.encode(order_storage(server)?) != before_order ||
+        inspect_store(server.path,server.secret,"")? != before_store { return false }
+
+    let surrogate = r#"{"name":"\uD800"}"#
+    let (surrogate_reply,surrogate_sample) = listener_loopback_measured(port,book,baseline,.Post,LISTENER_TMF_TICKET,headers,surrogate)?
+    if !listener_fault(surrogate_reply,400,"invalid_argument") || !listener_evidence_measured(surrogate_sample) { return false }
+    if std.json.encode(order_storage(server)?) != before_order ||
+        inspect_store(server.path,server.secret,"")? != before_store { return false }
+
+    let deep = listener_tmf_nested(14u64)
+    let (deep_reply,deep_sample) = listener_loopback_measured(port,book,baseline,.Post,LISTENER_TMF_TICKET,headers,deep)?
+    if !listener_fault(deep_reply,400,"invalid_argument") || !listener_evidence_measured(deep_sample) { return false }
+    if std.json.encode(order_storage(server)?) != before_order ||
+        inspect_store(server.path,server.secret,"")? != before_store { return false }
+
+    let corrected = r#"{"name":"Final","description":"After"}"#
+    let (created,created_sample) = listener_loopback_measured(port,book,baseline,.Post,LISTENER_TMF_TICKET,headers,corrected)?
+    if created.status != 201 || !listener_evidence_measured(created_sample) { return false }
+    let first = http.body_text(created) ?? return false
+    let after_order = std.json.encode(order_storage(server)?)
+    let after_store = inspect_store(server.path,server.secret,"")?
+    if after_order == before_order || after_store == before_store { return false }
+
+    let replay = r#"{"description":"After","name":"Final"}"#
+    let (again,again_sample) = listener_loopback_measured(port,book,baseline,.Post,LISTENER_TMF_TICKET,headers,replay)?
+    if again.status != 201 || !listener_evidence_measured(again_sample) ||
+        (http.body_text(again) ?? return false) != first { return false }
+    std.json.encode(order_storage(server)?) == after_order &&
+        inspect_store(server.path,server.secret,"")? == after_store
+}
+
+priv fn listener_loopback_routes_client(port: u16, server: Server, book: ListenerEvidenceBook, scim: str) -> bool
+    needs { std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let baseline = listener_baseline_loopback(port,book)?
+    let owner_headers = listener_json_headers(TEST_OWNER,"")
+    let before = std.json.encode(order_storage(server)?)
+    let before_store = inspect_store(server.path,server.secret,"")?
+
+    let rpc_bad = r#"{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"RPC","idempotency_key":"listener-rpc","extra":{"id":1,"\u0069d":2}}"#
+    let (rpc_refused,rpc_refused_sample) = listener_loopback_measured(port,book,baseline,.Post,"/rpc/CreateWorkItem",owner_headers,rpc_bad)?
+    if !listener_fault(rpc_refused,400,"invalid_argument") || !listener_evidence_measured(rpc_refused_sample) { return false }
+    if std.json.encode(order_storage(server)?) != before ||
+        inspect_store(server.path,server.secret,"")? != before_store { return false }
+    let rpc_good = r#"{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"RPC","idempotency_key":"listener-rpc"}"#
+    let (rpc_saved,rpc_saved_sample) = listener_loopback_measured(port,book,baseline,.Post,"/rpc/CreateWorkItem",owner_headers,rpc_good)?
+    if rpc_saved.status != 200 || !listener_evidence_measured(rpc_saved_sample) { return false }
+    let rpc_body = http.body_text(rpc_saved) ?? return false
+    let after_rpc = std.json.encode(order_storage(server)?)
+    let after_rpc_store = inspect_store(server.path,server.secret,"")?
+    if after_rpc == before || after_rpc_store == before_store { return false }
+    let rpc_replay = r#"{"idempotency_key":"listener-rpc","title":"RPC","kind":"TROUBLE_TICKET","tenant_id":"acme"}"#
+    let (rpc_again,rpc_again_sample) = listener_loopback_measured(port,book,baseline,.Post,"/rpc/CreateWorkItem",owner_headers,rpc_replay)?
+    if rpc_again.status != 200 || !listener_evidence_measured(rpc_again_sample) ||
+        (http.body_text(rpc_again) ?? return false) != rpc_body { return false }
+    if std.json.encode(order_storage(server)?) != after_rpc ||
+        inspect_store(server.path,server.secret,"")? != after_rpc_store { return false }
+
+    let event_headers = listener_json_headers("listener-worker","")
+    let event_bad = r#"{"specversion":"1.0","id":"listener-event","type":"failure","source":"urn:monitor:listener","subject":"sid:listener","tenantid":"acme","data":{"severity":"major"},"extra":{"id":1,"\u0069d":2}}"#
+    let (event_refused,event_refused_sample) = listener_loopback_measured(port,book,baseline,.Post,"/ingest/v1/cloudevents",event_headers,event_bad)?
+    if !listener_fault(event_refused,400,"invalid_argument") || !listener_evidence_measured(event_refused_sample) { return false }
+    if std.json.encode(order_storage(server)?) != after_rpc ||
+        inspect_store(server.path,server.secret,"")? != after_rpc_store { return false }
+    let event_good = r#"{"specversion":"1.0","id":"listener-event","type":"failure","source":"urn:monitor:listener","subject":"sid:listener","tenantid":"acme","data":{"severity":"major","pair":"\ud83d\ude00"}}"#
+    let (event_saved,event_saved_sample) = listener_loopback_measured(port,book,baseline,.Post,"/ingest/v1/cloudevents",event_headers,event_good)?
+    if event_saved.status != 202 || !listener_evidence_measured(event_saved_sample) { return false }
+    if std.json.encode(order_storage(server)?) == after_rpc ||
+        inspect_store(server.path,server.secret,"")? == after_rpc_store { return false }
+
+    let scim_headers = listener_bearer_headers(scim)
+    let before_scim = std.json.encode(order_storage(server)?)
+    let before_scim_store = inspect_store(server.path,server.secret,"")?
+    let (scim_rejected,scim_rejected_sample) = listener_loopback_measured(port,book,baseline,.Get,"/scim/v2/Users?foo=1&FOO=2",scim_headers,"")?
+    if !listener_scim_duplicate(scim_rejected) || !listener_evidence_measured(scim_rejected_sample) { return false }
+    if std.json.encode(order_storage(server)?) != before_scim ||
+        inspect_store(server.path,server.secret,"")? != before_scim_store { return false }
+    let (scim_listed,scim_listed_sample) = listener_loopback_measured(port,book,baseline,.Get,
+        "/scim/v2/Users?COUNT=1&STARTINDEX=1&ATTRIBUTES=id",scim_headers,"")?
+    if scim_listed.status != 200 || !listener_evidence_measured(scim_listed_sample) { return false }
+    if std.json.encode(order_storage(server)?) != before_scim ||
+        inspect_store(server.path,server.secret,"")? != before_scim_store { return false }
+
+    let form_headers = listener_form_headers("")
+    let before_ws = std.json.encode(order_storage(server)?)
+    let before_ws_store = inspect_store(server.path,server.secret,"")?
+    let (alias_reply,alias_sample) = listener_loopback_measured(port,book,baseline,.Post,"/login",form_headers,
+        "key=$TEST_CLIENT&%6bey=$TEST_CLIENT")?
+    if alias_reply.status != 400 || !listener_evidence_measured(alias_sample) ||
+        (http.reply_header(alias_reply,"Set-Cookie") ?? "") != "" { return false }
+    if std.json.encode(order_storage(server)?) != before_ws ||
+        inspect_store(server.path,server.secret,"")? != before_ws_store { return false }
+    let (login_reply,login_sample) = listener_loopback_measured(port,book,baseline,.Post,"/login",form_headers,"key=$TEST_CLIENT")?
+    if login_reply.status != 303 || !listener_evidence_measured(login_sample) { return false }
+    let cookie = listener_cookie_from_reply(login_reply)?
+    let long = std.text.repeat("a",257u64)
+    let (query_reply,query_sample) = listener_loopback_measured(port,book,baseline,.Get,
+        "/app/queue?tenant=acme&$long=1",listener_cookie_headers(cookie),"")?
+    if query_reply.status != 400 || !listener_evidence_measured(query_sample) { return false }
+    if std.json.encode(order_storage(server)?) != before_ws ||
+        inspect_store(server.path,server.secret,"")? != before_ws_store { return false }
+    let (page_reply,page_sample) = listener_loopback_measured(port,book,baseline,.Get,
+        "/app/queue?tenant=acme",listener_cookie_headers(cookie),"")?
+    page_reply.status == 200 && listener_evidence_measured(page_sample) &&
+        std.json.encode(order_storage(server)?) == before_ws &&
+        inspect_store(server.path,server.secret,"")? == before_ws_store
+}
+
+priv fn listener_loopback_caps_client(port: u16, server: Server, book: ListenerEvidenceBook) -> bool
+    needs { std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let baseline = listener_baseline_loopback(port,book)?
+    let before_order = std.json.encode(order_storage(server)?)
+    let before_store = inspect_store(server.path,server.secret,"")?
+    let tmf_headers = listener_json_headers(TEST_OWNER,"listener-loopback-cap")
+    listener_evidence_reset(book)
+    let too_large = listener_loopback_head_only_reply(port,.Post,LISTENER_TMF_TICKET,tmf_headers,1048577u64)?
+    let too_large_sample = listener_evidence_sample(.Loopback,book,too_large.status,baseline,LISTENER_SAMPLE_CAP)
+    if too_large.status != 413 || !listener_evidence_valid(too_large_sample) ||
+        listener_evidence_measured(too_large_sample) || too_large_sample.gate != .Displaced { return false }
+    if std.json.encode(order_storage(server)?) != before_order ||
+        inspect_store(server.path,server.secret,"")? != before_store { return false }
+
+    let form_headers = listener_form_headers("")
+    let (route_ok,sample) = listener_loopback_measured(port,book,baseline,.Post,"/files",form_headers,
+        listener_files_body(1048577u64))?
+    if route_ok.status != 401 || !listener_evidence_measured(sample) { return false }
+    if std.json.encode(order_storage(server)?) != before_order ||
+        inspect_store(server.path,server.secret,"")? != before_store { return false }
+
+    listener_evidence_reset(book)
+    let file_cap = listener_loopback_head_only_reply(port,.Post,"/files",form_headers,MAX_UPLOAD_FORM + 1u64)?
+    let file_sample = listener_evidence_sample(.Loopback,book,file_cap.status,baseline,LISTENER_SAMPLE_CAP)
+    file_cap.status == 413 && listener_evidence_valid(file_sample) && !listener_evidence_measured(file_sample) &&
+        file_sample.gate == .Displaced && file_sample.samples == 0 &&
+        std.json.encode(order_storage(server)?) == before_order &&
+        inspect_store(server.path,server.secret,"")? == before_store
+}
+
+priv fn listener_gateway_tmf_client(client: openmsp.transport.Endpoint, server: Server,
+    book: ListenerEvidenceBook) -> bool
+    needs { openmsp.transport.NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let baseline = listener_baseline_gateway(client,book)?
+    let before_order = std.json.encode(order_storage(server)?)
+    let before_store = inspect_store(server.path,server.secret,"")?
+    let denied_headers = listener_json_headers("listener-worker","listener-gateway-denied")
+    let (denied,denied_sample) = listener_gateway_measured(client,book,baseline,.Post,LISTENER_TMF_USAGE,
+        denied_headers,r#"{"billingPeriod":"#)?
+    if !listener_fault(denied,403,"permission_denied") || !listener_evidence_measured(denied_sample) { return false }
+    if std.json.encode(order_storage(server)?) != before_order ||
+        inspect_store(server.path,server.secret,"")? != before_store { return false }
+    let key = "listener-gateway-retry"
+    let headers = listener_json_headers(TEST_OWNER,key)
+    let duplicate = r#"{"name":"A","extra":{"id":1,"\u0069d":2}}"#
+    let (duplicate_reply,duplicate_sample) = listener_gateway_measured(client,book,baseline,.Post,LISTENER_TMF_TICKET,headers,duplicate)?
+    if !listener_fault(duplicate_reply,400,"invalid_argument") || !listener_evidence_measured(duplicate_sample) { return false }
+    if std.json.encode(order_storage(server)?) != before_order ||
+        inspect_store(server.path,server.secret,"")? != before_store { return false }
+    let surrogate = r#"{"name":"\uD800"}"#
+    let (surrogate_reply,surrogate_sample) = listener_gateway_measured(client,book,baseline,.Post,LISTENER_TMF_TICKET,headers,surrogate)?
+    if !listener_fault(surrogate_reply,400,"invalid_argument") || !listener_evidence_measured(surrogate_sample) { return false }
+    if std.json.encode(order_storage(server)?) != before_order ||
+        inspect_store(server.path,server.secret,"")? != before_store { return false }
+    let corrected = r#"{"name":"Final","description":"After"}"#
+    let (created,created_sample) = listener_gateway_measured(client,book,baseline,.Post,LISTENER_TMF_TICKET,headers,corrected)?
+    if created.status != 201 || !listener_evidence_measured(created_sample) { return false }
+    let first = http.body_text(created) ?? return false
+    let after_order = std.json.encode(order_storage(server)?)
+    let after_store = inspect_store(server.path,server.secret,"")?
+    if after_order == before_order || after_store == before_store { return false }
+    let replay = r#"{"description":"After","name":"Final"}"#
+    let (again,again_sample) = listener_gateway_measured(client,book,baseline,.Post,LISTENER_TMF_TICKET,headers,replay)?
+    if again.status != 201 || !listener_evidence_measured(again_sample) ||
+        (http.body_text(again) ?? return false) != first { return false }
+    std.json.encode(order_storage(server)?) == after_order &&
+        inspect_store(server.path,server.secret,"")? == after_store
+}
+
+priv fn listener_gateway_caps_client(client: openmsp.transport.Endpoint, server: Server,
+    book: ListenerEvidenceBook) -> bool
+    needs { openmsp.transport.NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let baseline = listener_baseline_gateway(client,book)?
+    let before_order = std.json.encode(order_storage(server)?)
+    let before_store = inspect_store(server.path,server.secret,"")?
+    let headers = listener_json_headers(TEST_OWNER,"listener-gateway-cap")
+    let (created,created_sample) = listener_gateway_measured(client,book,baseline,.Post,LISTENER_TMF_TICKET,
+        headers,listener_large_tmf_body())?
+    if created.status != 201 || !listener_evidence_measured(created_sample) { return false }
+    let after_order = std.json.encode(order_storage(server)?)
+    let after_store = inspect_store(server.path,server.secret,"")?
+    if after_order == before_order || after_store == before_store { return false }
+
+    listener_evidence_reset(book)
+    let over_gateway = listener_gateway_head_only_reply(client,.Post,LISTENER_TMF_TICKET,headers,
+        openmsp.transport.BODY_LIMIT + 1u64)?
+    let over_gateway_sample = listener_evidence_sample(.Gateway,book,over_gateway.status,baseline,LISTENER_SAMPLE_CAP)
+    if over_gateway.status != 413 || !listener_evidence_valid(over_gateway_sample) ||
+        listener_evidence_measured(over_gateway_sample) || over_gateway_sample.gate != .Displaced { return false }
+    if std.json.encode(order_storage(server)?) != after_order ||
+        inspect_store(server.path,server.secret,"")? != after_store { return false }
+
+    let form_headers = listener_form_headers("")
+    let (route_reply,route_sample) = listener_gateway_measured(client,book,baseline,.Post,"/files",form_headers,
+        listener_files_body(1048577u64))?
+    if route_reply.status != 401 || !listener_evidence_measured(route_sample) { return false }
+    if std.json.encode(order_storage(server)?) != after_order ||
+        inspect_store(server.path,server.secret,"")? != after_store { return false }
+
+    listener_evidence_reset(book)
+    let file_cap = listener_gateway_head_only_reply(client,.Post,"/files",form_headers,MAX_UPLOAD_FORM + 1u64)?
+    let file_sample = listener_evidence_sample(.Gateway,book,file_cap.status,baseline,LISTENER_SAMPLE_CAP)
+    file_cap.status == 413 && listener_evidence_valid(file_sample) && !listener_evidence_measured(file_sample) &&
+        file_sample.gate == .Displaced && file_sample.samples == 0 &&
+        std.json.encode(order_storage(server)?) == after_order &&
+        inspect_store(server.path,server.secret,"")? == after_store
+}
+
+priv fn listener_loopback_server(listener: std.os.Fd, done: std.sync.Atomic<bool>) -> bool
+    needs { http.App,std.sys.Net,std.sys.Poll,std.sys.Clock,std.tasks.Tasks } {
+    let options = http.ServeOptions { tick_ms:.Some(100u64) }
+    http.serve_on(listener,options,|_ms: u64| -> http.TickAction {
+        if done.load(.Acquire) || std.tasks.scope_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue }
+    }) catch { problem => { let _ = problem; return false } }
+    true
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ListenerMeasureCase {
+    TmfWideAccepted,
+    TmfWideRefused,
+    TmfDeepAccepted,
+    TmfDeepRefused,
+    TmfValuesAccepted,
+    TmfValuesRefused,
+    TmfDuplicateRefused,
+    TmfSurrogateRefused,
+    ScimNormalizedRefused,
+    WorkspaceFormRefused,
+    FilesCapRefused,
+}
+
+priv fn listener_measure_label(probe_case: ListenerMeasureCase) -> str {
+    match probe_case {
+        .TmfWideAccepted => "tmf-wide-accepted",
+        .TmfWideRefused => "tmf-wide-refused",
+        .TmfDeepAccepted => "tmf-deep-accepted",
+        .TmfDeepRefused => "tmf-deep-refused",
+        .TmfValuesAccepted => "tmf-values-accepted",
+        .TmfValuesRefused => "tmf-values-refused",
+        .TmfDuplicateRefused => "tmf-duplicate-refused",
+        .TmfSurrogateRefused => "tmf-surrogate-refused",
+        .ScimNormalizedRefused => "scim-normalized-refused",
+        .WorkspaceFormRefused => "workspace-form-refused",
+        .FilesCapRefused => "files-cap-refused",
+    }
+}
+
+priv fn listener_measure_refused(probe_case: ListenerMeasureCase) -> bool {
+    match probe_case {
+        .TmfWideAccepted | .TmfDeepAccepted | .TmfValuesAccepted => false,
+        .TmfWideRefused | .TmfDeepRefused | .TmfValuesRefused |
+        .TmfDuplicateRefused | .TmfSurrogateRefused | .ScimNormalizedRefused |
+        .WorkspaceFormRefused | .FilesCapRefused => true,
+    }
+}
+
+priv struct ListenerProbeRequest {
+    priv method: http.Method = .Get
+    priv target: str = ""
+    priv headers: str = ""
+    priv body: str = ""
+    priv expected: u16 = 200
+    priv head_only: bool = false
+    priv body_len: u64 = 0
+}
+
+priv fn listener_measure_request(probe_case: ListenerMeasureCase, scim: str, key: str) -> ListenerProbeRequest {
+    match probe_case {
+        .TmfWideAccepted => ListenerProbeRequest {
+            method:.Post, target:LISTENER_TMF_TICKET, headers:listener_json_headers(TEST_OWNER,key),
+            body:listener_tmf_wide(4096u64), expected:201
+        },
+        .TmfWideRefused => ListenerProbeRequest {
+            method:.Post, target:LISTENER_TMF_TICKET, headers:listener_json_headers(TEST_OWNER,key),
+            body:listener_tmf_wide(4097u64), expected:400
+        },
+        .TmfDeepAccepted => ListenerProbeRequest {
+            method:.Post, target:LISTENER_TMF_TICKET, headers:listener_json_headers(TEST_OWNER,key),
+            body:listener_tmf_nested(13u64), expected:201
+        },
+        .TmfDeepRefused => ListenerProbeRequest {
+            method:.Post, target:LISTENER_TMF_TICKET, headers:listener_json_headers(TEST_OWNER,key),
+            body:listener_tmf_nested(14u64), expected:400
+        },
+        .TmfValuesAccepted | .TmfValuesRefused => ListenerProbeRequest {
+            method:.Post, target:LISTENER_TMF_TICKET, headers:listener_json_headers(TEST_OWNER,key),
+            body:listener_tmf_values(probe_case == .TmfValuesRefused),
+            expected:if probe_case == .TmfValuesRefused { 400 } else { 201 }
+        },
+        .TmfDuplicateRefused => ListenerProbeRequest {
+            method:.Post, target:LISTENER_TMF_TICKET, headers:listener_json_headers(TEST_OWNER,key),
+            body:r#"{"name":"A","extra":{"id":1,"\u0069d":2}}"#, expected:400
+        },
+        .TmfSurrogateRefused => ListenerProbeRequest {
+            method:.Post, target:LISTENER_TMF_TICKET, headers:listener_json_headers(TEST_OWNER,key),
+            body:r#"{"name":"\uD800"}"#, expected:400
+        },
+        .ScimNormalizedRefused => ListenerProbeRequest {
+            method:.Get, target:"/scim/v2/Users?foo=1&FOO=2", headers:listener_bearer_headers(scim), expected:400
+        },
+        .WorkspaceFormRefused => ListenerProbeRequest {
+            method:.Post, target:"/login", headers:listener_form_headers(""),
+            body:"key=$TEST_CLIENT&%6bey=$TEST_CLIENT", expected:400
+        },
+        .FilesCapRefused => ListenerProbeRequest {
+            method:.Post, target:"/files", headers:listener_form_headers(""),
+            expected:413, head_only:true, body_len:MAX_UPLOAD_FORM + 1u64
+        },
+    }
+}
+
+priv fn listener_measure_loopback_client(port: u16, server: Server, book: ListenerEvidenceBook, scim: str) -> bool
+    needs { std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let baseline = listener_baseline_loopback(port,book)?
+    for probe_case in ListenerMeasureCase.values() {
+        let label = listener_measure_label(probe_case)
+        let before_order = std.json.encode(order_storage(server)?)
+        let before_store = inspect_store(server.path,server.secret,"")?
+        let agg = ListenerEvidenceAggregate {}
+        for rep in 0..LISTENER_REPETITIONS {
+            let key = "listener-measure-loopback-$label-$rep"
+            let request = listener_measure_request(probe_case,scim,key)
+            let (reply,sample) = if request.head_only {
+                listener_evidence_reset(book)
+                let probe_reply = listener_loopback_head_only_reply(port,request.method,request.target,
+                    request.headers,request.body_len)?
+                let probe_sample = listener_evidence_sample(.Loopback,book,probe_reply.status,baseline,LISTENER_SAMPLE_CAP)
+                (probe_reply,probe_sample)
+            } else {
+                listener_loopback_measured(port,book,baseline,request.method,request.target,
+                    request.headers,request.body)?
+            }
+            if reply.status != request.expected || !listener_evidence_valid(sample) ||
+                book.body_bytes.load(.SeqCst) != request.body.len() { return false }
+            agg = listener_evidence_aggregate_add(agg,sample,baseline) ?? return false
+        }
+        if agg.attempts != LISTENER_REPETITIONS { return false }
+        if probe_case == .FilesCapRefused {
+            if agg.gate != .Displaced || agg.samples != 0 { return false }
+        } else {
+            if agg.gate != .Observed || agg.samples != LISTENER_REPETITIONS { return false }
+        }
+        if listener_measure_refused(probe_case) &&
+            (std.json.encode(order_storage(server)?) != before_order ||
+                inspect_store(server.path,server.secret,"")? != before_store) { return false }
+        listener_evidence_print(label,agg,book.body_bytes.load(.SeqCst))
+    }
+    true
+}
+
+priv fn listener_measure_gateway_client(client: openmsp.transport.Endpoint, server: Server, book: ListenerEvidenceBook, scim: str) -> bool
+    needs { openmsp.transport.NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Random } fails { Fault } {
+    let baseline = listener_baseline_gateway(client,book)?
+    for probe_case in ListenerMeasureCase.values() {
+        let label = listener_measure_label(probe_case)
+        let before_order = std.json.encode(order_storage(server)?)
+        let before_store = inspect_store(server.path,server.secret,"")?
+        let agg = ListenerEvidenceAggregate {}
+        for rep in 0..LISTENER_REPETITIONS {
+            let key = "listener-measure-gateway-$label-$rep"
+            let request = listener_measure_request(probe_case,scim,key)
+            let (reply,sample) = if request.head_only {
+                listener_evidence_reset(book)
+                let probe_reply = listener_gateway_head_only_reply(client,request.method,request.target,
+                    request.headers,request.body_len)?
+                let probe_sample = listener_evidence_sample(.Gateway,book,probe_reply.status,baseline,LISTENER_SAMPLE_CAP)
+                (probe_reply,probe_sample)
+            } else {
+                listener_gateway_measured(client,book,baseline,request.method,request.target,
+                    request.headers,request.body)?
+            }
+            if reply.status != request.expected || !listener_evidence_valid(sample) ||
+                book.body_bytes.load(.SeqCst) != request.body.len() { return false }
+            agg = listener_evidence_aggregate_add(agg,sample,baseline) ?? return false
+        }
+        if agg.attempts != LISTENER_REPETITIONS { return false }
+        if probe_case == .FilesCapRefused {
+            if agg.gate != .Displaced || agg.samples != 0 { return false }
+        } else {
+            if agg.gate != .Observed || agg.samples != LISTENER_REPETITIONS { return false }
+        }
+        if listener_measure_refused(probe_case) &&
+            (std.json.encode(order_storage(server)?) != before_order ||
+                inspect_store(server.path,server.secret,"")? != before_store) { return false }
+        listener_evidence_print(label,agg,book.body_bytes.load(.SeqCst))
+    }
+    true
+}
+
+priv fn measured_loopback(server: Server,book: ListenerEvidenceBook,listener: std.os.Fd,done: std.sync.Atomic<bool>) -> bool
+    needs { std.sys.Fs,std.sys.Random,std.sys.Net,std.sys.Poll,std.sys.Clock,std.tasks.Tasks } {
+    provide { Web(server.clone()),ListenerMeasuredApp(book.calls,book.status,book.allocs,book.bytes,book.body_bytes) } {
+        listener_loopback_server(listener,done)
+    }
+}
+
+priv fn measured_gateway(server: Server,book: ListenerEvidenceBook,dir: str,listener: std.os.Fd,count: u64) -> bool
+    needs { openmsp.transport.NativeTls,std.sys.Fs,std.sys.Random,std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    provide { Web(server.clone()),ListenerMeasuredApp(book.calls,book.status,book.allocs,book.bytes,book.body_bytes) } {
+        (try openmsp.transport.accept_for_test(dir,listener,count)).is_ok()
+    }
+}
+
+test "loopback serve_on exercises production Web strict TMF create, refusal, unchanged state and retry" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("listener-loopback-tmf")?
+        defer dir.close_quiet()
+        let server = listener_fixture(dir.join("loopback-tmf.db")?)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let done = std.sync.Atomic.new(false)
+        defer { let _ = std.sync.Atomic.into_inner(move done) }
+        let book = listener_book_new()
+        defer listener_book_close(move book)
+        let ok = scope {
+            let task = fork {
+                defer done.store(true,.Release)
+                listener_loopback_tmf_client(port,server.clone(),book) ?? false
+            }
+            let served = measured_loopback(server,book,listener,done)
+            let client_ok = match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+                .Ok(value) => value
+                .Err { .. } => false,
+            }
+            served && client_ok
+        }
+        assert ok
+    }
+}
+
+test "loopback serve_on exercises RPC, CloudEvents, SCIM and workspace query/form boundaries" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("listener-loopback-routes")?
+        defer dir.close_quiet()
+        let server = listener_fixture(dir.join("loopback-routes.db")?)?
+        let scim = test_owner(server.clone(),.CreateScimToken,field("ttl_seconds",60u64))?.require("plaintext_bearer_token")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let done = std.sync.Atomic.new(false)
+        defer { let _ = std.sync.Atomic.into_inner(move done) }
+        let book = listener_book_new()
+        defer listener_book_close(move book)
+        let ok = scope {
+            let task = fork {
+                defer done.store(true,.Release)
+                listener_loopback_routes_client(port,server.clone(),book,scim.clone()) ?? false
+            }
+            let served = measured_loopback(server,book,listener,done)
+            let client_ok = match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+                .Ok(value) => value
+                .Err { .. } => false,
+            }
+            served && client_ok
+        }
+        assert ok
+    }
+}
+
+test "loopback serve_on enforces the 1 MiB default and shared /files route caps without measuring displaced 413" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("listener-loopback-caps")?
+        defer dir.close_quiet()
+        let server = listener_fixture(dir.join("loopback-caps.db")?)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let done = std.sync.Atomic.new(false)
+        defer { let _ = std.sync.Atomic.into_inner(move done) }
+        let book = listener_book_new()
+        defer listener_book_close(move book)
+        let ok = scope {
+            let task = fork {
+                defer done.store(true,.Release)
+                listener_loopback_caps_client(port,server.clone(),book) ?? false
+            }
+            let served = measured_loopback(server,book,listener,done)
+            let client_ok = match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+                .Ok(value) => value
+                .Err { .. } => false,
+            }
+            served && client_ok
+        }
+        assert ok
+    }
+}
+
+test "gateway receiver_client accept_for_test exercises production Web over mutual PQ TLS" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host,openmsp.transport.NativeTls } {
+        let dir = std.r#test.TempDir.with_prefix("listener-gateway-tmf")?
+        defer dir.close_quiet()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+        let server = listener_fixture(dir.join("gateway-tmf.db")?)?
+        let book = listener_book_new()
+        defer listener_book_close(move book)
+        let ok = scope {
+            let task = fork {
+                listener_gateway_tmf_client(client,server.clone(),book) ?? false
+            }
+            let received = measured_gateway(server,book,dir.path(),listener,LISTENER_GATEWAY_TMF_REQUESTS)
+            let client_ok = match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+                .Ok(value) => value
+                .Err { .. } => false,
+            }
+            received && client_ok
+        }
+        assert ok
+    }
+}
+
+test "gateway accept_for_test accepts above the loopback cap and enforces the shared /files route cap" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host,openmsp.transport.NativeTls } {
+        let dir = std.r#test.TempDir.with_prefix("listener-gateway-caps")?
+        defer dir.close_quiet()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+        let server = listener_fixture(dir.join("gateway-caps.db")?)?
+        let book = listener_book_new()
+        defer listener_book_close(move book)
+        let ok = scope {
+            let task = fork {
+                listener_gateway_caps_client(client,server.clone(),book) ?? false
+            }
+            let received = measured_gateway(server,book,dir.path(),listener,LISTENER_GATEWAY_CAP_REQUESTS)
+            let client_ok = match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+                .Ok(value) => value
+                .Err { .. } => false,
+            }
+            received && client_ok
+        }
+        assert ok
+    }
+}
+
+@tag("measure")
+test "measure loopback listener allocation evidence with fixed repetitions" {
+    assert ListenerMeasureCase.values().len() == LISTENER_MEASURE_CASES
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host } {
+        if std.sys.Env.var(LISTENER_MEASURE_ENV) is .Some(value) && value == "1" {
+            let dir = std.r#test.TempDir.with_prefix("listener-measure-loopback")?
+            defer dir.close_quiet()
+            let server = listener_fixture(dir.join("measure-loopback.db")?)?
+            let scim = test_owner(server.clone(),.CreateScimToken,field("ttl_seconds",60u64))?.require("plaintext_bearer_token")?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let done = std.sync.Atomic.new(false)
+            defer { let _ = std.sync.Atomic.into_inner(move done) }
+            let book = listener_book_new()
+            defer listener_book_close(move book)
+            let ok = scope {
+                let task = fork {
+                    defer done.store(true,.Release)
+                    listener_measure_loopback_client(port,server.clone(),book,scim.clone()) ?? false
+                }
+                let served = measured_loopback(server,book,listener,done)
+                let client_ok = match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+                    .Ok(value) => value
+                    .Err { .. } => false,
+                }
+                served && client_ok
+            }
+            assert ok
+        }
+    }
+}
+
+@tag("measure")
+test "measure gateway listener allocation evidence with fixed repetitions" {
+    assert LISTENER_GATEWAY_MEASURE_REQUESTS == 1 + ListenerMeasureCase.values().len()*LISTENER_REPETITIONS
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host,openmsp.transport.NativeTls } {
+        if std.sys.Env.var(LISTENER_MEASURE_ENV) is .Some(value) && value == "1" {
+            let dir = std.r#test.TempDir.with_prefix("listener-measure-gateway")?
+            defer dir.close_quiet()
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let client = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+            let server = listener_fixture(dir.join("measure-gateway.db")?)?
+            let scim = test_owner(server.clone(),.CreateScimToken,field("ttl_seconds",60u64))?.require("plaintext_bearer_token")?
+            let book = listener_book_new()
+            defer listener_book_close(move book)
+            let ok = scope {
+                let task = fork {
+                    listener_measure_gateway_client(client,server.clone(),book,scim.clone()) ?? false
+                }
+                let received = measured_gateway(server,book,dir.path(),listener,LISTENER_GATEWAY_MEASURE_REQUESTS)
+                let client_ok = match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+                    .Ok(value) => value
+                    .Err { .. } => false,
+                }
+                received && client_ok
+            }
+            assert ok
+        }
+    }
+}

@@ -1,0 +1,200 @@
+namespace openmsp
+
+priv struct CommandEntryModel { priv checked: Vec<CommandEntryCase> }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CommandEntrySurface { CliLocal, CliRemote, Rpc, Events }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CommandEntrySample { Trailing, SurrogateIgnored, DecodedDuplicate, BudgetEmbedded, Accepted }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CommandEntryCase {
+    priv surface: CommandEntrySurface = .CliLocal
+    priv sample: CommandEntrySample = .Accepted
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CommandEntryStep { Surface(CommandEntrySurface), Sample(CommandEntrySample) }
+
+impl verify.Named<CommandEntryStep> for CommandEntryModel {
+    fn action_name(_m: Self,a: CommandEntryStep) -> str { std.text.show(a) }
+}
+
+priv fn command_entry_error(sample: CommandEntrySample) -> str {
+    match sample {
+        .Trailing => "unexpected data after JSON document"
+        .SurrogateIgnored => "invalid JSON document"
+        .DecodedDuplicate => "duplicate JSON member"
+        .BudgetEmbedded => "JSON nesting exceeds 16 levels"
+        .Accepted => ""
+    }
+}
+
+priv fn command_entry_event_trailing() -> str {
+    r#"{"specversion":"1.0","id":"entry-trailing","type":"failure","source":"urn:monitor:entry","subject":"sid:entry","tenantid":"acme","data":{"severity":"major"}} null"#
+}
+
+priv fn command_entry_event_surrogate() -> str {
+    r#"{"specversion":"1.0","id":"entry-surrogate","type":"failure","source":"urn:monitor:entry","subject":"sid:entry","tenantid":"acme","data":{"severity":"major"},"ignored":"\uD800"}"#
+}
+
+priv fn command_entry_event_duplicate() -> str {
+    r#"{"specversion":"1.0","id":"entry-duplicate","type":"failure","source":"urn:monitor:entry","subject":"sid:entry","tenantid":"acme","data":{"severity":"major"},"extra":{"id":1,"\u0069d":2}}"#
+}
+
+priv fn command_entry_event_budget() -> str {
+    "{\"specversion\":\"1.0\",\"id\":\"entry-budget\",\"type\":\"failure\",\"source\":\"urn:monitor:entry\",\"subject\":\"sid:entry\",\"tenantid\":\"acme\",\"data\":{\"severity\":\"major\"},\"extra\":${command_entry_nested()}}"
+}
+
+priv fn command_entry_event_accepted() -> str {
+    r#"{"specversion":"1.0","id":"entry-event","type":"failure","source":"urn:monitor:entry","subject":"sid:entry","tenantid":"acme","data":{"severity":"major","observed":9007199254740993,"ratio":1.00000000000000001,"pair":"\ud83d\ude00"},"extra":{"text":"東京"}}"#
+}
+
+priv fn command_entry_command_accepted() -> str {
+    r#"{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Entry","idempotency_key":"entry","observed":9007199254740993,"ratio":1.00000000000000001,"extra":{"pair":"\ud83d\ude00","text":"東京"}}"#
+}
+
+priv fn command_entry_body(surface: CommandEntrySurface,sample: CommandEntrySample) -> str {
+    if surface == .Events {
+        return match sample {
+            .Trailing => command_entry_event_trailing()
+            .SurrogateIgnored => command_entry_event_surrogate()
+            .DecodedDuplicate => command_entry_event_duplicate()
+            .BudgetEmbedded => command_entry_event_budget()
+            .Accepted => command_entry_event_accepted()
+        }
+    }
+    match sample {
+        .Trailing => command_entry_trailing_body()
+        .SurrogateIgnored => command_entry_surrogate_body()
+        .DecodedDuplicate => command_entry_duplicate_body()
+        .BudgetEmbedded => command_entry_nested_body()
+        .Accepted => command_entry_command_accepted()
+    }
+}
+
+priv fn command_entry_holds(s: CommandEntryCase) -> bool
+    needs { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks } fails { Fault,std.json.Bad,std.Malformed,std.sys.IoError } {
+    let raw = command_entry_body(s.surface,s.sample)
+    let refused = s.sample != .Accepted
+    match s.surface {
+        .CliLocal => {
+            provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,std.sys.Env.Test,std.sys.Stdio.Capture } {
+                let server = transport_fixture(command_entry_db("entry-model-cli.db"))?
+                std.sys.Env.Test.set("OPENMSP_DB",server.path)
+                std.sys.Env.Test.set("OPENMSP_SECRET",server.secret)
+                let before = std.json.encode(order_storage(server)?)
+                let result = try cli(["call","CreateWorkItem",raw])
+                match result {
+                    .Err(e) => refused && e.status == 400 && e.code == "invalid_argument" &&
+                        e.message.contains(command_entry_error(s.sample)) &&
+                        std.json.encode(order_storage(server)?) == before && std.sys.Stdio.Capture.stdout_bytes().is_empty()
+                    .Ok(code) => !refused && code == 0 &&
+                        parse(std.sys.Stdio.Capture.stdout_text()?)?.child("work_item").text("title") == "Entry" &&
+                        std.json.encode(order_storage(server)?) != before
+                }
+            }
+        }
+        .CliRemote => {
+            provide { std.sys.MemFs,std.sys.Env.Test,std.sys.Stdio.Capture } {
+                let endpoint = openmsp.transport.Endpoint {
+                    address:"127.0.0.1:0",
+                    identity: openmsp.transport.Identity {
+                        trust_root:"/unused/ca.der",
+                        certificate:"/unused/client.der",
+                        private_key:"/unused/client.key.der",
+                        peer_name:"server.test"
+                    },
+                    timeout_ms:100
+                }
+                let profile = "/entry-model-client.json"
+                std.sys.write_text(profile,std.json.encode(endpoint))?
+                std.sys.Env.Test.set("OPENMSP_TOKEN","remote-token-for-entry-tests-0001")
+                let result = try cli(["request",profile,"CreateWorkItem",raw])
+                match result {
+                    .Ok(_) => false
+                    .Err(e) => if refused {
+                        e.status == 400 && e.code == "invalid_argument" && e.message.contains(command_entry_error(s.sample))
+                    } else {
+                        e.status == 502 && e.code == "transport" && e.message.contains("Profile")
+                    }
+                }
+            }
+        }
+        .Rpc => {
+            provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+                let server = transport_fixture("/entry-model-rpc.db")?
+                let before = std.json.encode(order_storage(server)?)
+                let response = provide { Web(server.clone()) } {
+                    http.call_req(http.TestReq.post("/rpc/CreateWorkItem").bearer(TEST_OWNER).body_text(raw))
+                }
+                if response.error.is_some() { return false }
+                if refused {
+                    if response.status != 400 { return false }
+                    let fault = response.json<Fault>()?
+                    return fault.code == "invalid_argument" && fault.message.contains(command_entry_error(s.sample)) &&
+                        std.json.encode(order_storage(server)?) == before
+                }
+                if response.status != 200 { return false }
+                let saved = response.json<Doc>()?.child("work_item")
+                saved.text("title") == "Entry" && std.json.encode(order_storage(server)?) != before
+            }
+        }
+        .Events => {
+            provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+                let server = transport_fixture("/entry-model-events.db")?
+                server.keys.insert("source",Principal { role:.Worker,tenant:"acme",actor:"monitor" })
+                let before = std.json.encode(order_storage(server)?)
+                let response = provide { Web(server.clone()) } {
+                    http.call_req(http.TestReq.post("/ingest/v1/cloudevents").bearer("source").body_text(raw))
+                }
+                if response.error.is_some() { return false }
+                if refused {
+                    if response.status != 400 { return false }
+                    let fault = response.json<Fault>()?
+                    return fault.code == "invalid_argument" && fault.message.contains(command_entry_error(s.sample)) &&
+                        std.json.encode(order_storage(server)?) == before
+                }
+                if response.status != 202 { return false }
+                let saved = response.json<Doc>()?
+                !saved.text("alarmId").is_empty() && std.json.encode(order_storage(server)?) != before
+            }
+        }
+    }
+}
+
+impl verify.Model<CommandEntryCase,CommandEntryStep> for CommandEntryModel {
+    fn init(_m: Self,mut out: Vec<CommandEntryCase>) { out.push(CommandEntryCase {}) }
+    fn actions(_m: Self,_s: CommandEntryCase,mut out: Vec<CommandEntryStep>) {
+        for x in CommandEntrySurface.values() { out.push(.Surface(x)) }
+        for x in CommandEntrySample.values() { out.push(.Sample(x)) }
+    }
+    fn step(_m: Self,s: CommandEntryCase,a: CommandEntryStep) -> Option<CommandEntryCase> {
+        let next = s
+        match a {
+            .Surface(x) => next.surface = x
+            .Sample(x) => next.sample = x
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: CommandEntryCase,mut errors: Vec<verify.FailureId>) {
+        if !m.checked.contains(s) { errors.push(verify.FailureId.invariant("CommandEntry",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: command and event entries preflight malformed bodies before state changes and accept valid ones" {
+    let checked: Vec<CommandEntryCase> = []
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        for surface in CommandEntrySurface.values() {
+            for sample in CommandEntrySample.values() {
+                let probe = CommandEntryCase { surface,sample }
+                if command_entry_holds(probe)? { checked.push(probe) }
+            }
+        }
+    }
+    let spec = verify.spec<CommandEntryModel,CommandEntryCase,CommandEntryStep>(CommandEntryModel { checked })
+    let run = spec.try_explore(.{ name:"CommandEntry",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 20 && run.space.generated_edges() == 180
+}
