@@ -163,6 +163,7 @@ priv fn cleanup_policy(sample: PgSourceCase, guard: str, timing: str) -> PgSourc
     let symlink_guard = guard.contains(r#"test ! -L "$root" || return 1"#)
     let removable_guard = guard.contains(r#"if test "$verified" != true; then removable=false; fi"#) &&
         guard.contains(r#"if test "$stopped" != true; then removable=false; fi"#) &&
+        guard.contains(r#"if test "${preserve_root:-false}" = true; then removable=false; fi"#) &&
         guard.contains(r#"if test ! -d "$root"; then removable=false; fi"#) &&
         guard.contains(r#"if test -L "$root"; then removable=false; fi"#)
     let removal_guard = guard.contains(r#"if test "$removable" = true; then"#) &&
@@ -366,25 +367,51 @@ priv fn observe_session(sample: PgSourceCase,guard: str,base: str) -> PgSourceOu
     if setup_command("env",args,root.clone())? { .Accepted } else { .Refused }
 }
 
-priv fn observe_preflight(sample: PgSourceCase,guard: str,base: str) -> PgSourceOutcome
+priv fn observe_preflight(sample: PgSourceCase,guard: str,definitions: str,base: str) -> PgSourceOutcome
     needs { std.sys.Process,std.sys.Fs } fails { Fault,std.sys.IoError } {
     let root = "$base/${std.text.show(sample)}"
+    let prefix = "$root/18.7"
+    let bin = "$prefix/bin"
+    let logs = "$root/logs"
     let preflight = "$root/preflight"
-    std.sys.Fs.make_dir_all(root.clone())?
-    let content = match sample {
-        .PreflightReady => "#!/bin/sh\nprintf 'PostgreSQL peer and read-only transaction verified.\\n'\n"
-        .PreflightNonzero => "#!/bin/sh\nprintf 'PostgreSQL peer and read-only transaction verified.\\n'\nexit 1\n"
-        .PreflightStderr => "#!/bin/sh\nprintf 'PostgreSQL peer and read-only transaction verified.\\n'\nprintf 'warning\\n' >&2\n"
-        .PreflightWrongOutput => "#!/bin/sh\nprintf 'different\\n'\n"
-        _ => "#!/bin/sh\nexit 1\n"
+    let pg_ctl = "$bin/pg_ctl"
+    let preflight_marker = "$root/preflight-called"
+    let version_marker = "$root/pg_ctl-version-called"
+    std.sys.Fs.make_dir_all(bin.clone())?
+    std.sys.Fs.make_dir_all(logs.clone())?
+    setup_fixture("chmod",["0700",root.clone(),prefix.clone(),bin.clone(),logs.clone()])?
+    let root_identity = fixture_text("stat",["-c","%d:%i:%u","--",root.clone()])?
+    let preflight_script = "#!/bin/sh\nroot=\"$${0%/*}\"\nif test \"$$#\" -ne 3 || test \"$$1\" != \"$$root/socket\" || test \"$$2\" != runner || test \"$$3\" != runner; then\n  exit 1\nfi\nmarker=\"$$root/preflight-called\"\nprintf 'called\\n' >> \"$$marker\"\n"
+    let body = match sample {
+        .PreflightReady => "printf 'PostgreSQL peer and read-only transaction verified.\\n'\n"
+        .PreflightNonzero => "printf 'PostgreSQL peer and read-only transaction verified.\\n'\nexit 1\n"
+        .PreflightStderr => "printf 'PostgreSQL peer and read-only transaction verified.\\n'\nprintf 'warning\\n' >&2\n"
+        .PreflightWrongOutput => "printf 'different\\n'\n"
+        _ => "exit 1\n"
     }
-    std.sys.write_text(preflight.clone(),content)?
+    preflight_script.push(body)
+    std.sys.write_text(preflight.clone(),preflight_script)?
     setup_fixture("chmod",["0700",preflight])?
-    let script = "set -uo pipefail\nroot=$$1\nsocket=$$root/socket\naccount=runner\nlibdir=$$root/18.7/lib\n(\nset -euo pipefail\n"
-    script.push(guard)
+    let pg_ctl_content = "#!/bin/sh\nif test \"$$#\" -ne 1 || test \"$$1\" != \"--version\"; then\n  exit 1\nfi\nprefix=\"$${0%/bin/pg_ctl}\"\nmarker=\"$${prefix%/18.7}/pg_ctl-version-called\"\nprintf 'called\\n' >> \"$$marker\"\nprintf 'pg_ctl (PostgreSQL) 18.7\\n'\n"
+    std.sys.write_text(pg_ctl.clone(),pg_ctl_content)?
+    setup_fixture("chmod",["0700",pg_ctl])?
+    let script = "set -uo pipefail\nroot=\"$$1\"\nroot_identity=\"$$2\"\nprefix=\"$$root/18.7\"\nbin=\"$$prefix/bin\"\nlogs=\"$$root/logs\"\nlibdir=\"$$prefix/lib\"\ndata=\"$$root/data\"\nsocket=\"$$root/socket\"\naccount=runner\nqualified=true\nroot_attempted=false\n(\nset -euo pipefail\n"
+    script.push(definitions.clone())
+    script.push("\n")
+    script.push(guard.clone())
     script.push("\n)\nstatus=$$?\nif test \"$$status\" -eq 0; then exit 0; else exit 1; fi\n")
-    let args: Vec<str> = ["-i","PATH=/usr/bin:/bin","HOME=$root","TMPDIR=$root","LC_ALL=C","TZ=UTC","bash","--noprofile","--norc","-c",script,"source",root.clone()]
-    if setup_command("env",args,root.clone())? { .Accepted } else { .Refused }
+    let args: Vec<str> = ["-i","PATH=/usr/bin:/bin","HOME=$root","TMPDIR=$root","LC_ALL=C","TZ=UTC","bash","--noprofile","--norc","-c",script,"source",root.clone(),root_identity.clone()]
+    let ok = setup_command("env",args,root.clone())?
+    let preflight_ran = std.sys.Fs.exists(preflight_marker)?
+    if !preflight_ran { return .Unexpected }
+    let version_ran = std.sys.Fs.exists(version_marker)?
+    if sample == .PreflightReady {
+        if ok && version_ran { .Accepted } else { .Refused }
+    } else if !ok && !version_ran {
+        .Refused
+    } else {
+        .Unexpected
+    }
 }
 
 priv fn observe_cleanup(sample: PgSourceCase,guard: str,timing: str,base: str) -> PgSourceOutcome
@@ -505,7 +532,7 @@ priv fn observe_source(sample: PgSourceCase,preconditions: str,peer: str,session
         .PreRoot | .PreSwitched | .PreHost | .PreAccountRoot | .PreAccountOpenmsp | .PreAccountPg | .PreAccountInvalid | .PreTempMissing | .PreTempRoot | .PreCacheMissing | .PreCacheLink | .PreCacheInside | .PreToolsMissing | .PreToolsNotExecutable | .PreBloodPath | .PreReady => observe_precondition(sample,preconditions,base)?
         .PeerReady | .PeerLibpqMissing | .PeerSummaryMissing | .PeerCommits | .PeerRollbacks => observe_peer(sample,peer,base)?
         .SessionReady | .SessionNonzero | .SessionStderr | .SessionOne | .SessionExtra | .SessionTimeout => observe_session(sample,session,base)?
-        .PreflightReady | .PreflightNonzero | .PreflightStderr | .PreflightWrongOutput => observe_preflight(sample,preflight,base)?
+        .PreflightReady | .PreflightNonzero | .PreflightStderr | .PreflightWrongOutput => observe_preflight(sample,preflight,cleanup,base)?
         .CleanupNoProcess | .CleanupStopOk | .CleanupMissingSocket | .CleanupStopPidRemains | .CleanupStopFailed | .CleanupMissingPgCtl | .CleanupPgCtlSymlink | .CleanupPgCtlCanonicalMismatch | .CleanupPgCtlNotExecutable | .CleanupPgCtlWrongVersion | .CleanupSocketRemains | .CleanupDanglingLink | .CleanupChangedIdentity | .CleanupRootSymlink | .CleanupPriorFailure | .CleanupFindFailed => observe_cleanup(sample,cleanup,timing,base)?
     }
 }
@@ -530,6 +557,7 @@ test "workflow isolates source-built PostgreSQL 18.7 in a bounded job without du
         let setup = std.sys.Fs.read_text("docs/verification/setup.md")?
         let verify = workflow_section(wf,"\n  verify:\n","\n  postgres-source:\n")?
         let job = workflow_section(wf,"\n  postgres-source:\n","\n  native:\n")?
+        let normalized = source_job(wf)?
         assert wf.contains("timeout-minutes: 45")
         assert wf.contains("permissions:\n  contents: read")
         assert !wf.contains("workflow_dispatch:")
@@ -595,6 +623,47 @@ test "workflow isolates source-built PostgreSQL 18.7 in a bounded job without du
         assert job.contains(r#"-o \( -type d ! -perm 0700 \)"#)
         assert job.contains(r#"-o \( -type f ! -links 1 \)"#)
         assert job.contains(r#"-o \( -type f ! -perm 0600 ! -perm 0700 \)"#)
+        assert job.contains(r#"source_tzdata="$root/src/postgresql-18.7/src/timezone/data/tzdata.zi""#)
+        assert job.contains("76f36b09780cd03f8d0576d0208813395e01bbc9bd861e9bdeadb4db35721fda")
+        assert job.contains("PostgreSQL timezone source data digest mismatch.")
+        assert job.contains("Missing PostgreSQL timezone source data.")
+        assert job.contains(r#"grep '^L ' -- "$tzdata""#)
+        assert job.contains("PostgreSQL timezone link discovery failed.")
+        assert job.contains("Malformed PostgreSQL timezone link data.")
+        assert job.contains("PostgreSQL hard-link discovery failed.")
+        assert job.contains("Unexpected PostgreSQL hard link at")
+        assert job.contains("Unexpected PostgreSQL hard-link identity or mode at")
+        assert job.contains("Unaccounted PostgreSQL hard link for inode")
+        assert job.contains("Unexpected PostgreSQL timezone hard-link topology")
+        assert job.contains("Cannot create PostgreSQL hard-link detach directory.")
+        assert job.contains("Unexpected PostgreSQL hard-link detach directory.")
+        assert job.contains("Cannot create PostgreSQL hard-link copy.")
+        assert job.contains("Cannot copy PostgreSQL hard link at")
+        assert job.contains("PostgreSQL hard-link copy differs at")
+        assert job.contains("Unexpected PostgreSQL hard-link copy at")
+        assert job.contains("Cannot detach PostgreSQL hard link at")
+        assert job.contains("Cannot remove PostgreSQL hard-link detach directory.")
+        assert job.contains(r#"mktemp "$hardlink_tmp/alias.XXXXXXXX""#)
+        assert job.contains(r#"cp --preserve=mode -- "$keeper" "$tmp""#)
+        assert job.contains(r#"cmp -s -- "$keeper" "$tmp""#)
+        assert job.contains(r#"mv -fT -- "$tmp" "$link""#)
+        assert job.contains(r#"find -P "$root" -type f -links +1 -print0"#)
+        assert job.contains("PostgreSQL timezone hard-link topology: expected=%s actual=%s expected_groups=%s expected_paths=%s actual_groups=%s actual_paths=%s")
+        assert job.contains("PostgreSQL timezone hard-link group: %s %s")
+        assert job.contains("PostgreSQL hard-link report failed.")
+        assert job.contains(r#"chungking="$prefix/share/postgresql/timezone/Asia/Chungking""#)
+        assert job.contains("Missing PostgreSQL timezone alias Asia/Chungking.")
+        assert job.contains("Unexpected PostgreSQL timezone alias after detach")
+        assert job.contains("Unexpected PostgreSQL timezone alias before detach")
+        assert job.contains(r#"test -f "$link" && test ! -L "$link""#)
+        assert job.contains(r#"regular:$EUID:600:5"#)
+        assert job.contains(r#"$EUID:600:1"#)
+        assert job.contains("PostgreSQL timezone alias before detach: type=%s owner=%s mode=%s nlink=%s path=%s")
+        assert job.contains("PostgreSQL timezone alias after detach: type=regular owner=%s mode=%s nlink=%s path=%s")
+        assert job.contains("PostgreSQL timezone topology: %ss")
+        assert job.contains(r#"topology_started=$SECONDS"#)
+        assert job.contains("PostgreSQL timezone hard-link group: 5 Asia/Chongqing Asia/Chungking Asia/Harbin Asia/Shanghai PRC")
+        assert job.contains("PostgreSQL timezone hard-link topology: expected=4941c42e3a570f36d3124ba21e15c2caa24ff4d04eaf2878cb293ab6a7de0881 actual=4941c42e3a570f36d3124ba21e15c2caa24ff4d04eaf2878cb293ab6a7de0881 expected_groups=111 expected_paths=364 actual_groups=111 actual_paths=364")
         assert job.contains("phase validator")
         assert job.contains(r#"test -f "$repo/.agents/skills/guide-setup/postgres_toolchain.blood""#)
         assert job.contains(r#"test -f "$repo/.agents/skills/guide-setup/postgres_toolchain_model.blood""#)
@@ -669,21 +738,38 @@ test "workflow isolates source-built PostgreSQL 18.7 in a bounded job without du
         let stop_verify = std.text.split_once(job,r#"verify_root_identity || exit 1"#) ?? fail missing("normal stop identity guard")
         let stop_tail = std.text.split_once(stop_verify.after,"phase server-stop") ?? fail missing("normal server stop")
         assert stop_tail.before.contains("verify_pg_ctl ||")
+        assert stop_tail.before.contains("preserve_root=false")
+        let stop_preserve_at = std.text.find(normalized,"preserve_root=true\nverify_root_identity || exit 1") ?? fail missing("normal stop preserve identity guard")
+        let stop_identity_at = std.text.find(normalized,r#"verify_root_identity || exit 1"#) ?? fail missing("normal stop identity guard")
+        let stop_clear_at = std.text.find(normalized,"preserve_root=false\nphase server-stop") ?? fail missing("normal stop preserve clear")
+        assert stop_preserve_at < stop_identity_at && stop_identity_at < stop_clear_at
         let cleanup_verify_at = std.text.find(job,r#"if verify_pg_ctl; then"#) ?? fail missing("cleanup pg_ctl guard")
         let cleanup_stop_at = std.text.find(job,r#""$prefix/bin/pg_ctl" -D "$data" -m fast -w -t 30 stop || { status=1; stopped=false; }"#) ?? fail missing("cleanup stop")
         assert cleanup_verify_at < cleanup_stop_at
         let pgctl_verify_at = std.text.find(job,r#"verify_pg_ctl ||"#) ?? fail missing("pg_ctl guard")
         let start_at = std.text.find(job,"phase server-start") ?? fail missing("normal server start")
         assert pgctl_verify_at < start_at
+        let prestart_preserve_at = std.text.find(normalized,"preserve_root=true\nverify_pg_ctl ||") ?? fail missing("pre-start preserve guard")
+        let prestart_clear_at = std.text.find(normalized,"preserve_root=false\nphase server-start") ?? fail missing("pre-start preserve clear")
+        let normalized_start_at = std.text.find(normalized,"phase server-start") ?? fail missing("normalized server start")
+        assert prestart_preserve_at < prestart_clear_at && prestart_clear_at < normalized_start_at
+        let preserve_removal_at = std.text.find(job,r#"if test "${preserve_root:-false}" = true; then removable=false; fi"#) ?? fail missing("preserve removal guard")
+        let removable_at = std.text.find(job,r#"if test "$removable" = true; then"#) ?? fail missing("removal branch")
+        assert cleanup_verify_at < cleanup_stop_at && cleanup_stop_at < removable_at && preserve_removal_at < removable_at
         assert job.contains("Preserve uncertain PostgreSQL source build root")
+        let tzdata_at = std.text.find(job,r#"tzdata="$source_tzdata""#) ?? fail missing("source timezone link source")
+        let hardlink_at = std.text.find(job,r#"hardlinks="$root/logs/hardlinks""#) ?? fail missing("source hardlink precheck")
         let chmod_at = std.text.find(job,r#"chmod -R go-rwx -- "$root""#) ?? fail missing("source tree mode pass")
         let tree_at = std.text.find(job,r#"bad=$(find -P "$root""#) ?? fail missing("source tree precheck")
         let symlink_at = std.text.find(job,r#"find -P "$root" -type l -print0 > "$links""#) ?? fail missing("source symlink precheck")
+        let source_pin_at = std.text.find(job,r#"topology_started=$SECONDS"#) ?? fail missing("source timezone data pin")
+        let report_at = std.text.find(job,r#"hardlink_report="$root/logs/hardlink-report""#) ?? fail missing("source timezone report")
+        let evidence_at = std.text.find(job,r#"chungking="$prefix/share/postgresql/timezone/Asia/Chungking""#) ?? fail missing("source timezone evidence")
         let validator_at = std.text.find(job,"phase validator") ?? fail missing("source validator")
         let config_verify_at = std.text.find(job,"verify_pg_config ||") ?? fail missing("source pg_config guard")
         let libdir_at = std.text.find(job,r#"libdir=$(read_pg_config_libdir)"#) ?? fail missing("source libdir read")
         let initdb_at = std.text.find(job,"phase initdb") ?? fail missing("source initdb")
-        assert chmod_at < tree_at && tree_at < symlink_at && symlink_at < validator_at
+        assert source_pin_at < tzdata_at && tzdata_at < hardlink_at && hardlink_at < chmod_at && chmod_at < tree_at && tree_at < symlink_at && symlink_at < report_at && report_at < evidence_at && evidence_at < validator_at
         assert validator_at < config_verify_at && config_verify_at < libdir_at && libdir_at < initdb_at
         assert job.contains(r#"[[ $account =~ ^[a-z_][a-z0-9_-]*$ ]]"#)
         assert job.contains(r#"test "$EUID" -ne 0 ||"#)
@@ -707,6 +793,13 @@ test "workflow isolates source-built PostgreSQL 18.7 in a bounded job without du
         assert guide.contains("156s")
         assert guide.contains("1,800s")
         assert guide.contains("47-state, 2,209-edge")
+        assert guide.contains("13-state, 169-edge Linux-only timezone hard-link tree-integrity model")
+        assert guide.contains("source-derived timezone link topology")
+        assert guide.contains("76f36b09780cd03f8d0576d0208813395e01bbc9bd861e9bdeadb4db35721fda")
+        assert guide.contains("4941c42e3a570f36d3124ba21e15c2caa24ff4d04eaf2878cb293ab6a7de0881")
+        assert guide.contains("Asia/Chongqing Asia/Chungking Asia/Harbin Asia/Shanghai PRC")
+        assert guide.contains("mv -fT")
+        assert guide.contains("failed #616 Linux run")
         assert guide.contains("portable policy model")
         assert guide.contains("observed integration model")
         assert guide.contains("reviewed fragment digests")
@@ -720,15 +813,33 @@ test "workflow isolates source-built PostgreSQL 18.7 in a bounded job without du
         assert setup.contains("PostgreSQL source workflow")
         assert setup.contains("postgres_build_workflow.blood")
         assert setup.contains("47 states and 2,209 edges")
-        assert setup.contains("10-state, 100-edge Linux-only pg_ctl")
+        assert setup.contains("a Linux observed integration model over those 47 cases")
+        assert setup.contains("13-state, 169-edge timezone hard-link tree-integrity")
+        assert setup.contains("thirteen tree-integrity cases")
+        assert setup.contains("workflow separately pins the verified source `tzdata.zi` SHA-256 before its tree guard")
+        assert setup.contains("synthetic tree fixture exercises the guard with fixture source data rather than the real source pin")
+        assert setup.contains("exact five-name Asia/Chungking")
+        assert setup.contains("external alias remains unchanged on refusal")
+        assert setup.contains("prints actual before/after `Asia/Chungking` type, owner, mode and nlink evidence")
+        assert setup.contains("10-state, 100-edge pg_ctl shell-guard")
         assert setup.contains("sixteen cleanup states")
-        assert setup.contains("Linux-only early-root")
+        assert setup.contains("separate Linux-only models")
+        assert setup.contains("early-root lifecycle")
         assert setup.contains("portable policy model")
         assert setup.contains("Linux observed integration model")
         assert setup.contains("non-Linux hosts do not run")
         assert setup.contains("BLOOD_PKG_CACHE")
         assert setup.contains("portable Bash precondition predicates")
         assert setup.contains("guarded reviewed workflow fragments")
+        assert guide.contains("4-state, 16-edge")
+        assert guide.contains("pre-start")
+        assert guide.contains("preserve_root")
+        assert guide.contains("PostgreSQL timezone topology: <n>s")
+        assert guide.contains("prints actual before/after `Asia/Chungking` type, owner, mode and nlink evidence")
+        assert setup.contains("4-state, 16-edge")
+        assert setup.contains("pre-start")
+        assert setup.contains("preserve_root")
+        assert setup.contains("prints actual before/after `Asia/Chungking` type, owner, mode and nlink evidence")
     }
 }
 
@@ -750,15 +861,39 @@ test "model: PostgreSQL source workflow policy binds extracted clauses on every 
         let preflight = source_fragment(workflow,
             "started=$$SECONDS\nif env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH=\"$$libdir\" timeout --kill-after=5s 45s",
             "phase server-stop",
-            "db59f461b48f18bb5d117f851de21cb5f218a665ed9e6216bd72889666155d4c")?
+            "4bf904149f835cdb610c4fb1d0d25556154ce3418bc5bd15cec01e1ec68792dd")?
         let cleanup = source_fragment(workflow,
             "verify_private_tool() {",
             "trap cleanup EXIT",
-            "d75849768af085d197f5c85c803606e1ebed3210849c155ad2ca7c4a02ca955f")?
+            "4cf936ada72b491cc11f611ec584eb306152d6492af2dc6a284e16e6549e5383")?
         let timing = source_fragment(workflow,
             r#"step_started=$SECONDS"#,
             r#"root=$(mktemp -d"#,
             "e132b1c034b1130480c36e5d9ddc4081e635ae774db1d809272f8c31cb02b9aa")?
+        let prestart = source_fragment(workflow,
+            "preserve_root=true\nverify_pg_ctl || { echo 'Unverified PostgreSQL pg_ctl path or version.' >&2; exit 1; }\npreserve_root=false\nphase server-start",
+            r#"cat > "$root/logs/role-setup.sql""#,
+            "776bcf5fc42b6e8a4ca2b8eed79f8e5d976074d84bb9c6790baa4d8dd4dce48e")?
+        let stop = source_fragment(workflow,
+            "preserve_root=true\nverify_root_identity || exit 1\nverify_pg_ctl || { echo 'Unverified PostgreSQL pg_ctl path or version.' >&2; exit 1; }\npreserve_root=false\nphase server-stop",
+            "qualified=true",
+            "44937ac09e1eb051d417592358723a76125e37c662ddf075a1256d964adcd8a0")?
+        assert prestart.contains(r#"preserve_root=true"#) && prestart.contains(r#"preserve_root=false"#)
+        assert prestart.contains(r#""$prefix/bin/pg_ctl" -D "$data" -l "$root/postgres.log" -w -t 30 start"#)
+        assert stop.contains(r#"preserve_root=true"#) && stop.contains(r#"preserve_root=false"#)
+        assert stop.contains("preserve_root=true\nverify_root_identity || exit 1\nverify_pg_ctl ||")
+        assert stop.contains(r#""$prefix/bin/pg_ctl" -D "$data" -m fast -w -t 30 stop"#)
+        assert cleanup.contains(r#"if test "${preserve_root:-false}" = true; then removable=false; fi"#)
+        let prestart_preserve = std.text.find(prestart,"preserve_root=true") ?? fail missing("pre-start preserve")
+        let prestart_verify = std.text.find(prestart,"verify_pg_ctl ||") ?? fail missing("pre-start verify")
+        let prestart_clear = std.text.find(prestart,"preserve_root=false") ?? fail missing("pre-start clear")
+        let prestart_start = std.text.find(prestart,"phase server-start") ?? fail missing("pre-start start")
+        assert prestart_preserve < prestart_verify && prestart_verify < prestart_clear && prestart_clear < prestart_start
+        let stop_preserve = std.text.find(stop,"preserve_root=true") ?? fail missing("stop preserve")
+        let stop_verify = std.text.find(stop,"verify_pg_ctl ||") ?? fail missing("stop verify")
+        let stop_clear = std.text.find(stop,"preserve_root=false") ?? fail missing("stop clear")
+        let stop_phase = std.text.find(stop,"phase server-stop") ?? fail missing("stop phase")
+        assert stop_preserve < stop_verify && stop_verify < stop_clear && stop_clear < stop_phase
         let policy = Map.new<PgSourceCase,PgSourceOutcome>()
         for sample in PgSourceCase.values() {
             policy.insert(sample,portable_policy_outcome(sample,preconditions,peer,session,preflight,cleanup,timing))
@@ -789,11 +924,11 @@ test "model: PostgreSQL source workflow decisions bind preconditions, peer/sessi
         let preflight = source_fragment(workflow,
             "started=$$SECONDS\nif env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH=\"$$libdir\" timeout --kill-after=5s 45s",
             "phase server-stop",
-            "db59f461b48f18bb5d117f851de21cb5f218a665ed9e6216bd72889666155d4c")?
+            "4bf904149f835cdb610c4fb1d0d25556154ce3418bc5bd15cec01e1ec68792dd")?
         let cleanup = source_fragment(workflow,
             "verify_private_tool() {",
             "trap cleanup EXIT",
-            "d75849768af085d197f5c85c803606e1ebed3210849c155ad2ca7c4a02ca955f")?
+            "4cf936ada72b491cc11f611ec584eb306152d6492af2dc6a284e16e6549e5383")?
         let timing = source_fragment(workflow,
             r#"step_started=$SECONDS"#,
             r#"root=$(mktemp -d"#,
@@ -900,11 +1035,11 @@ test "model: PostgreSQL source early root failures bind trap order, identity and
         let lifecycle = source_fragment(workflow,
             "root=\"\"",
             r#"mkdir -m 0700 "$root/src" "$root/logs""#,
-            "e7c5cc6e2213ee164cbf9a4a33673e6006c9c7fd9a04bd0ff1405073c351fcaf")?
+            "9bc5e196d4d400c284d323f58a8ae59f04a393088202a8cdfc406af4b1ff2b1d")?
         let traps = source_fragment(workflow,
             "root=\"\"",
             "root_attempted=true",
-            "d330d9bc405b06b8cc776ac5f9a7264848d20ebd3af24963e913609f91a48b0c")?
+            "0b57132adcea069fe895d5e2047d1e0625bb3780c8ef2c963b4a2481d573ec28")?
         let dir = std.r#test.TempDir.with_prefix("postgres-early-root")?
         defer dir.close_quiet()
         let observed = Map.new<SourceEarlyRootCase,SourceEarlyRootOutcome>()
@@ -1029,6 +1164,340 @@ test "model: PostgreSQL pg_ctl shell guard rejects unverified paths and bounded 
     }
 }
 
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SourceTreeCase {
+    Plain, HardlinkedAliases, ContainedSymlink,
+    ExternalHardlink, NonTimezoneHardlink, PartialTimezoneAliases, UnexpectedTimezoneAlias,
+    ExecutableHardlink, WrongFileMode, WrongDirectoryMode, EscapingSymlink, DanglingSymlink, SpecialFile
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SourceTreeOutcome { Accepted, Refused, Unexpected }
+
+priv struct SourceTreeModel { priv observed: Map<SourceTreeCase,SourceTreeOutcome> }
+
+impl verify.Named<SourceTreeCase> for SourceTreeModel {
+    fn action_name(_m: Self,a: SourceTreeCase) -> str { std.text.show(a) }
+}
+
+priv fn expected_source_tree(sample: SourceTreeCase) -> SourceTreeOutcome {
+    match sample {
+        .Plain | .HardlinkedAliases | .ContainedSymlink => .Accepted
+        _ => .Refused
+    }
+}
+
+impl verify.Model<SourceTreeCase,SourceTreeCase> for SourceTreeModel {
+    fn init(_m: Self,mut out: Vec<SourceTreeCase>) {
+        for sample in SourceTreeCase.values() { out.push(sample) }
+    }
+    fn actions(_m: Self,_s: SourceTreeCase,mut out: Vec<SourceTreeCase>) {
+        for sample in SourceTreeCase.values() { out.push(sample) }
+    }
+    fn step(_m: Self,_s: SourceTreeCase,a: SourceTreeCase) -> Option<SourceTreeCase> { .Some(a) }
+    fn check(m: Self,s: SourceTreeCase,mut errors: Vec<verify.FailureId>) {
+        if !(m.observed.get_view(s) is .Some(actual) && actual == expected_source_tree(s)) {
+            errors.push(verify.FailureId.invariant("PostgresSourceTree",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+priv fn observe_source_tree(sample: SourceTreeCase,guard: str,base: str) -> SourceTreeOutcome
+    needs { std.sys.Process,std.sys.Fs } fails { Fault,std.sys.IoError,std.Malformed } {
+    let parent = "$base/${std.text.show(sample)}"
+    let root = "$parent/root"
+    let repo = "$parent/repo"
+    let prefix = "$root/18.7"
+    let tz = "$prefix/share/postgresql/timezone"
+    let tzdata = "$root/src/postgresql-18.7/src/timezone/data/tzdata.zi"
+    let outside = "$parent/outside"
+    let log = "$parent/guard.log"
+    let zone = if sample == .HardlinkedAliases { "$tz/Asia/Shanghai" } else { "$tz/Zone/Main" }
+    let alias1 = if sample == .HardlinkedAliases { "$tz/Asia/Chungking" } else { "$tz/Zone/Alias1" }
+    let alias2 = if sample == .HardlinkedAliases { "$tz/PRC" } else { "$tz/Zone/Alias2" }
+    std.sys.Fs.make_dir_all("$root/logs")?
+    std.sys.Fs.make_dir_all("$root/src/postgresql-18.7/src/timezone/data")?
+    std.sys.Fs.make_dir_all("$prefix/bin")?
+    std.sys.Fs.make_dir_all("$prefix/lib")?
+    std.sys.Fs.make_dir_all(tz.clone())?
+    std.sys.Fs.make_dir_all("$tz/Zone")?
+    std.sys.Fs.make_dir_all("$tz/Asia")?
+    std.sys.Fs.make_dir_all(repo.clone())?
+    std.sys.write_text("$prefix/bin/pg_config","#!/bin/sh\nexit 0\n")?
+    setup_fixture("chmod",["0700","$prefix/bin/pg_config"])?
+    let source_links = if sample == .HardlinkedAliases {
+        "Z Asia/Shanghai 8:05:43 - LMT 1901\nL Asia/Shanghai PRC\nL Asia/Shanghai Asia/Chongqing\nL Asia/Shanghai Asia/Harbin\nL Asia/Shanghai Asia/Chungking\n"
+    } else if sample == .PartialTimezoneAliases {
+        "Z Zone/Main 0 - X 0\nL Zone/Main Zone/Alias1\nL Zone/Main Zone/Alias2\n"
+    } else if sample is .ExternalHardlink | .NonTimezoneHardlink | .UnexpectedTimezoneAlias | .ExecutableHardlink {
+        "Z Zone/Main 0 - X 0\nL Zone/Main Zone/Alias1\n"
+    } else {
+        "# fixture without links\nZ Etc/UTC 0 - UTC\n"
+    }
+    std.sys.write_text(tzdata,source_links)?
+    if sample is .HardlinkedAliases | .PartialTimezoneAliases | .ExternalHardlink | .NonTimezoneHardlink | .UnexpectedTimezoneAlias | .ExecutableHardlink {
+        std.sys.write_text(zone.clone(),"fixture")?
+        setup_fixture("ln",[zone.clone(),alias1.clone()])?
+    }
+    if sample == .HardlinkedAliases {
+        setup_fixture("ln",[zone.clone(),alias2.clone()])?
+        setup_fixture("ln",[zone.clone(),"$tz/Asia/Chongqing"])?
+        setup_fixture("ln",[zone.clone(),"$tz/Asia/Harbin"])?
+        setup_fixture("chmod",["0600",zone.clone()])?
+    } else if sample == .UnexpectedTimezoneAlias {
+        setup_fixture("ln",[zone.clone(),alias2.clone()])?
+        setup_fixture("chmod",["0600",zone.clone()])?
+    } else if sample == .PartialTimezoneAliases {
+        std.sys.write_text(alias2.clone(),"fixture")?
+        setup_fixture("chmod",["0600",zone.clone()])?
+    } else if sample == .ExternalHardlink {
+        setup_fixture("ln",[zone.clone(),outside.clone()])?
+        setup_fixture("chmod",["0600",zone.clone()])?
+    } else if sample == .ExecutableHardlink {
+        setup_fixture("chmod",["0700",zone.clone()])?
+    }
+    if sample == .Plain {
+        std.sys.write_text("$tz/Plain","fixture")?
+    } else if sample == .ContainedSymlink {
+        std.sys.write_text("$prefix/lib/libpq.so.5","fixture")?
+        std.sys.Fs.symlink("libpq.so.5","$prefix/lib/libpq.so")?
+    } else if sample == .NonTimezoneHardlink {
+        std.sys.write_text("$root/src/build-a","fixture")?
+        setup_fixture("ln",["$root/src/build-a","$root/src/build-b"])?
+    } else if sample == .WrongFileMode {
+        std.sys.write_text("$tz/BadFile","fixture")?
+        setup_fixture("chmod",["0400","$tz/BadFile"])?
+    } else if sample == .WrongDirectoryMode {
+        std.sys.Fs.make_dir_all("$tz/BadDir")?
+        setup_fixture("chmod",["0500","$tz/BadDir"])?
+    } else if sample == .EscapingSymlink {
+        std.sys.write_text(outside.clone(),"fixture")?
+        std.sys.Fs.symlink(outside.clone(),"$prefix/lib/escape")?
+    } else if sample == .DanglingSymlink {
+        std.sys.Fs.symlink("$root/absent","$prefix/lib/dangling")?
+    } else if sample == .SpecialFile {
+        setup_fixture("mkfifo",["$tz/pipe"])?
+        setup_fixture("chmod",["0600","$tz/pipe"])?
+    }
+    let script = "set -euo pipefail\numask 077\nexec > \"$$4\" 2>&1\nroot=\"$$1\"\nrepo=\"$$2\"\nprefix=\"$$3\"\nsource_tzdata=\"$$root/src/postgresql-18.7/src/timezone/data/tzdata.zi\"\n"
+    script.push(guard.clone())
+    script.push("\nexit 0\n")
+    let env: Vec<str> = ["-i","PATH=/usr/bin:/bin","HOME=$root","TMPDIR=$root","LC_ALL=C","TZ=UTC",
+        "bash","--noprofile","--norc","-c",script,"source",root.clone(),repo.clone(),prefix.clone(),log.clone()]
+    let ok = setup_command("env",env,root.clone())?
+    if !ok {
+        if sample == .ExternalHardlink {
+            let zone_info = std.sys.Fs.stat(zone.clone())?
+            let outside_info = std.sys.Fs.stat(outside.clone())?
+            if zone_info.kind != .File || outside_info.kind != .File ||
+                zone_info.nlink != 3 || outside_info.nlink != 3 ||
+                (zone_info.mode & 4095u16) != 384u16 || (outside_info.mode & 4095u16) != 384u16 ||
+                (std.sys.Fs.read_text(zone.clone())? != "fixture") ||
+                (std.sys.Fs.read_text(outside.clone())? != "fixture") { return .Unexpected }
+        } else if sample == .ExecutableHardlink {
+            let failure_log = std.sys.Fs.read_text(log.clone())?
+            if !failure_log.contains("Unexpected PostgreSQL hard-link identity or mode at") { return .Unexpected }
+        }
+        return .Refused
+    }
+    let log_text = std.sys.Fs.read_text(log.clone())?
+    if !log_text.contains("PostgreSQL timezone hard-link topology: expected=") ||
+        !log_text.contains(" actual=") { return .Unexpected }
+    if sample == .HardlinkedAliases {
+        let paths = ["$tz/Asia/Shanghai","$tz/Asia/Chongqing","$tz/Asia/Harbin","$tz/Asia/Chungking","$tz/PRC"]
+        for path in paths {
+            let info = std.sys.Fs.stat(path.clone())?
+            if info.kind != .File || info.nlink != 1 || (info.mode & 4095u16) != 384u16 ||
+                (std.sys.Fs.read_text(path)? != "fixture") { return .Unexpected }
+        }
+        if !log_text.contains("expected_groups=1 expected_paths=5 actual_groups=1 actual_paths=5") { return .Unexpected }
+        if !log_text.contains("PostgreSQL timezone hard-link group: 5 Asia/Chongqing Asia/Chungking Asia/Harbin Asia/Shanghai PRC") { return .Unexpected }
+    } else if sample is .Plain | .ContainedSymlink {
+        if !log_text.contains("expected_groups=0 expected_paths=0 actual_groups=0 actual_paths=0") { return .Unexpected }
+    }
+    .Accepted
+}
+
+@target(os: "linux")
+test "model: PostgreSQL source tree validation pins timezone hard links and final single-link gates" {
+    provide { std.sys.Host } {
+        let workflow = std.sys.Fs.read_text(".github/workflows/blood.yml")?
+        let tree = source_fragment(workflow,
+            r#"tzdata="$source_tzdata""#,
+            r#"chungking="$prefix/share/postgresql/timezone/Asia/Chungking""#,
+            "7c191ddee08160da07cfc13cc000b80611a433131107152d76b099dd42e12180")?
+        let dir = std.r#test.TempDir.with_prefix("postgres-source-tree")?
+        defer dir.close_quiet()
+        let observed = Map.new<SourceTreeCase,SourceTreeOutcome>()
+        for sample in SourceTreeCase.values() {
+            let outcome = observe_source_tree(sample,tree,dir.path())?
+            observed.insert(sample,outcome)
+        }
+        let spec = verify.spec<SourceTreeModel,SourceTreeCase,SourceTreeCase>(SourceTreeModel { observed })
+        let run = spec.try_explore(.{ name:"PostgresSourceTree",deadlock:true })
+        run.verdict.assert_proved()
+        assert run.space.states_len() == 13 && run.space.generated_edges() == 169
+    }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SourceGuardCase { PreStartRejected, NormalStopGuardRejected, PriorFailureRemoved, ClearedSuccessRemoved }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SourceGuardOutcome { PreStartPreserved, StopGuardPreserved, PriorRemoved, ClearedRemoved, Unexpected }
+
+priv struct SourceGuardModel { priv observed: Map<SourceGuardCase,SourceGuardOutcome> }
+
+impl verify.Named<SourceGuardCase> for SourceGuardModel {
+    fn action_name(_m: Self,a: SourceGuardCase) -> str { std.text.show(a) }
+}
+
+priv fn expected_source_guard(sample: SourceGuardCase) -> SourceGuardOutcome {
+    match sample {
+        .PreStartRejected => .PreStartPreserved
+        .NormalStopGuardRejected => .StopGuardPreserved
+        .PriorFailureRemoved => .PriorRemoved
+        .ClearedSuccessRemoved => .ClearedRemoved
+    }
+}
+
+impl verify.Model<SourceGuardCase,SourceGuardCase> for SourceGuardModel {
+    fn init(_m: Self,mut out: Vec<SourceGuardCase>) {
+        for sample in SourceGuardCase.values() { out.push(sample) }
+    }
+    fn actions(_m: Self,_s: SourceGuardCase,mut out: Vec<SourceGuardCase>) {
+        for sample in SourceGuardCase.values() { out.push(sample) }
+    }
+    fn step(_m: Self,_s: SourceGuardCase,a: SourceGuardCase) -> Option<SourceGuardCase> { .Some(a) }
+    fn check(m: Self,s: SourceGuardCase,mut errors: Vec<verify.FailureId>) {
+        if !(m.observed.get_view(s) is .Some(actual) && actual == expected_source_guard(s)) {
+            errors.push(verify.FailureId.invariant("PostgresSourceGuard",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+priv fn observe_source_guard(sample: SourceGuardCase,cleanup: str,timing: str,prestart: str,stop: str,base: str)
+    -> SourceGuardOutcome needs { std.sys.Process,std.sys.Fs } fails { Fault,std.sys.IoError,std.Malformed } {
+    let parent = "$base/${std.text.show(sample)}"
+    let root = "$parent/root"
+    let prefix = "$root/18.7"
+    let data = "$root/data"
+    let socket = "$root/socket"
+    let logs = "$root/logs"
+    let pg_ctl = "$prefix/bin/pg_ctl"
+    let start_marker = "$parent/start-called"
+    let stop_marker = "$parent/stop-called"
+    let log = "$parent/cleanup.err"
+    std.sys.Fs.make_dir_all(parent.clone())?
+    setup_fixture("chmod",["0700",parent.clone()])?
+    std.sys.Fs.create_dir_mode(root.clone(),448)?
+    std.sys.Fs.make_dir_all("$prefix/bin")?
+    std.sys.Fs.make_dir_all(logs.clone())?
+    std.sys.Fs.make_dir_all(data.clone())?
+    std.sys.Fs.make_dir_all(socket.clone())?
+    setup_fixture("chmod",["0700",prefix.clone(),"$prefix/bin",logs.clone(),data.clone(),socket.clone()])?
+    if sample != .PriorFailureRemoved {
+        let content = if sample == .PreStartRejected {
+            "#!/bin/sh\nif test \"$$1\" = \"--version\"; then printf 'pg_ctl (PostgreSQL) 18.8\\n'; exit 0; fi\nprintf 'started\\n' > \"$start_marker\"\nexit 0\n"
+        } else if sample == .ClearedSuccessRemoved {
+            "#!/bin/sh\nif test \"$$1\" = \"--version\"; then printf 'pg_ctl (PostgreSQL) 18.7\\n'; exit 0; fi\ncase \"$$*\" in\n  *\" start\") printf 'started\\n' > \"$start_marker\"; exit 0 ;;\n  *\" stop\") printf 'stopped\\n' > \"$stop_marker\"; rm -f -- \"$data/postmaster.pid\"; exit 0 ;;\n  *) exit 1 ;;\nesac\n"
+        } else {
+            "#!/bin/sh\nif test \"$$1\" = \"--version\"; then\n  if test -e \"$parent/version-seen\"; then printf 'pg_ctl (PostgreSQL) 18.7\\n'; else printf 'pg_ctl (PostgreSQL) 18.8\\n'; printf 'seen\\n' > \"$parent/version-seen\"; fi\n  exit 0\nfi\nprintf 'called\\n' > \"$stop_marker\"\nrm -f -- \"$data/postmaster.pid\"\nexit 0\n"
+        }
+        std.sys.write_text(pg_ctl.clone(),content)?
+        setup_fixture("chmod",["0700",pg_ctl])?
+    }
+    if sample is .NormalStopGuardRejected | .ClearedSuccessRemoved {
+        std.sys.write_text("$data/postmaster.pid","123\n")?
+    }
+    let identity = fixture_text("stat",["-c","%d:%i:%u","--",root.clone()])?
+    let script = "set -uo pipefail\n"
+    script.push(timing.clone())
+    script.push("root=$$1\nroot_identity=$$2\nprefix=$$root/18.7\ndata=$$root/data\nsocket=$$root/socket\nlibdir=$$prefix/lib\nqualified=false\nroot_attempted=true\n(\nset -euo pipefail\nexec 2> \"$$4\"\n")
+    script.push(cleanup.clone())
+    script.push("\ntrap cleanup EXIT\n")
+    if sample == .ClearedSuccessRemoved {
+        script.push(prestart.clone())
+        script.push("\n")
+        script.push(stop.clone())
+        script.push("\nqualified=true\nexit 0\n")
+    } else if sample == .PreStartRejected {
+        script.push(prestart.clone())
+        script.push("\nexit 0\n")
+    } else if sample == .NormalStopGuardRejected {
+        script.push(stop.clone())
+        script.push("\nexit 0\n")
+    } else {
+        script.push("exit 1\n")
+    }
+    script.push(")\nstatus=$$?\nif test \"$$status\" -eq 0; then exit 0; else exit 1; fi\n")
+    let args: Vec<str> = ["-i","PATH=/usr/bin:/bin","HOME=$root","TMPDIR=$root","LC_ALL=C","TZ=UTC",
+        "bash","--noprofile","--norc","-c",script,"source",root.clone(),identity.clone(),"unused",log.clone()]
+    let ok = setup_command("env",args,parent.clone())?
+    let start_called = std.sys.Fs.exists(start_marker.clone())?
+    let stop_called = std.sys.Fs.exists(stop_marker.clone())?
+    let present = std.sys.Fs.exists(root.clone())?
+    let pid_present = std.sys.Fs.exists("$data/postmaster.pid")?
+    let log_text = std.sys.Fs.read_text(log.clone())?
+    let completed = log_text.contains("PostgreSQL source qualification completed in ")
+    let unverified = log_text.contains("Unverified PostgreSQL pg_ctl path or version.")
+    let preserved = log_text.contains("Preserve unverified PostgreSQL trial directory at $root")
+    if sample == .ClearedSuccessRemoved {
+        if ok && start_called && stop_called && !present && !pid_present && completed && !unverified && !preserved {
+            return .ClearedRemoved
+        }
+        return .Unexpected
+    }
+    if ok { return .Unexpected }
+    if completed { return .Unexpected }
+    match sample {
+        .PreStartRejected => {
+            if !start_called && !stop_called && present && unverified && preserved { .PreStartPreserved } else { .Unexpected }
+        }
+        .NormalStopGuardRejected => {
+            if !start_called && stop_called && present && !pid_present && unverified && preserved { .StopGuardPreserved } else { .Unexpected }
+        }
+        .PriorFailureRemoved => {
+            if !start_called && !stop_called && !present && !unverified && !preserved { .PriorRemoved } else { .Unexpected }
+        }
+        .ClearedSuccessRemoved => .Unexpected
+    }
+}
+
+@target(os: "linux")
+test "model: PostgreSQL source guard rejection preserves root before start and after normal stop guard failure" {
+    provide { std.sys.Host } {
+        let workflow = std.sys.Fs.read_text(".github/workflows/blood.yml")?
+        let cleanup = source_fragment(workflow,
+            "verify_private_tool() {",
+            "trap cleanup EXIT",
+            "4cf936ada72b491cc11f611ec584eb306152d6492af2dc6a284e16e6549e5383")?
+        let timing = source_fragment(workflow,
+            r#"step_started=$SECONDS"#,
+            r#"root=$(mktemp -d"#,
+            "e132b1c034b1130480c36e5d9ddc4081e635ae774db1d809272f8c31cb02b9aa")?
+        let prestart = source_fragment(workflow,
+            "preserve_root=true\nverify_pg_ctl || { echo 'Unverified PostgreSQL pg_ctl path or version.' >&2; exit 1; }\npreserve_root=false\nphase server-start",
+            r#"cat > "$root/logs/role-setup.sql""#,
+            "776bcf5fc42b6e8a4ca2b8eed79f8e5d976074d84bb9c6790baa4d8dd4dce48e")?
+        let stop = source_fragment(workflow,
+            "preserve_root=true\nverify_root_identity || exit 1\nverify_pg_ctl || { echo 'Unverified PostgreSQL pg_ctl path or version.' >&2; exit 1; }\npreserve_root=false\nphase server-stop",
+            "qualified=true",
+            "44937ac09e1eb051d417592358723a76125e37c662ddf075a1256d964adcd8a0")?
+        let dir = std.r#test.TempDir.with_prefix("postgres-source-guard")?
+        defer dir.close_quiet()
+        let observed = Map.new<SourceGuardCase,SourceGuardOutcome>()
+        for sample in SourceGuardCase.values() {
+            let outcome = observe_source_guard(sample,cleanup,timing,prestart,stop,dir.path())?
+            observed.insert(sample,outcome)
+        }
+        let spec = verify.spec<SourceGuardModel,SourceGuardCase,SourceGuardCase>(SourceGuardModel { observed })
+        let run = spec.try_explore(.{ name:"PostgresSourceGuard",deadlock:true })
+        run.verdict.assert_proved()
+        assert run.space.states_len() == 4 && run.space.generated_edges() == 16
+    }
+}
+
 test "fixture: portable PostgreSQL source preconditions refuse unsafe roots on non-Linux hosts" {
     provide { std.sys.Host } {
         if std.os.windows() {
@@ -1060,15 +1529,27 @@ test "fixture: source workflow extraction pins Linux lifecycle, trap order, guar
         let lifecycle = source_fragment(workflow,
             "root=\"\"",
             r#"mkdir -m 0700 "$root/src" "$root/logs""#,
-            "e7c5cc6e2213ee164cbf9a4a33673e6006c9c7fd9a04bd0ff1405073c351fcaf")?
+            "9bc5e196d4d400c284d323f58a8ae59f04a393088202a8cdfc406af4b1ff2b1d")?
         let traps = source_fragment(workflow,
             "root=\"\"",
             "root_attempted=true",
-            "d330d9bc405b06b8cc776ac5f9a7264848d20ebd3af24963e913609f91a48b0c")?
+            "0b57132adcea069fe895d5e2047d1e0625bb3780c8ef2c963b4a2481d573ec28")?
         let guard = source_fragment(workflow,
             "verify_private_tool() {",
             "phase() {",
             "4578b334f7281528078ba56863d7edb2ad7588e7b83d08d6fb117a443eae4663")?
+        let source_pin = source_fragment(workflow,
+            r#"topology_started=$SECONDS"#,
+            r#"tzdata="$source_tzdata""#,
+            "1458e319c89b12f6f1cf659e7a0448a29982d4822fbf464763f339056a3291fa")?
+        let tree = source_fragment(workflow,
+            r#"tzdata="$source_tzdata""#,
+            r#"chungking="$prefix/share/postgresql/timezone/Asia/Chungking""#,
+            "7c191ddee08160da07cfc13cc000b80611a433131107152d76b099dd42e12180")?
+        let evidence = source_fragment(workflow,
+            r#"chungking="$prefix/share/postgresql/timezone/Asia/Chungking""#,
+            "phase validator",
+            "430c0f2eeafe5062baca751314a959295326571509de0cb8d82b17cf9eb3e03a")?
         assert job.contains(r#"mkdir -m 0700 "$root/src" "$root/logs""#)
         assert lifecycle.contains("root_attempted=false")
         assert lifecycle.contains(r#"test "$(stat -c '%u:%a' -- "$root")" = "$EUID:700" ||"#)
@@ -1077,6 +1558,28 @@ test "fixture: source workflow extraction pins Linux lifecycle, trap order, guar
         assert guard.contains("verify_private_tool() {")
         assert guard.contains("verify_pg_ctl() {")
         assert guard.contains("verify_pg_config() {")
+        assert source_pin.contains(r#"topology_started=$SECONDS"#)
+        assert source_pin.contains("76f36b09780cd03f8d0576d0208813395e01bbc9bd861e9bdeadb4db35721fda")
+        assert source_pin.contains("sha256sum --check")
+        assert tree.contains(r#"tzdata="$source_tzdata""#)
+        assert tree.contains(r#"test -f "$link" && test ! -L "$link""#)
+        assert tree.contains("expected_digest=$(sha256sum")
+        assert tree.contains("Unaccounted PostgreSQL hard link for inode")
+        assert tree.contains("Unexpected PostgreSQL timezone hard-link topology")
+        assert tree.contains("cp --preserve=mode --")
+        assert tree.contains("cmp -s --")
+        assert tree.contains("mv -fT --")
+        assert tree.contains(r#"-o \( -type f ! -links 1 \)"#)
+        assert tree.contains("PostgreSQL symlink escapes the private root")
+        assert tree.contains("expected_groups=%s expected_paths=%s actual_groups=%s actual_paths=%s")
+        assert evidence.contains(r#"regular:$EUID:600:5"#)
+        assert evidence.contains(r#"$EUID:600:1"#)
+        assert evidence.contains("4941c42e3a570f36d3124ba21e15c2caa24ff4d04eaf2878cb293ab6a7de0881")
+        assert evidence.contains("expected_groups=111 expected_paths=364 actual_groups=111 actual_paths=364")
+        assert evidence.contains("Asia/Chongqing Asia/Chungking Asia/Harbin Asia/Shanghai PRC")
+        assert evidence.contains("PostgreSQL timezone alias before detach: type=%s owner=%s mode=%s nlink=%s path=%s")
+        assert evidence.contains("PostgreSQL timezone alias after detach: type=regular owner=%s mode=%s nlink=%s path=%s")
+        assert evidence.contains("PostgreSQL timezone topology: %ss")
         let cleanup_at = std.text.find(job,"cleanup() {") ?? fail missing("source cleanup definition")
         let trap_at = std.text.find(job,"trap cleanup EXIT") ?? fail missing("source cleanup trap")
         let signal_at = std.text.find(job,"trap 'exit 1' HUP INT TERM") ?? fail missing("source signal trap")
@@ -1093,14 +1596,26 @@ test "fixture: source workflow extraction pins Linux lifecycle, trap order, guar
         assert source_fragment(prefixed,
             "root=\"\"",
             r#"mkdir -m 0700 "$root/src" "$root/logs""#,
-            "e7c5cc6e2213ee164cbf9a4a33673e6006c9c7fd9a04bd0ff1405073c351fcaf")? == lifecycle
+            "9bc5e196d4d400c284d323f58a8ae59f04a393088202a8cdfc406af4b1ff2b1d")? == lifecycle
         assert source_fragment(prefixed,
             "root=\"\"",
             "root_attempted=true",
-            "d330d9bc405b06b8cc776ac5f9a7264848d20ebd3af24963e913609f91a48b0c")? == traps
+            "0b57132adcea069fe895d5e2047d1e0625bb3780c8ef2c963b4a2481d573ec28")? == traps
         assert source_fragment(prefixed,
             "verify_private_tool() {",
             "phase() {",
             "4578b334f7281528078ba56863d7edb2ad7588e7b83d08d6fb117a443eae4663")? == guard
+        assert source_fragment(prefixed,
+            r#"topology_started=$SECONDS"#,
+            r#"tzdata="$source_tzdata""#,
+            "1458e319c89b12f6f1cf659e7a0448a29982d4822fbf464763f339056a3291fa")? == source_pin
+        assert source_fragment(prefixed,
+            r#"tzdata="$source_tzdata""#,
+            r#"chungking="$prefix/share/postgresql/timezone/Asia/Chungking""#,
+            "7c191ddee08160da07cfc13cc000b80611a433131107152d76b099dd42e12180")? == tree
+        assert source_fragment(prefixed,
+            r#"chungking="$prefix/share/postgresql/timezone/Asia/Chungking""#,
+            "phase validator",
+            "430c0f2eeafe5062baca751314a959295326571509de0cb8d82b17cf9eb3e03a")? == evidence
     }
 }
