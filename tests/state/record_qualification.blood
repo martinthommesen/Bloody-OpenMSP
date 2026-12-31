@@ -1,0 +1,722 @@
+namespace openmsp
+
+priv const COMMIT_UNKNOWN_GUIDANCE: str = "Commit outcome unknown. Reconcile the result first; retry with the original key only when the command accepts one. Never send on an unconfirmed claim."
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum QualifiedOperation { GetAlarm, ListAlarms, AcknowledgeAlarm, ClaimDelivery, CompleteDelivery }
+
+priv fn qualified_operation(o: QualifiedOperation) -> Operation {
+    match o {
+        .GetAlarm => .GetAlarm
+        .ListAlarms => .ListAlarms
+        .AcknowledgeAlarm => .AcknowledgeAlarm
+        .ClaimDelivery => .ClaimDelivery
+        .CompleteDelivery => .CompleteDelivery
+    }
+}
+
+priv fn qualified_principal(o: QualifiedOperation) -> Principal {
+    if o is .ClaimDelivery | .CompleteDelivery {
+        Principal { tenant:"acme",actor:"day",role:.Worker }
+    } else {
+        Principal { tenant:"acme",actor:"night-watch",role:.Operator }
+    }
+}
+
+priv fn qualified_query(o: QualifiedOperation) -> Doc {
+    let q = field("tenant_id","acme")
+    match o {
+        .GetAlarm => q.set("alarm_id","absent"),
+        .ListAlarms => {}
+        .AcknowledgeAlarm => {
+            q.set("alarm_id","absent")
+            q.number("expected_version",1)
+            q.toggle("acknowledged",true)
+            q.set("idempotency_key","qualification-retry")
+        }
+        .ClaimDelivery => {}
+        .CompleteDelivery => {
+            q.set("delivery_id","absent")
+            q.set("lease","synthetic")
+            q.number("http_status",204)
+        }
+    }
+    q
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum QualificationPreflight { Passed, Failed }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum QualificationCompletion { Confirmed, Failed, Conflict, Uncertain }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct QualificationCase {
+    priv op: QualifiedOperation = .ListAlarms
+    priv preflight: QualificationPreflight = .Passed
+    priv completion: QualificationCompletion = .Confirmed
+    priv retried: bool = false
+    priv rollback_failed: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum QualificationAction {
+    Operation(QualifiedOperation), Preflight(QualificationPreflight),
+    Completion(QualificationCompletion), Retry, RollbackFailed
+}
+
+@derive(Copy)
+priv struct RecordQualificationModel {}
+
+impl verify.Named<QualificationAction> for RecordQualificationModel {
+    fn action_name(_m: Self,a: QualificationAction) -> str { std.text.show(a) }
+}
+
+priv fn qualification_completion(c: QualificationCompletion) -> Result<(),openmsp.postgres.Error> {
+    match c {
+        .Confirmed => .Ok(())
+        .Failed => .Err(.Failed)
+        .Conflict => .Err(.Conflict(.Serialization))
+        .Uncertain => .Err(.Uncertain)
+    }
+}
+
+priv fn qualification_agrees(s: QualificationCase) -> bool fails { Fault } {
+    let op = qualified_operation(s.op)
+    let who = qualified_principal(s.op)
+    let q = qualified_query(s.op)
+    if alarm_record_scope(who,op,q)? != "acme" { return false }
+    let expected_read_only = s.op is .GetAlarm | .ListAlarms
+    if record_entry_read_only(op) != expected_read_only { return false }
+    let uncertain = record_problem(.Uncertain)
+    if uncertain.status != 503 || uncertain.code != "commit_unknown" ||
+        uncertain.message != COMMIT_UNKNOWN_GUIDANCE { return false }
+    let refused = record_problem(.Failed)
+    if refused.status != 503 || refused.code != "store_unavailable" { return false }
+    if s.preflight == .Failed {
+        let command: Result<Doc,Fault> = .Err(refused.clone())
+        let completion: Result<(),openmsp.postgres.Error> =
+            if s.rollback_failed { .Err(.Failed) } else { .Ok(()) }
+        let outcome = try record_transaction_result(command,completion)
+        if !(outcome is .Err(e) && e.status == 503 && e.code == "store_unavailable") { return false }
+        if s.retried {
+            let command_again: Result<Doc,Fault> = .Err(refused)
+            let again = try record_transaction_result(command_again,completion)
+            if !(again is .Err(e) && e.status == 503 && e.code == "store_unavailable") { return false }
+        }
+        return true
+    }
+    let command: Result<Doc,Fault> = .Ok(field("operation",op.wire()))
+    let completion = qualification_completion(s.completion)
+    let outcome = try record_transaction_result(command,completion)
+    match s.completion {
+        .Confirmed => outcome is .Ok(reply) && reply.text("operation") == op.wire()
+        .Failed => outcome is .Err(e) && e.status == 503 && e.code == "store_unavailable"
+        .Conflict => outcome is .Err(e) && e.status == 503 && e.code == "store_busy"
+        .Uncertain => outcome is .Err(e) && e.status == 503 && e.code == "commit_unknown" &&
+            e.message == COMMIT_UNKNOWN_GUIDANCE
+    }
+}
+
+impl verify.Model<QualificationCase,QualificationAction> for RecordQualificationModel {
+    fn init(_m: Self,mut out: Vec<QualificationCase>) { out.push(QualificationCase {}) }
+    fn actions(_m: Self,_s: QualificationCase,mut out: Vec<QualificationAction>) {
+        for op in QualifiedOperation.values() { out.push(.Operation(op)) }
+        for preflight in QualificationPreflight.values() { out.push(.Preflight(preflight)) }
+        for completion in QualificationCompletion.values() { out.push(.Completion(completion)) }
+        out.push(.Retry)
+        out.push(.RollbackFailed)
+    }
+    fn step(_m: Self,s: QualificationCase,a: QualificationAction) -> Option<QualificationCase> {
+        let next = s
+        match a {
+            .Operation(op) => next.op = op
+            .Preflight(preflight) => next.preflight = preflight
+            .Completion(completion) => next.completion = completion
+            .Retry => next.retried = !s.retried
+            .RollbackFailed => next.rollback_failed = !s.rollback_failed
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: QualificationCase,mut errors: Vec<verify.FailureId>) {
+        if !(qualification_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("record qualification",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+// `reset` means the temporary role setting is effectively clear: no openmsp
+// role settings remain and a fresh restricted session passes qualification.
+@derive(Copy,Eq,Hash,Show)
+priv struct EntryGuardCase {
+    priv precondition: bool = false
+    priv check: bool = false
+    priv reset: bool = false
+    priv tenant: bool = false
+    priv directory: bool = false
+    priv post_empty: bool = false
+    priv supported: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EntryGuardAction { Precondition, Check, Reset, Tenant, Directory, PostEmpty, Supported }
+
+@derive(Copy)
+priv struct EntryGuardModel {}
+
+impl verify.Named<EntryGuardAction> for EntryGuardModel {
+    fn action_name(_m: Self,a: EntryGuardAction) -> str { std.text.show(a) }
+}
+
+priv fn entry_guard_agrees(s: EntryGuardCase) -> bool {
+    let entry = openmsp.postgres.control_entry_gate(s.precondition)
+    let advance = openmsp.postgres.control_advance_gate(s.check,s.reset)
+    let final = openmsp.postgres.control_final_gate(s.precondition,s.tenant,s.directory,s.reset,s.post_empty,s.supported)
+    let entry_alter = match entry {
+        .Alter => true
+        .Stop | .Verified => false
+    }
+    let advance_alter = match advance {
+        .Alter => true
+        .Stop | .Verified => false
+    }
+    let final_verified = match final {
+        .Verified => true
+        .Stop | .Alter => false
+    }
+    let final_alter = match final {
+        .Alter => true
+        .Stop | .Verified => false
+    }
+    (entry_alter == s.precondition) &&
+        (advance_alter == (s.check && s.reset)) &&
+        (final_verified == (s.precondition && s.tenant && s.directory && s.reset && s.post_empty && s.supported)) &&
+        !final_alter
+}
+
+impl verify.Model<EntryGuardCase,EntryGuardAction> for EntryGuardModel {
+    fn init(_m: Self,mut out: Vec<EntryGuardCase>) { out.push(EntryGuardCase {}) }
+    fn actions(_m: Self,_s: EntryGuardCase,mut out: Vec<EntryGuardAction>) {
+        for action in EntryGuardAction.values() { out.push(action) }
+    }
+    fn step(_m: Self,s: EntryGuardCase,a: EntryGuardAction) -> Option<EntryGuardCase> {
+        let next = s
+        match a {
+            .Precondition => next.precondition = !s.precondition
+            .Check => next.check = !s.check
+            .Reset => next.reset = !s.reset
+            .Tenant => next.tenant = !s.tenant
+            .Directory => next.directory = !s.directory
+            .PostEmpty => next.post_empty = !s.post_empty
+            .Supported => next.supported = !s.supported
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: EntryGuardCase,mut errors: Vec<verify.FailureId>) {
+        if !entry_guard_agrees(s) {
+            errors.push(verify.FailureId.invariant("entry qualification guard",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PeerAuthMethod { Peer, Trust, Password, Bare }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct EntryIdentityCase {
+    priv method: PeerAuthMethod = .Peer
+    priv matching_name: bool = true
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum EntryIdentityAction { Method(PeerAuthMethod), ToggleName }
+
+@derive(Copy)
+priv struct EntryIdentityModel {}
+
+impl verify.Named<EntryIdentityAction> for EntryIdentityModel {
+    fn action_name(_m: Self,a: EntryIdentityAction) -> str { std.text.show(a) }
+}
+
+priv fn entry_identity_agrees(s: EntryIdentityCase) -> bool {
+    let expected = "agent"
+    let raw = match s.method {
+        .Peer => if s.matching_name { "peer:agent" } else { "peer:other" }
+        .Trust => if s.matching_name { "trust:agent" } else { "trust:other" }
+        .Password => if s.matching_name { "password:agent" } else { "password:other" }
+        .Bare => if s.matching_name { "agent" } else { "other" }
+    }
+    openmsp.postgres.peer_identity(raw,expected) == (s.method == .Peer && s.matching_name)
+}
+
+impl verify.Model<EntryIdentityCase,EntryIdentityAction> for EntryIdentityModel {
+    fn init(_m: Self,mut out: Vec<EntryIdentityCase>) { out.push(EntryIdentityCase {}) }
+    fn actions(_m: Self,_s: EntryIdentityCase,mut out: Vec<EntryIdentityAction>) {
+        for method in PeerAuthMethod.values() { out.push(.Method(method)) }
+        out.push(.ToggleName)
+    }
+    fn step(_m: Self,s: EntryIdentityCase,a: EntryIdentityAction) -> Option<EntryIdentityCase> {
+        let next = s
+        match a {
+            .Method(method) => next.method = method
+            .ToggleName => next.matching_name = !s.matching_name
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: EntryIdentityCase,mut errors: Vec<verify.FailureId>) {
+        if !entry_identity_agrees(s) {
+            errors.push(verify.FailureId.invariant("peer identity method and name",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "commit_unknown gives neutral reconciliation guidance and preserves status" {
+    let direct = record_problem(.Uncertain)
+    assert direct.status == 503 && direct.code == "commit_unknown" && direct.message == COMMIT_UNKNOWN_GUIDANCE
+    let command: Result<Doc,Fault> = .Ok(Doc {})
+    let result = try record_transaction_result(move command,.Err(.Uncertain))
+    assert result is .Err(e) && e.status == 503 && e.code == "commit_unknown" && e.message == COMMIT_UNKNOWN_GUIDANCE
+}
+
+test "model: qualification completion binds scope, route mode, fault mapping and retries" {
+    let spec = verify.spec<RecordQualificationModel,QualificationCase,QualificationAction>(RecordQualificationModel {})
+    let run = spec.try_explore(.{ name:"record qualification",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 160 && run.space.generated_edges() == 2080
+}
+
+test "model: qualification guard stops before effects and marks only a confirmed full run" {
+    let spec = verify.spec<EntryGuardModel,EntryGuardCase,EntryGuardAction>(EntryGuardModel {})
+    let run = spec.try_explore(.{ name:"entry qualification guard",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 128 && run.space.generated_edges() == 896
+}
+
+test "model: peer identity requires the peer method and exact name" {
+    let spec = verify.spec<EntryIdentityModel,EntryIdentityCase,EntryIdentityAction>(EntryIdentityModel {})
+    let run = spec.try_explore(.{ name:"peer identity method and name",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 8 && run.space.generated_edges() == 40
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RoleFailureEvidence { Failed, Conflict, Uncertain }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RoleSettingEvidence { Zero, One, Two, Missing }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RoleCloseEvidence { Completed, Failed, Conflict, Uncertain }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RoleRowsEvidence {
+    ExactClean,
+    ExactEmptyTenant,
+    ExactEmptyDirectory,
+    WrongIsolation,
+    WrongMode,
+    WrongScope,
+    NonEmptyTenant,
+    NonEmptyDirectory,
+    Short,
+    Long,
+    Missing,
+    Duplicate,
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RoleEvidenceCase {
+    priv error: RoleFailureEvidence = .Failed
+    priv read_only: bool = true
+    priv rows: RoleRowsEvidence = .ExactClean
+    priv close: RoleCloseEvidence = .Completed
+    priv settings: RoleSettingEvidence = .One
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RoleEvidenceAction {
+    Error(RoleFailureEvidence),
+    Mode(bool),
+    Rows(RoleRowsEvidence),
+    Close(RoleCloseEvidence),
+    Settings(RoleSettingEvidence),
+}
+
+@derive(Copy)
+priv struct RoleEvidenceModel {}
+
+impl verify.Named<RoleEvidenceAction> for RoleEvidenceModel {
+    fn action_name(_m: Self,a: RoleEvidenceAction) -> str { std.text.show(a) }
+}
+
+priv fn role_rows_evidence(kind: RoleRowsEvidence,read_only: bool) -> Vec<Vec<str>> {
+    let mode = if read_only { "on" } else { "off" }
+    if kind == .Missing { return [] }
+    let row: Vec<str> = ["serializable",mode,"true","false","true","false"]
+    match kind {
+        .ExactClean | .Missing | .Duplicate => {}
+        .ExactEmptyTenant => { row[2] = "false"; row[3] = "true" }
+        .ExactEmptyDirectory => { row[4] = "false"; row[5] = "true" }
+        .WrongIsolation => row[0] = "repeatable read",
+        .WrongMode => row[1] = if read_only { "off" } else { "on" },
+        .WrongScope => {
+            row[2] = "false"
+            row[3] = "true"
+            row[4] = "false"
+            row[5] = "true"
+        }
+        .NonEmptyTenant => { row[2] = "false"; row[3] = "false" }
+        .NonEmptyDirectory => { row[4] = "false"; row[5] = "false" }
+        .Short => row.truncate(5),
+        .Long => row.push("extra"),
+    }
+    if kind == .Duplicate { return [row.clone(),row] }
+    [row]
+}
+
+priv fn role_evidence_matches(s: RoleEvidenceCase) -> bool {
+    let error = match s.error {
+        .Failed => openmsp.postgres.Error.Failed,
+        .Conflict => openmsp.postgres.Error.Conflict(.Serialization),
+        .Uncertain => openmsp.postgres.Error.Uncertain,
+    }
+    let close: Result<(),openmsp.postgres.Error> = match s.close {
+        .Completed => .Ok(()),
+        .Failed => .Err(.Failed),
+        .Conflict => .Err(.Conflict(.Serialization)),
+        .Uncertain => .Err(.Uncertain),
+    }
+    let settings: Result<u64,openmsp.postgres.Error> = match s.settings {
+        .Zero => .Ok(0u64),
+        .One => .Ok(1u64),
+        .Two => .Ok(2u64),
+        .Missing => .Err(.Failed),
+    }
+    let rows = role_rows_evidence(s.rows,s.read_only)
+    let transaction_ok = match s.rows {
+        .ExactClean => openmsp.postgres.control_transaction_evidence(rows.clone(),s.read_only,.Clean) &&
+            !openmsp.postgres.control_transaction_evidence(rows.clone(),s.read_only,.EmptyTenant) &&
+            !openmsp.postgres.control_transaction_evidence(rows,s.read_only,.EmptyDirectory),
+        .ExactEmptyTenant => openmsp.postgres.control_transaction_evidence(rows.clone(),s.read_only,.EmptyTenant) &&
+            !openmsp.postgres.control_transaction_evidence(rows.clone(),s.read_only,.Clean) &&
+            !openmsp.postgres.control_transaction_evidence(rows,s.read_only,.EmptyDirectory),
+        .ExactEmptyDirectory => openmsp.postgres.control_transaction_evidence(rows.clone(),s.read_only,.EmptyDirectory) &&
+            !openmsp.postgres.control_transaction_evidence(rows.clone(),s.read_only,.Clean) &&
+            !openmsp.postgres.control_transaction_evidence(rows,s.read_only,.EmptyTenant),
+        _ => !openmsp.postgres.control_transaction_evidence(rows.clone(),s.read_only,.Clean) &&
+            !openmsp.postgres.control_transaction_evidence(rows.clone(),s.read_only,.EmptyTenant) &&
+            !openmsp.postgres.control_transaction_evidence(rows,s.read_only,.EmptyDirectory),
+    }
+    openmsp.postgres.control_expected_failure(error) == (s.error == .Failed) &&
+        transaction_ok &&
+        openmsp.postgres.control_rollback_completed(close) == (s.close == .Completed) &&
+        openmsp.postgres.control_role_setting_applied(settings) == (s.settings == .One)
+}
+
+impl verify.Model<RoleEvidenceCase,RoleEvidenceAction> for RoleEvidenceModel {
+    fn init(_m: Self,mut out: Vec<RoleEvidenceCase>) { out.push(RoleEvidenceCase {}) }
+    fn actions(_m: Self,_s: RoleEvidenceCase,mut out: Vec<RoleEvidenceAction>) {
+        for error in RoleFailureEvidence.values() { out.push(.Error(error)) }
+        for mode in [false,true] { out.push(.Mode(mode)) }
+        for rows in RoleRowsEvidence.values() { out.push(.Rows(rows)) }
+        for close in RoleCloseEvidence.values() { out.push(.Close(close)) }
+        for settings in RoleSettingEvidence.values() { out.push(.Settings(settings)) }
+    }
+    fn step(_m: Self,s: RoleEvidenceCase,a: RoleEvidenceAction) -> Option<RoleEvidenceCase> {
+        let next = s
+        match a {
+            .Error(error) => next.error = error,
+            .Mode(read_only) => next.read_only = read_only,
+            .Rows(rows) => next.rows = rows,
+            .Close(close) => next.close = close,
+            .Settings(settings) => next.settings = settings,
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RoleEvidenceCase,mut errors: Vec<verify.FailureId>) {
+        if !role_evidence_matches(s) {
+            errors.push(verify.FailureId.invariant("role evidence",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RoleTransactionCase {
+    priv started: bool = true
+    priv mode: bool = true
+    priv rejected: bool = true
+    priv observed: openmsp.postgres.ControlSessionState = .OpenTransaction
+    priv closed: bool = true
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RoleTransactionAction {
+    ToggleStarted,
+    ToggleMode,
+    ToggleRejected,
+    Observe(openmsp.postgres.ControlSessionState),
+    ToggleClosed,
+}
+
+@derive(Copy)
+priv struct RoleTransactionModel {}
+
+impl verify.Named<RoleTransactionAction> for RoleTransactionModel {
+    fn action_name(_m: Self,a: RoleTransactionAction) -> str { std.text.show(a) }
+}
+
+priv fn role_transaction_matches(s: RoleTransactionCase) -> bool {
+    let expected = s.started && s.mode && s.rejected && s.observed == .OpenTransaction && s.closed
+    openmsp.postgres.control_empty_transaction_evidence(s.started,s.mode,s.rejected,s.observed,s.closed) == expected
+}
+
+impl verify.Model<RoleTransactionCase,RoleTransactionAction> for RoleTransactionModel {
+    fn init(_m: Self,mut out: Vec<RoleTransactionCase>) { out.push(RoleTransactionCase {}) }
+    fn actions(_m: Self,_s: RoleTransactionCase,mut out: Vec<RoleTransactionAction>) {
+        out.push(.ToggleStarted)
+        out.push(.ToggleMode)
+        out.push(.ToggleRejected)
+        for state in openmsp.postgres.ControlSessionState.values() { out.push(.Observe(state)) }
+        out.push(.ToggleClosed)
+    }
+    fn step(_m: Self,s: RoleTransactionCase,a: RoleTransactionAction) -> Option<RoleTransactionCase> {
+        let next = s
+        match a {
+            .ToggleStarted => next.started = !s.started,
+            .ToggleMode => next.mode = !s.mode,
+            .ToggleRejected => next.rejected = !s.rejected,
+            .Observe(state) => next.observed = state,
+            .ToggleClosed => next.closed = !s.closed,
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RoleTransactionCase,mut errors: Vec<verify.FailureId>) {
+        if !role_transaction_matches(s) {
+            errors.push(verify.FailureId.invariant("role transaction",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: role evidence classifies failures, read modes, rollback and setting presence" {
+    let spec = verify.spec<RoleEvidenceModel,RoleEvidenceCase,RoleEvidenceAction>(RoleEvidenceModel {})
+    let run = spec.try_explore(.{ name:"role evidence",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 1152 && run.space.generated_edges() == 28800
+}
+
+test "model: empty-placeholder transaction requires start, read mode, refusal, observed state and rollback completion" {
+    let spec = verify.spec<RoleTransactionModel,RoleTransactionCase,RoleTransactionAction>(RoleTransactionModel {})
+    let run = spec.try_explore(.{ name:"role transaction",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 96 && run.space.generated_edges() == 960
+}
+
+test "role evidence helpers reject wrong failure, mode, scope, rollback and setting outcomes" {
+    assert openmsp.postgres.control_expected_failure(.Failed)
+    assert !openmsp.postgres.control_expected_failure(.Conflict(.Serialization)) &&
+        !openmsp.postgres.control_expected_failure(.Uncertain)
+    let clean: Vec<Vec<str>> = [["serializable","on","true","false","true","false"]]
+    let empty_tenant: Vec<Vec<str>> = [["serializable","on","false","true","true","false"]]
+    let empty_directory: Vec<Vec<str>> = [["serializable","on","true","false","false","true"]]
+    assert openmsp.postgres.control_transaction_evidence(clean.clone(),true,.Clean)
+    assert openmsp.postgres.control_transaction_evidence(empty_tenant.clone(),true,.EmptyTenant)
+    assert openmsp.postgres.control_transaction_evidence(empty_directory.clone(),true,.EmptyDirectory)
+    assert !openmsp.postgres.control_transaction_evidence(clean.clone(),true,.EmptyTenant) &&
+        !openmsp.postgres.control_transaction_evidence(empty_tenant.clone(),true,.Clean) &&
+        !openmsp.postgres.control_transaction_evidence(empty_directory.clone(),true,.EmptyTenant)
+    assert !openmsp.postgres.control_transaction_evidence(clean.clone(),false,.Clean)
+    assert !openmsp.postgres.control_transaction_evidence([["serializable","on","false","false","true","false"]],true,.EmptyTenant)
+    assert !openmsp.postgres.control_transaction_evidence([["serializable","on","true","false","false","false"]],true,.EmptyDirectory)
+    assert !openmsp.postgres.control_transaction_evidence([["serializable","on","true","false","true"]],true,.Clean)
+    assert !openmsp.postgres.control_transaction_evidence([],true,.Clean)
+    assert openmsp.postgres.control_rollback_completed(.Ok(()))
+    assert !openmsp.postgres.control_rollback_completed(.Err(.Failed)) &&
+        !openmsp.postgres.control_rollback_completed(.Err(.Conflict(.Serialization))) &&
+        !openmsp.postgres.control_rollback_completed(.Err(.Uncertain))
+    assert openmsp.postgres.control_role_setting_applied(.Ok(1u64))
+    assert !openmsp.postgres.control_role_setting_applied(.Ok(0u64)) &&
+        !openmsp.postgres.control_role_setting_applied(.Ok(2u64)) &&
+        !openmsp.postgres.control_role_setting_applied(.Err(.Failed))
+    assert openmsp.postgres.control_empty_transaction_evidence(true,true,true,.OpenTransaction,true)
+    for state in openmsp.postgres.ControlSessionState.values() {
+        assert openmsp.postgres.control_empty_transaction_evidence(true,true,true,state,true) == (state == .OpenTransaction)
+    }
+    assert !openmsp.postgres.control_empty_transaction_evidence(false,true,true,.OpenTransaction,true) &&
+        !openmsp.postgres.control_empty_transaction_evidence(true,false,true,.OpenTransaction,true) &&
+        !openmsp.postgres.control_empty_transaction_evidence(true,true,false,.OpenTransaction,true) &&
+        !openmsp.postgres.control_empty_transaction_evidence(true,true,true,.OpenTransaction,false)
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AlarmAuthCondition { Current, Suspended, Behind, AssignmentExpired, JitExpired }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AlarmAuthActor { Operator, Worker, ProviderOperator, JitOperator }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AlarmAuthStage { Read, Precheck, Locked }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AlarmAuthCase {
+    priv op: QualifiedOperation = .ListAlarms
+    priv actor: AlarmAuthActor = .Operator
+    priv precheck: AlarmAuthCondition = .Current
+    priv locked: AlarmAuthCondition = .Current
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AlarmAuthAction {
+    Operation(QualifiedOperation),
+    Actor(AlarmAuthActor),
+    Precheck(AlarmAuthCondition),
+    Locked(AlarmAuthCondition),
+}
+
+@derive(Copy)
+priv struct AlarmAuthModel {}
+
+impl verify.Named<AlarmAuthAction> for AlarmAuthModel {
+    fn action_name(_m: Self,a: AlarmAuthAction) -> str { std.text.show(a) }
+}
+
+priv fn alarm_auth_principal(actor: AlarmAuthActor) -> Principal {
+    match actor {
+        .Operator => Principal { tenant:"acme",actor:"night-watch",role:.Operator }
+        .Worker => Principal { tenant:"acme",actor:"day",role:.Worker }
+        .ProviderOperator => assigned_responder()
+        .JitOperator => Principal { tenant:"acme",actor:"technician",role:.Operator }
+    }
+}
+
+priv fn alarm_auth_denied() -> Fault {
+    Fault { status:403,code:"permission_denied",message:"access denied" }
+}
+
+priv fn alarm_auth_behind() -> Fault {
+    Fault { status:409,code:"aborted",message:"replica behind requested sequence" }
+}
+
+priv fn alarm_auth_expected(actor: AlarmAuthActor,op: QualifiedOperation,condition: AlarmAuthCondition) -> Result<(),Fault> {
+    let alarm_op = op is .GetAlarm | .ListAlarms | .AcknowledgeAlarm
+    let route_ok = if alarm_op { actor != .Worker } else { actor == .Worker }
+    if !route_ok { return .Err(alarm_auth_denied()) }
+    if condition == .Suspended { return .Err(alarm_auth_denied()) }
+    if actor == .ProviderOperator && condition == .AssignmentExpired { return .Err(alarm_auth_denied()) }
+    if actor == .JitOperator && condition == .JitExpired { return .Err(alarm_auth_denied()) }
+    if condition == .Behind { return .Err(alarm_auth_behind()) }
+    .Ok(())
+}
+
+priv fn alarm_auth_tx(actor: AlarmAuthActor,op: QualifiedOperation,condition: AlarmAuthCondition) -> Tx fails { Fault } {
+    let t = match actor {
+        .ProviderOperator => {
+            let row = trial_tx()
+            let grant = assign_operator(mut row,assignment_terms(row.now))?
+            if condition == .AssignmentExpired { row.now = grant.time("ends_at")? }
+            row
+        }
+        .JitOperator => {
+            let row = elevation_setup(.SelfServiceTicketVerified)?
+            let lease = request_elevation(mut row)?
+            if condition == .JitExpired { row.now = lease.time("expires_at")? }
+            row
+        }
+        _ => trial_tx()
+    }
+    t.who = alarm_auth_principal(actor)
+    t.op = qualified_operation(op)
+    t.tenant = "acme"
+    if condition == .Suspended {
+        put_row(mut t.directory,"tenant","acme",field("status","SUSPENDED"))
+    }
+    t
+}
+
+priv fn alarm_auth_query(t: Tx,op: QualifiedOperation,condition: AlarmAuthCondition) -> Doc {
+    let q = qualified_query(op)
+    if condition == .Behind { q.put("consistency",field("min_jetstream_seq",t.seq()+1)) }
+    q
+}
+
+priv fn alarm_auth_attempt(actor: AlarmAuthActor,op: QualifiedOperation,condition: AlarmAuthCondition,stage: AlarmAuthStage)
+    -> Result<(),Fault> fails { Fault } {
+    let operation = qualified_operation(op)
+    let who = alarm_auth_principal(actor)
+    let scoped = try alarm_record_scope(who,operation,qualified_query(op))
+    let tenant = match scoped {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    if tenant != "acme" { return .Err(alarm_auth_denied()) }
+    let t = alarm_auth_tx(actor,op,condition)?
+    let q = alarm_auth_query(t,op,condition)
+    let authorized = match stage {
+        .Read => try alarm_read_authorization(t,q)
+        .Precheck => try alarm_precheck_authorization(t,q)
+        .Locked => try alarm_locked_authorization(t,q)
+    }
+    match authorized {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn alarm_auth_matches(expected: Result<(),Fault>,actual: Result<(),Fault>) -> bool {
+    match expected {
+        .Ok(_) => actual.is_ok()
+        .Err(want) => match actual {
+            .Err(got) => want.status == got.status && want.code == got.code && want.message == got.message
+            .Ok(_) => false
+        }
+    }
+}
+
+priv fn alarm_auth_agrees(s: AlarmAuthCase) -> bool fails { Fault } {
+    let op = qualified_operation(s.op)
+    if record_entry_read_only(op) != !op.route().writes() { return false }
+    let scoped = try alarm_record_scope(alarm_auth_principal(s.actor),op,qualified_query(s.op))
+    let tenant = match scoped {
+        .Ok(value) => value
+        .Err(error) => return alarm_auth_matches(.Err(alarm_auth_denied()),.Err(error))
+    }
+    if tenant != "acme" { return false }
+    let read_only = record_entry_read_only(op)
+    let stage = if read_only { AlarmAuthStage.Read } else { AlarmAuthStage.Precheck }
+    let pre = alarm_auth_attempt(s.actor,s.op,s.precheck,stage)?
+    if !alarm_auth_matches(alarm_auth_expected(s.actor,s.op,s.precheck),pre) { return false }
+    if read_only || pre.is_err() { return true }
+    let locked = alarm_auth_attempt(s.actor,s.op,s.locked,AlarmAuthStage.Locked)?
+    alarm_auth_matches(alarm_auth_expected(s.actor,s.op,s.locked),locked)
+}
+
+impl verify.Model<AlarmAuthCase,AlarmAuthAction> for AlarmAuthModel {
+    fn init(_m: Self,mut out: Vec<AlarmAuthCase>) { out.push(AlarmAuthCase {}) }
+    fn actions(_m: Self,_s: AlarmAuthCase,mut out: Vec<AlarmAuthAction>) {
+        for op in QualifiedOperation.values() { out.push(.Operation(op)) }
+        for actor in AlarmAuthActor.values() { out.push(.Actor(actor)) }
+        for condition in AlarmAuthCondition.values() { out.push(.Precheck(condition)) }
+        for condition in AlarmAuthCondition.values() { out.push(.Locked(condition)) }
+    }
+    fn step(_m: Self,s: AlarmAuthCase,a: AlarmAuthAction) -> Option<AlarmAuthCase> {
+        let next = s
+        match a {
+            .Operation(op) => next.op = op
+            .Actor(actor) => next.actor = actor
+            .Precheck(condition) => next.precheck = condition
+            .Locked(condition) => next.locked = condition
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AlarmAuthCase,mut errors: Vec<verify.FailureId>) {
+        if !(alarm_auth_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("alarm authorization gates",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: alarm authorization gates cover roles, assignment expiry and JIT expiry" {
+    let spec = verify.spec<AlarmAuthModel,AlarmAuthCase,AlarmAuthAction>(AlarmAuthModel {})
+    let run = spec.try_explore(.{ name:"alarm authorization gates",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 500 && run.space.generated_edges() == 9500
+}

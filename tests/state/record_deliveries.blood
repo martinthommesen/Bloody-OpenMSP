@@ -1,0 +1,150 @@
+namespace openmsp
+
+// Give the projected handler only the records obtained by the bounded
+// reads. The comparison handler sees every job, including terminal history.
+priv fn projected_worker_call(mut t: Tx,full: Partition,p: RecordPosition,q: Doc) -> Doc fails { Fault } {
+    let plan = authorize_command(t,q)?
+    if plan.retry is .Some(identity) && full.receipts.get_view(identity.key) is .Some(saved) {
+        t.data.receipts.insert(identity.key.clone(),saved.to_owned())
+        return execute_authorized(mut t,q,move plan)?
+    }
+    let ids = delivery_candidates(t,p,q)?
+    if t.op == .ClaimDelivery {
+        for s in full.all("subscription") { put_row(mut t.data,"subscription",s.require("id")?,s) }
+    }
+    for id in ids {
+        let row = full.get("delivery",id)?
+        put_row(mut t.data,"delivery",id,row)
+        if t.op == .CompleteDelivery {
+            let sub = row.require("subscription_id")?
+            put_row(mut t.data,"subscription",sub,full.get("subscription",sub)?)
+        }
+    }
+    validate_delivery_rows(t,p,ids)?
+    execute_authorized(mut t,q,move plan)?
+}
+
+priv fn compare_worker_projection(mut t: Tx,op: Operation,q: Doc) -> Doc fails { Fault } {
+    let p = worker_checkpoint(t)?
+    let selected = Tx { who:t.who.clone(),tenant:t.tenant.clone(),directory:t.directory.clone(),
+        secret:t.secret.clone(),op,now:t.now }
+    selected.data.archived = record_prefix(p)
+    let whole = t.clone()
+    let expected = try commit_test(mut whole,op,q)
+    let result = try projected_worker_call(mut selected,t.data,p,q)
+    if expected is .Err(e) && result is .Err(actual) && e.status == actual.status && e.code == actual.code &&
+        selected.data.journal.is_empty() { fail e.clone() }
+    let .Ok(want) = expected else { fail conflict("missing projected rejection") }
+    let .Ok(reply) = result else { fail conflict("unexpected projected rejection") }
+    refresh_delivery_index(mut p,selected)?
+    if want.ordered() != reply.ordered() || whole.seq() != selected.seq() || whole.head() != selected.head() ||
+        p.jobs != delivery_index(whole.data)? { fail conflict("delivery projection diverged") }
+    t = whole
+    want
+}
+
+@derive(Copy)
+priv struct RecordDeliveryModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordDeliveryAction { Advance, Discard, StalePeer, Suspend, Late, Replay, Restart }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DeliveryStage { Ready, FirstLease, Deferred, SecondLease, Backoff, Retry, Replacement, Finished, Broken }
+
+priv fn record_delivery_step(stage: DeliveryStage,a: RecordDeliveryAction) -> DeliveryStage fails { Fault } {
+    if a == .Restart { return .Ready }
+    let t = queued_alarms(2)?
+    let hub = t.all("subscription")[0]
+    let ask = alarm_destinations(hub)?
+    let active = Doc {}
+    let saved = Doc {}
+    let report = Doc {}
+    // Rebuild one reachable prefix. The first job retries after the second
+    // succeeds. Lose its next lease and let another actor claim at expiry.
+    for from in DeliveryStage.values() {
+        if from == stage && !(a is .Advance | .Discard) { break }
+        let (actor,op,next) = match from {
+            .Ready => ("day",Operation.ClaimDelivery,DeliveryStage.FirstLease)
+            .FirstLease => ("day",Operation.CompleteDelivery,DeliveryStage.Deferred)
+            .Deferred => ("night",Operation.ClaimDelivery,DeliveryStage.SecondLease)
+            .SecondLease => ("night",Operation.CompleteDelivery,DeliveryStage.Backoff)
+            .Backoff => ("day",Operation.ClaimDelivery,DeliveryStage.Retry)
+            .Retry => ("night",Operation.ClaimDelivery,DeliveryStage.Replacement)
+            .Replacement => ("night",Operation.CompleteDelivery,DeliveryStage.Finished)
+            .Finished | .Broken => return .Broken
+        }
+        if from == .Backoff { t.now += 5 }
+        if from == .Retry { t.now = active.read<u64>("next_attempt_at")? }
+        t.who = record_worker(actor)
+        let code: u64 = if from == .FirstLease { 0 } else { 204 }
+        let q = if op == .ClaimDelivery { ask.clone() } else { delivery_report(active,code) }
+        if from == .FirstLease { q.set("idempotency_key","deferred"); report = q.clone() }
+        if from == stage {
+            let trial = t.clone()
+            let _ = compare_worker_projection(mut trial,op,q)?
+            if trial.seq() != t.seq()+1 { return .Broken }
+            return if a == .Discard { stage } else { next }
+        }
+        let reply = commit_test(mut t,op,q)?
+        if op == .ClaimDelivery { active = reply.child("delivery") }
+        if from == .FirstLease { saved = reply.clone() }
+    }
+    if stage == .Finished && !delivery_index(t.data)?.is_empty() { return .Broken }
+    let before = std.json.encode(t.data)
+    match a {
+        .StalePeer => {
+            let reply = compare_worker_projection(mut t,.ClaimDelivery,alarm_destinations(hub,true)?)?
+            if !reply.flag("idle") || reply.num("unavailable") != 1 { return .Broken }
+        }
+        .Late => {
+            t.now = active.read<u64>("next_attempt_at")?
+            let result = try compare_worker_projection(mut t,.CompleteDelivery,delivery_report(active,204))
+            if !(result is .Err(e) && e.status == 403) { return .Broken }
+        }
+        .Replay => {
+            t.who = record_worker("day")
+            let reply = compare_worker_projection(mut t,.CompleteDelivery,report)?
+            if reply.ordered() != saved.ordered() { return .Broken }
+        }
+        .Suspend => {
+            t.who = record_worker("day")
+            t.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+            let op = if report.has("lease") { Operation.CompleteDelivery } else { Operation.ClaimDelivery }
+            let q = if report.has("lease") { report.clone() } else { ask.clone() }
+            let result = try compare_worker_projection(mut t,op,q)
+            if !(result is .Err(e) && e.status == 403) { return .Broken }
+        }
+        .Advance | .Discard | .Restart => return .Broken
+    }
+    if before != std.json.encode(t.data) { return .Broken }
+    stage
+}
+
+impl verify.Named<RecordDeliveryAction> for RecordDeliveryModel {
+    fn action_name(_m: Self,a: RecordDeliveryAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<DeliveryStage,RecordDeliveryAction> for RecordDeliveryModel {
+    fn init(_m: Self,mut out: Vec<DeliveryStage>) { out.push(.Ready) }
+    fn actions(_m: Self,s: DeliveryStage,mut out: Vec<RecordDeliveryAction>) {
+        if s == .Finished { out.push(.Restart) } else { out.push(.Advance); out.push(.Discard) }
+        out.push(.StalePeer)
+        out.push(.Suspend)
+        if s is .FirstLease | .SecondLease | .Retry | .Replacement { out.push(.Late) }
+        if !(s is .Ready | .FirstLease) { out.push(.Replay) }
+    }
+    fn step(_m: Self,s: DeliveryStage,a: RecordDeliveryAction) -> Option<DeliveryStage> {
+        .Some(record_delivery_step(s,a) ?? DeliveryStage.Broken)
+    }
+    fn check(_m: Self,s: DeliveryStage,mut errors: Vec<verify.FailureId>) {
+        if s == .Broken { errors.push(verify.FailureId.invariant("worker",.Custom("queue and delivery transaction differ"))) }
+    }
+}
+
+test "model: an active alarm queue and a complete worker partition agree through replacement and replay" {
+    let spec = verify.spec<RecordDeliveryModel,DeliveryStage,RecordDeliveryAction>(RecordDeliveryModel {})
+    let run = spec.try_explore(.{ name:"record deliveries",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 8 && run.space.generated_edges() == 41
+}

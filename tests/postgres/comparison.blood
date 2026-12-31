@@ -1,0 +1,102 @@
+namespace openmsp
+
+priv struct AlarmSessions {
+    priv local: Server
+    priv config: openmsp.postgres.Config
+}
+
+priv fn paired_alarm(stores: AlarmSessions,who: Principal,op: Operation,q: Doc) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = stores.local
+    let expected = run_command(s.path,s.secret,who,op,q)?
+    let stored = run_record_alarm(stores.config,s.secret,who,op,q)?
+    assert stored.ordered() == expected.ordered()
+    stored
+}
+
+priv fn rejected_alarm(stores: AlarmSessions,who: Principal,op: Operation,q: Doc,status: u64)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = stores.local
+    let .Err(expected) = try run_command(s.path,s.secret,who,op,q) else { fail conflict("v25 accepted a rejected command") }
+    assert expected.status == status
+    let result = try run_record_alarm(stores.config,s.secret,who,op,q)
+    assert result is .Err(e) && e.status == status && e.code == expected.code && e.message == expected.message
+}
+
+priv fn alarm_session_views(stores: AlarmSessions,owner: Principal,id: str) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let detail = field("tenant_id","acme")
+    detail.set("alarm_id",id)
+    let current = paired_alarm(stores,owner,.GetAlarm,detail)?
+    let q = field("tenant_id","acme")
+    let page = field("page_size",2u64)
+    q.put("page",page)
+    let first = paired_alarm(stores,owner,.ListAlarms,q)?
+    assert first.child("page").num("total_count") == 3 && first.items("alarms").len() == 2
+    page.set("page_token",first.child("page").require("next_page_token")?)
+    q.put("page",page)
+    let last = paired_alarm(stores,owner,.ListAlarms,q)?
+    let tail = last.items("alarms")
+    assert tail.len() == 1 && !last.child("page").has("next_page_token")
+    let filter = field("tenant_id","acme")
+    filter.set("work_item_id",current.child("alarm").require("work_item_id")?)
+    let related = paired_alarm(stores,owner,.ListAlarms,filter)?.items("alarms")
+    assert related.len() == 2 && related[0].ordered() == current.child("alarm").ordered()
+    assert related[1].ordered() == tail[0].ordered() && related[1].text("id") != id
+    current
+}
+
+priv fn compare_alarm_sessions(stores: AlarmSessions,responder: Principal,imported: Doc,prior: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sim.ClockCtrl,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let owner = stores.local.keys.get(TEST_OWNER) ?? fail missing("test owner")
+    let requester = stores.local.keys.get(TEST_CLIENT) ?? fail missing("test requester")
+    let foreign = Principal { tenant:"west",actor:responder.actor.clone(),role:.Operator }
+    let id = imported.require("alarm_id")?
+    let before = alarm_session_views(stores,owner,id)?
+    let read = field("tenant_id","acme")
+    read.set("alarm_id",id)
+    let idle = imported.clone()
+    idle.set("idempotency_key","stay-open")
+    let unchanged = paired_alarm(stores,responder,.AcknowledgeAlarm,idle)?
+    assert unchanged.ordered() == before.ordered()
+    let claim = idle.clone()
+    claim.set("idempotency_key","claim")
+    claim.toggle("acknowledged",true)
+    let malformed = claim.clone()
+    malformed.set("acknowledged","true")
+    rejected_alarm(stores,responder,.AcknowledgeAlarm,malformed,400)?
+    let invalid_zone = claim.clone()
+    invalid_zone.set("iana_timezone"," ")
+    rejected_alarm(stores,responder,.AcknowledgeAlarm,invalid_zone,400)?
+    for actor in [requester.clone(),foreign.clone()] {
+        rejected_alarm(stores,actor,.GetAlarm,read,403)?
+        rejected_alarm(stores,actor,.AcknowledgeAlarm,claim,403)?
+    }
+    assert paired_alarm(stores,responder,.GetAlarm,read)?.ordered() == before.ordered()
+
+    let accepted = paired_alarm(stores,responder,.AcknowledgeAlarm,claim)?
+    let row = accepted.child("alarm")
+    assert row.num("version") == 2 && row.text("ack_actor_pseudonym_id") == responder.actor
+    assert row.text("ack_state") == "ACKNOWLEDGED" && row.require("ack_at")? == row.require("updated_at")?
+    let start = before.child("consistency").read<u64>("jetstream_seq")?
+    assert accepted.child("audit_seal").num("tenant_seq") == start+2
+    let after = alarm_session_views(stores,owner,id)?
+    assert after.child("alarm").ordered() == row.ordered()
+    assert after.child("consistency").num("jetstream_seq") == start+2
+
+    std.sim.ClockCtrl.advance(3000000000)
+    let stale = claim.clone()
+    stale.set("idempotency_key","new-at-old-version")
+    rejected_alarm(stores,responder,.AcknowledgeAlarm,stale,409)?
+    let conflict = claim.clone()
+    conflict.number("expected_version",2)
+    conflict.toggle("acknowledged",false)
+    rejected_alarm(stores,responder,.AcknowledgeAlarm,conflict,409)?
+    rejected_alarm(stores,requester,.AcknowledgeAlarm,claim,403)?
+    rejected_alarm(stores,foreign,.AcknowledgeAlarm,claim,403)?
+    assert paired_alarm(stores,responder,.AcknowledgeAlarm,imported)?.ordered() == prior.ordered()
+    assert paired_alarm(stores,responder,.AcknowledgeAlarm,idle)?.ordered() == unchanged.ordered()
+    assert paired_alarm(stores,responder,.AcknowledgeAlarm,claim)?.ordered() == accepted.ordered()
+    assert paired_alarm(stores,owner,.GetAlarm,read)?.ordered() == after.ordered()
+    verify_alarm_recovery(stores,responder,accepted,claim)?
+}

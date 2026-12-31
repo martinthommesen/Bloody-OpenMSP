@@ -1,0 +1,84 @@
+namespace openmsp
+
+priv const ALARM_HUBS: str = "TMF642 deliveries"
+priv const MAX_ALARM_HUBS: u64 = 128
+
+priv fn add_member(mut db: openmsp.postgres.Session,secret: str,tenant: str,mut sizes: Map<str,u64>,
+    selection: str,row: RecordLocation) needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let index = record_location(secret,tenant,RecordKey { family:"selection",id:selection.clone() })
+    let position = sizes.get(selection) ?? 0
+    if position >= 9223372036854775807 || (selection == ALARM_HUBS && position >= MAX_ALARM_HUBS) {
+        fail conflict("selection exceeds qualification bounds")
+    }
+    let tag = member_binding(secret,index,position,row)
+    let result = openmsp.postgres.query(mut db,
+        c"INSERT INTO work.members(tenant,selection,position,family,row_id,binding) VALUES($1,$2,$3::bigint,$4,$5,$6) RETURNING binding",
+        [index.scope.clone(),index.id.clone(),"$position",row.family.clone(),row.id.clone(),tag.clone()],1,1)?
+    if result.len() != 1 || result[0][0] != tag { fail conflict("selection member not recorded") }
+    sizes.insert(selection.clone(),position+1)
+}
+
+priv fn member_count(mut db: openmsp.postgres.Session,secret: str,tenant: str,index: RecordLocation)
+    -> Option<u64> needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let .Some(record) = lookup_record(mut db,index)? else { return .None }
+    let count = decrypt<u64>(secret,tenant,record_binding(index,0),record.box)?
+    if record.revision != 0 || count > 9223372036854775807 { fail conflict("invalid selection length") }
+    .Some(count)
+}
+
+priv fn read_members(mut db: openmsp.postgres.Session,secret: str,tenant: str,index: RecordLocation,
+    family: str,lo: u64,hi: u64) -> Vec<Doc> needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    if lo > hi || hi > 9223372036854775807 || hi-lo > 500 { fail conflict("invalid record range") }
+    if lo == hi { return [] }
+    // Bind all three key columns per member. Without the correlated limit,
+    // PostgreSQL 18 can scan the whole collection once per returned member.
+    // Keep even 500 inline envelopes and their keys below 8 MiB before
+    // libpq buffers the result. Empty text cannot be a stored envelope.
+    // Fetch larger records individually in the same serializable snapshot.
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT m.position::text,m.row_id,m.binding,r.revision::text,CASE WHEN octet_length(r.sealed) <= 16384 THEN r.sealed ELSE '' END FROM work.members m CROSS JOIN LATERAL (SELECT revision,sealed FROM work.records WHERE tenant=m.tenant AND family=m.family AND row_id=m.row_id LIMIT 1) r WHERE m.tenant=$1 AND m.selection=$2 AND m.family=$3 AND m.position >= $4::bigint AND m.position < $5::bigint ORDER BY m.position LIMIT 500",
+        [index.scope.clone(),index.id.clone(),family.clone(),"$lo","$hi"],5,hi-lo)?
+    if rows.len() != hi-lo { fail conflict("incomplete record page") }
+    let result: Vec<Doc> = []
+    for values in rows {
+        let address = RecordLocation { scope:index.scope.clone(),family:family.clone(),id:values[1].clone() }
+        let position = std.num.parse_u64(values[0]) ?? fail conflict("invalid record position")
+        if !validate_member(secret,index,address,lo+result.len(),position,values[2]) {
+            fail conflict("misplaced selection member")
+        }
+        let record = if values[4].is_empty() {
+            let large = lookup_record(mut db,address)? ?? fail conflict("missing referenced record")
+            if "${large.revision}" != values[3] { fail conflict("unexpected record revision") }
+            large
+        } else { read_sealed(values[3],values[4])? }
+        result.push(read_document(secret,tenant,address,record)?)
+    }
+    result
+}
+
+priv fn indexed_alarms(mut db: openmsp.postgres.Session,t: Tx,q: Doc)
+    -> Doc needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let selector = alarm_filter(t,q)?
+    let index = record_location(t.secret,t.tenant,RecordKey { family:"selection",id:alarm_filter_address(selector) })
+    let total = member_count(mut db,t.secret,t.tenant,index)? ?? 0
+    let (lo,hi,meta) = page_range(q,total)?
+    let rows = read_members(mut db,t.secret,t.tenant,index,"alarm",lo,hi)?
+    for row in rows {
+        if !selector.accepts(row) { fail conflict("alarm no longer matches the selection") }
+    }
+    let reply = field("alarms",rows)
+    reply.put("page",meta)
+    reply.put("consistency",current_position(t))
+    reply
+}
+
+priv fn read_alarm_hubs(mut db: openmsp.postgres.Session,mut t: Tx)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let index = record_location(t.secret,t.tenant,RecordKey { family:"selection",id:ALARM_HUBS.clone() })
+    let count = member_count(mut db,t.secret,t.tenant,index)? ?? fail conflict("missing alarm subscription count")
+    if count > MAX_ALARM_HUBS { fail conflict("too many alarm subscriptions for qualification") }
+    for row in read_members(mut db,t.secret,t.tenant,index,"subscription",0,count)? {
+        if !alarm_hub(row) { fail conflict("inconsistent alarm subscription") }
+        put_row(mut t.data,"subscription",row.require("id")?,row)
+    }
+}

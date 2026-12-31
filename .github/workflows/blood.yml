@@ -392,10 +392,278 @@ jobs:
           timeout --kill-after=5s 120s blood pkg fetch
           git diff --exit-code -- package.lock
       - name: Qualify source-built PostgreSQL 18.7 server runtime
+        env: &postgres-timezone-guard
+          OPENMSP_TIMEZONE_GUARD: |
+            set -euo pipefail
+            umask 077
+            topology_started=$SECONDS
+            if test "$#" -ne 3; then
+              echo 'PostgreSQL timezone guard requires ROOT PREFIX VERSION.' >&2
+              exit 1
+            fi
+            root="$1"
+            prefix="$2"
+            version="$3"
+            test -n "$root" && test -n "$prefix" || { echo 'PostgreSQL timezone guard requires nonempty ROOT and PREFIX.' >&2; exit 1; }
+            case "$version" in
+              17.12)
+                source_digest=76f36b09780cd03f8d0576d0208813395e01bbc9bd861e9bdeadb4db35721fda
+                topology_digest=4941c42e3a570f36d3124ba21e15c2caa24ff4d04eaf2878cb293ab6a7de0881
+                pin_groups=111
+                pin_paths=364
+                chungking_before_nlink=5
+                ;;
+              18.7)
+                source_digest=76f36b09780cd03f8d0576d0208813395e01bbc9bd861e9bdeadb4db35721fda
+                topology_digest=4941c42e3a570f36d3124ba21e15c2caa24ff4d04eaf2878cb293ab6a7de0881
+                pin_groups=111
+                pin_paths=364
+                chungking_before_nlink=5
+                ;;
+              *)
+                echo "Unsupported PostgreSQL version: $version" >&2
+                exit 1
+                ;;
+            esac
+            test "$prefix" = "$root/$version" || { echo 'Unexpected PostgreSQL timezone prefix.' >&2; exit 1; }
+            hardlink_dir=""
+            hardlink_dir_id=""
+            detach_file=""
+            cleanup_detach() {
+              status=$?
+              trap - EXIT
+              if test -n "${hardlink_dir:-}" && test -n "${hardlink_dir_id:-}" &&
+                  test -d "$hardlink_dir" && test ! -L "$hardlink_dir" &&
+                  test "$(stat -c '%d:%i:%u:%a' -- "$hardlink_dir" 2>/dev/null || true)" = "$hardlink_dir_id"; then
+                if test -n "${detach_file:-}"; then
+                  case "$detach_file" in
+                    "$hardlink_dir"/alias.*) rm -f -- "$detach_file" || true ;;
+                  esac
+                fi
+                rmdir -- "$hardlink_dir" || true
+              fi
+              exit "$status"
+            }
+            trap cleanup_detach EXIT
+            source_tzdata="$root/src/postgresql-$version/src/timezone/data/tzdata.zi"
+            test -f "$source_tzdata" || { echo 'Missing PostgreSQL timezone source data.' >&2; exit 1; }
+            printf '%s  %s\n' "$source_digest" "$source_tzdata" | sha256sum --check || {
+              echo 'PostgreSQL timezone source data digest mismatch.' >&2
+              exit 1
+            }
+            tzdata="$source_tzdata"
+            tzlinks="$root/logs/tzdata-links-$version"
+            if grep '^L ' -- "$tzdata" > "$tzlinks"; then
+              :
+            else
+              status=$?
+              test "$status" -eq 1 || { echo 'PostgreSQL timezone link discovery failed.' >&2; exit 1; }
+            fi
+            tzmembers="$root/logs/tzdata-members-$version"
+            : > "$tzmembers"
+            while read -r kind target link extra; do
+              if test "$kind" != L || test -z "$target" || test -z "$link" || test -n "${extra:-}"; then
+                echo 'Malformed PostgreSQL timezone link data.' >&2
+                exit 1
+              fi
+              case "$target" in *[[:space:]]*) echo 'Unexpected PostgreSQL timezone link target.' >&2; exit 1 ;; esac
+              case "$link" in *[[:space:]]*) echo 'Unexpected PostgreSQL timezone link path.' >&2; exit 1 ;; esac
+              printf '%s\t%s\n%s\t%s\n' "$target" "$target" "$target" "$link" >> "$tzmembers"
+            done < "$tzlinks"
+            LC_ALL=C sort -u "$tzmembers" > "$root/logs/tzdata-members-$version.sorted" || {
+              echo 'PostgreSQL timezone link sorting failed.' >&2
+              exit 1
+            }
+            expected="$root/logs/tzdata-groups-$version"
+            : > "$expected"
+            current=""
+            count=0
+            line=""
+            expected_groups=0
+            expected_paths=0
+            while IFS=$'\t' read -r target member; do
+              expected_paths=$((expected_paths + 1))
+              if test "$target" != "$current"; then
+                if test -n "$current"; then
+                  printf '%s %s\n' "$count" "$line" >> "$expected"
+                  expected_groups=$((expected_groups + 1))
+                fi
+                current="$target"
+                count=1
+                line="$member"
+              else
+                count=$((count + 1))
+                line="$line $member"
+              fi
+            done < "$root/logs/tzdata-members-$version.sorted"
+            if test -n "$current"; then
+              printf '%s %s\n' "$count" "$line" >> "$expected"
+              expected_groups=$((expected_groups + 1))
+            fi
+            LC_ALL=C sort "$expected" -o "$expected" || { echo 'PostgreSQL timezone group sorting failed.' >&2; exit 1; }
+            expected_digest=$(sha256sum "$expected" | cut -d' ' -f1) || {
+              echo 'PostgreSQL timezone topology digest failed.' >&2
+              exit 1
+            }
+            hardlinks="$root/logs/hardlinks-$version"
+            find -P "$root" -type f -links +1 -print0 > "$hardlinks" || {
+              echo 'PostgreSQL hard-link discovery failed.' >&2
+              exit 1
+            }
+            bad_links=$(find -P "$root" -type f -links +1 \
+              \( ! -uid "$EUID" -o ! -path "$prefix/share/postgresql/timezone/*" \) -print -quit) || {
+              echo 'PostgreSQL hard-link discovery failed.' >&2
+              exit 1
+            }
+            test -z "$bad_links" || {
+              echo "Unexpected PostgreSQL hard link at $bad_links ($(stat -c 'uid=%u mode=%a type=%F links=%h' -- "$bad_links" 2>/dev/null || echo 'stat unavailable'))" >&2
+              exit 1
+            }
+            actual_members="$root/logs/hardlink-members-$version"
+            hardlink_before="$root/logs/hardlink-before-$version"
+            : > "$actual_members"
+            : > "$hardlink_before"
+            while IFS= read -r -d '' link; do
+              case "$link" in
+                *$'\n'*|*$'\t'*|*' '*) echo "Unexpected whitespace in PostgreSQL hard-link path: $link" >&2; exit 1 ;;
+              esac
+              test -f "$link" && test ! -L "$link" || { echo "Unexpected PostgreSQL hard-link type at $link." >&2; exit 1; }
+              info=$(stat -c '%d:%i %h %u %a' -- "$link") || {
+                echo "Cannot stat PostgreSQL hard link at $link." >&2
+                exit 1
+              }
+              IFS=' ' read -r inode nlink owner mode <<< "$info" || {
+                echo "Malformed PostgreSQL hard-link stat at $link." >&2
+                exit 1
+              }
+              test "$owner:$mode" = "$EUID:600" || {
+                echo "Unexpected PostgreSQL hard-link identity or mode at $link ($owner:$mode)." >&2
+                exit 1
+              }
+              printf 'regular:%s:%s:%s %s\n' "$owner" "$mode" "$nlink" "$link" >> "$hardlink_before" || {
+                echo 'PostgreSQL hard-link snapshot failed.' >&2
+                exit 1
+              }
+              printf '%s %s %s\n' "$inode" "$nlink" "${link#"$prefix/share/postgresql/timezone/"}" || exit 1
+            done < "$hardlinks" | LC_ALL=C sort > "$actual_members" || {
+              echo 'PostgreSQL hard-link accounting failed.' >&2
+              exit 1
+            }
+            actual="$root/logs/hardlink-groups-$version"
+            : > "$actual"
+            current=""
+            expected_links=0
+            count=0
+            line=""
+            actual_groups=0
+            actual_paths=0
+            while read -r inode nlink path; do
+              actual_paths=$((actual_paths + 1))
+              if test "$inode" != "$current"; then
+                if test -n "$current"; then
+                  test "$count" -eq "$expected_links" || {
+                    echo "Unaccounted PostgreSQL hard link for inode $current (found $count of $expected_links)." >&2
+                    exit 1
+                  }
+                  printf '%s %s\n' "$count" "$line" >> "$actual"
+                  actual_groups=$((actual_groups + 1))
+                fi
+                current="$inode"
+                expected_links="$nlink"
+                count=1
+                line="$path"
+              else
+                count=$((count + 1))
+                line="$line $path"
+              fi
+            done < "$actual_members"
+            if test -n "$current"; then
+              test "$count" -eq "$expected_links" || {
+                echo "Unaccounted PostgreSQL hard link for inode $current (found $count of $expected_links)." >&2
+                exit 1
+              }
+              printf '%s %s\n' "$count" "$line" >> "$actual"
+              actual_groups=$((actual_groups + 1))
+            fi
+            LC_ALL=C sort "$actual" -o "$actual" || { echo 'PostgreSQL hard-link group sorting failed.' >&2; exit 1; }
+            actual_digest=$(sha256sum "$actual" | cut -d' ' -f1) || {
+              echo 'PostgreSQL hard-link topology digest failed.' >&2
+              exit 1
+            }
+            test "$actual_digest" = "$expected_digest" || {
+              echo "Unexpected PostgreSQL timezone hard-link topology (expected $expected_digest, found $actual_digest)." >&2
+              exit 1
+            }
+            hardlink_tmp="$root/logs/detach-$version"
+            mkdir -m 0700 -- "$hardlink_tmp" || { echo 'Cannot create PostgreSQL hard-link detach directory.' >&2; exit 1; }
+            hardlink_tmp_info=$(stat -c '%d:%i:%u:%a' -- "$hardlink_tmp") || { echo 'Unexpected PostgreSQL hard-link detach directory.' >&2; exit 1; }
+            IFS=: read -r hardlink_tmp_dev hardlink_tmp_ino hardlink_tmp_owner hardlink_tmp_mode <<< "$hardlink_tmp_info" || { echo 'Unexpected PostgreSQL hard-link detach directory.' >&2; exit 1; }
+            test "$hardlink_tmp_owner:$hardlink_tmp_mode" = "$EUID:700" || { echo 'Unexpected PostgreSQL hard-link detach directory.' >&2; exit 1; }
+            hardlink_dir="$hardlink_tmp"
+            hardlink_dir_id="$hardlink_tmp_dev:$hardlink_tmp_ino:$hardlink_tmp_owner:$hardlink_tmp_mode"
+            declare -A hardlink_keepers=()
+            while IFS= read -r -d '' link; do
+              inode=$(stat -c '%d:%i' -- "$link") || { echo "Cannot stat PostgreSQL hard link at $link." >&2; exit 1; }
+              if test -z "${hardlink_keepers[$inode]+present}"; then
+                hardlink_keepers[$inode]="$link"
+              else
+                keeper="${hardlink_keepers[$inode]}"
+                tmp=$(mktemp "$hardlink_tmp/alias.XXXXXXXX") || { echo 'Cannot create PostgreSQL hard-link copy.' >&2; exit 1; }
+                detach_file="$tmp"
+                cp --preserve=mode -- "$keeper" "$tmp" || { echo "Cannot copy PostgreSQL hard link at $link." >&2; exit 1; }
+                cmp -s -- "$keeper" "$tmp" || { echo "PostgreSQL hard-link copy differs at $link." >&2; exit 1; }
+                test "$(stat -c '%u:%a' -- "$tmp")" = "$EUID:600" || { echo "Unexpected PostgreSQL hard-link copy at $link." >&2; exit 1; }
+                mv -fT -- "$tmp" "$link" || { echo "Cannot detach PostgreSQL hard link at $link." >&2; exit 1; }
+                detach_file=""
+              fi
+            done < "$hardlinks"
+            unset hardlink_keepers
+            rmdir -- "$hardlink_tmp" || { echo 'Cannot remove PostgreSQL hard-link detach directory.' >&2; exit 1; }
+            hardlink_dir=""
+            hardlink_dir_id=""
+            hardlink_tmp=""
+            hardlink_report="$root/logs/hardlink-report-$version"
+            {
+              printf 'PostgreSQL timezone hard-link topology: expected=%s actual=%s expected_groups=%s expected_paths=%s actual_groups=%s actual_paths=%s\n' \
+                "$expected_digest" "$actual_digest" "$expected_groups" "$expected_paths" "$actual_groups" "$actual_paths"
+              while read -r count members; do
+                printf 'PostgreSQL timezone hard-link group: %s %s\n' "$count" "$members"
+              done < "$actual"
+            } > "$hardlink_report" || { echo 'PostgreSQL hard-link report failed.' >&2; exit 1; }
+            cat -- "$hardlink_report" >&2
+            chungking="$prefix/share/postgresql/timezone/Asia/Chungking"
+            test -f "$chungking" || { echo 'Missing PostgreSQL timezone alias Asia/Chungking.' >&2; exit 1; }
+            test ! -L "$chungking" || { echo 'PostgreSQL timezone alias Asia/Chungking is a link.' >&2; exit 1; }
+            after=$(stat -c '%u:%a:%h' -- "$chungking") || { echo 'Cannot stat PostgreSQL timezone alias Asia/Chungking.' >&2; exit 1; }
+            IFS=: read -r after_owner after_mode after_nlink <<< "$after" || { echo 'Malformed PostgreSQL timezone alias after detach.' >&2; exit 1; }
+            test "$after_owner:$after_mode:$after_nlink" = "$EUID:600:1" || { echo "Unexpected PostgreSQL timezone alias after detach ($after)." >&2; exit 1; }
+            before=""
+            while read -r meta path; do
+              if test "$path" = "$chungking"; then
+                before="$meta"
+                break
+              fi
+            done < "$hardlink_before"
+            IFS=: read -r before_type before_owner before_mode before_nlink <<< "$before" || { echo 'Malformed PostgreSQL timezone alias before detach.' >&2; exit 1; }
+            test "$before_type:$before_owner:$before_mode:$before_nlink" = "regular:$EUID:600:$chungking_before_nlink" || { echo "Unexpected PostgreSQL timezone alias before detach (${before:-missing})." >&2; exit 1; }
+            grep -F -x -- 'PostgreSQL timezone hard-link group: 5 Asia/Chongqing Asia/Chungking Asia/Harbin Asia/Shanghai PRC' "$hardlink_report" >/dev/null || { echo 'Unexpected PostgreSQL timezone alias membership.' >&2; exit 1; }
+            grep -F -x -- "PostgreSQL timezone hard-link topology: expected=$topology_digest actual=$topology_digest expected_groups=$pin_groups expected_paths=$pin_paths actual_groups=$pin_groups actual_paths=$pin_paths" "$hardlink_report" >/dev/null || { echo 'Unexpected PostgreSQL timezone hard-link topology report.' >&2; exit 1; }
+            printf 'PostgreSQL timezone alias before detach: type=%s owner=%s mode=%s nlink=%s path=%s\n' \
+              "$before_type" "$before_owner" "$before_mode" "$before_nlink" "$chungking" >&2
+            printf 'PostgreSQL timezone alias after detach: type=regular owner=%s mode=%s nlink=%s path=%s\n' \
+              "$after_owner" "$after_mode" "$after_nlink" "$chungking" >&2
+            printf 'PostgreSQL timezone topology: %ss\n' "$((SECONDS - topology_started))" >&2
         shell: bash
         run: |
           set -euo pipefail
+          guard="$OPENMSP_TIMEZONE_GUARD"
+          readonly guard
+          unset OPENMSP_TIMEZONE_GUARD
           umask 077
+          printf '%s' "$guard" | sha256sum | grep -F -x -- '74bb5e74e574319e89657a79596a57cb51c83c592db9d85c721959afc37f9b9b  -' >/dev/null || {
+            echo 'PostgreSQL timezone guard digest mismatch.' >&2
+            exit 1
+          }
           test "$EUID" -ne 0 || { echo 'Use the unprivileged build account.' >&2; exit 1; }
           test "$UID" = "$EUID" || { echo 'Use the unprivileged build account.' >&2; exit 1; }
           test "$(uname -sm)" = "Linux x86_64" || { echo 'Use Linux x86_64.' >&2; exit 1; }
@@ -663,175 +931,10 @@ jobs:
             phase install "$root/logs/install.log" \
               timeout --kill-after=5s 45s make -s install
           )
-          topology_started=$SECONDS
-          source_tzdata="$root/src/postgresql-18.7/src/timezone/data/tzdata.zi"
-          test -f "$source_tzdata" || { echo 'Missing PostgreSQL timezone source data.' >&2; exit 1; }
-          printf '%s  %s\n' "76f36b09780cd03f8d0576d0208813395e01bbc9bd861e9bdeadb4db35721fda" "$source_tzdata" | sha256sum --check || {
-            echo 'PostgreSQL timezone source data digest mismatch.' >&2
-            exit 1
-          }
-          tzdata="$source_tzdata"
-          tzlinks="$root/logs/tzdata-links"
-          if grep '^L ' -- "$tzdata" > "$tzlinks"; then
-            :
-          else
-            status=$?
-            test "$status" -eq 1 || { echo 'PostgreSQL timezone link discovery failed.' >&2; exit 1; }
-          fi
-          tzmembers="$root/logs/tzdata-members"
-          : > "$tzmembers"
-          while read -r kind target link extra; do
-            if test "$kind" != L || test -z "$target" || test -z "$link" || test -n "${extra:-}"; then
-              echo 'Malformed PostgreSQL timezone link data.' >&2
-              exit 1
-            fi
-            case "$target" in *[[:space:]]*) echo 'Unexpected PostgreSQL timezone link target.' >&2; exit 1 ;; esac
-            case "$link" in *[[:space:]]*) echo 'Unexpected PostgreSQL timezone link path.' >&2; exit 1 ;; esac
-            printf '%s\t%s\n%s\t%s\n' "$target" "$target" "$target" "$link" >> "$tzmembers"
-          done < "$tzlinks"
-          LC_ALL=C sort -u "$tzmembers" > "$root/logs/tzdata-members.sorted" || {
-            echo 'PostgreSQL timezone link sorting failed.' >&2
-            exit 1
-          }
-          expected="$root/logs/tzdata-groups"
-          : > "$expected"
-          current=""
-          count=0
-          line=""
-          expected_groups=0
-          expected_paths=0
-          while IFS=$'\t' read -r target member; do
-            expected_paths=$((expected_paths + 1))
-            if test "$target" != "$current"; then
-              if test -n "$current"; then
-                printf '%s %s\n' "$count" "$line" >> "$expected"
-                expected_groups=$((expected_groups + 1))
-              fi
-              current="$target"
-              count=1
-              line="$member"
-            else
-              count=$((count + 1))
-              line="$line $member"
-            fi
-          done < "$root/logs/tzdata-members.sorted"
-          if test -n "$current"; then
-            printf '%s %s\n' "$count" "$line" >> "$expected"
-            expected_groups=$((expected_groups + 1))
-          fi
-          LC_ALL=C sort "$expected" -o "$expected" || { echo 'PostgreSQL timezone group sorting failed.' >&2; exit 1; }
-          expected_digest=$(sha256sum "$expected" | cut -d' ' -f1) || {
-            echo 'PostgreSQL timezone topology digest failed.' >&2
-            exit 1
-          }
-          hardlinks="$root/logs/hardlinks"
-          find -P "$root" -type f -links +1 -print0 > "$hardlinks" || {
-            echo 'PostgreSQL hard-link discovery failed.' >&2
-            exit 1
-          }
-          bad_links=$(find -P "$root" -type f -links +1 \
-            \( ! -uid "$EUID" -o ! -path "$prefix/share/postgresql/timezone/*" \) -print -quit) || {
-            echo 'PostgreSQL hard-link discovery failed.' >&2
-            exit 1
-          }
-          test -z "$bad_links" || {
-            echo "Unexpected PostgreSQL hard link at $bad_links ($(stat -c 'uid=%u mode=%a type=%F links=%h' -- "$bad_links" 2>/dev/null || echo 'stat unavailable'))" >&2
-            exit 1
-          }
-          actual_members="$root/logs/hardlink-members"
-          hardlink_before="$root/logs/hardlink-before"
-          : > "$actual_members"
-          : > "$hardlink_before"
-          while IFS= read -r -d '' link; do
-            case "$link" in
-              *$'\n'*|*$'\t'*|*' '*) echo "Unexpected whitespace in PostgreSQL hard-link path: $link" >&2; exit 1 ;;
-            esac
-            test -f "$link" && test ! -L "$link" || { echo "Unexpected PostgreSQL hard-link type at $link." >&2; exit 1; }
-            info=$(stat -c '%d:%i %h %u %a' -- "$link") || {
-              echo "Cannot stat PostgreSQL hard link at $link." >&2
-              exit 1
-            }
-            IFS=' ' read -r inode nlink owner mode <<< "$info" || {
-              echo "Malformed PostgreSQL hard-link stat at $link." >&2
-              exit 1
-            }
-            test "$owner:$mode" = "$EUID:600" || {
-              echo "Unexpected PostgreSQL hard-link identity or mode at $link ($owner:$mode)." >&2
-              exit 1
-            }
-            printf 'regular:%s:%s:%s %s\n' "$owner" "$mode" "$nlink" "$link" >> "$hardlink_before" || {
-              echo 'PostgreSQL hard-link snapshot failed.' >&2
-              exit 1
-            }
-            printf '%s %s %s\n' "$inode" "$nlink" "${link#"$prefix/share/postgresql/timezone/"}" || exit 1
-          done < "$hardlinks" | LC_ALL=C sort > "$actual_members" || {
-            echo 'PostgreSQL hard-link accounting failed.' >&2
-            exit 1
-          }
-          actual="$root/logs/hardlink-groups"
-          : > "$actual"
-          current=""
-          expected_links=0
-          count=0
-          line=""
-          actual_groups=0
-          actual_paths=0
-          while read -r inode nlink path; do
-            actual_paths=$((actual_paths + 1))
-            if test "$inode" != "$current"; then
-              if test -n "$current"; then
-                test "$count" -eq "$expected_links" || {
-                  echo "Unaccounted PostgreSQL hard link for inode $current (found $count of $expected_links)." >&2
-                  exit 1
-                }
-                printf '%s %s\n' "$count" "$line" >> "$actual"
-                actual_groups=$((actual_groups + 1))
-              fi
-              current="$inode"
-              expected_links="$nlink"
-              count=1
-              line="$path"
-            else
-              count=$((count + 1))
-              line="$line $path"
-            fi
-          done < "$actual_members"
-          if test -n "$current"; then
-            test "$count" -eq "$expected_links" || {
-              echo "Unaccounted PostgreSQL hard link for inode $current (found $count of $expected_links)." >&2
-              exit 1
-            }
-            printf '%s %s\n' "$count" "$line" >> "$actual"
-            actual_groups=$((actual_groups + 1))
-          fi
-          LC_ALL=C sort "$actual" -o "$actual" || { echo 'PostgreSQL hard-link group sorting failed.' >&2; exit 1; }
-          actual_digest=$(sha256sum "$actual" | cut -d' ' -f1) || {
-            echo 'PostgreSQL hard-link topology digest failed.' >&2
-            exit 1
-          }
-          test "$actual_digest" = "$expected_digest" || {
-            echo "Unexpected PostgreSQL timezone hard-link topology (expected $expected_digest, found $actual_digest)." >&2
-            exit 1
-          }
-          hardlink_tmp="$root/logs/detach"
-          mkdir -m 0700 -- "$hardlink_tmp" || { echo 'Cannot create PostgreSQL hard-link detach directory.' >&2; exit 1; }
-          test "$(stat -c '%u:%a' -- "$hardlink_tmp")" = "$EUID:700" || { echo 'Unexpected PostgreSQL hard-link detach directory.' >&2; exit 1; }
-          declare -A hardlink_keepers=()
-          while IFS= read -r -d '' link; do
-            inode=$(stat -c '%d:%i' -- "$link") || { echo "Cannot stat PostgreSQL hard link at $link." >&2; exit 1; }
-            if test -z "${hardlink_keepers[$inode]+present}"; then
-              hardlink_keepers[$inode]="$link"
-            else
-              keeper="${hardlink_keepers[$inode]}"
-              tmp=$(mktemp "$hardlink_tmp/alias.XXXXXXXX") || { echo 'Cannot create PostgreSQL hard-link copy.' >&2; exit 1; }
-              cp --preserve=mode -- "$keeper" "$tmp" || { echo "Cannot copy PostgreSQL hard link at $link." >&2; exit 1; }
-              cmp -s -- "$keeper" "$tmp" || { echo "PostgreSQL hard-link copy differs at $link." >&2; exit 1; }
-              test "$(stat -c '%u:%a' -- "$tmp")" = "$EUID:600" || { echo "Unexpected PostgreSQL hard-link copy at $link." >&2; exit 1; }
-              mv -fT -- "$tmp" "$link" || { echo "Cannot detach PostgreSQL hard link at $link." >&2; exit 1; }
-            fi
-          done < "$hardlinks"
-          unset hardlink_keepers
-          rmdir -- "$hardlink_tmp" || { echo 'Cannot remove PostgreSQL hard-link detach directory.' >&2; exit 1; }
+          phase timezone "$root/logs/timezone-18.7.log" \
+            timeout --kill-after=5s 30s env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" LC_ALL=C TZ=UTC \
+              bash --noprofile --norc -c "$guard" openmsp-timezone-guard "$root" "$prefix" 18.7
+          cat -- "$root/logs/timezone-18.7.log" >&2
           chmod -R go-rwx -- "$root"
           cd "$repo"
           test -d "$prefix" || { echo 'Missing PostgreSQL prefix.' >&2; exit 1; }
@@ -861,37 +964,6 @@ jobs:
               *) echo "PostgreSQL symlink escapes the private root: $link" >&2; exit 1 ;;
             esac
           done < "$links"
-          hardlink_report="$root/logs/hardlink-report"
-          {
-            printf 'PostgreSQL timezone hard-link topology: expected=%s actual=%s expected_groups=%s expected_paths=%s actual_groups=%s actual_paths=%s\n' \
-              "$expected_digest" "$actual_digest" "$expected_groups" "$expected_paths" "$actual_groups" "$actual_paths"
-            while read -r count members; do
-              printf 'PostgreSQL timezone hard-link group: %s %s\n' "$count" "$members"
-            done < "$actual"
-          } > "$hardlink_report" || { echo 'PostgreSQL hard-link report failed.' >&2; exit 1; }
-          cat -- "$hardlink_report" >&2
-          chungking="$prefix/share/postgresql/timezone/Asia/Chungking"
-          test -f "$chungking" || { echo 'Missing PostgreSQL timezone alias Asia/Chungking.' >&2; exit 1; }
-          test ! -L "$chungking" || { echo 'PostgreSQL timezone alias Asia/Chungking is a link.' >&2; exit 1; }
-          after=$(stat -c '%u:%a:%h' -- "$chungking") || { echo 'Cannot stat PostgreSQL timezone alias Asia/Chungking.' >&2; exit 1; }
-          IFS=: read -r after_owner after_mode after_nlink <<< "$after" || { echo 'Malformed PostgreSQL timezone alias after detach.' >&2; exit 1; }
-          test "$after_owner:$after_mode:$after_nlink" = "$EUID:600:1" || { echo "Unexpected PostgreSQL timezone alias after detach ($after)." >&2; exit 1; }
-          before=""
-          while read -r meta path; do
-            if test "$path" = "$chungking"; then
-              before="$meta"
-              break
-            fi
-          done < "$root/logs/hardlink-before"
-          IFS=: read -r before_type before_owner before_mode before_nlink <<< "$before" || { echo 'Malformed PostgreSQL timezone alias before detach.' >&2; exit 1; }
-          test "$before_type:$before_owner:$before_mode:$before_nlink" = "regular:$EUID:600:5" || { echo "Unexpected PostgreSQL timezone alias before detach (${before:-missing})." >&2; exit 1; }
-          printf 'PostgreSQL timezone alias before detach: type=%s owner=%s mode=%s nlink=%s path=%s\n' \
-            "$before_type" "$before_owner" "$before_mode" "$before_nlink" "$chungking" >&2
-          printf 'PostgreSQL timezone alias after detach: type=regular owner=%s mode=%s nlink=%s path=%s\n' \
-            "$after_owner" "$after_mode" "$after_nlink" "$chungking" >&2
-          grep -F -x -- 'PostgreSQL timezone hard-link group: 5 Asia/Chongqing Asia/Chungking Asia/Harbin Asia/Shanghai PRC' "$hardlink_report" >/dev/null || { echo 'Unexpected PostgreSQL timezone alias membership.' >&2; exit 1; }
-          grep -F -x -- 'PostgreSQL timezone hard-link topology: expected=4941c42e3a570f36d3124ba21e15c2caa24ff4d04eaf2878cb293ab6a7de0881 actual=4941c42e3a570f36d3124ba21e15c2caa24ff4d04eaf2878cb293ab6a7de0881 expected_groups=111 expected_paths=364 actual_groups=111 actual_paths=364' "$hardlink_report" >/dev/null || { echo 'Unexpected PostgreSQL timezone hard-link topology report.' >&2; exit 1; }
-          printf 'PostgreSQL timezone topology: %ss\n' "$((SECONDS - topology_started))" >&2
           phase validator "$root/logs/validator.log" \
             timeout --kill-after=5s 135s env -i \
               PATH="$OPENMSP_TOOLS:/usr/bin:/bin" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
@@ -1523,3 +1595,450 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $binary = if ($IsWindows) { './openmsp.exe' } else { './openmsp' }
           & $binary methods --json | Out-Null
+
+  postgres-recovery:
+    needs: plan
+    if: *full-checks
+    name: PostgreSQL ${{ matrix.source }} to ${{ matrix.target }} recovery qualification
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - source: "17.12"
+            target: "18.7"
+          - source: "18.7"
+            target: "18.7"
+    env:
+      BLOOD_VERSION: "0.0.23"
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      PG_SOURCE_VERSION: ${{ matrix.source }}
+      PG_TARGET_VERSION: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *linux-pinned-blood
+      - name: Fetch locked Blood packages for root and skills
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(command -v blood)" = "$OPENMSP_TOOLS/blood"
+          test -n "${RUNNER_TEMP:-}" || { echo 'Set a private RUNNER_TEMP.' >&2; exit 1; }
+          test "$RUNNER_TEMP" != "/" || { echo 'Set a private RUNNER_TEMP.' >&2; exit 1; }
+          cache=$(mktemp -d "$RUNNER_TEMP/openmsp-pkgs.XXXXXXXX")
+          test -d "$cache" || { echo 'Missing private Blood package cache.' >&2; exit 1; }
+          test ! -L "$cache" || { echo 'Private Blood package cache is a link.' >&2; exit 1; }
+          test "$(stat -c '%u:%a' -- "$cache")" = "$EUID:700" || { echo 'Private Blood package cache has unexpected identity or mode.' >&2; exit 1; }
+          case "$cache" in
+            "$PWD"|"$PWD"/*) echo 'Blood package cache must be outside the checkout.' >&2; exit 1 ;;
+          esac
+          export BLOOD_PKG_CACHE="$cache"
+          echo "BLOOD_PKG_CACHE=$cache" >> "$GITHUB_ENV"
+          timeout --kill-after=5s 120s blood pkg fetch
+          git diff --exit-code -- package.lock
+          (
+            cd .agents/skills
+            timeout --kill-after=5s 120s blood pkg fetch
+            git diff --exit-code -- package.lock
+          )
+      - name: Build sealed PostgreSQL source prefixes and pgcheck runner
+        env: *postgres-timezone-guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          guard="$OPENMSP_TIMEZONE_GUARD"
+          readonly guard
+          unset OPENMSP_TIMEZONE_GUARD
+          umask 077
+          printf '%s' "$guard" | sha256sum | grep -F -x -- '74bb5e74e574319e89657a79596a57cb51c83c592db9d85c721959afc37f9b9b  -' >/dev/null || {
+            echo 'PostgreSQL timezone guard digest mismatch.' >&2
+            exit 1
+          }
+          test "$EUID" -ne 0 || { echo 'Use the unprivileged build account.' >&2; exit 1; }
+          test "$UID" = "$EUID" || { echo 'Use the unprivileged build account.' >&2; exit 1; }
+          test "$(uname -sm)" = "Linux x86_64" || { echo 'Use Linux x86_64.' >&2; exit 1; }
+          account=$(id -un)
+          test "$account" != "root" || { echo 'Use an unprivileged PostgreSQL build account.' >&2; exit 1; }
+          test "$account" != "openmsp" || { echo 'Use an unprivileged PostgreSQL build account.' >&2; exit 1; }
+          [[ $account != pg_* ]] || { echo 'Use an unprivileged PostgreSQL build account.' >&2; exit 1; }
+          [[ $account =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo 'Use an unprivileged PostgreSQL build account.' >&2; exit 1; }
+          test -n "${RUNNER_TEMP:-}" || { echo 'Set a private RUNNER_TEMP.' >&2; exit 1; }
+          test "$RUNNER_TEMP" != "/" || { echo 'Set a private RUNNER_TEMP.' >&2; exit 1; }
+          test -n "${OPENMSP_TOOLS:-}" || { echo 'Use pinned Blood.' >&2; exit 1; }
+          test -x "$OPENMSP_TOOLS/blood" || { echo 'Use pinned Blood.' >&2; exit 1; }
+          test "$(command -v blood)" = "$OPENMSP_TOOLS/blood" || { echo 'Use the pinned Blood executable.' >&2; exit 1; }
+          test -n "${BLOOD_PKG_CACHE:-}" || { echo 'Set a private Blood package cache.' >&2; exit 1; }
+          test -d "$BLOOD_PKG_CACHE" || { echo 'Set a private Blood package cache.' >&2; exit 1; }
+          test ! -L "$BLOOD_PKG_CACHE" || { echo 'Private Blood package cache is a link.' >&2; exit 1; }
+          case "$BLOOD_PKG_CACHE" in
+            "$PWD"|"$PWD"/*) echo 'Blood package cache must be outside the checkout.' >&2; exit 1 ;;
+          esac
+          repo=$PWD
+          case "$PG_SOURCE_VERSION:$PG_TARGET_VERSION" in
+            17.12:18.7|18.7:18.7) ;;
+            *) echo 'Use PostgreSQL 17.12 to 18.7 or 18.7 to 18.7.' >&2; exit 1 ;;
+          esac
+          step_started=$SECONDS
+          root=""
+          root_identity=""
+          root_attempted=false
+          keep=false
+          verify_root_identity() {
+            test -n "${root:-}" || return 1
+            test -n "${root_identity:-}" || return 1
+            test -d "$root" || return 1
+            test ! -L "$root" || return 1
+            current=$(stat -c '%d:%i:%u:%a' -- "$root" 2>/dev/null || true)
+            test "$current" = "$root_identity:700"
+          }
+          cleanup_build_root() {
+            status=$?
+            trap - EXIT HUP INT TERM
+            if test "${keep:-false}" = true; then exit "$status"; fi
+            if test "${root_attempted:-false}" != true; then exit "$status"; fi
+            if test -z "${root:-}"; then
+              echo "Preserve uncertain PostgreSQL recovery build root: mktemp did not return a captured path; no directory was removed. Inspect $RUNNER_TEMP for openmsp-pg-recovery.* directories." >&2
+              exit 1
+            fi
+            if test -z "${root_identity:-}"; then
+              echo "Preserve unverified PostgreSQL recovery build directory at $root" >&2
+              exit 1
+            fi
+            removable=true
+            if ! verify_root_identity; then removable=false; fi
+            if test "$removable" = true; then
+              rm -rf -- "$root" || status=1
+              if test -e "$root" || test -L "$root"; then
+                echo "Preserve unverified PostgreSQL recovery build directory at $root" >&2
+                status=1
+              fi
+            elif test -e "$root" || test -L "$root"; then
+              echo "Preserve unverified PostgreSQL recovery build directory at $root" >&2
+              status=1
+            fi
+            exit "$status"
+          }
+          trap cleanup_build_root EXIT
+          trap 'exit 1' HUP INT TERM
+          root_attempted=true
+          root=$(mktemp -d "$RUNNER_TEMP/openmsp-pg-recovery.XXXXXXXX")
+          root_identity=$(stat -c '%d:%i:%u' -- "$root")
+          echo "PG_RECOVERY_ROOT=$root" >> "$GITHUB_ENV"
+          echo "PG_RECOVERY_ROOT_IDENTITY=$root_identity" >> "$GITHUB_ENV"
+          test -d "$root" || { echo 'Missing private PostgreSQL recovery root.' >&2; exit 1; }
+          test ! -L "$root" || { echo 'Private PostgreSQL recovery root is a link.' >&2; exit 1; }
+          test "$(stat -c '%u:%a' -- "$root")" = "$EUID:700" || { echo 'Private PostgreSQL recovery root has unexpected identity or mode.' >&2; exit 1; }
+          mkdir -m 0700 "$root/src" "$root/logs"
+          check_prerequisites() {
+            command -v bzip2 >/dev/null 2>&1 || {
+              echo 'bzip2 is required to extract the PostgreSQL source archive.' >&2
+              return 1
+            }
+            command -v cc >/dev/null 2>&1 || {
+              echo 'A C compiler is required to probe zlib development headers and library.' >&2
+              return 1
+            }
+            printf '#include <zlib.h>\nint main(void) { return zlibVersion() == 0; }\n' |
+              timeout --kill-after=5s 20s cc -x c - -lz -o "$root/logs/zlib-probe" || {
+                echo 'zlib development headers and library are required (compile/link with -lz failed).' >&2
+                return 1
+              }
+            rm -f -- "$root/logs/zlib-probe"
+          }
+          phase() {
+            local name="$1"
+            local log="$2"
+            shift 2
+            local started=$SECONDS
+            if "$@" > "$log" 2>&1; then
+              printf 'PostgreSQL %s: %ss\n' "$name" "$((SECONDS-started))" >&2
+            else
+              local status=$?
+              printf 'PostgreSQL %s failed after %ss (exit %s)\n' "$name" "$((SECONDS-started))" "$status" >&2
+              if test -f "$log"; then tail -n 40 -- "$log" >&2 || true; fi
+              return "$status"
+            fi
+          }
+          phase prerequisites "$root/logs/prerequisites.log" check_prerequisites
+          # Top-level jobs only: src/Makefile .NOTPARALLEL keeps the source build serial.
+          make_jobs=$(nproc)
+          make_jobs=$(( make_jobs > 4 ? 4 : make_jobs ))
+          verify_private_tool() {
+            local tool="$1"
+            test -f "$tool" || return 1
+            test -x "$tool" || return 1
+            test ! -L "$tool" || return 1
+            local resolved
+            resolved=$(readlink -f -- "$tool" 2>/dev/null) || return 1
+            test "$resolved" = "$tool" || return 1
+            case "$resolved" in
+              "$root"/*) ;;
+              *) return 1 ;;
+            esac
+            test -f "$resolved" || return 1
+            test ! -L "$resolved" || return 1
+            local identity
+            identity=$(stat -c '%u:%a' -- "$resolved" 2>/dev/null || true)
+            test "$identity" = "$EUID:700" || return 1
+            printf '%s\n' "$resolved"
+          }
+          run_private_tool() {
+            local tool="$1"
+            local out="$2"
+            local err="$3"
+            shift 3
+            test -d "$root/logs" || return 1
+            test ! -L "$root/logs" || return 1
+            test "$(readlink -f -- "$root/logs" 2>/dev/null)" = "$root/logs" || return 1
+            test "$(stat -c '%u:%a' -- "$root/logs" 2>/dev/null || true)" = "$EUID:700" || return 1
+            rm -f -- "$out" "$err" || return 1
+            local status=0
+            timeout --kill-after=5s 5s env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC HOME="$root" TMPDIR="$root" \
+              "$tool" "$@" > "$out" 2> "$err" || status=$?
+            if test "$status" -ne 0 || test -s "$err"; then
+              rm -f -- "$out" "$err" || true
+              return 1
+            fi
+            return 0
+          }
+          verify_pg_config() {
+            local pg_config
+            pg_config=$(verify_private_tool "$prefix/bin/pg_config") || return 1
+            local out="$root/logs/pg_config-version.out"
+            local err="$root/logs/pg_config-version.err"
+            run_private_tool "$pg_config" "$out" "$err" --version || return 1
+            local ok=true
+            if ! printf 'PostgreSQL %s\n' "$version" | cmp -s - "$out"; then ok=false; fi
+            rm -f -- "$out" "$err" || ok=false
+            test "$ok" = true
+          }
+          read_pg_config_libdir() {
+            local pg_config
+            pg_config=$(verify_private_tool "$prefix/bin/pg_config") || return 1
+            local out="$root/logs/pg_config-libdir.out"
+            local err="$root/logs/pg_config-libdir.err"
+            run_private_tool "$pg_config" "$out" "$err" --libdir || return 1
+            local ok=true
+            if ! printf '%s/lib\n' "$prefix" | cmp -s - "$out"; then ok=false; fi
+            rm -f -- "$out" "$err" || ok=false
+            if test "$ok" != true; then return 1; fi
+            printf '%s\n' "$prefix/lib"
+          }
+          build_version() {
+            local version="$1"
+            local digest
+          case "$version" in
+            17.12) digest=9cf136a703d8ee2f83465c43be4e9e8e7930c82b0bfba13be7e2537be769ac55 ;;
+            18.7) digest=441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd ;;
+            *) echo "Unsupported PostgreSQL source version: $version" >&2; return 1 ;;
+          esac
+          archive="$root/src/postgresql-$version.tar.bz2"
+            local source="$root/src/postgresql-$version"
+            local prefix="$root/$version"
+            phase "download-$version" "$root/logs/download-$version.log" \
+              timeout --kill-after=5s 90s curl --disable --fail --silent --show-error --location --proto '=https' \
+                --connect-timeout 20 --max-time 75 --retry 2 --retry-delay 2 --retry-max-time 90 \
+                --max-filesize 67108864 --output "$archive" \
+                "https://ftp.postgresql.org/pub/source/v$version/postgresql-$version.tar.bz2"
+            test "$(wc -c < "$archive")" -le 67108864
+            echo "$digest  $archive" | sha256sum --check
+            phase "extract-$version" "$root/logs/extract-$version.log" \
+              timeout --kill-after=5s 45s tar -xjf "$archive" -C "$root/src"
+            (
+              trap - EXIT HUP INT TERM
+              cd "$source"
+              phase "configure-$version" "$root/logs/configure-$version.log" \
+                timeout --kill-after=5s 90s ./configure --prefix="$prefix" --without-readline --without-icu --with-ssl=openssl
+              phase "make-$version" "$root/logs/make-$version.log" \
+                timeout --kill-after=10s 420s make -s -j"$make_jobs"
+              phase "install-$version" "$root/logs/install-$version.log" \
+                timeout --kill-after=5s 45s make -s install
+            )
+            phase "timezone-$version" "$root/logs/timezone-$version.log" \
+              timeout --kill-after=5s 30s env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" LC_ALL=C TZ=UTC \
+                bash --noprofile --norc -c "$guard" openmsp-timezone-guard "$root" "$prefix" "$version"
+            cat -- "$root/logs/timezone-$version.log" >&2
+            chmod -R go-rwx -- "$prefix"
+            cd "$repo"
+            test -d "$prefix" || { echo 'Missing PostgreSQL prefix.' >&2; exit 1; }
+            test ! -L "$prefix" || { echo 'PostgreSQL prefix is a link.' >&2; exit 1; }
+            test "$(stat -c '%u:%a' -- "$prefix")" = "$EUID:700" || { echo 'PostgreSQL prefix has unexpected identity or mode.' >&2; exit 1; }
+            test -f "$prefix/bin/pg_config" || { echo 'Missing pg_config.' >&2; exit 1; }
+            test -x "$prefix/bin/pg_config" || { echo 'pg_config is not executable.' >&2; exit 1; }
+            local bad
+            bad=$(find -P "$prefix" \
+              \( ! -uid "$EUID" -o ! \( -type d -o -type f -o -type l \) \
+                 -o \( -type d ! -perm 0700 \) \
+                 -o \( -type f ! -links 1 \) \
+                 -o \( -type f ! -perm 0600 ! -perm 0700 \) \
+              \) -print -quit) || {
+              echo 'PostgreSQL tree discovery failed.' >&2
+              exit 1
+            }
+            test -z "$bad" || { echo "Unexpected ownership, type or mode at $bad" >&2; exit 1; }
+            local links="$root/logs/symlinks-$version"
+            find -P "$prefix" -type l -print0 > "$links" || {
+              echo 'PostgreSQL symlink discovery failed.' >&2
+              exit 1
+            }
+            while IFS= read -r -d '' link; do
+              local target
+              target=$(readlink -f -- "$link") || exit 1
+              case "$target" in
+                "$root"/*) test -e "$target" || exit 1 ;;
+                *) echo "PostgreSQL symlink escapes the private root: $link" >&2; exit 1 ;;
+              esac
+            done < "$links"
+            phase "validator-$version" "$root/logs/validator-$version.log" \
+              timeout --kill-after=5s 135s env -i \
+                PATH="$OPENMSP_TOOLS:/usr/bin:/bin" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+                LC_ALL=C TZ=UTC BLOOD_TOOLCHAIN_AUTO=0 BLOOD_PKG_CACHE="$BLOOD_PKG_CACHE" \
+                "$OPENMSP_TOOLS/blood" run .agents/skills/guide-setup/postgres_toolchain.blood -- \
+                  "$prefix" "$account" "$version"
+            verify_pg_config || { echo 'Unverified PostgreSQL pg_config path or version.' >&2; exit 1; }
+            local libdir
+            libdir=$(read_pg_config_libdir) || { echo 'Unverified PostgreSQL pg_config libdir.' >&2; exit 1; }
+            test "$libdir" = "$prefix/lib" || { echo "Unexpected PostgreSQL libdir: $libdir" >&2; exit 1; }
+            test -d "$libdir" || { echo 'Missing PostgreSQL libdir.' >&2; exit 1; }
+            test ! -L "$libdir" || { echo 'PostgreSQL libdir is a link.' >&2; exit 1; }
+            test -f "$libdir/libpq.so" || { echo 'Missing libpq.so.' >&2; exit 1; }
+            test -f "$libdir/libpq.so.5" || { echo 'Missing libpq.so.5.' >&2; exit 1; }
+            test "$libdir/libpq.so" -ef "$libdir/libpq.so.5" || { echo 'libpq links differ.' >&2; exit 1; }
+          }
+          versions=("$PG_SOURCE_VERSION" "$PG_TARGET_VERSION")
+          built=""
+          for version in "${versions[@]}"; do
+            case " $built " in *" $version "*) continue ;; esac
+            build_version "$version"
+            built="$built $version"
+          done
+          (
+            trap - EXIT HUP INT TERM
+            cd "$repo/.agents/skills"
+            phase pgcheck-build "$root/logs/pgcheck-build.log" \
+              timeout --kill-after=10s 180s env -i \
+                PATH="$OPENMSP_TOOLS:/usr/bin:/bin" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+                LC_ALL=C TZ=UTC BLOOD_TOOLCHAIN_AUTO=0 BLOOD_PKG_CACHE="$BLOOD_PKG_CACHE" \
+                blood build pgcheck.main --dev -o "$root/pgcheck"
+          )
+          test -f "$root/pgcheck" || { echo 'Missing pgcheck binary.' >&2; exit 1; }
+          test -x "$root/pgcheck" || { echo 'pgcheck binary is not executable.' >&2; exit 1; }
+          chmod -R go-rwx -- "$root"
+          keep=true
+          trap - EXIT HUP INT TERM
+          printf 'PostgreSQL recovery prefixes prepared in %ss\n' "$((SECONDS-step_started))" >&2
+      - name: Run sealed PostgreSQL recovery qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$EUID" -ne 0 || { echo 'Use the unprivileged build account.' >&2; exit 1; }
+          test "$UID" = "$EUID" || { echo 'Use the unprivileged build account.' >&2; exit 1; }
+          test "$(uname -sm)" = "Linux x86_64" || { echo 'Use Linux x86_64.' >&2; exit 1; }
+          account=$(id -un)
+          test "$account" != "root" || { echo 'Use an unprivileged PostgreSQL build account.' >&2; exit 1; }
+          test "$account" != "openmsp" || { echo 'Use an unprivileged PostgreSQL build account.' >&2; exit 1; }
+          [[ $account != pg_* ]] || { echo 'Use an unprivileged PostgreSQL build account.' >&2; exit 1; }
+          [[ $account =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo 'Use an unprivileged PostgreSQL build account.' >&2; exit 1; }
+          test -n "${RUNNER_TEMP:-}" || { echo 'Set a private RUNNER_TEMP.' >&2; exit 1; }
+          test "$RUNNER_TEMP" != "/" || { echo 'Set a private RUNNER_TEMP.' >&2; exit 1; }
+          test -n "${OPENMSP_TOOLS:-}" || { echo 'Use pinned Blood.' >&2; exit 1; }
+          test -x "$OPENMSP_TOOLS/blood" || { echo 'Use pinned Blood.' >&2; exit 1; }
+          test "$(command -v blood)" = "$OPENMSP_TOOLS/blood" || { echo 'Use the pinned Blood executable.' >&2; exit 1; }
+          test -n "${BLOOD_PKG_CACHE:-}" || { echo 'Set a private Blood package cache.' >&2; exit 1; }
+          test -d "$BLOOD_PKG_CACHE" || { echo 'Set a private Blood package cache.' >&2; exit 1; }
+          test ! -L "$BLOOD_PKG_CACHE" || { echo 'Private Blood package cache is a link.' >&2; exit 1; }
+          case "$BLOOD_PKG_CACHE" in
+            "$PWD"|"$PWD"/*) echo 'Blood package cache must be outside the checkout.' >&2; exit 1 ;;
+          esac
+          repo=$PWD
+          test -n "${PG_RECOVERY_ROOT:-}" || { echo 'Missing private PostgreSQL recovery root.' >&2; exit 1; }
+          test -n "${PG_RECOVERY_ROOT_IDENTITY:-}" || { echo 'Missing private PostgreSQL recovery root identity.' >&2; exit 1; }
+          root="$PG_RECOVERY_ROOT"
+          test -d "$root" || { echo 'Missing private PostgreSQL recovery root.' >&2; exit 1; }
+          test ! -L "$root" || { echo 'Private PostgreSQL recovery root is a link.' >&2; exit 1; }
+          current=$(stat -c '%d:%i:%u:%a' -- "$root" 2>/dev/null || true)
+          test "$current" = "$PG_RECOVERY_ROOT_IDENTITY:700" || { echo 'Private PostgreSQL recovery root has unexpected identity or mode.' >&2; exit 1; }
+          test -x "$root/pgcheck" || { echo 'Missing pgcheck binary.' >&2; exit 1; }
+          source_bin="$root/$PG_SOURCE_VERSION/bin"
+          target_bin="$root/$PG_TARGET_VERSION/bin"
+          test -x "$source_bin/postgres" || { echo 'Missing source PostgreSQL server.' >&2; exit 1; }
+          test -x "$target_bin/postgres" || { echo 'Missing target PostgreSQL server.' >&2; exit 1; }
+          started=$SECONDS
+          cd "$repo"
+          if env -i \
+            PATH="$OPENMSP_TOOLS:/usr/bin:/bin" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" \
+            LC_ALL=C TZ=UTC BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 \
+            BLOOD_PKG_CACHE="$BLOOD_PKG_CACHE" \
+            timeout --kill-after=15s 2700s "$root/pgcheck" \
+              "$source_bin" "$account" "$target_bin" \
+              > "$root/logs/recovery.log" 2>&1; then
+            status=0
+          else
+            status=$?
+          fi
+          elapsed=$((SECONDS-started))
+          leak_status=0
+          grep -Fq -- 'OPENMSP_MEASURE=' "$root/logs/recovery.log" || leak_status=$?
+          if test "$leak_status" -eq 0; then
+            printf 'PostgreSQL recovery qualification emitted forbidden measurement output.\n' >&2
+            exit 1
+          fi
+          if test "$leak_status" -ne 1; then
+            printf 'PostgreSQL recovery qualification log could not be read (grep exit %s).\n' "$leak_status" >&2
+            exit 1
+          fi
+          if test "$status" -ne 0; then
+            printf 'PostgreSQL recovery qualification failed after %ss (exit %s)\n' "$elapsed" "$status" >&2
+            if test -f "$root/logs/recovery.log"; then tail -n 40 -- "$root/logs/recovery.log" >&2 || true; fi
+            exit "$status"
+          fi
+          marker='PostgreSQL alarm comparison passed. Fresh, reopened and restored native runs each executed=1 passed=1 failed=0 skipped=0 refused=0 cached=0'
+          marker_status=0
+          marker_count=$(grep -Fxc -- "$marker" "$root/logs/recovery.log") || marker_status=$?
+          if test "$marker_status" -gt 1; then
+            printf 'PostgreSQL recovery qualification log could not be read (grep exit %s).\n' "$marker_status" >&2
+            exit 1
+          fi
+          if test "${marker_count:-0}" != 1; then
+            printf 'PostgreSQL recovery qualification did not emit the success marker exactly once.\n' >&2
+            exit 1
+          fi
+          printf 'PostgreSQL recovery qualification: %ss\n' "$elapsed" >&2
+          echo 'PG_RECOVERY_CLEAN=true' >> "$GITHUB_ENV"
+          # End PostgreSQL recovery runner invocation.
+      - name: Clean sealed PostgreSQL recovery build root
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          root="${PG_RECOVERY_ROOT:-}"
+          identity="${PG_RECOVERY_ROOT_IDENTITY:-}"
+          clean="${PG_RECOVERY_CLEAN:-false}"
+          if test -z "$root"; then exit 0; fi
+          if test ! -e "$root" && test ! -L "$root"; then exit 0; fi
+          if test "$clean" != true; then
+            echo "Preserve unverified PostgreSQL recovery build directory at $root" >&2
+            exit 1
+          fi
+          verified=true
+          test -d "$root" || verified=false
+          test ! -L "$root" || verified=false
+          test -n "$identity" || verified=false
+          current=$(stat -c '%d:%i:%u:%a' -- "$root" 2>/dev/null || true)
+          test "$current" = "$identity:700" || verified=false
+          if test "$verified" != true; then
+            echo "Preserve unverified PostgreSQL recovery build directory at $root" >&2
+            exit 1
+          fi
+          rm -rf -- "$root"
+          if test -e "$root" || test -L "$root"; then
+            echo "Preserve unverified PostgreSQL recovery build directory at $root" >&2
+            exit 1
+          fi
+          echo 'PostgreSQL recovery build directory removed.'
+          # End PostgreSQL recovery build cleanup.

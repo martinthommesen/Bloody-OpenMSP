@@ -46,7 +46,7 @@ Check `chain_intact` in the response. The verifier walks the journal and recorde
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Supply `max_batch_entries` to bound the next range. A positive size is capped at 100,000. Omit it or use zero to cover all pending entries. Send `expected_from_seq` to require the same first pending entry. Returns `anchor` or `no_unanchored_entries` when only previous seals remain.
+Supply `max_batch_entries` to bound the next range. It must be an unsigned JSON integer: null, quoted, fractional, negative or overflowing values return 400 before consistency guards and receipt lookup. A positive size is capped at 100,000; omit it or use zero to cover all pending entries. Send `expected_from_seq` as an unsigned JSON integer to require the same first pending entry; malformed values return 400, while a well-formed different start or an empty backlog returns 409. Unknown control members return 400. Returns `anchor` or `no_unanchored_entries` when only previous seals remain.
 
 ## ListMerkleAnchors
 
@@ -64,7 +64,7 @@ Pass a covered `tenant_seq`. Returns `anchor`, the entry and leaf hashes, `proof
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Choose `billing_period` in `YYYY-MM` format or omit it for the current UTC month. Supply both `period_start` and `period_end` to select an exact UTC month by its boundaries. An equivalent offset or all-zero fraction is valid. Returns the latest saved `statement` or issues one if absent. For an intentional recalculation set `allow_new_revision` to true and supply `expected_revision` to reject a changed statement.
+Choose `billing_period` in `YYYY-MM` format or omit it for the current UTC month. Supply both `period_start` and `period_end` to select an exact UTC month by its boundaries. An equivalent offset or all-zero fraction is valid. Returns the latest saved `statement` or issues one if absent. For an intentional recalculation set `allow_new_revision` to true and supply numeric `expected_revision` to reject a changed statement. A malformed `expected_revision` returns 400 before consistency guards and receipt lookup; a well-formed different revision returns 409.
 
 ## ListTenantUsageStatements
 

@@ -26,7 +26,7 @@ trusted_code_git() {
   git diff --quiet --no-ext-diff "$base" HEAD -- \
     .github/workflows .github/scripts .agents/skills/ci.blood .agents/skills/tests/ci.blood \
     .agents/skills/tests/guides/installer_pins.blood \
-    tests/state/postgres_build_workflow.blood tests/state/toolchain.blood \
+    tests/state/postgres_build_workflow.blood tests/state/postgres_recovery_workflow.blood tests/state/toolchain.blood \
     tests/state/installer_source.blood tests/state/native_selection.blood \
     tests/state/native_archives.blood tests/state/macos_openssl.blood \
     .agents/skills/guide-setup/postgres_toolchain_model.blood
@@ -35,9 +35,10 @@ trusted_code_git() {
 full_jobs_filter() {
   local stamp="$1"
   jq -e --arg stamp "$stamp" '
-    (.total_count == 5) and ((.jobs | type) == "array") and (.jobs | length == 5) and
+    (.total_count == 7) and ((.jobs | type) == "array") and (.jobs | length == 7) and
     all(.jobs[]; .conclusion == "success") and
     ([.jobs[].name] | sort) == (["plan","verify","PostgreSQL 18.7 source qualification",
+      "PostgreSQL 17.12 to 18.7 recovery qualification","PostgreSQL 18.7 to 18.7 recovery qualification",
       "Native on macos-15","Native on windows-2025"] | sort) and
     any(.jobs[]; .name == "verify" and any(.steps[]; .name == $stamp and .conclusion == "success"))
   ' >/dev/null 2>&1
@@ -47,24 +48,19 @@ compatible_success_filter() {
   local stamp="$1"
   local verified="$2"
   jq -e --arg stamp "$stamp" --arg verified "$verified" '
+    ([.jobs[] | select(.conclusion == "skipped") | .name] | sort) as $skipped |
     ((.jobs | type) == "array") and (.total_count == (.jobs | length)) and
     all(.jobs[]; .conclusion == "success" or .conclusion == "skipped") and
     any(.jobs[]; .name == "plan" and .conclusion == "success") and
     any(.jobs[]; .name == "PostgreSQL 18.7 source qualification" and .conclusion == "skipped") and
     any(.jobs[]; .name == "verify" and .conclusion == "success" and
       any(.steps[]; (.name == $stamp or .name == $verified) and .conclusion == "success")) and
-    (
-      (.total_count == 4 and
-        ([.jobs[].name] | sort) == (["plan","verify","PostgreSQL 18.7 source qualification",
-          "Native on ${{ matrix.os }}"] | sort) and
-        any(.jobs[]; .name == "Native on ${{ matrix.os }}" and .conclusion == "skipped"))
-      or
-      (.total_count == 5 and
-        ([.jobs[].name] | sort) == (["plan","verify","PostgreSQL 18.7 source qualification",
-          "Native on macos-15","Native on windows-2025"] | sort) and
-        any(.jobs[]; .name == "Native on macos-15" and .conclusion == "skipped") and
-        any(.jobs[]; .name == "Native on windows-2025" and .conclusion == "skipped"))
-    )
+    ([.jobs[] | select(.conclusion == "success") | .name] | sort) == ["plan","verify"] and
+    any([["Native on ${{ matrix.os }}"],["Native on macos-15","Native on windows-2025"]][];
+      . as $native |
+      any([["PostgreSQL ${{ matrix.source }} to ${{ matrix.target }} recovery qualification"],
+           ["PostgreSQL 17.12 to 18.7 recovery qualification","PostgreSQL 18.7 to 18.7 recovery qualification"]][];
+        $skipped == ((. + $native + ["PostgreSQL 18.7 source qualification"]) | sort)))
   ' >/dev/null 2>&1
 }
 
