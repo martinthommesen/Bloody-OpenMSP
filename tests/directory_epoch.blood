@@ -1,0 +1,605 @@
+namespace openmsp
+
+priv fn directory_epoch_owner() -> Principal {
+    Principal { actor:"owner", role:.Owner, tenant:"*" }
+}
+
+priv fn directory_epoch_admin() -> Principal {
+    Principal { actor:"ada", role:.Admin, tenant:"acme" }
+}
+
+priv fn directory_epoch_west_admin() -> Principal {
+    Principal { actor:"wanda", role:.Admin, tenant:"west" }
+}
+
+priv fn directory_epoch_reviewer() -> Principal {
+    Principal { actor:"reviewer", role:.Admin, tenant:"acme" }
+}
+
+priv fn directory_epoch_guard(epoch: str) -> Doc {
+    field("expected_store_epoch_id", epoch)
+}
+
+priv fn directory_epoch_ticket(key: str) -> Doc {
+    let q = field("tenant_id", "acme")
+    q.set("kind", "TROUBLE_TICKET")
+    q.set("title", "Directory epoch item")
+    q.set("idempotency_key", key)
+    q
+}
+
+priv fn directory_epoch_tenant_input(slug: str, name: str, key: str = "") -> Doc {
+    let q = field("slug", slug)
+    q.set("display_name", name)
+    if !key.is_empty() { q.set("idempotency_key", key) }
+    q
+}
+
+priv fn directory_epoch_provider_update(name: str, key: str = "") -> Doc {
+    let q = field("display_name", name)
+    q.number("expected_version", 0)
+    if !key.is_empty() { q.set("idempotency_key", key) }
+    q
+}
+
+priv fn directory_epoch_assignment_offer(now: u64) -> Doc {
+    let q = field("tenant_id", "acme")
+    q.set("operator_actor", "rowan")
+    q.set("starts_at", stamp(now))
+    q.set("ends_at", stamp(now + 3600))
+    q.set("reason", "Directory epoch shift")
+    q.set("idempotency_key", "directory-epoch-assignment")
+    q
+}
+
+priv fn directory_epoch_reply_epoch(reply: Doc) -> str fails { Fault } {
+    let consistency = reply.read<Doc>("consistency")?
+    consistency.text("store_epoch_id")
+}
+
+priv fn directory_epoch_rejected(result: Result<Doc,Fault>) -> bool {
+    result is .Err(e) && e.status == 409 && e.code == "aborted" && e.message == "store epoch changed"
+}
+
+priv fn directory_epoch_reused(result: Result<Doc,Fault>) -> bool {
+    result is .Err(e) && e.status == 409 && e.code == "aborted" &&
+        e.message == "idempotency key reused with different input"
+}
+
+priv fn directory_epoch_provider_partition(path: str) -> Partition
+    needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    read_partition(mut db, STORE_TEST_KEY, "_provider", .Complete)?
+}
+
+priv fn directory_epoch_write_provider(path: str, data: Partition)
+    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    write_partition(mut db, STORE_TEST_KEY, "_provider", data)?
+    let _ = db.exec("COMMIT")?
+}
+
+test "provider and tenant epochs are distinct scope-specific values across activity and reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("directory-epoch-activity")?
+        defer dir.close_quiet()
+        let path = dir.join("current.db")?
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            initialize_disposable_store(path,STORE_TEST_KEY)?
+            let owner = directory_epoch_owner()
+            let admin = directory_epoch_admin()
+            let west_admin = directory_epoch_west_admin()
+            let reviewer = directory_epoch_reviewer()
+
+            let empty_provider = directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            assert !empty_provider.is_empty()
+
+            let _ = run_command(path,STORE_TEST_KEY,owner,.CreateTenant,
+                directory_epoch_tenant_input("acme","Acme"))?
+            let provider_epoch = directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            assert provider_epoch != empty_provider
+            let tenant_epoch = directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,admin,.ListWorkItems,field("tenant_id","acme"))?)?
+            assert !tenant_epoch.is_empty() && tenant_epoch != provider_epoch
+
+            let before_cross = std.sys.Fs.read(path)?
+            let cross_tenant = field("tenant_id","acme")
+            cross_tenant.put("consistency",directory_epoch_guard(provider_epoch))
+            assert directory_epoch_rejected(try run_command(path,STORE_TEST_KEY,admin,.ListWorkItems,cross_tenant))
+            assert std.sys.Fs.read(path)? == before_cross
+            let cross_provider = field("consistency",directory_epoch_guard(tenant_epoch))
+            assert directory_epoch_rejected(try run_command(path,STORE_TEST_KEY,owner,.GetProvider,cross_provider))
+            assert std.sys.Fs.read(path)? == before_cross
+
+            let item = directory_epoch_ticket("epoch-activity")
+            item.put("consistency",directory_epoch_guard(tenant_epoch))
+            let written = run_command(path,STORE_TEST_KEY,admin,.CreateWorkItem,item)?
+            assert directory_epoch_reply_epoch(written)? == tenant_epoch
+
+            let _ = run_command(path,STORE_TEST_KEY,owner,.CreateTenant,
+                directory_epoch_tenant_input("west","West"))?
+            let west_epoch = directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,west_admin,.ListWorkItems,field("tenant_id","west"))?)?
+            assert !west_epoch.is_empty() && west_epoch != tenant_epoch && west_epoch != provider_epoch
+            assert directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)? == provider_epoch
+
+            let renamed = run_command(path,STORE_TEST_KEY,owner,.UpdateProvider,
+                directory_epoch_provider_update("OpenMSP Renamed"))?
+            assert directory_epoch_reply_epoch(renamed)? == provider_epoch
+            assert directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,admin,.ListWorkItems,field("tenant_id","acme"))?)? == tenant_epoch
+
+            let now = wall_seconds()
+            let proposal = run_command(path,STORE_TEST_KEY,owner,.ProposeOperatorAssignment,
+                directory_epoch_assignment_offer(now))?.child("assignment")
+            let assignment_id = proposal.require("id")?
+            let detail = run_command(path,STORE_TEST_KEY,reviewer,.GetOperatorAssignment,
+                field("assignment_id",assignment_id.clone()))?
+            let vote = field("assignment_id",assignment_id)
+            vote.number("expected_version",proposal.read<u64>("version")?)
+            vote.set("review_token",detail.require("review_token")?)
+            vote.set("decision","APPROVE")
+            vote.set("reason","Directory epoch shift approved")
+            vote.set("idempotency_key","directory-epoch-assignment-approval")
+            let provider_before = stored_text(path,"_provider")?
+            let approved = run_command(path,STORE_TEST_KEY,reviewer,.DecideOperatorAssignment,vote)?
+            assert approved.child("assignment").text("status") == "ACTIVE"
+            assert stored_text(path,"_provider")? != provider_before
+            assert directory_epoch_reply_epoch(approved)? == tenant_epoch
+            assert directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)? == provider_epoch
+            assert directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,admin,.ListWorkItems,field("tenant_id","acme"))?)? == tenant_epoch
+
+            let before_reads = std.sys.Fs.read(path)?
+            assert directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)? == provider_epoch
+            assert directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,admin,.ListWorkItems,field("tenant_id","acme"))?)? == tenant_epoch
+            assert std.sys.Fs.read(path)? == before_reads
+
+            // Each command reopens the store; the immutable first provider hash remains.
+            let reopened = run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?
+            assert directory_epoch_reply_epoch(reopened)? == provider_epoch
+            assert std.sys.Fs.read(path)? == before_reads
+        }
+    }
+}
+
+test "same-scope replacement rejects stale provider and tenant guards before mutation and replay" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("directory-epoch-replace")?
+        defer dir.close_quiet()
+        let path = dir.join("current.db")?
+        let next = dir.join("fresh.db")?
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let owner = directory_epoch_owner()
+            let admin = directory_epoch_admin()
+
+            initialize_disposable_store(path,STORE_TEST_KEY)?
+            let _ = run_command(path,STORE_TEST_KEY,owner,.CreateTenant,
+                directory_epoch_tenant_input("acme","Acme A"))?
+            let provider_a = directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            let tenant_a = directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,admin,.ListWorkItems,field("tenant_id","acme"))?)?
+            assert provider_a != tenant_a
+            let request_a = directory_epoch_ticket("epoch-replay")
+            request_a.put("consistency",directory_epoch_guard(tenant_a))
+            let reply_a = run_command(path,STORE_TEST_KEY,admin,.CreateWorkItem,request_a)?
+            assert directory_epoch_reply_epoch(reply_a)? == tenant_a
+
+            std.sim.ClockCtrl.advance(1000000000)
+            initialize_disposable_store(next,STORE_TEST_KEY)?
+            let _ = run_command(next,STORE_TEST_KEY,owner,.CreateTenant,
+                directory_epoch_tenant_input("acme","Acme B"))?
+            let provider_b = directory_epoch_reply_epoch(
+                run_command(next,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            let tenant_b = directory_epoch_reply_epoch(
+                run_command(next,STORE_TEST_KEY,admin,.ListWorkItems,field("tenant_id","acme"))?)?
+            assert provider_b != provider_a && tenant_b != tenant_a && provider_b != tenant_b
+            let request_b = directory_epoch_ticket("epoch-replay")
+            request_b.put("consistency",directory_epoch_guard(tenant_b))
+            let reply_b = run_command(next,STORE_TEST_KEY,admin,.CreateWorkItem,request_b)?
+            assert directory_epoch_reply_epoch(reply_b)? == tenant_b
+
+            let replacement = std.sys.Fs.read(next)?
+            std.sys.Fs.write(path,replacement.clone())?
+            let replaced = std.sys.Fs.read(path)?
+            assert replaced == replacement
+
+            let stale_provider_read = field("consistency",directory_epoch_guard(provider_a))
+            assert directory_epoch_rejected(try run_command(path,STORE_TEST_KEY,owner,.GetProvider,stale_provider_read))
+            assert std.sys.Fs.read(path)? == replaced
+            let stale_provider_write = directory_epoch_provider_update("Stale Provider","stale-provider-write")
+            stale_provider_write.put("consistency",directory_epoch_guard(provider_a))
+            assert directory_epoch_rejected(try run_command(path,STORE_TEST_KEY,owner,.UpdateProvider,stale_provider_write))
+            assert std.sys.Fs.read(path)? == replaced
+            let provider_cross_scope = field("consistency",directory_epoch_guard(tenant_b))
+            assert directory_epoch_rejected(try run_command(path,STORE_TEST_KEY,owner,.GetProvider,provider_cross_scope))
+            assert std.sys.Fs.read(path)? == replaced
+
+            let stale_tenant_read = field("tenant_id","acme")
+            stale_tenant_read.put("consistency",directory_epoch_guard(tenant_a))
+            assert directory_epoch_rejected(try run_command(path,STORE_TEST_KEY,admin,.ListWorkItems,stale_tenant_read))
+            assert std.sys.Fs.read(path)? == replaced
+            let stale_tenant_write = directory_epoch_ticket("stale-tenant-write")
+            stale_tenant_write.put("consistency",directory_epoch_guard(tenant_a))
+            assert directory_epoch_rejected(try run_command(path,STORE_TEST_KEY,admin,.CreateWorkItem,stale_tenant_write))
+            assert std.sys.Fs.read(path)? == replaced
+            let stale_replay = directory_epoch_ticket("epoch-replay")
+            stale_replay.put("consistency",directory_epoch_guard(tenant_a))
+            assert directory_epoch_rejected(try run_command(path,STORE_TEST_KEY,admin,.CreateWorkItem,stale_replay))
+            assert std.sys.Fs.read(path)? == replaced
+            let tenant_cross_scope = field("tenant_id","acme")
+            tenant_cross_scope.put("consistency",directory_epoch_guard(provider_b))
+            assert directory_epoch_rejected(try run_command(path,STORE_TEST_KEY,admin,.ListWorkItems,tenant_cross_scope))
+            assert std.sys.Fs.read(path)? == replaced
+
+            let fresh_replay = directory_epoch_ticket("epoch-replay")
+            fresh_replay.put("consistency",directory_epoch_guard(tenant_b))
+            let replayed = run_command(path,STORE_TEST_KEY,admin,.CreateWorkItem,fresh_replay)?
+            assert directory_epoch_reply_epoch(replayed)? == tenant_b
+            assert replayed.ordered() == reply_b.ordered()
+            assert std.sys.Fs.read(path)? == replaced
+            let changed_body = directory_epoch_ticket("epoch-replay")
+            changed_body.set("title","Changed directory epoch item")
+            changed_body.put("consistency",directory_epoch_guard(tenant_b))
+            assert directory_epoch_reused(try run_command(path,STORE_TEST_KEY,admin,.CreateWorkItem,changed_body))
+            assert std.sys.Fs.read(path)? == replaced
+
+            let fresh_provider_read = field("consistency",directory_epoch_guard(provider_b))
+            let provider_reply = run_command(path,STORE_TEST_KEY,owner,.GetProvider,fresh_provider_read)?
+            assert directory_epoch_reply_epoch(provider_reply)? == provider_b
+            assert std.sys.Fs.read(path)? == replaced
+
+            let fresh_provider_write = directory_epoch_provider_update("OpenMSP Fresh","fresh-provider-write")
+            fresh_provider_write.put("consistency",directory_epoch_guard(provider_b))
+            let provider_written = run_command(path,STORE_TEST_KEY,owner,.UpdateProvider,fresh_provider_write)?
+            assert directory_epoch_reply_epoch(provider_written)? == provider_b
+            let after_provider_write = std.sys.Fs.read(path)?
+            assert after_provider_write != replaced
+            assert directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,admin,.ListWorkItems,field("tenant_id","acme"))?)? == tenant_b
+
+            let fresh_write = directory_epoch_ticket("fresh-tenant-write")
+            fresh_write.put("consistency",directory_epoch_guard(tenant_b))
+            let written = run_command(path,STORE_TEST_KEY,admin,.CreateWorkItem,fresh_write)?
+            assert directory_epoch_reply_epoch(written)? == tenant_b
+            assert std.sys.Fs.read(path)? != after_provider_write
+        }
+    }
+}
+
+test "same-scope replacement rejects stale provider keyed replay and returns fresh provider replay" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("directory-epoch-provider-replay")?
+        defer dir.close_quiet()
+        let path = dir.join("current.db")?
+        let next = dir.join("fresh.db")?
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let owner = directory_epoch_owner()
+
+            initialize_disposable_store(path,STORE_TEST_KEY)?
+            let _ = run_command(path,STORE_TEST_KEY,owner,.CreateTenant,
+                directory_epoch_tenant_input("acme","Acme A"))?
+            let provider_a = directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            let request_a = directory_epoch_provider_update("OpenMSP Keyed","provider-epoch-replay")
+            request_a.put("consistency",directory_epoch_guard(provider_a))
+            let reply_a = run_command(path,STORE_TEST_KEY,owner,.UpdateProvider,request_a.clone())?
+            assert directory_epoch_reply_epoch(reply_a)? == provider_a
+            assert reply_a.child("provider").text("display_name") == "OpenMSP Keyed"
+            let saved_a = std.sys.Fs.read(path)?
+            let replay_a = run_command(path,STORE_TEST_KEY,owner,.UpdateProvider,request_a.clone())?
+            assert replay_a.ordered() == reply_a.ordered()
+            assert std.sys.Fs.read(path)? == saved_a
+
+            std.sim.ClockCtrl.advance(1000000000)
+            initialize_disposable_store(next,STORE_TEST_KEY)?
+            let _ = run_command(next,STORE_TEST_KEY,owner,.CreateTenant,
+                directory_epoch_tenant_input("acme","Acme B"))?
+            let provider_b = directory_epoch_reply_epoch(
+                run_command(next,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            assert provider_b != provider_a
+            let request_b = directory_epoch_provider_update("OpenMSP Keyed","provider-epoch-replay")
+            request_b.put("consistency",directory_epoch_guard(provider_b))
+            let reply_b = run_command(next,STORE_TEST_KEY,owner,.UpdateProvider,request_b.clone())?
+            assert directory_epoch_reply_epoch(reply_b)? == provider_b
+            let saved_b = std.sys.Fs.read(next)?
+            let replay_b = run_command(next,STORE_TEST_KEY,owner,.UpdateProvider,request_b.clone())?
+            assert replay_b.ordered() == reply_b.ordered()
+            assert std.sys.Fs.read(next)? == saved_b
+
+            let replacement = std.sys.Fs.read(next)?
+            std.sys.Fs.write(path,replacement.clone())?
+            let replaced = std.sys.Fs.read(path)?
+            assert replaced == replacement
+
+            assert directory_epoch_rejected(try run_command(path,STORE_TEST_KEY,owner,
+                .UpdateProvider,request_a))
+            assert std.sys.Fs.read(path)? == replaced
+            let fresh = run_command(path,STORE_TEST_KEY,owner,.UpdateProvider,request_b)?
+            assert fresh.ordered() == reply_b.ordered()
+            assert directory_epoch_reply_epoch(fresh)? == provider_b
+            assert std.sys.Fs.read(path)? == replaced
+            let changed = directory_epoch_provider_update("OpenMSP Changed","provider-epoch-replay")
+            changed.put("consistency",directory_epoch_guard(provider_b))
+            assert directory_epoch_reused(try run_command(path,STORE_TEST_KEY,owner,
+                .UpdateProvider,changed))
+            assert std.sys.Fs.read(path)? == replaced
+            let persisted = run_command(path,STORE_TEST_KEY,owner,.GetProvider,
+                field("consistency",directory_epoch_guard(provider_b)))?
+            assert directory_epoch_reply_epoch(persisted)? == provider_b
+            assert persisted.child("provider").text("display_name") == "OpenMSP Keyed"
+            assert std.sys.Fs.read(path)? == replaced
+        }
+    }
+}
+
+test "first guarded keyed provider write from an empty directory changes the epoch before replay" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("directory-epoch-first-guarded")?
+        defer dir.close_quiet()
+        let path = dir.join("current.db")?
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let owner = directory_epoch_owner()
+            let admin = directory_epoch_admin()
+            initialize_disposable_store(path,STORE_TEST_KEY)?
+            let empty_epoch = directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            assert !empty_epoch.is_empty()
+
+            let request = directory_epoch_tenant_input("acme","Acme","first-provider")
+            request.put("consistency",directory_epoch_guard(empty_epoch))
+            let before = std.sys.Fs.read(path)?
+            let first = run_command(path,STORE_TEST_KEY,owner,.CreateTenant,request)?
+            let after = directory_epoch_reply_epoch(first)?
+            assert after != empty_epoch
+            let saved = std.sys.Fs.read(path)?
+            assert saved != before
+
+            let stale_provider = field("consistency",directory_epoch_guard(empty_epoch))
+            assert directory_epoch_rejected(try run_command(path,STORE_TEST_KEY,owner,.GetProvider,stale_provider))
+            assert std.sys.Fs.read(path)? == saved
+
+            let replay = directory_epoch_tenant_input("acme","Acme","first-provider")
+            replay.put("consistency",directory_epoch_guard(empty_epoch))
+            assert directory_epoch_rejected(try run_command(path,STORE_TEST_KEY,owner,.CreateTenant,replay))
+            assert std.sys.Fs.read(path)? == saved
+
+            let refreshed = run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?
+            assert directory_epoch_reply_epoch(refreshed)? == after
+            let tenant = run_command(path,STORE_TEST_KEY,admin,.GetTenant,field("tenant_id","acme"))?
+            assert tenant.child("tenant").text("id") == "acme"
+            assert std.sys.Fs.read(path)? == saved
+
+            let changed_guard = directory_epoch_tenant_input("acme","Acme","first-provider")
+            changed_guard.put("consistency",directory_epoch_guard(after))
+            assert directory_epoch_reused(try run_command(path,STORE_TEST_KEY,owner,.CreateTenant,changed_guard))
+            assert std.sys.Fs.read(path)? == saved
+
+            let reconcile = directory_epoch_provider_update("OpenMSP Reconciled","reconcile-provider")
+            reconcile.put("consistency",directory_epoch_guard(after))
+            let reconciled = run_command(path,STORE_TEST_KEY,owner,.UpdateProvider,reconcile)?
+            assert directory_epoch_reply_epoch(reconciled)? == after
+            assert std.sys.Fs.read(path)? != saved
+            assert directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)? == after
+        }
+    }
+}
+
+test "omitted, empty and blank guards characterize the first keyed provider write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("directory-epoch-first-guards")?
+        defer dir.close_quiet()
+        let omitted_path = dir.join("omitted.db")?
+        let empty_object_path = dir.join("empty-object.db")?
+        let min_only_path = dir.join("min-only.db")?
+        let blank_path = dir.join("blank.db")?
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let owner = directory_epoch_owner()
+
+            initialize_disposable_store(omitted_path,STORE_TEST_KEY)?
+            let omitted_empty = directory_epoch_reply_epoch(
+                run_command(omitted_path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            let omitted = directory_epoch_tenant_input("acme","Acme","omit-guard")
+            let omitted_first = run_command(omitted_path,STORE_TEST_KEY,owner,.CreateTenant,omitted)?
+            let omitted_after = directory_epoch_reply_epoch(omitted_first)?
+            assert omitted_after != omitted_empty
+            let omitted_saved = std.sys.Fs.read(omitted_path)?
+            let omitted_replay = run_command(omitted_path,STORE_TEST_KEY,owner,.CreateTenant,omitted)?
+            assert omitted_replay.ordered() == omitted_first.ordered()
+            assert std.sys.Fs.read(omitted_path)? == omitted_saved
+
+            initialize_disposable_store(empty_object_path,STORE_TEST_KEY)?
+            let empty_object_empty = directory_epoch_reply_epoch(
+                run_command(empty_object_path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            let empty_object = directory_epoch_tenant_input("acme","Acme","empty-object")
+            empty_object.put("consistency",Doc {})
+            let empty_object_first = run_command(empty_object_path,STORE_TEST_KEY,owner,.CreateTenant,empty_object)?
+            let empty_object_after = directory_epoch_reply_epoch(empty_object_first)?
+            assert empty_object_after != empty_object_empty
+            let empty_object_saved = std.sys.Fs.read(empty_object_path)?
+            let empty_object_replay = run_command(empty_object_path,STORE_TEST_KEY,owner,.CreateTenant,empty_object)?
+            assert empty_object_replay.ordered() == empty_object_first.ordered()
+            assert std.sys.Fs.read(empty_object_path)? == empty_object_saved
+
+            initialize_disposable_store(min_only_path,STORE_TEST_KEY)?
+            let min_only_empty = directory_epoch_reply_epoch(
+                run_command(min_only_path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            let min_only = directory_epoch_tenant_input("acme","Acme","min-only")
+            min_only.put("consistency",field("min_jetstream_seq",0u64))
+            let min_only_first = run_command(min_only_path,STORE_TEST_KEY,owner,.CreateTenant,min_only)?
+            let min_only_after = directory_epoch_reply_epoch(min_only_first)?
+            assert min_only_after != min_only_empty
+            let min_only_saved = std.sys.Fs.read(min_only_path)?
+            let min_only_replay = run_command(min_only_path,STORE_TEST_KEY,owner,.CreateTenant,min_only)?
+            assert min_only_replay.ordered() == min_only_first.ordered()
+            assert std.sys.Fs.read(min_only_path)? == min_only_saved
+
+            initialize_disposable_store(blank_path,STORE_TEST_KEY)?
+            let blank_empty = directory_epoch_reply_epoch(
+                run_command(blank_path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            assert !blank_empty.is_empty()
+            let blank = directory_epoch_tenant_input("acme","Acme","blank-guard")
+            blank.put("consistency",directory_epoch_guard(""))
+            let blank_before = std.sys.Fs.read(blank_path)?
+            assert directory_epoch_rejected(try run_command(blank_path,STORE_TEST_KEY,owner,.CreateTenant,blank))
+            assert std.sys.Fs.read(blank_path)? == blank_before
+
+            let corrected = directory_epoch_tenant_input("acme","Acme","blank-guard")
+            corrected.put("consistency",directory_epoch_guard(blank_empty))
+            let corrected_first = run_command(blank_path,STORE_TEST_KEY,owner,.CreateTenant,corrected)?
+            let corrected_after = directory_epoch_reply_epoch(corrected_first)?
+            assert corrected_after != blank_empty
+            let corrected_saved = std.sys.Fs.read(blank_path)?
+            assert corrected_saved != blank_before
+            assert directory_epoch_rejected(try run_command(blank_path,STORE_TEST_KEY,owner,.CreateTenant,blank))
+            assert std.sys.Fs.read(blank_path)? == corrected_saved
+            assert directory_epoch_rejected(try run_command(blank_path,STORE_TEST_KEY,owner,.CreateTenant,corrected))
+            assert std.sys.Fs.read(blank_path)? == corrected_saved
+            let refreshed = directory_epoch_tenant_input("acme","Acme","blank-guard")
+            refreshed.put("consistency",directory_epoch_guard(corrected_after))
+            assert directory_epoch_reused(try run_command(blank_path,STORE_TEST_KEY,owner,.CreateTenant,refreshed))
+            assert std.sys.Fs.read(blank_path)? == corrected_saved
+        }
+    }
+}
+
+test "provider archive, replay and later activity preserve the immutable first hash" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("directory-epoch-archive")?
+        defer dir.close_quiet()
+        let path = dir.join("current.db")?
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let owner = directory_epoch_owner()
+            let admin = directory_epoch_admin()
+            initialize_disposable_store(path,STORE_TEST_KEY)?
+            let _ = run_command(path,STORE_TEST_KEY,owner,.CreateTenant,
+                directory_epoch_tenant_input("acme","Acme"))?
+            let provider_epoch = directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            let tenant_epoch = directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,admin,.ListWorkItems,field("tenant_id","acme"))?)?
+            assert provider_epoch != tenant_epoch
+
+            let provider = directory_epoch_provider_partition(path)?
+            let first_hash = provider.first_hash()
+            assert !first_hash.is_empty() && provider.journal.len() == 1
+            let t = Tx {
+                tenant:"_provider", op:.GetProvider, who:owner.clone(),
+                now:wall_seconds(), secret:STORE_TEST_KEY, data:provider
+            }
+            for i in 0..JOURNAL_SEGMENT_SIZE-1 {
+                let _ = t.save("tenant","bulk-$i",field("status","ACTIVE"))
+            }
+            assert t.data.journal.len() == JOURNAL_SEGMENT_SIZE
+            assert t.data.first_hash() == first_hash
+            assert t.epoch() == provider_epoch
+            let archived_head = t.head()
+            directory_epoch_write_provider(path,t.data)?
+
+            let archived = std.sys.Fs.read(path)?
+            let restored = directory_epoch_provider_partition(path)?
+            assert restored.first_hash() == first_hash &&
+                restored.sequence() == JOURNAL_SEGMENT_SIZE &&
+                restored.journal.len() == JOURNAL_SEGMENT_SIZE &&
+                restored.journal[0].hash == first_hash &&
+                restored.journal[JOURNAL_SEGMENT_SIZE-1].hash == archived_head
+            let provider_archived = run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?
+            assert directory_epoch_reply_epoch(provider_archived)? == provider_epoch
+            let tenant_archived = run_command(path,STORE_TEST_KEY,admin,.ListWorkItems,field("tenant_id","acme"))?
+            assert directory_epoch_reply_epoch(tenant_archived)? == tenant_epoch
+            let check = field("tenant_id","acme")
+            check.put("consistency",directory_epoch_guard(tenant_epoch))
+            let verified = run_command(path,STORE_TEST_KEY,owner,.VerifyAuditChain,check)?
+            assert verified.flag("chain_intact") && directory_epoch_reply_epoch(verified)? == tenant_epoch
+            assert std.sys.Fs.read(path)? == archived
+
+            let _ = run_command(path,STORE_TEST_KEY,owner,.CreateTenant,
+                directory_epoch_tenant_input("west","West"))?
+            let appended = directory_epoch_provider_partition(path)?
+            assert appended.first_hash() == first_hash &&
+                appended.sequence() == JOURNAL_SEGMENT_SIZE+1 &&
+                appended.journal.len() == JOURNAL_SEGMENT_SIZE+1 &&
+                appended.journal[0].hash == first_hash &&
+                appended.journal[JOURNAL_SEGMENT_SIZE].change.collection == "tenant"
+            assert directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)? == provider_epoch
+            assert directory_epoch_reply_epoch(
+                run_command(path,STORE_TEST_KEY,admin,.ListWorkItems,field("tenant_id","acme"))?)? == tenant_epoch
+            assert std.sys.Fs.read(path)? != archived
+        }
+    }
+}
+
+test "empty and identically initialized provider stores share scope epochs and do not detect replacement" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("directory-epoch-collision")?
+        defer dir.close_quiet()
+        let empty_a = dir.join("empty-a.db")?
+        let empty_b = dir.join("empty-b.db")?
+        let same_a = dir.join("same-a.db")?
+        let same_b = dir.join("same-b.db")?
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let owner = directory_epoch_owner()
+            let admin = directory_epoch_admin()
+
+            initialize_disposable_store(empty_a,STORE_TEST_KEY)?
+            initialize_disposable_store(empty_b,STORE_TEST_KEY)?
+            let empty_epoch = directory_epoch_reply_epoch(
+                run_command(empty_a,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            assert directory_epoch_reply_epoch(
+                run_command(empty_b,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)? == empty_epoch
+            let empty_bytes = std.sys.Fs.read(empty_b)?
+            std.sys.Fs.write(empty_a,empty_bytes.clone())?
+            let replaced_empty = std.sys.Fs.read(empty_a)?
+            let empty_guard = field("consistency",directory_epoch_guard(empty_epoch))
+            let accepted_empty = run_command(empty_a,STORE_TEST_KEY,owner,.GetProvider,empty_guard)?
+            assert directory_epoch_reply_epoch(accepted_empty)? == empty_epoch
+            assert std.sys.Fs.read(empty_a)? == replaced_empty
+
+            initialize_disposable_store(same_a,STORE_TEST_KEY)?
+            initialize_disposable_store(same_b,STORE_TEST_KEY)?
+            let _ = run_command(same_a,STORE_TEST_KEY,owner,.CreateTenant,
+                directory_epoch_tenant_input("acme","Acme"))?
+            let _ = run_command(same_b,STORE_TEST_KEY,owner,.CreateTenant,
+                directory_epoch_tenant_input("acme","Acme"))?
+            let same_provider = directory_epoch_reply_epoch(
+                run_command(same_a,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)?
+            let same_tenant = directory_epoch_reply_epoch(
+                run_command(same_a,STORE_TEST_KEY,admin,.ListWorkItems,field("tenant_id","acme"))?)?
+            assert same_provider != same_tenant
+            assert directory_epoch_reply_epoch(
+                run_command(same_b,STORE_TEST_KEY,owner,.GetProvider,Doc {})?)? == same_provider
+            assert directory_epoch_reply_epoch(
+                run_command(same_b,STORE_TEST_KEY,admin,.ListWorkItems,field("tenant_id","acme"))?)? == same_tenant
+            let same_bytes = std.sys.Fs.read(same_b)?
+            std.sys.Fs.write(same_a,same_bytes.clone())?
+            let replaced_same = std.sys.Fs.read(same_a)?
+            let same_provider_guard = field("consistency",directory_epoch_guard(same_provider))
+            let accepted_same_provider = run_command(same_a,STORE_TEST_KEY,owner,.GetProvider,same_provider_guard)?
+            assert directory_epoch_reply_epoch(accepted_same_provider)? == same_provider
+            let same_tenant_read = field("tenant_id","acme")
+            same_tenant_read.put("consistency",directory_epoch_guard(same_tenant))
+            let accepted_same_tenant = run_command(same_a,STORE_TEST_KEY,admin,.ListWorkItems,same_tenant_read)?
+            assert directory_epoch_reply_epoch(accepted_same_tenant)? == same_tenant
+            assert std.sys.Fs.read(same_a)? == replaced_same
+        }
+    }
+}

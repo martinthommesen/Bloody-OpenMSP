@@ -40,6 +40,8 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Verified source](verification/source.md) | Read a frozen snapshot in order and reject an incomplete transfer. |
 | [PostgreSQL client](verification/postgres.md) | Check the peer identity and the outcome of a database transaction. |
 | [PostgreSQL preflight](verification/postgres-preflight.md) | Verify the local peer, restricted login and read-only transaction before loading a fixture. |
+| [Local commit outcome](verification/command-commit.md) | Check confirmed rollback, uncertain commit guidance, store initialization uncertainty, keyed replay, no-receipt reconciliation, edge 503 classification and workspace failure guidance on local stores. |
+| [Directory epochs](verification/directory-epoch.md) | Compare provider and company guards before and after replacing only the directory. Check the first write and the limits of detecting identical initial states. |
 | [Sealed record envelope](verification/record-encryption.md) | Check record identity, revision binding and separation from v25 storage contexts. |
 | [Sealed records](verification/records.md) | Check identity, revision and tenant binding for individual records. |
 | [Provider directory](verification/record-directory.md) | Check settings and operator assignments during a concurrent edit, through rollback and after restart. |

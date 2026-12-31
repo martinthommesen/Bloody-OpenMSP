@@ -6,8 +6,41 @@ priv service EdgeControl {
     fn exchange(profile: EdgeProfile, method: Operation, request: Doc) -> Doc fails { Fault };
 }
 
+priv const EDGE_GATEWAY_FAULT_LIMIT: u64 = 16384
+
+priv fn gateway_unconfirmed_503() -> Fault {
+    Fault { status:503, code:"gateway", message:"control gateway returned an unconfirmed 503 result; stop and reconcile before any retry" }
+}
+
+priv fn retry_edge_request(fault: Fault) -> bool {
+    (fault.status == 503 && fault.code == "store_busy") ||
+        ((fault.status == 503 || fault.status == 429) && fault.code == "admission_busy")
+}
+
+priv fn edge_retryable(fault: Fault) -> bool {
+    fault.status == 502 || fault.status == 409 || retry_edge_request(fault)
+}
+
 priv fn edge_control_fault(method: Operation,reply: http.Reply) -> Fault {
     if reply.status == 401 || reply.status == 403 { return denied() }
+    if (reply.status == 503 || reply.status == 429) && reply.body.len() == openmsp.transport.ADMISSION_BACKOFF.len() &&
+        reply.body == std.bytes.of_str(openmsp.transport.ADMISSION_BACKOFF) && (http.reply_header(reply,"Retry-After") ?? "") == "1" {
+        return Fault { status:reply.status.to_u64(),code:"admission_busy",message:"gateway busy, retry the same command after one second" }
+    }
+    if reply.status == 503 {
+        if reply.body.len() <= EDGE_GATEWAY_FAULT_LIMIT {
+            let body = std.text.from_utf8(reply.body) ?? return gateway_unconfirmed_503()
+            defer std.text.zeroize(mut body)
+            let fault = std.json.decode<Fault>(body) ?? return gateway_unconfirmed_503()
+            if fault.status == 503 && !fault.code.is_empty() && !fault.message.is_empty() {
+                if fault.code == "commit_unknown" { return commit_unknown() }
+                if fault.code == "store_busy" {
+                    return Fault { status:503, code:"store_busy", message:"database busy, retry the same command" }
+                }
+            }
+        }
+        return gateway_unconfirmed_503()
+    }
     if reply.status != 409 { return Fault { status:502,code:"gateway",message:"control gateway did not confirm the command" } }
     let other = conflict("task no longer belongs to this worker")
     if !(method is .CompleteEdgeTask | .RecordDelayedEdgeReceipt) { return other }
@@ -21,6 +54,24 @@ priv fn edge_control_fault(method: Operation,reply: http.Reply) -> Fault {
         return supplier_race(fault.code)
     }
     other
+}
+
+/// Keep the original lease, observation and request alive while a persistent
+/// worker waits for a confirmed refusal to clear. Never repeat the tool call.
+priv layer PersistentEdgeControl: EdgeControl needs { EdgeControl,std.sys.Clock,std.sys.Stdio } {
+    fn exchange(p: EdgeProfile,op: Operation,q: Doc) -> Doc fails { Fault } {
+        loop {
+            match try EdgeControl.exchange(p,op,q) {
+                .Ok(reply) => return reply
+                .Err(fault) => {
+                    if !retry_edge_request(fault) { fail fault }
+                    std.sys.Stdio.eprintln(std.json.encode(fault))
+                    let delay = if fault.code == "admission_busy" { 1000u64 } else { p.interval_ms }
+                    std.sys.Clock.sleep(std.time.nanos(delay * 1000000))
+                }
+            }
+        }
+    }
 }
 
 priv layer SecureEdgeControl: EdgeControl needs {

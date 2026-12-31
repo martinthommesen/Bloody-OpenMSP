@@ -1,5 +1,52 @@
 namespace openmsp
 
+/// The observed finish of one SQLite transaction. Only a proved rollback is a
+/// definite refusal; a poisoned pager or failed/absent rollback is uncertain.
+@derive(Copy, Eq)
+priv enum CommitFinish {
+    Committed
+    RolledBack(bsqlite.Error)
+    Uncertain
+}
+
+priv fn commit_unknown() -> Fault {
+    Fault {
+        status:503
+        code:"commit_unknown"
+        message:"local commit outcome unknown; stop writers and inspect the store with the original key before any keyed retry; reconcile no_receipt commands and external effects without repeating them"
+    }
+}
+
+/// Finish the open SQLite transaction at one boundary. After a COMMIT error,
+/// bsqlite may have published the change before losing the acknowledgement, so
+/// only a successful ROLLBACK on a usable connection establishes refusal.
+priv fn finish_commit(mut db: bsqlite.Database) -> CommitFinish needs { std.sys.Fs } {
+    let commit: Result<bsqlite.Outcome,bsqlite.Error> = try db.exec("COMMIT")
+    match commit {
+        .Ok(_) => .Committed
+        .Err(error) => {
+            if db.is_poisoned() { return .Uncertain }
+            let rollback: Result<bsqlite.Outcome,bsqlite.Error> = try db.exec("ROLLBACK")
+            match rollback {
+                .Ok(_) => if db.is_in_transaction() || db.is_poisoned() {
+                    .Uncertain
+                } else {
+                    .RolledBack(error)
+                }
+                .Err(_) => .Uncertain
+            }
+        }
+    }
+}
+
+priv fn require_commit(outcome: CommitFinish) fails { bsqlite.Error, Fault } {
+    match outcome {
+        .Committed => {}
+        .RolledBack(error) => fail error
+        .Uncertain => fail commit_unknown()
+    }
+}
+
 /// Acquire the SQLite writer transaction before reading state for a mutation.
 /// Authorization, version checks, domain writes and the retry receipt share
 /// that transaction. Closing without COMMIT rolls back every partition.
@@ -23,6 +70,8 @@ priv fn transact(path: str, secret: str, who: Principal, op: Operation, q: Doc, 
     let entropy = std.enc.hex_str(std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable"))
     let tx = Tx { entropy, tenant: tenant.clone(), op, who: who.clone(), secret: secret.clone(), now, data, directory }
     if r.domain == .Swarm { read_peers(mut db, mut tx, q)? }
+    // A read closes its snapshot with the ordinary read-close semantics; it
+    // never enters the write commit boundary or reports an uncertain write.
     if !r.writes() { let _ = db.exec("COMMIT")? }
     let plan = authorize_command(tx,q)?
     if detail is .Some(lookup) { return read_detail(tx,q,lookup)? }
@@ -43,7 +92,7 @@ priv fn transact(path: str, secret: str, who: Principal, op: Operation, q: Doc, 
         if tx.seq() != original || receipts != tx.data.receipts.len() {
             commit_partition(mut db,secret,tenant,mut tx.data,original)?
         }
-        let _ = db.exec("COMMIT")?
+        require_commit(finish_commit(mut db))?
     }
     result
 }
