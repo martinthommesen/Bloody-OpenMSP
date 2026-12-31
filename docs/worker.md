@@ -132,4 +132,6 @@ The delay is the base multiplied by the square of the attempt number, capped at 
 
 ## Trace a worker cycle
 
+Follow [delivery attempts](../worker/delivery.blood) from response classification to the [retry and cancellation rules](../domains/deliveries.blood). The [receiver checks](verification/worker-outcomes.md) show how to compare delivery IDs, reported statuses and leases after a restart.
+
 The [worker proofs](verification/actions.md#trace-activity-and-control-usage) cover cycle counts, routing, feed polling, tool dispatch and delivery retries. See [collection checks](verification/collection.md#collect-from-workers-and-peers) for polling leases and network behavior.

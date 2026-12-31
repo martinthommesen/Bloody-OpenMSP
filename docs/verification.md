@@ -59,6 +59,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Workspace and self-service](verification/workspace.md) | Verify forms, account changes, attachments, navigation and customer access. |
 | [Subject resolution](verification/subject-resolution.md) | Check ID and email selection, page boundaries and the visibility of personal data. |
 | [Identity, integrations and external APIs](verification/provisioning.md) | Exercise SCIM, TM Forum resources, connectors and subscription delivery. |
+| [Worker delivery outcomes and callback roots](verification/worker-outcomes.md) | Check offline receiver outcomes, retirement cleanup and root callback normalization. |
 | [Requests, incidents and response times](verification/service-desk.md) | Exercise ticket changes, prioritization, duty clocks, paging and technician schedules. |
 | [Service agreements, cases and notices](verification/agreements.md) | Follow a service promise through entitlement, impact, outreach and recovery. |
 | [Automation, suppliers and approvals](verification/actions.md) | Trace a proposal through review, dispatch and reconciliation. |

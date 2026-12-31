@@ -1,0 +1,313 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WorkerOutcomeModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OutcomeResponse { Success, Retryable, Malformed, OutOfRange, Timeout }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OutcomeRoute { Active, Retired }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OutcomeCallback { Root, Named, LegacyRoot }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct WorkerOutcomeCase {
+    priv response: OutcomeResponse = .Success
+    priv route: OutcomeRoute = .Active
+    priv callback: OutcomeCallback = .Root
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum WorkerOutcomeAction {
+    Response(OutcomeResponse),
+    Route(OutcomeRoute),
+    Callback(OutcomeCallback)
+}
+
+impl verify.Named<WorkerOutcomeAction> for WorkerOutcomeModel {
+    fn action_name(_m: Self,a: WorkerOutcomeAction) -> str { std.text.show(a) }
+}
+
+priv layer ModelOutcomeReceiver(move case: WorkerOutcomeCase, move server: Server): WorkerChannel
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    fn submit(peer: WorkerPeer, method: http.Method, headers: str, body: str) -> http.Reply fails { Fault } {
+        if method != .Post || peer.kind != .Event || !headers.contains("X-OpenMSP-Idempotency-Key: ") ||
+            parse(body)?.text("eventId").is_empty() { fail denied() }
+        let expected = if case.callback is .Root | .LegacyRoot { "https://server.test:4533/" } else { "https://server.test:4533/events" }
+        if peer.url()? != expected { fail denied() }
+        if case.route == .Retired {
+            let _ = test_owner(server,.UnregisterHubSubscription,field("subscription_id",peer.id.clone()))?
+        }
+        let status = match case.response {
+            .Success => 202u16
+            .Retryable => 503u16
+            .Malformed => 0u16
+            .OutOfRange => 700u16
+            .Timeout => 0u16
+        }
+        if case.response == .Timeout { fail conflict("offline receiver timeout") }
+        http.Reply { status,headers:"",body:[] }
+    }
+}
+
+priv fn worker_outcome_expected(case: WorkerOutcomeCase) -> u64 {
+    match case.response {
+        .Success => 202
+        .Retryable => 503
+        .Malformed => 0
+        .OutOfRange => 0
+        .Timeout => 0
+    }
+}
+
+priv fn worker_outcome_holds(case: WorkerOutcomeCase) -> bool
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerCredentials } fails { Fault } {
+    let s = transport_fixture("/worker/model-outcome.db")?
+    let path = if case.callback is .Root | .LegacyRoot { "/" } else { "/events" }
+    let peer = WorkerPeer {
+        kind:.Event,id:"",path,client:worker_endpoint(),
+        secret_ref_uri:"openbao://tenants/acme/events",credential_env:"OPENMSP_WORKER_KEY_EVENTS"
+    }
+    let expected_url = if case.callback is .Root | .LegacyRoot { "https://server.test:4533/" } else { "https://server.test:4533/events" }
+    let raw_url = if case.callback is .Root | .LegacyRoot { "https://server.test:4533" } else { peer.url()? }
+    let reg = field("callback_url",raw_url)
+    reg.set("tmf_api_code","TMF621")
+    reg.set("hmac_secret_ref_uri",peer.secret_ref_uri)
+    reg.put("delivery_policy",DeliveryPolicy { max_attempts:2,lease_seconds:32,retry_base_seconds:1,retry_limit_seconds:10 })
+    let sub = test_owner(s,.RegisterHubSubscription,reg)?.child("subscription")
+    let sub_id = sub.require("id")?
+    if case.callback == .LegacyRoot { legacy_root_subscription(s.path,sub_id.clone())? }
+    if sub.text("callback_url") != expected_url || peer.url()? != expected_url { return false }
+    let listed = test_owner(s,.ListHubSubscriptions,Doc {})?.items("subscriptions")
+    if listed.len() != 1 || listed[0].text("callback_url") != expected_url { return false }
+    let detail = test_owner(s,.GetHubSubscription,field("subscription_id",sub_id.clone()))?.child("subscription")
+    if detail.text("callback_url") != expected_url { return false }
+    peer.id = sub_id.clone()
+    let ticket = field("kind","TROUBLE_TICKET")
+    ticket.set("title","Model outcome")
+    let _ = test_owner(s,.CreateWorkItem,ticket)?
+    let p = WorkerProfile {
+        tenant_id:"acme",actor:"worker-a",timers:false,orders:false,actions:false,max_per_cycle:2,peers:[peer]
+    }
+    let w = Worker { path:s.path.clone(),secret:s.secret.clone(),profile:worker_profile(std.json.encode(p))? }
+    let cycle = provide { ModelOutcomeReceiver(case,s.clone()) } { run_cycle(w)? }
+    let rows = worker_events(s)?
+    if rows.len() != 1 { return false }
+    let row = rows[0]
+    let data = reopen_segment_fixture(s.path,.Complete) catch {
+        bsqlite.Error.Busy => fail conflict("database busy")
+        Fault { status,code,message } => fail Fault { status,code,message }
+        _ => fail conflict("could not reopen outcome model store")
+    }
+    let saved = data.get("delivery",row.require("id")?)?
+    let expected = worker_outcome_expected(case)
+    let expected_unavailable = if case.route == .Retired { 1u64 } else { 0u64 }
+    if saved.num("last_http_status") != expected || saved.num("attempt_count") != 1 ||
+        saved.has("lease_hash") || saved.has("lease_actor") ||
+        cycle.missing_credentials != 0 || cycle.unavailable_subscriptions != expected_unavailable { return false }
+    if case.callback == .LegacyRoot &&
+        data.get("subscription",sub_id)?.text("callback_url") != "https://server.test:4533" { return false }
+    if case.response == .Success {
+        return cycle.delivered == 1 && cycle.deferred == 0 && cycle.cancelled == 0 &&
+            cycle.dead_letters == 0 && saved.text("status") == "delivered" &&
+            row.text("status") == "delivered" && row.num("last_http_status") == 202
+    }
+    if case.route == .Retired {
+        return cycle.delivered == 0 && cycle.deferred == 0 && cycle.cancelled == 1 &&
+            cycle.dead_letters == 0 && saved.text("status") == "cancelled" &&
+            row.text("status") == "cancelled" && row.num("last_http_status") == expected
+    }
+    cycle.delivered == 0 && cycle.deferred == 1 && cycle.cancelled == 0 && cycle.dead_letters == 0 &&
+        saved.text("status") == "pending" && row.text("status") == "pending" &&
+        row.num("last_http_status") == expected
+}
+
+impl verify.Model<WorkerOutcomeCase,WorkerOutcomeAction> for WorkerOutcomeModel {
+    fn init(_m: Self,mut out: Vec<WorkerOutcomeCase>) { out.push(WorkerOutcomeCase {}) }
+    fn actions(_m: Self,_s: WorkerOutcomeCase,mut out: Vec<WorkerOutcomeAction>) {
+        for response in OutcomeResponse.values() { out.push(.Response(response)) }
+        for route in OutcomeRoute.values() { out.push(.Route(route)) }
+        for callback in OutcomeCallback.values() { out.push(.Callback(callback)) }
+    }
+    fn step(_m: Self,s: WorkerOutcomeCase,a: WorkerOutcomeAction) -> Option<WorkerOutcomeCase> {
+        let next = s
+        match a {
+            .Response(response) => next.response = response
+            .Route(route) => next.route = route
+            .Callback(callback) => next.callback = callback
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: WorkerOutcomeCase,mut errors: Vec<verify.FailureId>) {
+        let ok = provide {
+            std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,
+            std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys
+        } { worker_outcome_holds(s) ?? false }
+        if !ok {
+            errors.push(verify.FailureId.invariant("WorkerOutcome",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: worker outcomes preserve 2xx-only delivery, retirement cleanup and root callbacks" {
+    let spec = verify.spec<WorkerOutcomeModel,WorkerOutcomeCase,WorkerOutcomeAction>(WorkerOutcomeModel {})
+    let run = spec.try_explore(.{ name:"worker outcomes",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 30 && run.space.generated_edges() == 300
+}
+
+@derive(Copy)
+priv struct CancelledLeaseModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CancelledLeaseRoute { Team, Hub }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CancelledLeaseOperation { Tick, Claim, Complete }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CancelledLeaseTiming { Before, At, After }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CancelledLeaseCase {
+    priv route: CancelledLeaseRoute = .Team
+    priv operation: CancelledLeaseOperation = .Tick
+    priv timing: CancelledLeaseTiming = .Before
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CancelledLeaseAction {
+    Route(CancelledLeaseRoute),
+    Operation(CancelledLeaseOperation),
+    Timing(CancelledLeaseTiming)
+}
+
+impl verify.Named<CancelledLeaseAction> for CancelledLeaseModel {
+    fn action_name(_m: Self,a: CancelledLeaseAction) -> str { std.text.show(a) }
+}
+
+priv fn cancelled_lease_fixture(mut t: Tx, route: CancelledLeaseRoute) -> (Doc, u64) fails { Fault } {
+    let team = if route == .Team { pager_team(mut t)? } else {
+        let hub = parse(r#"{"callback_url":"https://notify.test/events","tmf_api_code":"TMF621","query_filter":"contains=NoModelPageEvent"}"#)?
+        let sub = commit_test(mut t,.RegisterHubSubscription,hub)?.child("subscription").require("id")?
+        let basic = parse(r#"{"slug":"hub-lease","display_name":"Hub lease"}"#)?
+        let row = commit_test(mut t,.UpsertTeam,basic)?.child("team")
+        let id = row.require("id")?
+        let updated = t.get("team",id.clone())?
+        updated.set("paging_subscription_id",sub)
+        t.save("team",id,updated)
+    }
+    let setup = parse(r#"{"name":"Lease","auto_trigger_max_priority":2,"final_step_timeout_seconds":300,"steps":[{"target_kind":"subject","target_id":"first"},{"target_kind":"subject","target_id":"backup","delay_seconds":10}]}"#)?
+    setup.set("team_id",team.require("id")?)
+    let policy = commit_test(mut t,.UpsertEscalationPolicy,setup)?.child("policy")
+    let work = priority_case(mut t,team.require("id")?,4,false)?
+    let trigger = field("work_item_id",work.require("id")?)
+    trigger.set("escalation_policy_id",policy.require("id")?)
+    let page = commit_test(mut t,.TriggerIncidentPage,trigger)?.child("page")
+    let sub = team.require("paging_subscription_id")?
+    let claim = polling_worker(mut t,"ClaimDelivery",field<Vec<str>>("subscription_ids",[sub]),"events")?.child("delivery")
+    t.now = page.num("deadline")
+    let tick = run_deadlines(mut t,0)?
+    (claim,tick.num("cancelled_deliveries"))
+}
+
+priv fn cancelled_lease_holds(s: CancelledLeaseCase) -> bool
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerCredentials } fails { Fault } {
+    let t = trial_tx()
+    let (claim,cancelled_count) = cancelled_lease_fixture(mut t,s.route)?
+    let id = claim.require("id")?
+    let due = claim.num("next_attempt_at")
+    let cancelled = t.get("delivery",id.clone())?
+    if cancelled_count != 1 || cancelled.text("status") != "cancelled" || cancelled.require("id")? != id ||
+        cancelled.num("next_attempt_at") != due || !cancelled.has("lease_hash") ||
+        !cancelled.has("lease_actor") { return false }
+    t.now = match s.timing {
+        .Before => due - 1
+        .At => due
+        .After => due + 1
+    }
+    let start_seq = t.seq()
+    let start_version = cancelled.num("version")
+    if s.operation == .Complete {
+        if s.timing == .Before {
+            let result = polling_worker(mut t,"CompleteDelivery",delivery_report(claim.clone(),502),"events")?
+            let saved = t.get("delivery",id.clone())?
+            if result.text("status") != "cancelled" || saved.text("status") != "cancelled" ||
+                saved.require("id")? != id || saved.num("last_http_status") != 502 ||
+                saved.has("lease_hash") || saved.has("lease_actor") || t.seq() != start_seq + 1 {
+                return false
+            }
+            let seq = t.seq()
+            t.now = due + 1
+            let tick = run_deadlines(mut t,0)?
+            let cleanup = polling_worker(mut t,"ClaimDelivery",field<Vec<str>>("subscription_ids",[]),"events")?
+            return tick.num("cancelled_deliveries") == 0 && tick.num("journal_changes") == 0 &&
+                cleanup.flag("idle") && cleanup.num("cancelled_deliveries") == 0 &&
+                t.seq() == seq && t.get("delivery",id)?.ordered() == saved.ordered()
+        }
+        let attempt = try polling_worker(mut t,"CompleteDelivery",delivery_report(claim,502),"events")
+        if !(attempt is .Err(e) && e.status == 403) { return false }
+        return t.seq() == start_seq && t.get("delivery",id)?.ordered() == cancelled.ordered()
+    }
+    let result = if s.operation == .Tick {
+        run_deadlines(mut t,0)?
+    } else {
+        polling_worker(mut t,"ClaimDelivery",field<Vec<str>>("subscription_ids",[]),"events")?
+    }
+    let saved = t.get("delivery",id.clone())?
+    if result.num("cancelled_deliveries") != 0 { return false }
+    if s.timing == .Before {
+        if t.seq() != start_seq || saved.ordered() != cancelled.ordered() { return false }
+        if s.operation == .Tick && result.num("journal_changes") != 0 { return false }
+        return true
+    }
+    if t.seq() != start_seq + 1 || saved.text("status") != "cancelled" ||
+        saved.require("id")? != id || saved.has("lease_hash") || saved.has("lease_actor") ||
+        saved.num("version") != start_version + 1 { return false }
+    if s.operation == .Tick && result.num("journal_changes") != 1 { return false }
+    let seq = t.seq()
+    let repeat = if s.operation == .Tick {
+        run_deadlines(mut t,0)?
+    } else {
+        polling_worker(mut t,"ClaimDelivery",field<Vec<str>>("subscription_ids",[]),"events")?
+    }
+    repeat.num("cancelled_deliveries") == 0 && t.seq() == seq &&
+        (if s.operation == .Tick { repeat.num("journal_changes") == 0 } else { repeat.flag("idle") }) &&
+        t.get("delivery",id)?.ordered() == saved.ordered()
+}
+
+impl verify.Model<CancelledLeaseCase,CancelledLeaseAction> for CancelledLeaseModel {
+    fn init(_m: Self,mut out: Vec<CancelledLeaseCase>) { out.push(CancelledLeaseCase {}) }
+    fn actions(_m: Self,_s: CancelledLeaseCase,mut out: Vec<CancelledLeaseAction>) {
+        for route in CancelledLeaseRoute.values() { out.push(.Route(route)) }
+        for operation in CancelledLeaseOperation.values() { out.push(.Operation(operation)) }
+        for timing in CancelledLeaseTiming.values() { out.push(.Timing(timing)) }
+    }
+    fn step(_m: Self,s: CancelledLeaseCase,a: CancelledLeaseAction) -> Option<CancelledLeaseCase> {
+        let next = s
+        match a {
+            .Route(route) => next.route = route,
+            .Operation(operation) => next.operation = operation,
+            .Timing(timing) => next.timing = timing
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CancelledLeaseCase,mut errors: Vec<verify.FailureId>) {
+        let ok = provide {
+            std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,
+            std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys
+        } { cancelled_lease_holds(s) ?? false }
+        if !ok {
+            errors.push(verify.FailureId.invariant("CancelledLease",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: cancelled lease cleanup counts once, clears once and preserves the delivery identity" {
+    let spec = verify.spec<CancelledLeaseModel,CancelledLeaseCase,CancelledLeaseAction>(CancelledLeaseModel {})
+    let run = spec.try_explore(.{ name:"cancelled lease",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 18 && run.space.generated_edges() == 144
+}
