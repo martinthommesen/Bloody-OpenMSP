@@ -1,0 +1,603 @@
+namespace openmsp
+
+test "v25 assertion replay after valid_to expiry preserves the saved reply across store reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assertion-expiry")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture(dir.join("expiry.db")?)?
+            let source = evidence_source(s,"Expiry")?
+            let fact = evidence_node("sid:expiry","RESOURCE")
+            fact.set("valid_to",stamp(1800000000+2))
+            let q = source.clone()
+            q.set("idempotency_key","expiry-replay")
+            q.put<Vec<Doc>>("assertions",[fact])
+            let original = test_owner(s,.IngestAssertions,q)?
+            let committed = inspect_store(s.path,s.secret,"")?
+            assert test_owner(s,.IngestAssertions,q)?.ordered() == original.ordered()
+            assert inspect_store(s.path,s.secret,"")? == committed
+            let history = test_owner(s,.ListNodeAssertions,field("subject_uri","sid:expiry"))?
+            std.sim.ClockCtrl.advance(10000000000)
+            let expired = try test_owner(s,.GetNode,field("sid_uri","sid:expiry"))
+            assert expired is .Err(e) && e.status == 404
+            let replay = test_owner(s,.IngestAssertions,q)?
+            assert replay.ordered() == original.ordered()
+            assert inspect_store(s.path,s.secret,"")? == committed
+            assert test_owner(s,.ListNodeAssertions,field("subject_uri","sid:expiry"))?.ordered() == history.ordered()
+        }
+    }
+}
+
+test "v25 assertion replay rechecks current binding authority and conflict order after reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assertion-authority")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture(dir.join("authority.db")?)?
+            let source = evidence_source(s,"Authority")?
+            let binding_id = source.require("connector_binding_id")?
+            let version = source.num("connector_binding_version")
+            let q = source.clone()
+            q.set("tenant_id","acme")
+            q.set("idempotency_key","authority-replay")
+            q.put<Vec<Doc>>("assertions",[evidence_node("sid:authority","RESOURCE")])
+            let original = test_owner(s,.IngestAssertions,q)?
+            let committed = inspect_store(s.path,s.secret,"")?
+            assert test_owner(s,.IngestAssertions,q)?.ordered() == original.ordered()
+            assert inspect_store(s.path,s.secret,"")? == committed
+
+            let change = field("connector_binding_id",binding_id.clone())
+            change.number("expected_version",version)
+            change.toggle("enabled",false)
+            let _ = test_owner(s,.UpdateConnectorBinding,change)?
+            let disabled = inspect_store(s.path,s.secret,"")?
+            let disabled_replay = try test_owner(s,.IngestAssertions,q)
+            assert disabled_replay is .Err(e) && e.status == 409 && e.message == "disabled or changed connector"
+            assert inspect_store(s.path,s.secret,"")? == disabled
+
+            let changed = q.clone()
+            changed.remove("assertions")
+            let conflict = try test_owner(s,.IngestAssertions,changed)
+            assert conflict is .Err(e) && e.status == 409 && e.message == "idempotency key reused with different input"
+            assert inspect_store(s.path,s.secret,"")? == disabled
+
+            let foreign = Principal { role:.Admin, tenant:"west", actor:"operator" }
+            let foreign_replay = try run_command(s.path,s.secret,foreign,.IngestAssertions,q)
+            assert foreign_replay is .Err(e) && e.status == 403 && e.code == "permission_denied"
+            assert inspect_store(s.path,s.secret,"")? == disabled
+
+            let remove = field("connector_binding_id",binding_id.clone())
+            remove.number("expected_version",version+1)
+            let _ = test_owner(s,.DeleteConnectorBinding,remove)?
+            let deleted = inspect_store(s.path,s.secret,"")?
+            let missing_replay = try test_owner(s,.IngestAssertions,q)
+            assert missing_replay is .Err(e) && e.status == 404
+            assert inspect_store(s.path,s.secret,"")? == deleted
+            assert original.read<u64>("accepted_count")? == 1
+        }
+    }
+}
+
+test "v25 assertion replay rejects valid foreign and suspended authority without changing saved result or store" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assertion-authority-order")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture(dir.join("authority-order.db")?)?
+            let source = evidence_source(s,"Order")?
+            let q = source.clone()
+            q.set("tenant_id","acme")
+            q.set("idempotency_key","authority-order")
+            q.put<Vec<Doc>>("assertions",[evidence_node("sid:authority-order","RESOURCE")])
+            let admin = Principal { role:.Admin, tenant:"acme", actor:"operator" }
+            let foreign = Principal { role:.Admin, tenant:"west", actor:"operator" }
+            let original = run_command(s.path,s.secret,admin,.IngestAssertions,q)?
+            let committed = inspect_store(s.path,s.secret,"")?
+            let foreign_replay = try run_command(s.path,s.secret,foreign,.IngestAssertions,q)
+            assert foreign_replay is .Err(e) && e.status == 403 && e.code == "permission_denied"
+            assert inspect_store(s.path,s.secret,"")? == committed
+            assert run_command(s.path,s.secret,admin,.IngestAssertions,q)?.ordered() == original.ordered()
+            assert inspect_store(s.path,s.secret,"")? == committed
+
+            let owner = Principal { role:.Owner, actor:"owner", tenant:"*" }
+            let suspend = field("tenant_id","acme")
+            suspend.number("expected_version",1)
+            suspend.set("status","SUSPENDED")
+            let _ = run_command(s.path,s.secret,owner,.UpdateTenant,suspend)?
+            let suspended = inspect_store(s.path,s.secret,"")?
+            let suspended_replay = try run_command(s.path,s.secret,admin,.IngestAssertions,q)
+            assert suspended_replay is .Err(e) && e.status == 403 && e.code == "permission_denied"
+            assert inspect_store(s.path,s.secret,"")? == suspended
+            let changed = q.clone()
+            changed.remove("assertions")
+            let suspended_conflict = try run_command(s.path,s.secret,admin,.IngestAssertions,changed)
+            assert suspended_conflict is .Err(e) && e.status == 403 && e.code == "permission_denied"
+            assert inspect_store(s.path,s.secret,"")? == suspended
+
+            let activate = field("tenant_id","acme")
+            activate.number("expected_version",2)
+            activate.set("status","ACTIVE")
+            let _ = run_command(s.path,s.secret,owner,.UpdateTenant,activate)?
+            let active = inspect_store(s.path,s.secret,"")?
+            assert run_command(s.path,s.secret,admin,.IngestAssertions,q)?.ordered() == original.ordered()
+            assert inspect_store(s.path,s.secret,"")? == active
+        }
+    }
+}
+
+test "v25 assertion replay rejects a changed binding version and preserves the store" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assertion-version")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture(dir.join("version.db")?)?
+            let source = evidence_source(s,"Version")?
+            let binding_id = source.require("connector_binding_id")?
+            let q = source.clone()
+            q.set("idempotency_key","version-replay")
+            q.put<Vec<Doc>>("assertions",[evidence_node("sid:version","RESOURCE")])
+            let _ = test_owner(s,.IngestAssertions,q)?
+            let change = field("connector_binding_id",binding_id)
+            change.number("expected_version",1)
+            change.set("name","Changed source")
+            let _ = test_owner(s,.UpdateConnectorBinding,change)?
+            let changed = inspect_store(s.path,s.secret,"")?
+            let replay = try test_owner(s,.IngestAssertions,q)
+            assert replay is .Err(e) && e.status == 409 && e.message == "disabled or changed connector"
+            assert inspect_store(s.path,s.secret,"")? == changed
+        }
+    }
+}
+
+test "an empty connector ID cannot authorize an assertion receipt after reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assertion-manual-legacy")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture(dir.join("manual-legacy.db")?)?
+            let t = trial_tx()
+            let admin = t.who.clone()
+            let q = field("idempotency_key","historical-empty")
+            q.put<Vec<Doc>>("assertions",[evidence_node("sid:historical","RESOURCE")])
+            let reply = commit_test(mut t,.IngestAssertions,q)?
+            q.set("connector_binding_id","")
+            let identity = request_identity(t,q,"")? ?? fail missing("legacy manual receipt identity")
+            t.data.receipts.insert(identity.key.clone(),Receipt {
+                fingerprint:identity.fingerprint.clone(),result:reply.clone()
+            })
+            let malformed = q.clone()
+            malformed.set("idempotency_key","historical-null")
+            malformed.fields.insert("connector_binding_id",.Null)
+            let malformed_identity = request_identity(t,malformed,"")? ?? fail missing("malformed receipt identity")
+            t.data.receipts.insert(malformed_identity.key.clone(),Receipt {
+                fingerprint:malformed_identity.fingerprint.clone(),result:reply.clone()
+            })
+            let null_version = q.clone()
+            null_version.set("idempotency_key","historical-empty-null-version")
+            null_version.fields.insert("connector_binding_version",.Null)
+            let null_version_identity = request_identity(t,null_version,"")? ?? fail missing("null version receipt identity")
+            t.data.receipts.insert(null_version_identity.key.clone(),Receipt {
+                fingerprint:null_version_identity.fingerprint.clone(),result:reply.clone()
+            })
+            let numeric_version = q.clone()
+            numeric_version.set("idempotency_key","historical-empty-numeric-version")
+            numeric_version.number("connector_binding_version",1)
+            let numeric_version_identity = request_identity(t,numeric_version,"")? ?? fail missing("numeric version receipt identity")
+            t.data.receipts.insert(numeric_version_identity.key.clone(),Receipt {
+                fingerprint:numeric_version_identity.fingerprint.clone(),result:reply.clone()
+            })
+            let string_version = q.clone()
+            string_version.set("idempotency_key","historical-empty-string-version")
+            string_version.set("connector_binding_version","1")
+            let string_version_identity = request_identity(t,string_version,"")? ?? fail missing("string version receipt identity")
+            t.data.receipts.insert(string_version_identity.key.clone(),Receipt {
+                fingerprint:string_version_identity.fingerprint.clone(),result:reply.clone()
+            })
+            let worker = Principal { role:.Worker, actor:"worker", tenant:"acme" }
+            t.who = worker.clone()
+            let worker_identity = request_identity(t,q,"")? ?? fail missing("worker receipt identity")
+            t.data.receipts.insert(worker_identity.key.clone(),Receipt {
+                fingerprint:worker_identity.fingerprint.clone(),result:reply.clone()
+            })
+            {
+                let writer = bsqlite.Database.open_rw(s.path)?
+                defer bsqlite.Database.close(move writer)
+                let _ = writer.exec("BEGIN IMMEDIATE")?
+                write_partition(mut writer,s.secret,"acme",t.data)?
+                let _ = writer.exec("COMMIT")?
+            }
+            let before = inspect_store(s.path,s.secret,"")?
+            let replay = try run_command(s.path,s.secret,admin,.IngestAssertions,q)
+            assert replay is .Err(e) && e.status == 400 && e.message == "invalid connector_binding_id"
+            assert inspect_store(s.path,s.secret,"")? == before
+
+            let worker_rejected = try run_command(s.path,s.secret,worker,.IngestAssertions,q)
+            assert worker_rejected is .Err(e) && e.status == 403 && e.code == "permission_denied"
+            assert inspect_store(s.path,s.secret,"")? == before
+
+            let malformed_rejected = try run_command(s.path,s.secret,admin,.IngestAssertions,malformed)
+            assert malformed_rejected is .Err(e) && e.status == 400 && e.message == "invalid connector_binding_id"
+            assert inspect_store(s.path,s.secret,"")? == before
+
+            let null_version_rejected = try run_command(s.path,s.secret,admin,.IngestAssertions,null_version)
+            assert null_version_rejected is .Err(e) && e.status == 400 && e.code == "invalid_argument" &&
+                e.message == "invalid connector_binding_id"
+            assert inspect_store(s.path,s.secret,"")? == before
+            let numeric_version_rejected = try run_command(s.path,s.secret,admin,.IngestAssertions,numeric_version)
+            assert numeric_version_rejected is .Err(e) && e.status == 400 && e.code == "invalid_argument" &&
+                e.message == "invalid connector_binding_id"
+            assert inspect_store(s.path,s.secret,"")? == before
+            let string_version_rejected = try run_command(s.path,s.secret,admin,.IngestAssertions,string_version)
+            assert string_version_rejected is .Err(e) && e.status == 400 && e.code == "invalid_argument" &&
+                e.message == "invalid connector_binding_id"
+            assert inspect_store(s.path,s.secret,"")? == before
+
+            let fresh = q.clone()
+            fresh.set("idempotency_key","fresh-empty")
+            let fresh_rejected = try run_command(s.path,s.secret,admin,.IngestAssertions,fresh)
+            assert fresh_rejected is .Err(e) && e.status == 400 && e.message == "invalid connector_binding_id"
+            assert inspect_store(s.path,s.secret,"")? == before
+
+            let client = Principal { role:.Client, actor:"client", tenant:"acme" }
+            let client_rejected = try run_command(s.path,s.secret,client,.IngestAssertions,q)
+            assert client_rejected is .Err(e) && e.status == 403
+            assert inspect_store(s.path,s.secret,"")? == before
+
+            let owner = Principal { role:.Owner, actor:"owner", tenant:"*" }
+            let suspend = field("tenant_id","acme")
+            suspend.number("expected_version",1)
+            suspend.set("status","SUSPENDED")
+            let _ = run_command(s.path,s.secret,owner,.UpdateTenant,suspend)?
+            let suspended = inspect_store(s.path,s.secret,"")?
+            let revoked = try run_command(s.path,s.secret,admin,.IngestAssertions,q)
+            assert revoked is .Err(e) && e.status == 403
+            assert inspect_store(s.path,s.secret,"")? == suspended
+        }
+    }
+}
+
+test "v25 edge assertion replay requires current binding authority and preserves state" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assertion-edge-replay")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture(dir.join("edge-replay.db")?)?
+            let setup = field("name","West edge")
+            setup.set("connector_type","topology")
+            setup.set("execution_plane","EDGE_MTLS")
+            setup.set("edge_zone","west")
+            let binding = test_owner(s,.RegisterConnectorBinding,setup)?.child("binding")
+            let binding_id = binding.require("id")?
+            let version = binding.num("version")
+            let edge = Principal { role:.Edge, actor:"west", tenant:"acme" }
+            let q = field("connector_binding_id",binding_id.clone())
+            q.number("connector_binding_version",version)
+            q.number("chunk_index",7)
+            q.set("zone","west")
+            q.set("idempotency_key","edge-replay")
+            q.put<Vec<Doc>>("assertions",[evidence_node("sid:edge","RESOURCE")])
+            let original = run_command(s.path,s.secret,edge,.StreamEdgeAssertions,q)?
+            let committed = inspect_store(s.path,s.secret,"")?
+            assert run_command(s.path,s.secret,edge,.StreamEdgeAssertions,q)?.ordered() == original.ordered()
+            assert inspect_store(s.path,s.secret,"")? == committed
+
+            let change = field("connector_binding_id",binding_id.clone())
+            change.number("expected_version",version)
+            change.toggle("enabled",false)
+            let _ = test_owner(s,.UpdateConnectorBinding,change)?
+            let disabled = inspect_store(s.path,s.secret,"")?
+            let disabled_replay = try run_command(s.path,s.secret,edge,.StreamEdgeAssertions,q)
+            assert disabled_replay is .Err(e) && e.status == 409 && e.message == "disabled or changed connector"
+            assert inspect_store(s.path,s.secret,"")? == disabled
+
+            let changed = q.clone()
+            changed.remove("assertions")
+            let conflict = try run_command(s.path,s.secret,edge,.StreamEdgeAssertions,changed)
+            assert conflict is .Err(e) && e.status == 409 && e.message == "idempotency key reused with different input"
+            assert inspect_store(s.path,s.secret,"")? == disabled
+
+            let remove = field("connector_binding_id",binding_id)
+            remove.number("expected_version",version+1)
+            let _ = test_owner(s,.DeleteConnectorBinding,remove)?
+            let deleted = inspect_store(s.path,s.secret,"")?
+            let missing_replay = try run_command(s.path,s.secret,edge,.StreamEdgeAssertions,q)
+            assert missing_replay is .Err(e) && e.status == 404
+            assert inspect_store(s.path,s.secret,"")? == deleted
+        }
+    }
+}
+
+test "v25 edge assertion owner requires bound EDGE_MTLS zone on write and replay with or without explicit zone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assertion-edge-owner")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture(dir.join("edge-owner.db")?)?
+            let setup = field("name","West edge")
+            setup.set("connector_type","topology")
+            setup.set("execution_plane","EDGE_MTLS")
+            setup.set("edge_zone","west")
+            let binding = test_owner(s,.RegisterConnectorBinding,setup)?.child("binding")
+            let binding_id = binding.require("id")?
+            let version = binding.num("version")
+            let owner = Principal { role:.Owner, actor:"west", tenant:"*" }
+            let base = field("tenant_id","acme")
+            base.set("connector_binding_id",binding_id.clone())
+            base.number("connector_binding_version",version)
+            base.number("chunk_index",7)
+            base.put<Vec<Doc>>("assertions",[evidence_node("sid:owner-edge","RESOURCE")])
+            let with_zone = base.clone()
+            with_zone.set("zone","west")
+            with_zone.set("idempotency_key","owner-edge-zone")
+            let reply = run_command(s.path,s.secret,owner,.StreamEdgeAssertions,with_zone)?
+            let committed = inspect_store(s.path,s.secret,"")?
+            assert run_command(s.path,s.secret,owner,.StreamEdgeAssertions,with_zone)?.ordered() == reply.ordered()
+            assert inspect_store(s.path,s.secret,"")? == committed
+
+            let no_zone = base.clone()
+            no_zone.set("idempotency_key","owner-edge-no-zone")
+            let no_zone_reply = run_command(s.path,s.secret,owner,.StreamEdgeAssertions,no_zone)?
+            let committed_no_zone = inspect_store(s.path,s.secret,"")?
+            assert run_command(s.path,s.secret,owner,.StreamEdgeAssertions,no_zone)?.ordered() == no_zone_reply.ordered()
+            assert inspect_store(s.path,s.secret,"")? == committed_no_zone
+
+            let wrong_zone = base.clone()
+            wrong_zone.set("zone","east")
+            wrong_zone.set("idempotency_key","owner-edge-wrong-zone")
+            let wrong_zone_result = try run_command(s.path,s.secret,owner,.StreamEdgeAssertions,wrong_zone)
+            assert wrong_zone_result is .Err(e) && e.status == 403 && e.code == "permission_denied"
+            assert inspect_store(s.path,s.secret,"")? == committed_no_zone
+
+            let plane_setup = field("name","Control plane")
+            plane_setup.set("connector_type","topology")
+            plane_setup.set("execution_plane","CONTROL_PLANE")
+            let plane_binding = test_owner(s,.RegisterConnectorBinding,plane_setup)?.child("binding")
+            let plane_before = inspect_store(s.path,s.secret,"")?
+            let plane_q = base.clone()
+            plane_q.set("connector_binding_id",plane_binding.require("id")?)
+            plane_q.number("connector_binding_version",plane_binding.num("version"))
+            plane_q.set("idempotency_key","owner-edge-plane")
+            let plane_result = try run_command(s.path,s.secret,owner,.StreamEdgeAssertions,plane_q)
+            assert plane_result is .Err(e) && e.status == 403 && e.code == "permission_denied"
+            assert inspect_store(s.path,s.secret,"")? == plane_before
+
+            let east_setup = field("name","East edge")
+            east_setup.set("connector_type","topology")
+            east_setup.set("execution_plane","EDGE_MTLS")
+            east_setup.set("edge_zone","east")
+            let east_binding = test_owner(s,.RegisterConnectorBinding,east_setup)?.child("binding")
+            let east_before = inspect_store(s.path,s.secret,"")?
+            let east_q = base.clone()
+            east_q.set("connector_binding_id",east_binding.require("id")?)
+            east_q.number("connector_binding_version",east_binding.num("version"))
+            east_q.set("idempotency_key","owner-edge-east-zone")
+            let east_result = try run_command(s.path,s.secret,owner,.StreamEdgeAssertions,east_q)
+            assert east_result is .Err(e) && e.status == 403 && e.code == "permission_denied"
+            assert inspect_store(s.path,s.secret,"")? == east_before
+        }
+    }
+}
+
+test "v25 edge assertion explicit wrong zone replay after verified receipt is refused without state change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assertion-explicit-zone")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            for scenario in ["edge","owner"] {
+                let s = transport_fixture(dir.join("explicit-zone-${scenario}.db")?)?
+                let t = trial_tx()
+                let setup = field("name","West edge")
+                setup.set("connector_type","topology")
+                setup.set("execution_plane","EDGE_MTLS")
+                setup.set("edge_zone","west")
+                let binding = commit_test(mut t,.RegisterConnectorBinding,setup)?.child("binding")
+                let binding_id = binding.require("id")?
+                let version = binding.num("version")
+                let actor = if scenario == "owner" {
+                    Principal { role:.Owner, actor:"west", tenant:"*" }
+                } else {
+                    Principal { role:.Edge, actor:"west", tenant:"acme" }
+                }
+                let q = field("tenant_id","acme")
+                q.set("connector_binding_id",binding_id)
+                q.number("connector_binding_version",version)
+                q.number("chunk_index",7)
+                q.set("zone","west")
+                q.set("idempotency_key","explicit-zone-${scenario}")
+                q.put<Vec<Doc>>("assertions",[evidence_node("sid:explicit-${scenario}","RESOURCE")])
+                t.who = actor.clone()
+                let reply = commit_test(mut t,.StreamEdgeAssertions,q)?
+                {
+                    let writer = bsqlite.Database.open_rw(s.path)?
+                    defer bsqlite.Database.close(move writer)
+                    let _ = writer.exec("BEGIN IMMEDIATE")?
+                    write_partition(mut writer,s.secret,"acme",t.data)?
+                    let _ = writer.exec("COMMIT")?
+                }
+                let verified = inspect_store(s.path,s.secret,"")?
+                assert run_command(s.path,s.secret,actor,.StreamEdgeAssertions,q)?.ordered() == reply.ordered()
+                assert inspect_store(s.path,s.secret,"")? == verified
+
+                let wrong = q.clone()
+                wrong.set("zone","east")
+                let conflict = try run_command(s.path,s.secret,actor,.StreamEdgeAssertions,wrong)
+                assert conflict is .Err(e) && e.status == 409 && e.message == "idempotency key reused with different input"
+                assert inspect_store(s.path,s.secret,"")? == verified
+
+                let identity = request_identity(t,wrong,"")? ?? fail missing("explicit wrong zone receipt identity")
+                t.data.receipts.insert(identity.key.clone(),Receipt {
+                    fingerprint:identity.fingerprint.clone(),result:reply.clone()
+                })
+                {
+                    let writer = bsqlite.Database.open_rw(s.path)?
+                    defer bsqlite.Database.close(move writer)
+                    let _ = writer.exec("BEGIN IMMEDIATE")?
+                    write_partition(mut writer,s.secret,"acme",t.data)?
+                    let _ = writer.exec("COMMIT")?
+                }
+                let matched = inspect_store(s.path,s.secret,"")?
+                let denied = try run_command(s.path,s.secret,actor,.StreamEdgeAssertions,wrong)
+                assert denied is .Err(e) && e.status == 403 && e.code == "permission_denied"
+                assert inspect_store(s.path,s.secret,"")? == matched
+            }
+        }
+    }
+}
+
+test "v25 edge assertion owner replay rejects legacy manual ids and damaged plane or zone without state change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assertion-edge-owner-replay")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            for scenario in ["plane","zone","legacy_empty","legacy_absent","legacy_empty_version"] {
+                let s = transport_fixture(dir.join("edge-owner-${scenario}.db")?)?
+                let t = trial_tx()
+                let setup = field("name","West edge")
+                setup.set("connector_type","topology")
+                setup.set("execution_plane","EDGE_MTLS")
+                setup.set("edge_zone","west")
+                let binding = commit_test(mut t,.RegisterConnectorBinding,setup)?.child("binding")
+                let binding_id = binding.require("id")?
+                let version = binding.num("version")
+                let owner = Principal { role:.Owner, actor:"west", tenant:"*" }
+                let q = field("tenant_id","acme")
+                q.set("connector_binding_id",binding_id.clone())
+                q.number("connector_binding_version",version)
+                q.number("chunk_index",7)
+                q.set("zone","west")
+                q.set("idempotency_key","owner-edge-${scenario}")
+                q.put<Vec<Doc>>("assertions",[evidence_node("sid:owner-${scenario}","RESOURCE")])
+                t.who = owner.clone()
+                let reply = commit_test(mut t,.StreamEdgeAssertions,q)?
+                let legacy = q.clone()
+                if scenario == "plane" {
+                    let damaged = t.get("binding",binding_id.clone())?
+                    damaged.set("execution_plane","CONTROL_PLANE")
+                    put_row(mut t.data,"binding",binding_id.clone(),damaged)
+                } else if scenario == "zone" {
+                    let damaged = t.get("binding",binding_id.clone())?
+                    damaged.set("edge_zone","east")
+                    put_row(mut t.data,"binding",binding_id.clone(),damaged)
+                } else {
+                    legacy.set("idempotency_key","legacy-${scenario}")
+                    legacy.remove("connector_binding_version")
+                    if scenario == "legacy_empty" {
+                        legacy.set("connector_binding_id","")
+                    } else if scenario == "legacy_absent" {
+                        legacy.remove("connector_binding_id")
+                    } else {
+                        legacy.set("connector_binding_id","")
+                        legacy.fields.insert("connector_binding_version",.Null)
+                    }
+                    let identity = request_identity(t,legacy,"")? ?? fail missing("legacy edge receipt identity")
+                    t.data.receipts.insert(identity.key.clone(),Receipt {
+                        fingerprint:identity.fingerprint.clone(),result:reply.clone()
+                    })
+                }
+                {
+                    let writer = bsqlite.Database.open_rw(s.path)?
+                    defer bsqlite.Database.close(move writer)
+                    let _ = writer.exec("BEGIN IMMEDIATE")?
+                    write_partition(mut writer,s.secret,"acme",t.data)?
+                    let _ = writer.exec("COMMIT")?
+                }
+                // These two fixtures deliberately disagree with their journal.
+                // Compare every stored byte across the rejected command.
+                let before = std.sys.Fs.read(s.path)?
+                let earlier = raw_partition(s)?
+                assert !earlier.receipt_pages.is_empty() && earlier.journal.len() == t.data.journal.len()
+                if scenario == "plane" || scenario == "zone" {
+                    let rejected = try run_command(s.path,s.secret,owner,.StreamEdgeAssertions,q)
+                    assert rejected is .Err(e) && e.status == 403 && e.code == "permission_denied"
+                } else {
+                    let rejected = try run_command(s.path,s.secret,owner,.StreamEdgeAssertions,legacy)
+                    assert rejected is .Err(e) && e.status == 400 && e.code == "invalid_argument" &&
+                        e.message == "invalid connector_binding_id"
+                }
+                assert std.sys.Fs.read(s.path)? == before
+                assert std.json.encode(raw_partition(s)?) == std.json.encode(earlier)
+            }
+        }
+    }
+}
+
+test "manual assertion priority remains 70 over bound connector priority 50 in both orders" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assertion-priority")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("priority.db")?)?
+        let source = evidence_source(s,"Priority connector")?
+        let binding_id = source.require("connector_binding_id")?
+        for manual_first in [false,true] {
+            let sid = if manual_first { "sid:manual-first" } else { "sid:connector-first" }
+            let connector = evidence_node(sid,"CUSTOMER_FACING_SERVICE")
+            connector.set("attributes_json",field("display_name","Connector").ordered())
+            connector.number("source_priority",999)
+            connector.set("source_connector","spoofed")
+            connector.set("source_binding_id","spoofed")
+            let manual = evidence_node(sid,"CUSTOMER_FACING_SERVICE")
+            manual.set("attributes_json",field("display_name","Confirmed").ordered())
+            manual.number("source_priority",999)
+            manual.set("source_connector","spoofed")
+            manual.set("source_binding_id","spoofed")
+            let cq = source.clone()
+            cq.set("idempotency_key","connector-${sid}")
+            cq.number("source_priority",999)
+            cq.set("source_connector","spoofed")
+            cq.put<Vec<Doc>>("assertions",[connector])
+            let mq = field("idempotency_key","manual-${sid}")
+            mq.number("source_priority",999)
+            mq.set("source_connector","spoofed")
+            mq.put<Vec<Doc>>("assertions",[manual])
+            if manual_first {
+                let _ = test_owner(s,.IngestAssertions,mq)?
+                let _ = test_owner(s,.IngestAssertions,cq)?
+            } else {
+                let _ = test_owner(s,.IngestAssertions,cq)?
+                let _ = test_owner(s,.IngestAssertions,mq)?
+            }
+            let node = test_owner(s,.GetNode,field("sid_uri",sid))?.read<Doc>("node")?
+            assert node.read<u64>("source_priority")? == 70
+            assert node.text("display_name") == "Confirmed"
+            let rows = test_owner(s,.ListNodeAssertions,field("subject_uri",sid))?.read<Vec<Doc>>("assertions")?
+            assert rows.len() == 2
+            let manual_ok = false
+            let connector_ok = false
+            for row in rows {
+                if row.read<str>("source_binding_id")? == "" && row.require("source_connector")? == "manual" &&
+                    row.read<u64>("source_priority")? == 70 { manual_ok = true }
+                if row.read<str>("source_binding_id")? == binding_id && row.require("source_connector")? == "topology" &&
+                    row.read<u64>("source_priority")? == 50 { connector_ok = true }
+            }
+            assert manual_ok && connector_ok
+        }
+    }
+}
+
+test "a binding missing its connector type cannot supply evidence in either assertion writer" {
+    let t = trial_tx()
+    let setup = parse(r#"{"name":"West","connector_type":"topology","execution_plane":"EDGE_MTLS","edge_zone":"west"}"#)?
+    let binding = commit_test(mut t,.RegisterConnectorBinding,setup)?.child("binding")
+    let id = binding.require("id")?
+    let damaged = binding.clone()
+    damaged.remove("connector_type")
+    let saved = t.save("binding",id,damaged)
+    let q = field("connector_binding_id",id)
+    q.number("connector_binding_version",saved.read<u64>("version")?)
+    q.set("idempotency_key","missing-connector")
+    q.put<Vec<Doc>>("assertions",[evidence_node("sid:missing","RESOURCE")])
+    assert refused_command(mut t,.IngestAssertions,q,400)
+    t.who = Principal { role:.Edge, actor:"west", tenant:"acme" }
+    let edge_q = q.clone()
+    edge_q.number("chunk_index",7)
+    assert refused_command(mut t,.StreamEdgeAssertions,edge_q,400)
+}
