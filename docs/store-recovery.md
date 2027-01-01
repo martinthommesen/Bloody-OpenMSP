@@ -73,6 +73,8 @@ Compare the [company lists](reference/organization.md#listauthorizedtenants) and
 
 Two copies that accepted writes independently can have different tickets with the same ID and version. A saved [retry receipt](architecture.md#retry-receipts) can also change the snapshot ID without advancing the journal. Never submit a write to check whether it already ran. Without the receipt, OpenMSP could run it again.
 
+The [two-company return rehearsal](verification/v25-return.md) tests this distinction with a closed backup, an accepted customer update and an operator whose access was revoked. It uses a test-only writer fence. A normal v25 database has no such protection: keep every restored copy isolated.
+
 ## Before resuming work
 
 Verification establishes record consistency. It cannot tell whether a supplier acted after the backup. Keep delivery and change workers paused while reconciling outstanding order references, leases, acknowledgements, notifications and billing releases against independent records. A restored copy may predate a successful operation and its receipt. Rehearse recovery with synthetic destinations and a separate store; the [recovery direction drill](verification/recovery-direction.md) exercises an accepted customer update, a later incident edit, a receipt-only change, an unavailable destination ledger and a fresh worker restart without claiming production reconciliation automation or human acceptance. Only reconnect real integrations after an operator has resolved those differences.
