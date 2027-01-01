@@ -1,0 +1,101 @@
+namespace openmsp
+
+priv fn new_field_review(policy: Doc,key: str,data: Doc) -> Doc {
+    let row = policy.only("asset_id site_id")
+    row.set("field",key)
+    row.set("status","OPEN")
+    row.number("policy_version",policy.num("version"))
+    row.put("finding",data)
+    row
+}
+
+priv fn flag_inventory_fields(mut t: Tx,policy: Doc,asset: Doc,mut evidence: FieldEvidence) fails { Fault } {
+    let fields = inventory_fields(t,policy,asset,mut evidence)?
+    let id = policy.require("id")?
+    for key in ["manufacturer","model","serial"] {
+        let data = fields.read<Doc>(key)?
+        if data.text("status") != "DISCREPANCY" && !among(data.text("reason"),"TIE AMBIGUOUS") { continue }
+        if data.text("reason") == "AMBIGUOUS" {
+            for candidate in data.items("candidates") {
+                if !candidate.has("sequence") { return }
+            }
+        }
+        let prior = t.get("inventory_field_review","$id/$key") ?? Doc {}
+        if prior.text("status") == "OPEN" { continue }
+        let _ = t.save("inventory_field_review","$id/$key",new_field_review(policy,key,data))
+    }
+}
+
+priv fn check_field_reports(mut t: Tx,source: Doc) fails { Fault } {
+    let site = source.require("site_id")?
+    let id = source.require("id")?
+    let policies = t.select("inventory_field_policy") { row => row.text("site_id") == site }
+    if policies.is_empty() { return }
+    let evidence = field_evidence(t,site)?
+    for policy in policies {
+        for binding in policy.read<Vec<InventoryFieldSource>>("sources")? {
+            if binding.source_id != id { continue }
+            let asset = t.get("asset",policy.require("asset_id")?)?
+            if installed_at(asset,site)? && asset.num("version") == policy.num("asset_version") {
+                flag_inventory_fields(mut t,policy,asset,mut evidence)?
+            }
+            break
+        }
+    }
+}
+
+priv fn assign_field_review(t: Tx,q: Doc,mut row: Doc) fails { Fault } {
+    let owner = service_id_field(q,"owner")?
+    let role = q.read<Role>("owner_role")?
+    if !(role is .Owner | .Admin | .Operator | .ProviderOperator) || owner.len() > 128 || !review_line(owner) {
+        fail invalid("choose an exact staff actor and role")
+    }
+    if !site_admin(t) && (row.has("owner") || owner != t.who.actor || role != t.who.role) { fail denied() }
+    row.remove("assignment_id")
+    if role == .ProviderOperator { row.set("assignment_id",checked_assignment(t,owner)?) }
+    row.set("owner",owner)
+    row.put("owner_role",role)
+    row.set("assigned_by",t.who.actor)
+    row.set("assigned_at",stamp(t.now))
+    row.set("assigned_evidence",q.require("expected_evidence")?)
+}
+
+priv fn review_inventory_field(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let assigning = t.op == .AssignInventoryFieldDiscrepancy
+    let common = "site_id asset_id field expected_version expected_evidence"
+    service_input(q,if assigning { "$common owner owner_role" } else { "$common reason evidence_reference" })?
+    let key = service_id_field(q,"field")?
+    if !among(key,"manufacturer model serial") { fail invalid("choose manufacturer, model or serial") }
+    let asset = field_policy_asset(t,q,.Support)?
+    let site = asset.require("site_id")?
+    let id = asset.require("id")?
+    let policy = t.get("inventory_field_policy","$site/$id")?
+    let row = t.get("inventory_field_review","$site/$id/$key") ?? Doc {}
+    if row.num("version") != q.read<u64>("expected_version")? { fail conflict("field review changed") }
+    let evidence = field_evidence(t,site)?
+    let data = inventory_fields(t,policy,asset,mut evidence)?.read<Doc>(key)?
+    if data.require("evidence_digest")? != q.read<str>("expected_evidence")? {
+        fail conflict("inspect the current field evidence")
+    }
+    if assigning {
+        if row.text("status") != "OPEN" {
+            if data.text("status") == "AGREED" { fail conflict("no discrepancy to assign") }
+            row = new_field_review(policy,key,data)
+        }
+        assign_field_review(t,q,mut row)?
+    } else {
+        if row.text("status") != "OPEN" || !row.has("owner") { fail conflict("assign an open discrepancy first") }
+        if row.text("owner") != t.who.actor || row.read<Role>("owner_role")? != t.who.role { fail denied() }
+        if t.who.role == .ProviderOperator && row.text("assignment_id") != checked_assignment(t,t.who.actor)? { fail denied() }
+        if data.text("status") != "AGREED" { fail conflict("verify all reports match the accepted value first") }
+        let note = asset_note(q)?
+        row.set("status","RESOLVED")
+        row.set("reason",note.reason)
+        row.set("evidence_reference",note.reference)
+        row.set("resolved_evidence",data.require("evidence_digest")?)
+        row.put("verification",data)
+        row.set("resolved_by",t.who.actor)
+        row.set("resolved_at",stamp(t.now))
+    }
+    field("review",t.save("inventory_field_review","$site/$id/$key",row))
+}

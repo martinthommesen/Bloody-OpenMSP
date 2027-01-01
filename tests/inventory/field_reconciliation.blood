@@ -1,0 +1,231 @@
+namespace openmsp
+
+priv struct FieldFixture {
+    priv depot: EquipmentFixture
+    priv peer: str
+}
+
+priv fn field_source(id: str,key: str,model: u64,serial: u64) -> Doc {
+    let row = field("source_id",id)
+    row.number("source_version",1)
+    row.set("source_key",key)
+    row.number("model_rank",model)
+    row.number("serial_rank",serial)
+    row.number("manufacturer_rank",serial)
+    row
+}
+
+priv fn field_policy_request(asset: Doc,sources: Vec<Doc>,version: u64 = 0) -> Doc fails { Fault } {
+    let q = asset_selector(asset)?
+    q.number("expected_version",asset.read<u64>("version")?)
+    q.number("expected_policy_version",version)
+    q.put("sources",sources)
+    q.set("reason","Verified source positions against installed unit")
+    q
+}
+
+priv fn field_setup(mut t: Tx,tie: bool = false) -> FieldFixture fails { Fault } {
+    let depot = inventory_setup(mut t)?
+    let profile = inventory_profile(depot.site,"second")
+    profile.set("source_actor","capture-2")
+    profile.number("stale_after_secs",30)
+    let peer = scoped_call(mut t,"RegisterInventorySource",profile)?.child("source").require("id")?
+    let first = field_source(depot.source,"chassis",1,2)
+    let second = field_source(peer,"shelf",if tie { 1u64 } else { 2 },1)
+    let _ = scoped_call(mut t,"SetInventoryFieldPolicy",field_policy_request(depot.installed,[second,first])?)?
+    t.now += 2
+    FieldFixture { depot,peer }
+}
+
+priv fn field_report(mut t: Tx,source: str,items: Vec<Doc>,second: bool,ago: u64 = 0) -> Doc fails { Fault } {
+    let q = inventory_sample(t,source,items)
+    q.number("observed_at",t.now-ago)
+    let staff = t.who.clone()
+    t.who = Principal { actor:if second { "capture-2" } else { "capture-1" },role:.Worker,tenant:t.tenant.clone() }
+    let result = try commit_test(mut t,.RecordInventorySnapshot,q)
+    t.who = staff
+    match result { .Ok(receipt) => receipt, .Err(e) => fail e }
+}
+
+priv fn field_pair(mut t: Tx,f: FieldFixture,second: Doc,reverse: bool) fails { Fault } {
+    if reverse { let _ = field_report(mut t,f.peer,[second.clone()],true,1)? }
+    let _ = field_report(mut t,f.depot.source,[inventory_equipment("N-101")],false)?
+    if !reverse { let _ = field_report(mut t,f.peer,[second.clone()],true,1)? }
+}
+
+priv fn conflicting_labels() -> Doc {
+    let row = inventory_equipment("N-501","shelf")
+    row.set("model","Edge 5")
+    row
+}
+
+priv fn field_view(mut t: Tx,f: FieldFixture) -> Doc fails { Fault } {
+    scoped_call(mut t,"GetInventoryFieldReconciliation",asset_selector(f.depot.installed)?)?
+}
+
+priv fn field_decision(f: FieldFixture,data: Doc,key: str,assign: bool) -> Doc fails { Fault } {
+    let q = asset_selector(f.depot.installed)?
+    q.set("field",key)
+    q.number("expected_version",data.child("review").num("version"))
+    q.set("expected_evidence",data.require("evidence_digest")?)
+    if assign {
+        q.set("owner","ada")
+        q.set("owner_role","admin")
+        q.set("idempotency_key","claim-$key")
+    } else {
+        q.set("reason","Confirmed the original label at the rack")
+        q.set("evidence_reference","checks/rack-23")
+        q.set("idempotency_key","confirm-$key")
+    }
+    q
+}
+
+test "the same field evidence wins in either import order; the short window expires without losing the losing labels" {
+    let t = trial_tx()
+    let f = field_setup(mut t)?
+    let reverse = t.clone()
+    let unit = f.depot.installed
+    let manifest = t.get("inventory_manifest",f.depot.source)?.ordered()
+    field_pair(mut t,f,conflicting_labels(),false)?
+    field_pair(mut reverse,f,conflicting_labels(),true)?
+    let before = std.json.encode(t.data)
+    let view = field_view(mut t,f)?
+    assert view.text("status") == "REVIEW" && view.child("fields").ordered() == field_view(mut reverse,f)?.child("fields").ordered()
+    let fields = view.child("fields")
+    let model = fields.child("model")
+    let serial = fields.child("serial")
+    assert model.text("status") == "DISCREPANCY" && serial.text("status") == "DISCREPANCY"
+    assert model.child("winner").text("source_id") == f.depot.source && model.child("winner").text("value") == "Edge 4"
+    assert model.text("reason") == "PRECEDENCE" && model.child("review").text("status") == "OPEN"
+    assert serial.child("winner").text("source_id") == f.peer && serial.child("winner").text("value") == "N-501"
+    assert serial.child("winner").text("actor") == "capture-2" && serial.child("winner").num("observed_at") == t.now-1
+    assert fields.child("manufacturer").text("status") == "AGREED" && !fields.child("manufacturer").has("review")
+    let duplicate = field_report(mut t,f.peer,[conflicting_labels()],true,1)?
+    assert duplicate.flag("duplicate") && before == std.json.encode(t.data)
+    t.now += 28
+    assert field_view(mut t,f)?.child("fields").child("serial").has("winner")
+    t.now += 1
+    let stale = field_view(mut t,f)?.child("fields")
+    for key in ["model","serial"] {
+        let item = stale.child(key)
+        assert item.text("status") == "REVIEW" && item.text("reason") == "EXPIRED" && !item.has("winner")
+        let candidates = item.items("candidates")
+        assert candidates.len() == 2
+        for candidate in candidates {
+            let peer = candidate.text("source_id") == f.peer
+            assert candidate.flag("fresh") != peer && candidate.num("sequence") == 1 && candidate.num("source_version") == 1
+            assert candidate.num("observed_at") == (if peer { t.now-30 } else { t.now-29 })
+            assert candidate.num("manifest_version") == (if peer { 0u64 } else { 1 })
+            let value = if key == "model" { if peer { "Edge 5" } else { "Edge 4" } } else { if peer { "N-501" } else { "N-101" } }
+            assert candidate.text("value") == value
+        }
+    }
+    assert before == std.json.encode(t.data) && t.all("asset").len() == 2
+    assert inspect_unit(mut t,unit)?.ordered() == unit.ordered()
+    assert t.get("inventory_manifest",f.depot.source)?.ordered() == manifest
+}
+
+test "sixteen sources can rank three fields independently and a seventeenth cannot extend the contract" {
+    let t = trial_tx()
+    let d = inventory_setup(mut t)?
+    let bindings: Vec<Doc> = [field_source(d.source,"chassis",1,16)]
+    for i in 2..=16 {
+        let id = inventory_register(mut t,d.site,"inlet-$i")?
+        let source = field_source(id,"chassis",i,17-i)
+        source.number("manufacturer_rank",if i == 7 { 1u64 } else { 2 })
+        bindings.push(source)
+    }
+    let q = field_policy_request(d.installed,bindings)?
+    q.set("idempotency_key","sixteen")
+    let saved = commit_test(mut t,.SetInventoryFieldPolicy,q)?
+    let before = std.json.encode(t.data)
+    assert commit_test(mut t,.SetInventoryFieldPolicy,q)?.ordered() == saved.ordered()
+    assert before == std.json.encode(t.data)
+    t.now += 1
+    for i in 0..bindings.len() {
+        let unit = inventory_equipment(if i == 15 { "N-501" } else { "N-101" })
+        if i == 6 { unit.set("manufacturer","Spire") }
+        let _ = inventory_report(mut t,inventory_sample(t,bindings[i].require("source_id")?,[unit]))?
+    }
+    let data = scoped_call(mut t,"GetInventoryFieldReconciliation",asset_selector(d.installed)?)?.child("fields")
+    assert data.child("manufacturer").items("candidates").len() == 16
+    assert data.child("manufacturer").child("winner").text("value") == "Spire"
+    assert data.child("model").child("winner").text("source_id") == d.source
+    assert data.child("serial").child("winner").text("value") == "N-501"
+    bindings.push(field_source(inventory_register(mut t,d.site,"overflow")?,"chassis",1,1))
+    assert unchanged_asset_failure(mut t,"SetInventoryFieldPolicy",field_policy_request(d.installed,bindings,1)?,400)
+    let unknown = field_source(d.source,"chassis",1,1)
+    unknown.number("location_rank",1)
+    assert unchanged_asset_failure(mut t,"SetInventoryFieldPolicy",field_policy_request(d.installed,[unknown],1)?,400)
+}
+
+test "a single report can cover two bound units without letting one position settle the other's review" {
+    let t = trial_tx()
+    let f = field_setup(mut t,true)?
+    let second = working_fixture(mut t,f.depot.spare)?
+    let rule = field_policy_request(second,[field_source(f.peer,"second",1,1)])?
+    let _ = scoped_call(mut t,"SetInventoryFieldPolicy",rule)?
+    assert field_view(mut t,f)?.child("fields").child("serial").text("reason") == "UNOBSERVED"
+    t.now += 1
+    let first = inventory_equipment("N-101","shelf")
+    let other = inventory_equipment("N-102","second")
+    let _ = field_report(mut t,f.depot.source,[inventory_equipment("N-101")],false)?
+    let _ = field_report(mut t,f.peer,[other.clone(),first.clone()],true)?
+    let tie = field_view(mut t,f)?.child("fields")
+    assert tie.child("model").text("reason") == "TIE" && !tie.child("model").has("winner")
+    assert tie.child("serial").child("winner").text("value") == "N-101"
+    let query = asset_selector(second)?
+    let agreed = scoped_call(mut t,"GetInventoryFieldReconciliation",query)?
+    assert agreed.text("status") == "AGREED" && agreed.child("fields").child("serial").child("winner").text("value") == "N-102"
+    other.set("model","Wrong label")
+    t.now += 1
+    let _ = field_report(mut t,f.peer,[first,other],true)?
+    let second_model = scoped_call(mut t,"GetInventoryFieldReconciliation",query)?.child("fields").child("model")
+    assert second_model.child("review").text("status") == "OPEN" && second_model.child("winner").text("value") == "Wrong label"
+    assert !field_view(mut t,f)?.ordered().contains("Wrong label")
+}
+
+test "policy edits check the installed asset, source revision, position, site and admin role before admission" {
+    let t = trial_tx()
+    let f = field_setup(mut t)?
+    let d = f.depot
+    let a = field_source(d.source,"chassis",1,2)
+    let b = field_source(f.peer,"shelf",2,1)
+    let elsewhere = site_fixture(mut t,"","south")?
+    let foreign = inventory_register(mut t,elsewhere,"foreign")?
+    let wrong = field_policy_request(d.installed,[field_source(foreign,"chassis",1,1)],1)?
+    assert unchanged_asset_failure(mut t,"SetInventoryFieldPolicy",wrong,403)
+    let stale = a.clone()
+    stale.number("source_version",2)
+    assert unchanged_asset_failure(mut t,"SetInventoryFieldPolicy",field_policy_request(d.installed,[stale],1)?,409)
+    let other = field_source(d.source,"not-chassis",1,2)
+    assert unchanged_asset_failure(mut t,"SetInventoryFieldPolicy",field_policy_request(d.installed,[other],1)?,409)
+    assert unchanged_asset_failure(mut t,"SetInventoryFieldPolicy",field_policy_request(d.spare,[a.clone()],0)?,409)
+    let duplicate = field_policy_request(d.installed,[a.clone(),a.clone()],1)?
+    assert unchanged_asset_failure(mut t,"SetInventoryFieldPolicy",duplicate,400)
+    for rank in [0u64,101] {
+        let invalid_rank = field_source(d.source,"chassis",rank,1)
+        assert unchanged_asset_failure(mut t,"SetInventoryFieldPolicy",field_policy_request(d.installed,[invalid_rank],1)?,400)
+    }
+    let edit = field_policy_request(d.installed,[a,b],1)?
+    let stale_asset = edit.clone()
+    stale_asset.number("expected_version",1)
+    assert unchanged_asset_failure(mut t,"SetInventoryFieldPolicy",stale_asset,409)
+    let wrong_site = asset_selector(d.installed)?
+    wrong_site.set("site_id",elsewhere)
+    assert refused_command(mut t,.GetInventoryFieldReconciliation,wrong_site,403)
+    t.who.role = .Operator
+    assert unchanged_asset_failure(mut t,"SetInventoryFieldPolicy",edit,403)
+    t.who.role = .Admin
+    field_pair(mut t,f,conflicting_labels(),false)?
+    let finding = field_view(mut t,f)?.child("fields").child("serial")
+    let claim = field_decision(f,finding,"serial",true)?
+    let _ = scoped_call(mut t,"SetInventoryFieldPolicy",edit)?
+    assert refused_command(mut t,.AssignInventoryFieldDiscrepancy,claim,409)
+    assert unchanged_asset_failure(mut t,"SetInventoryFieldPolicy",edit,409)
+    change_site_status(mut t,d.site,"SUSPENDED",1)?
+    assert refused_command(mut t,.GetInventoryFieldReconciliation,asset_selector(d.installed)?,403)
+    t.now += 1
+    change_site_status(mut t,d.site,"ACTIVE",2)?
+    assert field_view(mut t,f)?.child("fields").child("model").text("reason") == "REVISION"
+}

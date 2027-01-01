@@ -84,4 +84,23 @@ For a missing component or incorrect model with other confirmed equipment, consi
 
 Only staff and company administrators can inspect source reports. A client with delegated site access sees the approved asset projection through [ListAssets](reference/assets.md#listassets). Company groups and department associations confer no additional access.
 
+## Compare fields across sources
+
+Use the command API to investigate two feeds that describe the same installed unit. The administrator matches exact source positions to the purchase record at an active site, not to a similar name or an unverified serial. The manifest keeps exclusive authority over expected positions. An additional, unmapped feed can contribute observations here, but still counts as unverified during [site handover](readiness.md). A field winner cannot clear that blocker, authorize a replacement or edit the accepted equipment.
+
+1. Enroll sources A and B at the same site. Suppose A covers `chassis` in the manifest, B calls that position `shelf`, and their freshness windows are 300 and 30 seconds. Confirm the physical mapping. Submit [SetInventoryFieldPolicy](reference/inventory.md#setinventoryfieldpolicy) with the site, installed unit, current versions, a reason and these `sources` (replace the sample source IDs and versions):
+
+   ```json
+   [
+     {"source_id":"A","source_version":1,"source_key":"chassis","manufacturer_rank":2,"model_rank":1,"serial_rank":2},
+     {"source_id":"B","source_version":1,"source_key":"shelf","manufacturer_rank":1,"model_rank":2,"serial_rank":1}
+   ]
+   ```
+
+2. Have the bound workers report `Fjord / Edge 4 / N-101` and `Fjord / Edge 5 / N-501` respectively. Use a later second than the installation or manifest change. In this example `N-501` does not identify another registered unit. Read [GetInventoryFieldReconciliation](reference/inventory.md#getinventoryfieldreconciliation). Lower rank wins independently: A supplies `Edge 4`, B supplies `N-501`, in either arrival order. These are candidates, not a new combined identity. Both fields show `DISCREPANCY` even if the winner agrees with the baseline.
+3. At 30 seconds after B's observation, each affected field shows `REVIEW` with `EXPIRED`, not a fallback winner. Compare the retained values, source keys, ranks, reported and current revisions, sequences, observation times and `fresh` flags. A tie for first rank, missing report or position, disabled source, incompatible revision or ambiguous identity also withholds the winner. A known spare at the bound position or the installed serial and manufacturer reported at another position needs investigation, not an automatic match. Recheck the policy after asset or source edits.
+4. Use [AssignInventoryFieldDiscrepancy](reference/inventory.md#assigninventoryfielddiscrepancy) to claim a field or assign staff. A detected discrepancy stays open after reports agree. For a problem first visible on read, such as expiry, assignment saves the finding. Inspect the rack, correct the underlying source and collect fresh evidence. Read again, then use [ResolveInventoryFieldDiscrepancy](reference/inventory.md#resolveinventoryfielddiscrepancy) with the latest evidence digest and review version. Every source must now agree with the accepted field. Resolve any separate manifest review independently.
+
+A later report changes the digest even if its labels are identical. A stale submission fails; a prior resolution shows `INVALIDATED` or a new open discrepancy. The view keeps the current case's original finding and verification after the source history rotates. `AGREED` is a field comparison, not service readiness. Changing the policy does not transfer an old unit's bindings to a replacement.
+
 Run `blood test tests/discovery tests/state/discovery tests/inventory tests/state/inventory --engine native` for the decoder, command scenarios and finite models. See [verification bounds](verification.md) for their limits.
