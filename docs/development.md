@@ -247,7 +247,7 @@ The application suite runs once; contributor tests run separately. Follow the la
 
 See [editor setup and debugging](editors.md) for optional VS Code tasks, language support and caller lookup.
 
-The default runs `app` then `skills`; `host` is the shorter installation check and also runs in the full suite.
+The default runs `app` then `skills`; `host` is the shorter installation check and also runs in the full suite. To check package capabilities, build from empty caches and compare simulated reloads with three server processes, follow [Dependency and restart checks](verification/dependencies.md).
 
 The [PostgreSQL client tests](verification/postgres.md) use local fixtures. On Linux you can also [check a private PostgreSQL session](verification/postgres-preflight.md) with a separate executable and [test a real peer](verification/postgres-preflight.md#exercise-a-real-peer) in a disposable cluster. The demo, CLI, listener and workers still use the local encrypted store.
 
