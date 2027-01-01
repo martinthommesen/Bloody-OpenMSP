@@ -12,6 +12,10 @@ Write · Access `ingest` · Scope `tenant` · Retry `replay`
 
 Supply `perceived_severity` and either `dedup_fingerprint` or `external_alarm_id`. Include `affected_resource_uri` and `source_connector_binding_id` when available. A matching active fingerprint from the same source updates the alarm. A new unsuppressed alarm can create or reuse an incident. Inspect `alarm`, `deduplicated`, `suppressed_by_maintenance` and `correlated_work_item_id`.
 
+Supply a single-line text fingerprint. Surrounding whitespace is trimmed. Omission or blank text uses the external ID and canonical resource instead. A non-string fingerprint, including `null`, is invalid. Use `source_connector_binding_id` for the reporter and `connector_binding_id` for the target. Each supplied ID must be exact, nonblank, single-line text. Omit the source only for a direct report. A direct report cannot update a connector's alarm or adopt a malformed stored source.
+
+Invalid identities return 400 without consuming a retry key, unknown bindings return 404 and disabled bindings return 409. Omit a target on an update to retain it. An active fingerprint cannot move to another target connector or resource (409). An exact keyed retry returns the saved reply even after the connector is disabled.
+
 Use the [CloudEvents endpoint](../protocols.md#report-an-alarm) for structured events. It sets `cloud_condition` with `source`, `subject` and `fallback_type` and pairs the event ID with a delivery key. The [resolver](../../domains/alarms/condition.blood) checks those fields separately from direct fingerprints and connector bindings. Combining the two modes returns 400.
 
 ## GetAlarm

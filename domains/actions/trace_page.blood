@@ -1,0 +1,85 @@
+namespace openmsp
+
+priv struct TracePage {
+    priv execution: str
+    priv after: u64
+    priv meta: Doc
+    priv keys: Vec<str> = []
+    priv visited: u64 = 0
+}
+
+priv fn trace_page_request(q: Doc) -> (u64,u64) fails { Fault } {
+    let limits = TraceLimits {}
+    let controls = q.optional<Doc>("page")? ?? Doc {}
+    declared_members(controls,"page_size page_token offset")?
+    let size = controls.optional<u64>("page_size")? ?? 0
+    let after = controls.optional<u64>("offset")? ?? 0
+    if q.has("since_step_index") {
+        if controls.has("offset") || controls.has("page_token") { fail invalid("supply one trace position") }
+        after = q.read<u64>("since_step_index")?
+    } else if controls.has("page_token") {
+        if controls.has("offset") { fail invalid("supply one trace position") }
+        let token = controls.read<str>("page_token")?
+        let maximum = limits.submitted.frames + limits.recovery.frames
+        if token.len() > "$maximum".len() { fail invalid("invalid trace page token") }
+        after = std.num.parse_u64(token) ?? fail invalid("invalid trace page token")
+        if "$after" != token || after == 0 { fail invalid("invalid trace page token") }
+    }
+    (after,if size == 0 { limits.page } else { std.num.min(size,limits.page) })
+}
+
+priv fn trace_page(t: Tx,id: str,q: Doc) -> TracePage fails { Fault } {
+    let total = if t.data.traces.get_view(id) is .Some(index) { trace_count(index.balance) } else { 0u64 }
+    let (lo,size) = trace_page_request(q)?
+    if lo > total { fail invalid("trace position is past the latest step") }
+    let hi = lo + std.num.min(size,total-lo)
+    let meta = field("total_count",total)
+    if hi < total { meta.set("next_page_token","$hi") }
+    let page = TracePage { execution:id.clone(),after:lo,meta }
+    if t.data.traces.get_view(id) is .Some(index) {
+        if index.keys.len() != total { fail conflict("incomplete trace index") }
+        page.keys = index.keys.slice(lo,hi)
+    }
+    page
+}
+
+priv fn trace_reply(t: Tx,mut page: TracePage) -> Doc fails { Fault } {
+    let rows: Vec<Doc> = []
+    for key in page.keys {
+        page.visited += 1
+        let row = t.data.lookup("trace",key) ?? fail conflict("missing trace frame")
+        if row.text("agent_execution_id") != page.execution || row.text("tenant_id") != t.tenant ||
+            row.num("step_index") != page.after + page.visited || row.text("id") != key ||
+            trace_key(page.execution,row.text("frame_id")) != key { fail conflict("misplaced trace frame") }
+        rows.push(row.to_owned())
+    }
+    let out = field("frames",rows)
+    out.number("latest_step_index",page.after + rows.len())
+    out.put("page",page.meta)
+    out
+}
+
+priv fn verify_trace_indexes(t: Tx) fails { Fault } {
+    let rebuilt = Map.new<str,TraceIndex>()
+    t.data.visit("trace") { row =>
+        let id = row.require("agent_execution_id")?
+        let key = trace_key(id,row.require("frame_id")?)
+        if row.text("id") != key || !t.data.has("execution",id) ||
+            row.text("frame_id").starts_with("openmsp.recovery/") != row.text("phase").starts_with("RECOVERY_") {
+            fail conflict("invalid trace identity")
+        }
+        index_trace(mut rebuilt,key,row)
+        let index = rebuilt.get_view(id) ?? fail conflict("missing trace index")
+        if index.keys.len() != row.num("step_index") { fail conflict("invalid trace order") }
+        check_trace_capacity(index.balance,TraceLimits {})?
+    }?
+    if rebuilt.len() != t.data.traces.len() { fail conflict("unexpected trace indexes") }
+    for id in rebuilt.keys_view() {
+        let expected = rebuilt.get_view(id) ?? fail conflict("missing rebuilt trace")
+        let actual = t.data.traces.get_view(id) ?? fail conflict("missing trace index")
+        if expected.keys != actual.keys || expected.balance != actual.balance {
+            fail conflict("trace index does not match current records")
+        }
+    }
+    if recorded_trace_months(t.data)? != t.data.trace_months { fail conflict("trace counters differ from stored rows") }
+}

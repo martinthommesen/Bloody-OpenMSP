@@ -1,0 +1,150 @@
+namespace openmsp
+
+priv const SIGN_IN_POLICY_PAGE: str = "/app/directory?tenant=acme&tab=access"
+priv const SIGN_IN_TICKET: str = "/app/item?tenant=acme&id=INC-1"
+
+priv fn synthetic_code() -> str needs { std.sys.Random } fails { Fault } {
+    let random = std.sys.Random.bytes(32) ?? fail conflict("fixture entropy")
+    defer random.zeroize()
+    std.enc.hex_str(random)
+}
+
+priv fn provider_assertion(code: str,evidence: CompanyEvidence) -> OfflineAssertion {
+    OfflineAssertion { code_sha256:digest(code),email:"shared@example.invalid",evidence:evidence.clone() }
+}
+
+priv fn sign_in_form(code: str,company: str = "acme") -> str { "company=$company&provider_code=$code" }
+
+priv fn provision_identity(s: Server,company: str,subject: str)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts } fails { Fault } {
+    let owner = Principal { actor:"local-owner",tenant:"*",role:.Owner }
+    let user = field("tenant_id",company)
+    user.set("externalId",subject)
+    user.set("userName","shared@example.invalid")
+    user.put<Vec<Doc>>("emails",[field("value","shared@example.invalid")])
+    let person = run_command(s.path,s.secret,owner,.ProvisionUser,user)?
+    let group = field("tenant_id",company)
+    group.set("displayName","Responders")
+    group.put<Vec<Doc>>("members",[field("value",person.require("id")?)])
+    let team = run_command(s.path,s.secret,owner,.ProvisionGroup,group)?
+    assert team.items("members").len() == 1
+    let teams = run_command(s.path,s.secret,owner,.ListTeams,field("tenant_id",company))?.items("teams")
+    assert teams.len() == 1 && teams[0].child("members").has(person.require("id")?)
+}
+
+priv fn enroll_workspace_responder(admin: str) needs { http.App,std.test.Asserts } fails { Fault,std.Malformed } {
+    let page = visit(SIGN_IN_POLICY_PAGE,admin).body_text()?
+    let setup = signed_controls_for(page,"configure_company_sign_in")?
+    let input = "$setup&issuer=desk-id&subject=id-73&operator_actor=responder&required_mfa=SECURITY_KEY&review_days=7"
+    assert office_post(admin,input).status == 400
+    assert office_post(admin,"$input&confirm=on").status == 303
+    assert office_post(admin,"$input&confirm=on").status == 303
+    let active = visit(SIGN_IN_POLICY_PAGE,admin).body_text()?
+    assert active.contains("Review every 7 days") && active.contains("desk-id / id-73")
+}
+
+test "a reviewed company login gates an open ticket, conditional refresh, saved request and receipt across reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("access-review")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("authority.db")?)?
+        s.workspace.login.failures = 30
+        s.keys.insert("admin",Principal { actor:"coordinator",role:.Admin,tenant:"acme" })
+        s.keys.insert("responder-key",Principal { actor:"responder",role:.Operator,tenant:"acme" })
+        let west = field("slug","west")
+        west.set("display_name","West")
+        let _ = test_owner(s,.CreateTenant,west)?
+        provision_identity(s,"acme","id-73")?
+        provision_identity(s,"west","id-74")?
+        let ticket = field("kind","TROUBLE_TICKET")
+        ticket.set("title","Check the east circuit")
+        let _ = test_owner(s,.CreateWorkItem,ticket)?
+        let facts = identity_facts(wall_seconds())
+        let other = facts.clone()
+        other.tenant_id = "west"
+        other.audience = "openmsp:west"
+        other.subject = "id-74"
+        let code = synthetic_code()?
+        let refresh_code = synthetic_code()?
+        let file_code = synthetic_code()?
+        let west_code = synthetic_code()?
+        let unused = synthetic_code()?
+        let entries: Vec<OfflineAssertion> = [provider_assertion(code,facts),provider_assertion(refresh_code,facts),
+            provider_assertion(west_code,other),provider_assertion(unused,facts),provider_assertion(file_code,facts)]
+        s.identity_codes = offline_assertions(std.json.encode(entries),true)?
+        provide { Web(s) } {
+            let admin = office_login("admin")?
+            let old = office_login("responder-key")?
+            assert visit(SIGN_IN_TICKET,old).status == 200
+            assert office_post("",sign_in_form(code),"/login").status == 401
+            assert office_post("",sign_in_form(west_code,"west"),"/login").status == 401
+            enroll_workspace_responder(admin)?
+            assert visit(SIGN_IN_TICKET,old).status == 403
+            assert office_post("","key=responder-key","/login").status == 401
+            assert http.call_req(http.TestReq.post("/rpc/ListWorkItems").json(field("tenant_id","acme")).bearer("responder-key")).status == 403
+            let credentials = sign_in_form(code)
+            let proof = provider_sign_in(s,decode_form_fields(credentials,2)?)?
+            let access = office_post("",credentials,"/login")
+            assert access.status == 303 && access.header("Location") == .Some("/app/queue?tenant=acme")
+            let cookie = form_cookie(access)?
+            let other_session = form_cookie(office_post("",sign_in_form(refresh_code),"/login"))?
+            let download_session = form_cookie(office_post("",sign_in_form(file_code),"/login"))?
+            assert office_post("",credentials,"/login").status == 401
+            assert visit("/app/queue?tenant=west",cookie).status == 403
+            assert visit(SIGN_IN_POLICY_PAGE,cookie).status == 403
+            let open = visit(SIGN_IN_TICKET,cookie)
+            assert open.status == 200 && open.header("Cache-Control") == .Some("no-store")
+            let body = open.body_text()?
+            assert body.contains("Verified by desk-id") && body.contains("id-73 · acme") && body.contains("MFA: security key")
+            assert body.contains("Check the east circuit") && !body.contains(code) && !body.contains("shared@example.invalid")
+            assert send_file(download_session,file_example(visit(SIGN_IN_TICKET,download_session).body_text()?)?,"line report").status == 303
+            let link = file_href(visit(SIGN_IN_TICKET,download_session).body_text()?)?
+            assert visit(link,download_session).body_text()? == "line report"
+            let fields = office_form(body,"comment")?
+            let change = "$fields&body_md=Checked+circuit&visibility=MSP_INTERNAL"
+            assert office_post(cookie,change,"/app/item").status == 303
+            let updated = std.json.encode(office_partition(s)?)
+            assert office_post(cookie,change,"/app/item").status == 303
+            let current = visit(SIGN_IN_TICKET,other_session).body_text()?
+            assert current.contains("Checked circuit")
+            let command = field("tenant_id","acme")
+            command.set("work_item_id","INC-1")
+            command.set("visibility","MSP_INTERNAL")
+            command.set("body_md","Checked circuit")
+            command.set("idempotency_key",decode_form_fields(fields,12)?.require("action_key")?)
+            let replay = run_command(s.path,s.secret,proof.who,.AppendTimelineEntry,command,StoreBudget {},.None,.Some(proof.clone()))?
+            assert replay.child("entry").text("body_tokenized_md") == "Checked circuit"
+            assert replay.child("entry").text("author_pseudonym_id") == "responder"
+            assert std.json.encode(office_partition(s)?) == updated
+            let review = signed_controls_for(visit(SIGN_IN_POLICY_PAGE,admin).body_text()?,"review_company_access")?
+            let revoke = "$review&decision=REVOKE&reason=End+of+rotation&confirm=on"
+            assert office_post(admin,revoke).status == 303
+            let recorded = std.json.encode(sign_in_directory(s.path,s.secret)?)
+            let blocked = office_post(cookie,change,"/app/item")
+            assert blocked.status == 403 && !blocked.body_text()?.contains("Checked circuit")
+            assert (blocked.header("Set-Cookie") ?? "").contains("Max-Age=0")
+            assert !visit(SIGN_IN_TICKET,cookie).body_text()?.contains("Check the east circuit")
+            let cached = http.TestReq.get(SIGN_IN_TICKET).header("Cookie",other_session).header("If-None-Match","*")
+            let refused = http.call_req(cached)
+            assert refused.status == 403 && refused.header("Cache-Control") == .Some("no-store")
+            assert !refused.body_text()?.contains("Check the east circuit")
+            let file = visit(link,download_session)
+            assert file.status == 403 && !file.body_text()?.contains("line report")
+            let denied_retry = try run_command(s.path,s.secret,proof.who,.AppendTimelineEntry,command,StoreBudget {},.None,.Some(proof.clone()))
+            assert denied_retry is .Err(e) && e.status == 403
+            assert office_post("",sign_in_form(unused),"/login").status == 401
+            assert office_post("",sign_in_form(west_code,"west"),"/login").status == 401
+            assert office_post("",sign_in_form(unused,"west"),"/login").status == 401
+            let history = visit(SIGN_IN_POLICY_PAGE,admin).body_text()?
+            assert history.contains("Revoked by coordinator") && history.contains("End of rotation")
+            assert std.json.encode(office_partition(s)?) == updated
+            assert std.json.encode(sign_in_directory(s.path,s.secret)?) == recorded
+            assert !recorded.contains(code) && !recorded.contains(digest(code)) && !recorded.contains("shared@example.invalid")
+        }
+        provide { Web(s) } {
+            assert office_post("",sign_in_form(unused),"/login").status == 401
+            let admin = office_login("admin")?
+            assert visit(SIGN_IN_POLICY_PAGE,admin).body_text()?.contains("Revoked by coordinator")
+        }
+    }
+}
