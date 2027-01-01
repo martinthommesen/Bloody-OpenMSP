@@ -42,6 +42,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Store format rehearsal](verification/store-format.md) | Reconcile an incident, its service credit and pending notices across two different v25 layouts. Hold a return after a destination edit. |
 | [Single-server rehearsal](verification/private-install.md) | Check a private installation and compare an actual incident across restart, compatible upgrade and recovery. |
 | [PostgreSQL client](verification/postgres.md) | Check the peer identity and the outcome of a database transaction. |
+| [Database profiles](verification/postgres-profiles.md) | Compare operating limits and promote a caught-up standby after stopping a disposable primary. |
 | [PostgreSQL preflight](verification/postgres-preflight.md) | Verify the local peer, restricted login and read-only transaction before loading a fixture. |
 | [PostgreSQL incident recovery](verification/record-incident.md) | Race two resolutions, commit an independent reply, interrupt the winner's commit response and reconcile after a real restart. |
 | [Local commit outcome](verification/command-commit.md) | Check confirmed rollback, uncertain commit guidance, store initialization uncertainty, keyed replay, no-receipt reconciliation, edge 503 classification and workspace failure guidance on local stores. |

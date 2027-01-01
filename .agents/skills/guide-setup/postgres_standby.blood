@@ -1,0 +1,175 @@
+namespace pgcheck
+
+priv const LINUX_SIGQUIT: i32 = 3
+priv const REPLICA_ROLE: str = "openmsp_replica"
+priv const STREAM: str = "openmsp_standby"
+priv const RECOVERY_LIMIT_NS: u64 = 900_000_000_000
+
+priv fn stream_connection(t: Trial) -> str {
+    let conn = "host=${t.source.root} port=$PORT user=$REPLICA_ROLE application_name=$STREAM"
+    conn.push(" requirepeer=${t.user} require_auth=none passfile=${t.target.root}/unused connect_timeout=5")
+    conn
+}
+
+priv fn physical_backup(t: Trial) -> std.sys.Command {
+    pg_command(t.source,"pg_basebackup",["-D","${t.target.root}/data","--no-password",
+        "--checkpoint=fast","--wal-method=stream","--dbname",stream_connection(t)])
+}
+
+priv fn stream_sql(t: Trial,sql: str) -> std.sys.Command {
+    let c = t.source
+    let conn = "dbname=postgres requirepeer=${t.user} require_auth=none passfile=${c.root}/unused connect_timeout=5"
+    pg_command(c,"psql",["-X","-qAt","-v","ON_ERROR_STOP=1","-w","-h",c.root.clone(),
+        "-p",PORT,"-U",t.user.clone(),"-d",conn,"-c",sql.clone()])
+}
+
+priv fn await_stream(cmd: std.sys.Command,expected: str,deadline: u64,halt: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Process,std.sys.Clock,std.sys.Signals } {
+    let until = std.sys.Clock.now().saturating_add(30_000_000_000)
+    for _ in 0..READY_POLLS {
+        if trial_stopped(deadline,halt,watch) || remaining_ns(until) == 0 { return false }
+        let bounded = cmd.clone()
+        bounded.timeout_ns = remaining_ns(until)
+        if bounded.timeout_ns == 0 { return false }
+        let raw = output(bounded,deadline,halt,watch) ?? return false
+        if raw == expected { return remaining_ns(until) > 0 }
+        std.sys.Clock.sleep(std.time.nanos(READY_POLL_NS))
+    }
+    false
+}
+
+priv fn prepare_standby(t: Trial,deadline: u64,halt: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>)
+    -> bool needs { std.sys.Host } {
+    let data = "${t.target.root}/data"
+    let role = "CREATE ROLE $REPLICA_ROLE LOGIN REPLICATION NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS"
+    let identity = "${t.source.root}/data|peer:${t.user}|${t.user}"
+    if output(stage_command(t,.Fresh,.Inspect),deadline,halt,watch) != .Some(identity) ||
+        output(stream_sql(t,role),deadline,halt,watch) != .Some("") ||
+        output(physical_backup(t),deadline,halt,watch) != .Some("") { return false }
+    if trial_stopped(deadline,halt,watch) || reserve("$data/standby.signal").is_none() { return false }
+    let path = "$data/postgresql.conf"
+    let config = std.sys.Fs.read_text(path) ?? return false
+    config.push("unix_socket_directories = '${t.target.root}'\nprimary_conninfo = '${stream_connection(t)}'\n")
+    std.sys.write_text(path,config) ?? return false
+    let sync = "ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 ($STREAM)'"
+    output(stream_sql(t,sync),deadline,halt,watch) == .Some("") &&
+        output(stream_sql(t,"SELECT pg_reload_conf()"),deadline,halt,watch) == .Some("t")
+}
+
+priv fn synchronous_sender() -> str {
+    let sql = " FROM pg_stat_replication WHERE application_name='$STREAM' AND usename='$REPLICA_ROLE'"
+    sql.push(" AND client_addr IS NULL AND state='streaming' AND sync_state='sync' AND flush_lsn IS NOT NULL")
+    sql
+}
+
+priv fn replay_query(barrier: u64) -> str {
+    let sql = "SELECT pg_is_in_recovery(),pg_get_wal_replay_pause_state(),"
+    sql.push("pg_last_wal_receive_lsn()-'0/0'::pg_lsn >= $barrier,pg_last_wal_replay_lsn()-'0/0'::pg_lsn >= $barrier")
+    sql
+}
+
+priv fn stream_roles(t: Trial) -> std.sys.Command {
+    let sql = "SELECT count(*) FROM pg_authid WHERE rolname IN ('openmsp','$REPLICA_ROLE')"
+    sql.push(" AND rolcanlogin AND rolpassword IS NULL AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolinherit OR rolbypassrls)")
+    sql.push(" AND rolreplication=(rolname='$REPLICA_ROLE') AND has_database_privilege(oid,'qualification','CONNECT')=(rolname='openmsp')")
+    sql.push(" AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=pg_authid.oid OR roleid=pg_authid.oid)")
+    stream_sql(t,sql)
+}
+
+priv fn promotion_command(replica: Trial,stopped: bool,replay: str,inventory: str,digest: str) -> Option<std.sys.Command> {
+    if !stopped || replay != "t|not paused|t|t" || digest.len() != 64 || !std.enc.is_lower_hex(digest) { return .None }
+    let prefix = "${replica.source.root}/data|peer:${replica.user}|${replica.user}|qualification|incident"
+    if inventory != "$prefix|$digest" { return .None }
+    .Some(stream_sql(replica,"SELECT pg_promote(true,30) WHERE pg_is_in_recovery()"))
+}
+
+priv fn replay_incident(t: Trial,replica: Trial,mut progress: Progress,setup_start: u64,deadline: u64,halt: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>) -> Option<u64> needs { std.sys.Host } {
+    let sender = synchronous_sender()
+    if !await_stream(stream_sql(t,"SELECT count(*)$sender"),"1",deadline,halt,watch) { return .None }
+    let setup = std.perf.now_ns()-setup_start
+    let pause = "SELECT pg_wal_replay_pause() WHERE pg_is_in_recovery()"
+    if output(stream_sql(replica,pause),deadline,halt,watch) != .Some("") { return .None }
+    let count = qualification(t,.Fresh,mut progress,deadline,halt,watch) catch {
+        stage => {
+            std.sys.Stdio.eprintln("PostgreSQL standby trial failed at Fresh ${std.text.show(stage)}.")
+            return .None
+        }
+    }
+    if count != 1 || output(stream_roles(t),deadline,halt,watch) != .Some("2") { return .None }
+    let size = output(stream_sql(t,"SELECT pg_database_size('qualification')"),deadline,halt,watch) ?? return .None
+    let bytes = std.num.parse_u64(size) ?? return .None
+    if bytes == 0 || size != "$bytes" { return .None }
+    progress.report.push("\nSTANDBY_SETUP ready_ns=$setup database_bytes=$bytes")
+    let flush = "SELECT pg_current_wal_flush_lsn()-'0/0'::pg_lsn$sender"
+    let raw = output(stream_sql(t,flush),deadline,halt,watch) ?? return .None
+    let barrier = std.num.parse_u64(raw) ?? return .None
+    if barrier == 0 || raw != "$barrier" { return .None }
+    let status = stream_sql(replica,replay_query(barrier))
+    if !await_stream(status,"t|paused|t|f",deadline,halt,watch) { return .None }
+    if output(stream_sql(replica,"SELECT pg_wal_replay_resume()"),deadline,halt,watch) != .Some("") ||
+        !await_stream(status,"t|not paused|t|t",deadline,halt,watch) { return .None }
+    .Some(barrier)
+}
+
+priv fn promote_incident(replica: Trial,barrier: u64,stopped: bool,mut progress: Progress,started: u64,
+    deadline: u64,halt: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Host } {
+    let replay = output(stream_sql(replica,replay_query(barrier)),deadline,halt,watch) ?? return false
+    let inventory = output(stage_command(replica,.Reopen,.Records),deadline,halt,watch) ?? return false
+    let promote = promotion_command(replica,stopped,replay,inventory,progress.incident_digest) ?? return false
+    if output(promote,deadline,halt,watch) != .Some("t") { return false }
+    let marker = "CREATE TABLE promotion_check AS SELECT 1 AS committed WHERE NOT pg_is_in_recovery()"
+    if output(stream_sql(replica,marker),deadline,halt,watch) != .Some("") ||
+        output(stream_sql(replica,"SELECT committed FROM promotion_check"),deadline,halt,watch) != .Some("1") ||
+        output(stream_roles(replica),deadline,halt,watch) != .Some("2") { return false }
+    let promoted = std.perf.now_ns()-started
+    let count = qualification(replica,.Reopen,mut progress,deadline,halt,watch) catch {
+        stage => {
+            std.sys.Stdio.eprintln("PostgreSQL standby trial failed at Reopen ${std.text.show(stage)}.")
+            return false
+        }
+    }
+    let elapsed = std.perf.now_ns()-started
+    if count != 1 || promoted == 0 || promoted >= elapsed || elapsed >= RECOVERY_LIMIT_NS { return false }
+    progress.report.push("\nSTANDBY sync=flush lag=observed primary=immediate writable_ns=$promoted verified_ns=$elapsed")
+    true
+}
+
+priv fn stream_server(c: Cluster) -> std.sys.Command {
+    let cmd = pg_command(c,"postgres",["-D","${c.root}/data"])
+    cmd.timeout_ns = 0
+    cmd
+}
+
+priv fn exercise_standby(t: Trial,mut progress: Progress,deadline: u64,halt: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>) -> Option<u64> needs { std.sys.Host } {
+    let setup_start = std.perf.now_ns()
+    if !initialize(t.source,t.user,deadline,halt,watch,true) { return after_shutdown(t.source,.Some(0)) }
+    let options = std.sys.SpawnOptions { stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true }
+    let primary = std.sys.spawn_io(stream_server(t.source),options) ?? return after_shutdown(t.source,.Some(0))
+    if await_ready(t.source,mut primary,deadline,halt,watch) != .Ready ||
+        !prepare_standby(t,deadline,halt,watch) || trial_stopped(deadline,halt,watch) {
+        std.sys.Stdio.eprintln("PostgreSQL standby setup failed.")
+        if !stop(move primary) { return .None }
+        return after_shutdown(t.source,.Some(0))
+    }
+    let replica = t.clone()
+    replica.source = t.target.clone()
+    let follower = std.sys.spawn_io(stream_server(t.target),options) ?? {
+        if !stop(move primary) { return .None }
+        return after_shutdown(t.source,.Some(0))
+    }
+    let replay = if await_ready(t.target,mut follower,deadline,halt,watch) == .Ready {
+        replay_incident(t,replica,mut progress,setup_start,deadline,halt,watch)
+    } else { Option<u64>.None }
+    let started = std.perf.now_ns()
+    let stopped = stop(move primary,replay.is_some()) && after_shutdown(t.source,.Some(1)).is_some()
+    let passed = stopped && replay is .Some(barrier) && !trial_stopped(deadline,halt,watch) &&
+        promote_incident(replica,barrier,stopped,mut progress,started,deadline,halt,watch)
+    if !stop(move follower) || !stopped { return .None }
+    if !passed {
+        if replay.is_none() { std.sys.Stdio.eprintln("PostgreSQL standby replay failed.") }
+        else { std.sys.Stdio.eprintln("PostgreSQL standby promotion or reconciliation failed.") }
+    }
+    after_shutdown(t.target,.Some(if passed { 1u64 } else { 0u64 }))
+}
