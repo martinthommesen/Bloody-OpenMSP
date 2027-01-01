@@ -1,0 +1,96 @@
+namespace openmsp
+
+priv fn request_choice_server() -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = Server { path:"/demo/choice.db",secret:STORE_TEST_KEY,keys:Map.new(),workspace:demo_options(3000) }
+    initialize_disposable_store(s.path,s.secret)?
+    let company = field("slug","northstar")
+    company.set("display_name","Northstar")
+    let _ = run_command(s.path,s.secret,training_identity(.Provider),.CreateTenant,company)?
+    let records: Vec<Doc> = [evidence_node("sid:unavailable","CUSTOMER_FACING_SERVICE")]
+    let company_node = evidence_node("sid:customer","PARTY")
+    for i in 0..26 {
+        let service = evidence_node("sid:clinic:$i","CUSTOMER_FACING_SERVICE")
+        service.set("attributes_json",r#"{"display_name":"Clinic <A> & B","notes":"private context"}"#)
+        let edge = evidence_edge(company_node,"SUBSCRIBES_TO",service)
+        records.push(service)
+        records.push(edge)
+    }
+    let _ = sample_command(s,.IngestAssertions,field("assertions",records))?
+    s
+}
+
+priv fn request_choice_body(editor: str,service: str) -> str fails { Fault } {
+    let controls = create_controls(editor)?
+    let body = "priority=2&title=Offline+clinic&description_md=Room+3"
+    for key in controls.fields.keys_view() { append_query(mut body,key,controls.require(key)?) }
+    append_query(mut body,"impacted_cfs_uri",service)
+    body
+}
+
+test "requesters can select the last subscribed service in both forms and save it once" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(612)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = request_choice_server()?
+        let all = sample_command(s,.ListPortalServices,Doc {})?.items("services")
+        assert all.len() == 26
+        let last = all[25].require("sid_uri")?
+        let page = field("page_size",25u64)
+        page.set("page_token","25")
+        let next = sample_command(s,.ListPortalServices,field("page",page))?
+        assert next.items("services").len() == 1 && next.items("services")[0].text("sid_uri") == last
+        provide { Web(s.clone()) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","persona=requester")))?
+            for path in ["/app/new?tenant=northstar",WEB_NEW] {
+                let first = create_editor(visit(path,cookie).body_text()?)?
+                assert first.contains("Next services") && !first.contains(last) && first.contains("offset=25")
+                assert !first.contains("private context") && !first.contains("sid:unavailable")
+                let editor = create_editor(visit("$path&offset=25",cookie).body_text()?)?
+                assert editor.contains(last) && editor.contains("Previous services") && !editor.contains("Next services")
+                assert editor.contains("Clinic &lt;A&gt; &amp; B")
+                let past = create_editor(visit("$path&offset=50",cookie).body_text()?)?
+                assert past.contains("First page of services")
+                let body = request_choice_body(editor,last)?
+                let response = http.call_req(form_request("/app/new",body,cookie))
+                assert response.status == 303
+                assert http.call_req(form_request("/app/new",body,cookie)).header("Location") == response.header("Location")
+            }
+            let work = sample_command(s,.ListWorkItems,Doc {})?.items("work_items")
+            assert work.len() == 2
+            let expected = [last]
+            for ticket in work { assert ticket.strings("impacted_cfs_uris") == expected }
+        }
+    }
+}
+
+test "an unavailable service leaves the request draft editable and the original key unused" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(613)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = request_choice_server()?
+        provide { Web(s.clone()) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","persona=requester")))?
+            let editor = create_editor(visit(WEB_NEW,cookie).body_text()?)?
+            let selected = "sid:clinic:1"
+            assert editor.contains("value=\"$selected\"")
+            let edge = evidence_edge(evidence_node("sid:customer","PARTY"),"SUBSCRIBES_TO",evidence_node(selected,"CUSTOMER_FACING_SERVICE"))
+            edge.set("assertion_kind","EDGE_RETIRE")
+            let _ = sample_command(s,.IngestAssertions,field<Vec<Doc>>("assertions",[edge]))?
+            let before = inspect_store(s.path,s.secret,"")?
+            let invalid = request_choice_body(editor,selected)?
+            let response = http.call_req(form_request("/app/new",invalid,cookie))
+            assert response.status == 403
+            let draft = create_editor(response.body_text()?)?
+            assert draft.contains("Offline clinic") && draft.contains("Room 3") && draft.contains("value=\"2\" selected")
+            assert !draft.contains("value=\"$selected\"") && !draft.contains("sid:unavailable")
+            for wrong in ["sid:unavailable","sid:west:1"," sid:clinic:0 "] {
+                let input = request_choice_body(editor,wrong)?
+                assert http.call_req(form_request("/app/new",input,cookie)).status == 403
+            }
+            assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+            let fixed = request_choice_body(editor,"sid:clinic:0")?
+            assert http.call_req(form_request("/app/new",fixed,cookie)).status == 303
+            assert sample_command(s,.ListWorkItems,Doc {})?.items("work_items").len() == 1
+        }
+    }
+}
