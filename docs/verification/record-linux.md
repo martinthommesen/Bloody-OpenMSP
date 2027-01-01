@@ -81,7 +81,7 @@ The runner passes the measurement option only to the fresh alarm test, requires 
 
 ## Run the offline checks
 
-Run the portable record, adapter and model checks without a database from the checkout root with the pinned compiler. Use these exact test-file selectors rather than directory helper files. `tests/record_encryption.blood` has two native cases (`the record format stays separate from all four v25 store contexts` and `both sealing and opening require a canonical tenant and complete record identity`) and one `std.Tape` case (`compound record keys and adjacent large revisions remain distinct`, 8 seed cases `0..7`). Blood runs a `std.Tape` case only on the VM (`--engine native` refuses Tape/search/trace), so run the mixed companion file with Blood's automatic engine as in [sealed record envelope](record-encryption.md); the `tests/state/record_encryption.blood` model remains in the all-state `--engine native` selector below.
+Run the portable record, adapter and model checks without a database from the checkout root with the pinned compiler. Use these exact test-file selectors rather than directory helper files. As in [sealed record envelope](record-encryption.md), let Blood choose the engines for `tests/record_encryption.blood`. It runs the two identity and format tests natively and the generated `std.Tape` case (`compound record keys and adjacent large revisions remain distinct`, seeds `0..7`) on the VM by default. The `tests/state/record_encryption.blood` model remains in the all-state `--engine native` selector below.
 
 ```sh
 blood test tests/record_encryption.blood
