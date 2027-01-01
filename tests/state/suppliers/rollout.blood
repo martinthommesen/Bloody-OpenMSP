@@ -1,0 +1,136 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SupplierRolloutModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RolloutEdit {
+    Exact, Target, FromProfile, ToProfile, Revision, Binding, Window, MissingEvidence, UnknownBackup,
+    HigherImpact, Conflict, Expired
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RolloutTrial { Healthy, Missing, Unhealthy, Lost, Reconciled, Expired, Reversed }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RolloutRun { Grant(RolloutEdit), Outcome(RolloutTrial) }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RolloutCase { priv run: RolloutRun = .Grant(.Exact), priv reload: bool = false }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RolloutMove { Select(RolloutRun), Reload }
+
+impl verify.Named<RolloutMove> for SupplierRolloutModel {
+    fn action_name(_m: Self,a: RolloutMove) -> str { std.text.show(a) }
+}
+
+priv fn recheck_rollout_grant(edit: RolloutEdit,reload: bool) -> bool fails { Fault } {
+    let drill = supplier_drill()?
+    apply_rollout_step(mut drill,rollout_step(.Preauthorize,100))?
+    if reload { drill = std.json.decode<RolloutDrill>(std.json.encode(drill)) ?? return false }
+    let scope = rollout_fixture(.A)
+    let dispatch = rollout_step(.Apply,101)
+    match edit {
+        .Exact => {}
+        .Target => scope.change.target_uri = "sid:device:a-alternative"
+        .FromProfile => scope.change.from_profile = "other"
+        .ToProfile => scope.change.to_profile = "other"
+        .Revision => scope.revision = "rev-20"
+        .Binding => scope.binding_version += 1
+        .Window => scope.window.ends_at += 1
+        .MissingEvidence => scope.evidence_reference = ""
+        .UnknownBackup => scope.deliveries[0].backup_signal = .Unknown
+        .HigherImpact => scope.deliveries.push(RolloutDelivery { service_id:"outpost" })
+        .Conflict => scope.reservations.push(RolloutReservation { resource_uri:"sid:device:a-primary",window:scope.window })
+        .Expired => dispatch.at = 160
+    }
+    dispatch.scope = .Some(scope.clone())
+    if edit == .Exact {
+        apply_rollout_step(mut drill,dispatch)?
+        return drill.supplier_a.calls == 1 && drill.supplier_b.calls == 0
+    }
+    if !rollout_refused(mut drill,dispatch,409) { return false }
+    let preview = rollout_preview(.A,scope,dispatch.at)?
+    let hold = edit is .MissingEvidence | .UnknownBackup | .Conflict | .Expired
+    preview.rule == (if hold { RolloutRule.HoldForReview } else { RolloutRule.IndependentReview }) &&
+        drill.supplier_a.calls == 0 && drill.supplier_b.calls == 0
+}
+
+priv fn check_rollout_stop(trial: RolloutTrial,reload: bool) -> bool fails { Fault } {
+    let lost = trial is .Lost | .Reconciled
+    let drill = trial_dispatch(lost)?
+    if reload { drill = std.json.decode<RolloutDrill>(std.json.encode(drill)) ?? return false }
+    if !rollout_refused(mut drill,rollout_step(.Apply,102),403) { return false }
+    match trial {
+        .Missing | .Lost => {}
+        .Healthy => apply_rollout_step(mut drill,rollout_probe(.Healthy))?
+        .Expired => apply_rollout_step(mut drill,rollout_probe(.Healthy,159))?
+        .Reconciled => {
+            let decision = rollout_step(.Reconcile,102,.Reviewer)
+            decision.reference = "log/a/2"
+            apply_rollout_step(mut drill,decision)?
+            apply_rollout_step(mut drill,rollout_probe(.Healthy,103))?
+        }
+        .Unhealthy | .Reversed => {
+            apply_rollout_step(mut drill,rollout_probe(.Impaired))?
+            if trial == .Reversed {
+                let review = rollout_step(.ApproveReversal,103,.Reviewer)
+                review.reference = "controller/a/2"
+                apply_rollout_step(mut drill,review)?
+                apply_rollout_step(mut drill,rollout_step(.Reverse,104))?
+            }
+        }
+    }
+    let a = drill.report.site_a
+    let expected: RolloutRecovery = match trial {
+        .Missing | .Reversed => .VerifyService
+        .Lost => .ReconcileEffect
+        .Unhealthy => .InvestigateUnhealthy
+        .Healthy | .Reconciled | .Expired => .VerifiedHealthy
+    }
+    if a.recovery != expected || a.calls != (if trial == .Reversed { 2 } else { 1 }) ||
+        (a.attempts[0].reply == .Lost) != lost || a.attempts[0].reconciliation.is_some() != (trial == .Reconciled) { return false }
+    let at: u64 = if trial == .Expired { 160 } else { 105 }
+    let review = rollout_step(.Approve,at,.Reviewer,.B)
+    let send = rollout_step(.Apply,at,.Owner,.B)
+    if trial == .Healthy {
+        apply_rollout_step(mut drill,review)?
+        apply_rollout_step(mut drill,send)?
+        return drill.supplier_b.calls == 1 && drill.report.site_b.recovery == .VerifyService
+    }
+    rollout_refused(mut drill,review,409) && rollout_refused(mut drill,send,409) && drill.supplier_b.calls == 0
+}
+
+impl verify.Model<RolloutCase,RolloutMove> for SupplierRolloutModel {
+    fn init(_m: Self,mut out: Vec<RolloutCase>) { out.push(RolloutCase {}) }
+    fn actions(_m: Self,_s: RolloutCase,mut out: Vec<RolloutMove>) {
+        for value in RolloutEdit.values() { out.push(.Select(.Grant(value))) }
+        for value in RolloutTrial.values() { out.push(.Select(.Outcome(value))) }
+        out.push(.Reload)
+    }
+    fn step(_m: Self,s: RolloutCase,a: RolloutMove) -> Option<RolloutCase> {
+        let next = s
+        match a {
+            .Select(value) => next.run = value
+            .Reload => next.reload = !s.reload
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RolloutCase,mut errors: Vec<verify.FailureId>) {
+        let valid = match s.run {
+            .Grant(edit) => recheck_rollout_grant(edit,s.reload) ?? false
+            .Outcome(trial) => check_rollout_stop(trial,s.reload) ?? false
+        }
+        if !valid {
+            errors.push(verify.FailureId.invariant("SupplierRollout",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a scoped supplier change requires independent first-site health and stops on uncertainty" {
+    let spec = verify.spec<SupplierRolloutModel,RolloutCase,RolloutMove>(SupplierRolloutModel {})
+    let run = spec.try_explore(.{ name:"SupplierRollout",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 38 && run.space.generated_edges() == 760
+}

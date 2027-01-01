@@ -1,0 +1,195 @@
+namespace openmsp
+
+priv fn rollout_step(action: RolloutAction,at: u64,actor: RolloutActor = .Owner,site: RolloutSite = .A) -> RolloutStep {
+    RolloutStep { action,at,actor,site }
+}
+
+priv fn rollout_probe(signal: openmsp.topology.Signal,at: u64 = 102) -> RolloutStep {
+    RolloutStep {
+        actor:.ProbeA,site:.A,at,action:.Observe,reference:"monitor/a/1",
+        reading:.Some(RolloutReading { target_uri:"sid:device:a-primary",revision:"rev-19.n",observed_at:at,signal })
+    }
+}
+
+priv fn rollout_refused(mut drill: RolloutDrill,step: RolloutStep,status: u64) -> bool {
+    let before = std.json.encode(drill)
+    let result = try apply_rollout_step(mut drill,step)
+    result is .Err(e) && e.status == status && before == std.json.encode(drill)
+}
+
+priv fn trial_dispatch(lost: bool = false) -> RolloutDrill fails { Fault } {
+    let drill = supplier_drill()?
+    apply_rollout_step(mut drill,rollout_step(.Preauthorize,100))?
+    let send = rollout_step(.Apply,101)
+    send.drop_reply = lost
+    apply_rollout_step(mut drill,send)?
+    drill
+}
+
+test "supplier rollout: preview the backup and competing windows; changing the plan consumes the old permission" {
+    let drill = supplier_drill()?
+    let a = drill.report.site_a.preview
+    assert a.rule == .EligibleForPreauthorization && a.reasons == [.ExactProtectedTransition]
+    assert a.protected_backups == ["sid:device:a-radio"] && a.reversal.from_profile == "reserve" && a.reversal.to_profile == "standard"
+    let b = drill.report.site_b.preview
+    assert b.scope.deliveries.len() == 2 && b.rule == .IndependentReview
+    assert b.reasons.contains(.MultipleDeliveries) && b.reasons.contains(.UnprotectedDelivery)
+    let changed = a.scope.clone()
+    for start in [90u64,99u64,160u64] {
+        changed.reservations.push(RolloutReservation {
+            resource_uri:"sid:device:a-radio",window:ProfileWindow { starts_at:start,ends_at:start+10 }
+        })
+    }
+    let clash = rollout_preview(.A,changed,100)?
+    assert clash.rule == .HoldForReview && clash.conflicts.len() == 1 && clash.conflicts[0].window.starts_at == 99
+    let view = rollout_step(.Preview,100)
+    view.scope = .Some(changed)
+    apply_rollout_step(mut drill,rollout_step(.Preauthorize,100))?
+    apply_rollout_step(mut drill,view)?
+    assert rollout_refused(mut drill,rollout_step(.Approve,100,.Reviewer),409)
+    view.scope = .Some(rollout_fixture(.A))
+    apply_rollout_step(mut drill,view)?
+    assert rollout_refused(mut drill,rollout_step(.Apply,101),403)
+    let higher = rollout_fixture(.A)
+    higher.deliveries.push(RolloutDelivery { service_id:"second" })
+    view.scope = .Some(higher)
+    apply_rollout_step(mut drill,view)?
+    assert rollout_refused(mut drill,rollout_step(.Preauthorize,100),403)
+    assert rollout_refused(mut drill,rollout_step(.Approve,100),403)
+    apply_rollout_step(mut drill,rollout_step(.Approve,100,.Reviewer))?
+    apply_rollout_step(mut drill,rollout_step(.Apply,101))?
+    assert drill.report.site_a.approvals.len() == 2 && drill.report.site_a.attempts[0].approval_number == 2
+    assert drill.supplier_a.calls == 1 && drill.supplier_b.calls == 0
+}
+
+test "supplier rollout: a supplier reply, reused evidence or a different probe cannot verify the service" {
+    let drill = trial_dispatch()?
+    let actual = drill.report.site_a.attempts[0].clone()
+    assert actual.reply == .Acknowledged && actual.confirmed_change.is_some()
+    assert drill.report.site_a.recovery == .VerifyService && !drill.report.can_continue
+    for actor in [RolloutActor.Supplier,RolloutActor.ProbeB,RolloutActor.Owner,RolloutActor.Reviewer] {
+        let wrong = rollout_probe(.Healthy)
+        wrong.actor = actor
+        assert rollout_refused(mut drill,wrong,403)
+    }
+    let check = rollout_probe(.Healthy)
+    check.reference = actual.supplier_reference.clone()
+    assert rollout_refused(mut drill,check,409)
+    for field_name in ["target","revision","before","future","expired","absent"] {
+        let sample = rollout_probe(.Healthy)
+        let reading = sample.reading ?? fail invalid("missing fixture")
+        if field_name == "target" { reading.target_uri = "sid:device:b-primary" }
+        if field_name == "revision" { reading.revision = "rev-19" }
+        if field_name == "before" { reading.observed_at = 101 }
+        if field_name == "future" { reading.observed_at = 103 }
+        if field_name == "expired" { sample.at = 117 }
+        if field_name == "absent" { reading.signal = .Unknown }
+        sample.reading = .Some(reading)
+        assert rollout_refused(mut drill,sample,409)
+    }
+    apply_rollout_step(mut drill,rollout_probe(.Healthy))?
+    assert drill.report.can_continue && drill.supplier_b.calls == 0
+    assert rollout_refused(mut drill,rollout_step(.Apply,103,.Owner,.B),403)
+    assert rollout_refused(mut drill,rollout_step(.Preauthorize,103,.Owner,.B),403)
+    apply_rollout_step(mut drill,rollout_step(.Approve,103,.Reviewer,.B))?
+    assert rollout_refused(mut drill,rollout_step(.Apply,117,.Owner,.B),409)
+    let deteriorated = drill.clone()
+    let later = rollout_probe(.Failed,104)
+    later.reference = "monitor/a/2"
+    apply_rollout_step(mut deteriorated,later)?
+    assert deteriorated.report.site_a.attempts[0].observations.len() == 2
+    assert rollout_refused(mut deteriorated,rollout_step(.Apply,105,.Owner,.B),409)
+    assert deteriorated.supplier_b.calls == 0
+    apply_rollout_step(mut drill,rollout_step(.Apply,116,.Owner,.B))?
+    assert drill.supplier_b.calls == 1 && !drill.report.can_continue
+}
+
+test "supplier rollout: independent failure keeps recovery open through a separately approved reversal" {
+    let drill = trial_dispatch()?
+    apply_rollout_step(mut drill,rollout_probe(.Failed))?
+    assert drill.report.site_a.recovery == .InvestigateUnhealthy
+    assert rollout_refused(mut drill,rollout_step(.Approve,103,.Reviewer,.B),409)
+    assert rollout_refused(mut drill,rollout_step(.Reverse,103),403)
+    let review = rollout_step(.ApproveReversal,103)
+    review.reference = "controller/a/2"
+    assert rollout_refused(mut drill,review,403)
+    review.actor = .Reviewer
+    review.reference = "monitor/a/1"
+    assert rollout_refused(mut drill,review,409)
+    review.reference = "controller/a/2"
+    apply_rollout_step(mut drill,review)?
+    assert drill.report.site_a.recovery == .InvestigateUnhealthy
+    let grant = drill.report.site_a.approvals[1]
+    assert grant.preview.scope.revision == "rev-19.n" && grant.preview.rule == .IndependentReview
+    assert grant.preview.scope.window.starts_at == 103 && grant.preview.scope.window.ends_at == 133
+    assert rollout_refused(mut drill,rollout_step(.Reverse,133),409)
+    apply_rollout_step(mut drill,rollout_step(.Reverse,104))?
+    let a = drill.report.site_a
+    assert a.calls == 2 && a.stopped && a.recovery == .VerifyService && a.attempts.len() == 2
+    assert a.attempts[0].observations[0].reference == "monitor/a/1"
+    assert a.attempts[1].confirmed_change is .Some(proof) && proof.profile == "standard" && proof.revision == "rev-19.n.n"
+    let restored = rollout_probe(.Healthy,105)
+    assert rollout_refused(mut drill,restored,409)
+    restored.reference = "monitor/a/2"
+    restored.reading = .Some(RolloutReading {
+        target_uri:"sid:device:a-primary",revision:"rev-19.n.n",observed_at:105,signal:.Healthy
+    })
+    apply_rollout_step(mut drill,restored)?
+    assert drill.report.site_a.recovery == .VerifiedHealthy && !drill.report.can_continue
+    assert rollout_refused(mut drill,rollout_step(.Approve,106,.Reviewer,.B),409)
+    assert drill.supplier_b.calls == 0
+}
+
+test "supplier rollout: a dropped reply holds the applied revision across reload and cannot be used to repeat or reverse" {
+    let start = trial_dispatch(true)?
+    let drill = std.json.decode<RolloutDrill>(std.json.encode(start)) ?? fail invalid("reload")
+    let a = drill.report.site_a
+    assert a.calls == 1 && a.recovery == .ReconcileEffect && a.attempts[0].reply == .Lost
+    assert a.attempts[0].confirmed_change.is_none() && drill.supplier_a.applied is .Some(applied) && applied.profile == "reserve"
+    assert rollout_refused(mut drill,rollout_step(.Apply,102),403)
+    assert rollout_refused(mut drill,rollout_probe(.Healthy),409)
+    let reverse = rollout_step(.ApproveReversal,103,.Reviewer)
+    reverse.reference = "controller/a/3"
+    assert rollout_refused(mut drill,reverse,409)
+    let decide = rollout_step(.Reconcile,102,.Owner)
+    decide.reference = "controller/a/3"
+    assert rollout_refused(mut drill,decide,403)
+    decide.actor = .Reviewer
+    apply_rollout_step(mut drill,decide)?
+    assert drill.report.site_a.attempts[0].reply == .Lost && drill.report.site_a.attempts[0].reconciliation.is_some()
+    assert drill.report.site_a.recovery == .VerifyService && !drill.report.can_continue
+    assert rollout_refused(mut drill,reverse,409)
+    reverse.reference = "controller/a/4"
+    apply_rollout_step(mut drill,reverse)?
+    let send = rollout_step(.Reverse,104)
+    send.drop_reply = true
+    apply_rollout_step(mut drill,send)?
+    assert drill.report.site_a.recovery == .ReconcileEffect && drill.supplier_a.calls == 2 && drill.supplier_b.calls == 0
+    assert rollout_refused(mut drill,send,403)
+}
+
+test "supplier rollout CLI: offline preview, stop on first refusal, and do not expose an unconfirmed supplier record" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture,std.sys.Fs.Empty } {
+            std.sys.Env.Test.set("OPENMSP_SECRET","invalid")
+            std.sys.Env.Test.set("OPENMSP_DB","/not-a-trial.db")
+            assert cli(["rehearse-supplier"])? == 0
+            let initial = parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert initial.flag("offline") && initial.child("site_a").num("calls") == 0
+            std.sys.Stdio.Capture.clear_stdout()
+            let invalid_input = try cli(["rehearse-supplier",r#"[{"site":"A","site":"B"}]"#])
+            assert invalid_input is .Err(fault) && fault.status == 400
+            let send = rollout_step(.Apply,101)
+            send.drop_reply = true
+            let steps: Vec<RolloutStep> = [rollout_step(.Preauthorize,100),send,rollout_step(.Apply,102,.Owner,.B),rollout_step(.Apply,103)]
+            std.sys.Stdio.Capture.feed_text(std.json.encode(steps))
+            assert cli(["rehearse-supplier","-"])? == 1
+            let raw = std.sys.Stdio.Capture.stdout_text()?
+            let refusal = parse(raw)?
+            assert refusal.num("refused_step") == 3 && !raw.contains("rev-19.n")
+            let report = refusal.child("unchanged")
+            assert report.child("site_a").text("recovery") == "RECONCILE_EFFECT"
+            assert report.child("site_a").num("calls") == 1 && report.child("site_b").num("calls") == 0
+        }
+    }
+}
