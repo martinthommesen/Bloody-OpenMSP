@@ -1,0 +1,147 @@
+namespace release_evidence
+
+@derive(Copy,Eq,Show)
+priv enum Stop { Platform, Path, Selection, Stage, Lock, Evidence, Signature, Review, Usage }
+
+@derive(std.Json)
+priv struct Build {
+    priv source_commit: str
+    priv manifest_sha256: str
+    priv blood: str
+    priv compiler_sha256: str
+    priv builder: str
+    priv built_at: str
+}
+
+@derive(std.Json)
+priv struct Release {
+    priv target: str
+    priv source_commit: str
+    priv libraries: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Artifact {
+    priv name: str
+    priv sha256: str
+    priv bytes: u64
+}
+
+@derive(std.Json)
+priv struct Sbom {
+    priv format: str = "openmsp-sbom-v1"
+    priv release: Release
+    priv blood: str
+    priv dependencies: Vec<Dependency>
+    priv artifacts: Vec<Artifact>
+}
+
+@derive(std.Json)
+priv struct Provenance {
+    priv format: str = "openmsp-build-v1"
+    priv purpose: str = "evaluation-only"
+    priv command: str = "blood build openmsp.main --release -o openmsp"
+    priv build: Build
+    priv sbom_sha256: str
+}
+
+@derive(std.Json)
+priv struct Unsigned {
+    priv sbom: str
+    priv provenance: str
+}
+
+priv fn digest(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn private_directory(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return false
+    info.kind == .Dir && (info.mode & 4095u16) == 448 && (std.sys.Fs.resolve(path) ?? "") == path
+}
+
+priv fn read(path: str,limit: u64,problem: Stop,mode: u16 = 384) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { Stop } {
+    let info = std.sys.Fs.stat(path) ?? fail problem
+    if info.kind != .File || info.nlink != 1 || info.len == 0 || info.len > limit ||
+        (info.mode & 4095u16) != mode || (std.sys.Fs.resolve(path) ?? "") != path { fail problem }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,limit) ?? fail problem
+    if data.len() != info.len || (std.sys.Fs.stat(path) ?? fail problem) != info { fail problem }
+    data
+}
+
+priv fn document(path: str,problem: Stop) -> str needs { std.sys.Fs } fails { Stop } {
+    read(path,1048576,problem)?.to_str() ?? fail problem
+}
+
+priv fn utc(value: str) -> i64 fails { Stop } {
+    let instant = std.time.parse_rfc3339(value) ?? fail Stop.Review
+    if instant.ns < 0 || std.time.format_rfc3339(instant) != value { fail .Review }
+    instant.ns
+}
+
+priv fn selection(trust: str,now: i64) -> Build needs { std.sys.Fs } fails { Stop } {
+    if !private_directory(trust) { fail .Path }
+    let raw = document("$trust/build.json",.Selection)?
+    let build = std.json.decode<Build>(raw) ?? fail Stop.Selection
+    if raw != "${std.json.encode(build)}\n" || !pin(build.source_commit,40) || !pin(build.manifest_sha256) ||
+        !pin(build.compiler_sha256) || !visible(build.builder) || !visible(build.blood) ||
+        (utc(build.built_at) ?? fail Stop.Selection) > now { fail .Selection }
+    build
+}
+
+priv fn check_metadata(text: str,build: Build) -> Release fails { Stop } {
+    let release = std.json.decode<Release>(text) ?? fail Stop.Stage
+    if std.json.encode(release) != text || release.target != "linux-x86_64" ||
+        release.source_commit != build.source_commit || release.libraries.is_empty() { fail .Stage }
+    let seen = Set.new<str>()
+    for lib in release.libraries {
+        if !visible(lib) || lib.contains("/") || !seen.insert(lib.clone()) { fail .Stage }
+    }
+    release
+}
+
+priv fn check_toolchain(package: str,blood: str) fails { Stop } {
+    let found = false
+    for line in package.split("\n") {
+        let raw = line.trim().strip_prefix("toolchain:") ?? continue
+        if found || raw.trim() != std.json.encode(blood) { fail .Stage }
+        found = true
+    }
+    if !found { fail .Stage }
+}
+
+priv fn capture(stage: str,build: Build) -> str needs { std.sys.Fs } fails { Stop } {
+    if !private_directory(stage) || (std.sys.Fs.list(stage) ?? fail Stop.Stage).len() != 8 { fail .Stage }
+    let sums = ""
+    let metadata = ""
+    let lock = ""
+    let rows: Vec<Artifact> = []
+    for name in ["openmsp","LICENSE","BLOOD-WEB-NOTICE.txt","package.blood","package.lock","INSTALL.md","RELEASE.json","SHA256SUMS"] {
+        let executable = name == "openmsp"
+        let limit = if executable { 268435456u64 } else { 1048576u64 }
+        let data = read("$stage/$name",limit,.Stage,if executable { 448u16 } else { 384u16 })?
+        let sha256 = digest(data.view_of())
+        if name == "SHA256SUMS" {
+            if sha256 != build.manifest_sha256 || (data.to_str() ?? fail Stop.Stage) != sums { fail .Stage }
+        } else { sums.push("$sha256  $name\n") }
+        if name == "package.blood" { check_toolchain(data.to_str() ?? fail Stop.Stage,build.blood)? }
+        if name == "package.lock" { lock = data.to_str() ?? fail Stop.Lock }
+        if name == "RELEASE.json" { metadata = data.to_str() ?? fail Stop.Stage }
+        rows.push(Artifact { name:name.clone(),sha256,bytes:data.len() })
+    }
+    let sbom = Sbom {
+        release:check_metadata(metadata,build)?,blood:build.blood.clone(),dependencies:inventory(lock)?,artifacts:rows
+    }
+    "${std.json.encode(sbom)}\n"
+}
+
+priv fn statement(build: Build,sbom: str) -> str {
+    let provenance = Provenance { build:build.clone(),sbom_sha256:digest(sbom) }
+    "${std.json.encode(provenance)}\n"
+}
+
+priv fn emit(stage: str,trust: str,now: i64) -> Unsigned needs { std.sys.Fs } fails { Stop } {
+    let build = selection(trust,now)?
+    let sbom = capture(stage,build)?
+    let provenance = statement(build,sbom)
+    Unsigned { sbom,provenance }
+}
