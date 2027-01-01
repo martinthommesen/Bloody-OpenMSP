@@ -46,3 +46,12 @@ Require `Proved` for each model. Each step can repeat a selection or recover by 
 - The readback model starts with replies from `UpdateProvider` and `GetProvider`. Each step selects the intact evidence or one change to initialization, readiness, format, location fingerprint, owner, name, version, record contents, command position or record presence. Only the intact evidence passes the [production comparison](../../adapters/runtime_check.blood), which must leave its inputs unchanged.
 
 The models exclude filesystem operations, drive mappings, permissions, clock data, entropy, multiple simultaneous changes and process interruption. Native tests exercise temporary directory precedence, the CLI, an existing neighboring store, missing runtime data, both sides of the clock transition, and cleanup with changed identity or unexpected contents.
+
+## Rehearse a missing time zone
+
+Use **only a disposable Linux installation**. Start with a [verified copy](native.md#verify-without-blood) and no credentials. Do not move system files on the host.
+
+1. In the installed directory run `./openmsp verify-runtime` and check the exact result above. Keep a separate, closed synthetic store outside the installation. Record its file hash before and after the exercise.
+2. In a second disposable runtime with the same files and libraries, omit the system `Europe/Oslo` zone. For example, start an offline test container with an empty read-only directory mounted over `/usr/share/zoneinfo` **inside that container only**. Keep `/tmp` writable. Removing a Windows archive on Linux would not test this failure.
+3. Repeat the command. Expect exit 1, no success output and a fault with `status` 409 on standard error. If the message only says `runtime verification failed`, check the installed system tzdata first. A 409 alone does not identify the cause. Restore the known-good zone data by starting the intact runtime again and repeat the check. Stop if the check still fails or the closed store changed.
+4. Separately select the intended [absolute database path and original key](../runtime.md#select-a-database). Check `./openmsp status` or the service’s `/readyz`. A missing database can fail this check **even when runtime verification passes**. Check the mount, not `init-store`. Compare [backup contents](../store-recovery.md#record-a-checkpoint) and [worker progress](../worker.md#read-cycle-counters) separately; `/livez` tests neither.
