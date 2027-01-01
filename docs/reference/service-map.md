@@ -74,6 +74,8 @@ The [comparison](../service-map.md#compare-an-incident-with-the-live-map) return
 
 Staff also receive `nodes` in each view, root first, then each reachable input once in breadth-first declaration order. Match on `node_id`, not position. The returned definition includes `version`, `updated_at`, `dependency_versions` and applicable monitor and asset bindings. `requirements` include membership, minimums and [witnesses](../topology.md#interpret-the-result). Each node reports `status`, `best`, `worst`, `root_candidates`, `shared_dependencies` and either a definition `gap` or its `basis` and `evidence`. A measured source reports `observed_at`, `received_at`, `age_secs`, `valid_until`, `signal`, `evidence_id` and `late`. `evidence.gap` names a missing, ineligible or expired input. Follow member IDs for derived status. This read neither pins a future response nor grants recovery or approval authority.
 
+When metrics have different retention limits, `evidence.measure_gaps` identifies missing readings by metric key. `incomplete` can be true even for a confirmed outage: an evicted informational reading does not invalidate a retained availability failure.
+
 ## GetServiceTopology
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
