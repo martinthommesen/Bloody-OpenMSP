@@ -207,7 +207,9 @@ Sign in again from the same active session to replace it without using another s
 
 If a local sign-in returns you to the form, open the exact `http://127.0.0.1` address and port the server prints. Keep that origin for the entire visit. The workspace uses a secure, HTTP-only session cookie. Your browser must accept it on loopback. For a script, use the [documented API](../README.md#try-a-private-local-database) with its own bearer key.
 
-If you see **Sign-in failed** (401), check your access key. Ask your administrator for help if it still fails. A 429 with `Retry-After` tells you how many seconds to wait, rounded up. Trying early never extends the wait. You can retry as soon as the wait ends. Your open sessions keep working.
+If you see **Sign-in failed** (401), check your access key or your organization and provider code. Ask your administrator for help if it still fails. A 429 with `Retry-After` tells you how many seconds to wait, rounded up. Trying early never extends the wait. You can retry as soon as the wait ends. Your open sessions keep working.
+
+If the company directory is unavailable (503), try again later. This does not count as a failed sign-in or use up a provider code. The code must still be valid when you retry.
 
 Each private server process counts failed sign-ins across all browsers. By default, five failures pause sign-ins for 30 seconds, even if you change browsers or clear cookies. The server also counts failures for each browser with a recognized retry cookie. Reaching either limit starts the same pause. Everyone using that process can experience the pause.
 
