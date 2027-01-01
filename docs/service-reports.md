@@ -54,6 +54,10 @@ month in UTC. A question on 1 March 2026 selects February 2026.
   first response or resolution. Completion at the start of the month counts.
   Completion at the next month boundary belongs to the next month. A still
   running breach has no completion month. Supplier clocks are excluded.
+  A resolved or closed service case cannot reopen. Report another
+  interruption with `RequestServiceSupport` and `related_case_id`. The new
+  case starts its own clocks. Two missed resolutions on the same delivery
+  in one month count as two misses and one affected delivery.
 * **Coverage.** `case_count` includes visible cases opened before the period
   ended that had not finished before it started. Coverage ends at resolution
   even if staff close the case in a later month. `completed_count` includes
@@ -73,8 +77,8 @@ For the February example without other filters, run the following read.
 
 The two `report` objects should match on the same evidence. Check each
 `evidence` row against [GetServiceCase](reference/assurance.md#getservicecase)
-with its `site_id` and `case_id`. The reported name is the current delivery
-label. Use `service_id` for identity across renames.
+with its `site_id` and `case_id`. Results reflect current access, case
+revisions and delivery labels. Use `service_id` for identity across renames.
 
 ## Check one delivery's realized margin
 
@@ -132,6 +136,13 @@ unchanged. Every successful question, including an incomplete answer,
 consumes one simulated unit. Exact permitted retries return
 `already_charged` with accounting only. Use a fresh key for fresh evidence.
 No question text, answer, follow-up or citation goes into the receipt.
+
+For a named delivery, a retry must still resolve that name uniquely to
+the original delivery at its original site. The usage record keeps an
+opaque tag for this check. Losing access, an ambiguous name or a different
+delivery with the same name denies the retry without another charge.
+Follow-ups also recheck the selected delivery's site, even when the list
+covered the whole company.
 
 ## Verify the answers
 

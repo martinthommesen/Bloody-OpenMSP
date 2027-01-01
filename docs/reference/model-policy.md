@@ -33,3 +33,5 @@ Send `question` (1–1,024 UTF-8 bytes, not blank). Returns `status: simulated`,
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
 Send one [supported question](../service-reports.md) in `question` with a fresh `idempotency_key`. Give an unambiguous month in the question or `billing_period`. Optional filters are `site_id` and one of `service_name` or `service_id`. Only the provider owner can ask for one delivery's realized margin with the issued bill's `currency`. For “What was its margin?” send that currency and one unmodified `follow_up` instead of the period and filters. Inspect `interpretation`, `report` and `citations` before relying on `answer`. Each successful simulation uses one unit. An exact authorized retry returns accounting only. Clarifications, denied access and unsupported requests consume no unit.
+
+Named retries require a unique match to the original delivery and site. A follow-up rechecks the selected delivery even if the list covered the whole company. A lost or ambiguous match returns 403 without a new charge.
