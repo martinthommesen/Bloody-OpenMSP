@@ -91,8 +91,10 @@ tokenizer and ignores a short list of common English question words.
 The [training test](../tests/model_policy/training.blood) starts at zero and
 recreates the shipped perceptron weights from 32 synthetic labeled pairs in
 four passes. The learned weights for title matches, passage matches, missing
-terms and bias are `1, 4, -7, 0`. Inference selects the unique highest positive
-score. A spelling-only match or weak evidence returns
+terms and bias are `0, 4, -4, -3`. The title can cover a missing term, but it
+earns no points on its own. The cited excerpt must contain at least one
+distinct question term after filtering. Inference selects the unique highest
+positive score. A title-only match, spelling-only match or weak evidence returns
 `no_permitted_evidence`. Tied positive leaders return `ambiguous_evidence`.
 Both outcomes leave usage unchanged. Select a narrower question or inspect
 the [source articles](knowledge.md) directly.
@@ -121,6 +123,6 @@ in an encrypted v25 store. Require one answer and one
 another answer. After disabling, both old and fresh keys must report
 `policy_disabled` and the snapshot must stay unchanged. After a reviewed
 increase, two simultaneous copies of one request must share a single charge.
-The finite model checks 128 states and 1,408 generated edges. It excludes the
+The finite model checks 160 states and 1,920 generated edges. It excludes the
 scheduler and database locks. These synthetic checks exercise isolation and
 accounting. They cannot estimate correctness on customer questions.
