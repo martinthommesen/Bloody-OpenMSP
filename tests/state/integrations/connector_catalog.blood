@@ -1,0 +1,119 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct DeskRecoveryModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DeskAttempt { Queued, Timeout, LostAck, Success }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DeskRecoveryCase {
+    priv attempt: DeskAttempt = .Queued
+    priv withdraw: bool = false
+    priv reload: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum DeskStep { Withdraw, Reload, Attempt(DeskAttempt) }
+
+impl verify.Named<DeskStep> for DeskRecoveryModel {
+    fn action_name(_m: Self,a: DeskStep) -> str { std.text.show(a) }
+}
+
+priv fn desk_recovery_case(s: DeskRecoveryCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let a = desk_targets()[0]
+    let b = desk_targets()[1]
+    let first = commit_test(mut t,.QualifySandboxConnector,desk_trial_qualify(a))?.child("qualification").require("evidence_id")?
+    let _ = commit_test(mut t,.InstallSandboxConnector,desk_trial_install(a,first,0))?
+    let _ = commit_test(mut t,.QueueSandboxUpdate,desk_trial_queue(a,1))?
+    let second = commit_test(mut t,.QualifySandboxConnector,desk_trial_qualify(b))?.child("qualification").require("evidence_id")?
+    let version = 2u64
+    if s.attempt != .Queued {
+        let scenario = match s.attempt {
+            .Timeout => DeskSimulation.Timeout
+            .LostAck => DeskSimulation.LostAck
+            .Queued | .Success => DeskSimulation.Success
+        }
+        let reply = commit_test(mut t,.DispatchSandboxUpdate,desk_trial_send(a,version,scenario))?.child("binding")
+        if reply.text("status") != (if s.attempt == .Success { "applied" } else { "uncertain" }) { return false }
+        version += 1
+    }
+    if s.withdraw {
+        let _ = commit_test(mut t,.WithdrawSandboxConnector,desk_trial_command("withdraw",version))?
+        version += 1
+    }
+    if s.reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let applied = s.attempt is .LostAck | .Success
+    if t.data.has("desk_receipt","notice-7") != applied { return false }
+    if !refused_command(mut t,.QueueSandboxUpdate,desk_trial_queue(a,version),409) ||
+        !refused_command(mut t,.DispatchSandboxUpdate,desk_trial_send(b,version,.Success),409) ||
+        !refused_command(mut t,.InstallSandboxConnector,desk_trial_install(b,first,version),409) { return false }
+    if !(s.withdraw && s.attempt == .Success) &&
+        !refused_command(mut t,.InstallSandboxConnector,desk_trial_install(b,second,version),409) { return false }
+    if s.attempt == .Queued && !s.withdraw {
+        if !refused_command(mut t,.ReconcileSandboxUpdate,desk_trial_reconcile(version),409) { return false }
+    } else {
+        if !refused_command(mut t,.DispatchSandboxUpdate,desk_trial_send(a,version,.Success),409) { return false }
+        if s.attempt != .Success {
+            let result = commit_test(mut t,.ReconcileSandboxUpdate,desk_trial_reconcile(version))?.child("binding")
+            if result.text("status") != (if applied { "applied" } else { "not_applied" }) { return false }
+            version += 1
+        }
+        if s.withdraw {
+            if !refused_command(mut t,.InstallSandboxConnector,desk_trial_install(a,first,version),409) { return false }
+            let _ = commit_test(mut t,.InstallSandboxConnector,desk_trial_install(b,second,version))?
+            version += 1
+        }
+    }
+    let target = if s.withdraw { b.clone() } else { a.clone() }
+    if applied {
+        if !refused_command(mut t,.QueueSandboxUpdate,desk_trial_queue(target,version),409) { return false }
+    } else {
+        if s.withdraw || s.attempt == .Timeout {
+            let changed = desk_trial_queue(target,version)
+            let update = changed.child("update")
+            update.set("note","Different update")
+            changed.put("update",update)
+            if !refused_command(mut t,.QueueSandboxUpdate,changed,409) { return false }
+            let _ = commit_test(mut t,.QueueSandboxUpdate,desk_trial_queue(target,version))?
+            version += 1
+        }
+        let _ = commit_test(mut t,.DispatchSandboxUpdate,desk_trial_send(target,version,.Success))?
+    }
+    let receipt = t.get("desk_receipt","notice-7")?
+    t.get("desk_binding",DESK_CONNECTOR)?.text("status") == "applied" &&
+        t.all("desk_receipt").len() == 1 && receipt.num("version") == 1 &&
+        receipt.read<DeskReceipt>("receipt")?.target == (if applied { a } else { target }) &&
+        verify_journal(t).flag("chain_intact")
+}
+
+impl verify.Model<DeskRecoveryCase,DeskStep> for DeskRecoveryModel {
+    fn init(_m: Self,mut out: Vec<DeskRecoveryCase>) { out.push(DeskRecoveryCase {}) }
+    fn actions(_m: Self,_s: DeskRecoveryCase,mut out: Vec<DeskStep>) {
+        out.push(.Withdraw)
+        out.push(.Reload)
+        for attempt in DeskAttempt.values() { out.push(.Attempt(attempt)) }
+    }
+    fn step(_m: Self,s: DeskRecoveryCase,a: DeskStep) -> Option<DeskRecoveryCase> {
+        let next = s
+        match a {
+            .Withdraw => next.withdraw = !s.withdraw
+            .Reload => next.reload = !s.reload
+            .Attempt(value) => next.attempt = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: DeskRecoveryCase,mut errors: Vec<verify.FailureId>) {
+        if !(desk_recovery_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("one desk update at the authorized target",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: offline desk update remains single across withdrawal, reload and destination change" {
+    let spec = verify.spec<DeskRecoveryModel,DeskRecoveryCase,DeskStep>(DeskRecoveryModel {})
+    let run = spec.try_explore(.{ name:"DeskRecovery",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 96
+}

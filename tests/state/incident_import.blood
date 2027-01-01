@@ -1,0 +1,139 @@
+namespace openmsp
+
+priv struct ImportModel { priv data: Doc }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ImportAttempt {
+    Exact, Early, WrongVersion, WrongDigest, WrongQueue, Missing, Duplicate, Swapped, Changed,
+    MissingBytes, SwappedBytes, BadHistory, Unsupported, TeamChanged, NotFrozen, Edited, Replied, NoReturn
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ImportCase { priv attempt: ImportAttempt, priv operator: bool = false }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ImportStep { Choose(ImportAttempt), Switch }
+
+priv fn altered_content(data: Doc,attempt: ImportAttempt) -> Doc {
+    let q = data.clone()
+    let content = q.items("content")
+    let files = content[0].items("files")
+    let notes = content[0].items("history")
+    match attempt {
+        .MissingBytes => files[0].remove("data")
+        .SwappedBytes => {
+            let other = content[1].items("files")
+            let first = files[0].text("data")
+            files[0].set("data",other[0].text("data"))
+            other[0].set("data",first)
+            content[1].put("files",other)
+        }
+        .Unsupported => files[0].set("filename","unsupported.exe")
+        .BadHistory => notes[0].set("body","Other text")
+        _ => {}
+    }
+    content[0].put("files",files)
+    content[0].put("history",notes)
+    q.put("content",content)
+    q
+}
+
+priv fn check_import_case(data: Doc,s: ImportCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let team = commit_test(mut t,.UpsertTeam,queue_team())?.child("team")
+    let report = commit_test(mut t,.ReviewIncidentQueueImport,data)?.child("review")
+    let first = queue_input(data,report,0,"batch")
+    first.number("batch_size",1)
+    let staged = commit_test(mut t,.StageIncidentQueueImport,first)?
+    let paused = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(paused) ?? fail conflict("reopen")
+    if commit_test(mut t,.StageIncidentQueueImport,first)?.ordered() != staged.ordered() ||
+        std.json.encode(t.data) != paused || !t.all("work_item").is_empty() || !t.all("blob").is_empty() { return false }
+    if s.attempt != .Early {
+        let _ = commit_test(mut t,.StageIncidentQueueImport,queue_input(data,report,1,"resume"))?
+    }
+    let q = queue_approval(data,report,if s.attempt == .Early { 1 } else { 2 })
+    if s.attempt is .Edited | .Replied | .NoReturn {
+        let _ = commit_test(mut t,.ConfirmIncidentQueueImport,q)?
+        let undo = queue_return(report,3)
+        let local = field("work_item_id",t.all("work_item")[0].text("id"))
+        if s.attempt == .Edited {
+            local.set("title","New local edit")
+            local.number("expected_version",1)
+            let _ = commit_test(mut t,.UpdateWorkItem,local)?
+        } else if s.attempt == .Replied {
+            local.set("visibility","MSP_INTERNAL")
+            local.set("body_md","Local message")
+            let _ = commit_test(mut t,.AppendTimelineEntry,local)?
+        } else { undo.toggle("source_ready",false) }
+        if s.operator { t.who.role = .Operator }
+        return refused_command(mut t,.RollbackIncidentQueueImport,undo,if s.operator { 403 } else { 409 })
+    }
+    match s.attempt {
+        .WrongVersion => q.number("expected_version",1)
+        .WrongDigest => q.set("selection_digest",digest("other"))
+        .WrongQueue => q.set("queue_id","lab/north/other")
+        .Missing => q = queue_sample(q,.Truncated)
+        .Duplicate => q = queue_sample(q,.Duplicate)
+        .Swapped => q = exchange_file_ids(q)
+        .Changed => q = queue_update(q,2)
+        .MissingBytes | .SwappedBytes | .BadHistory | .Unsupported => q = altered_content(q,s.attempt)
+        .TeamChanged => {
+            let update = queue_team()
+            update.set("team_id",team.text("id"))
+            update.number("expected_version",1)
+            update.set("display_name","New help desk")
+            let _ = commit_test(mut t,.UpsertTeam,update)?
+        }
+        .NotFrozen => q.toggle("source_frozen",false)
+        _ => {}
+    }
+    if s.operator { t.who.role = .Operator }
+    if s.operator || s.attempt != .Exact {
+        let expected = if s.operator { 403u64 } else if s.attempt == .WrongQueue { 404u64 } else { 409u64 }
+        return refused_command(mut t,.ConfirmIncidentQueueImport,q,expected) && t.all("work_item").is_empty()
+    }
+    let confirmed = commit_test(mut t,.ConfirmIncidentQueueImport,q)?
+    let active = std.json.encode(t.data)
+    if t.all("work_item").len() != 2 || t.all("blob").len() != 2 || !t.all("delivery").is_empty() ||
+        commit_test(mut t,.ConfirmIncidentQueueImport,q)?.ordered() != confirmed.ordered() || std.json.encode(t.data) != active {
+        return false
+    }
+    let _ = commit_test(mut t,.RollbackIncidentQueueImport,queue_return(report,3))?
+    t.all("work_item").is_empty() && t.all("blob").is_empty() && t.all("attachment").is_empty() &&
+        t.data.lookups == rebuilt_lookups(t.data) && (try inspect_partition(t)).is_ok()
+}
+
+impl verify.Named<ImportStep> for ImportModel {
+    fn action_name(_m: Self,a: ImportStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ImportCase,ImportStep> for ImportModel {
+    fn init(_m: Self,mut out: Vec<ImportCase>) { out.push(ImportCase { attempt:.Exact }) }
+    fn actions(_m: Self,_s: ImportCase,mut out: Vec<ImportStep>) {
+        out.push(.Switch)
+        for attempt in ImportAttempt.values() { out.push(.Choose(attempt)) }
+    }
+    fn step(_m: Self,s: ImportCase,a: ImportStep) -> Option<ImportCase> {
+        let next = s
+        match a {
+            .Switch => next.operator = !s.operator
+            .Choose(attempt) => next.attempt = attempt
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: ImportCase,mut broken: Vec<verify.FailureId>) {
+        if !(check_import_case(m.data,s) ?? false) {
+            broken.push(verify.FailureId.invariant("IncidentQueueImport",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only complete current imports cut over, and a return never drops a later edit or reply" {
+    provide { std.sys.Host } {
+        let spec = verify.spec<ImportModel,ImportCase,ImportStep>(ImportModel { data:import_export()? })
+        let run = spec.try_explore(.{ name:"IncidentQueueImport",deadlock:true })
+        run.verdict.assert_proved()
+        assert run.space.states_len() == 36 && run.space.generated_edges() == 684
+    }
+}
