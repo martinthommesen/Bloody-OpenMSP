@@ -73,7 +73,7 @@ bytes and checkpoint. For example, run 1 retained
   lost zero accepted edits. Run 1's post-edit checkpoint was
   `40d1294c39c96993e331fa14005c2753a77e3c4243df08be3deced98984614c3`.
 * **Store.** Removing the idle copy's directory from its configured path
-  changed readiness from 200 to 503. Liveness stayed at 200. `status`
+  changed readiness from 200 to 503. Liveness returned 200 during the outage. `status`
   reported `store_missing`. Returning the directory restored readiness
   to 200 with the original bytes and checkpoint.
 * **Workers.** `worker-one` completed `ORD-2` before termination. Two new
