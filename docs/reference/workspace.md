@@ -103,6 +103,8 @@ Write · Access `any` · Scope `tenant` · Retry `replay`
 
 Owners, admins, operators, provider operators, clients and requesters can upload files to work they may access.
 
+Both upload paths share the [file limits](../attachments.md#space-for-uploads): 32 files and 8 MiB per item, 512 files and 64 MiB per company. A staged declaration reserves the entire size. A quota refusal returns 409 without consuming space or a request key.
+
 Supply `work_item_id`, `filename`, `visibility` and standard base64 `data`. Add `content_type` if known. Use `MSP_INTERNAL` for a provider ticket linked to a service case. The server checks size, file format and any supplied digest before saving. For a `BMC` controller log, send UTF-8 text as `.log` or `.txt`; the service stores it as `text/plain`. Returns `attachment_id` and the verified `upload_status`.
 
 ## CreateAttachmentUploadUrl
@@ -129,6 +131,8 @@ Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Pass `work_item_id` to get visible `attachments`, `deletable_attachment_ids`, `upload_visibilities` and `max_upload_bytes`. Public rows keep the v25 shape: the display pseudonym is in `uploaded_by_pseudonym_id` and the private `uploaded_by` binding is never returned. The stored row still requires the full principal binding; old or partial rows without it fail closed. Only the exact uploader principal (tenant, role and actor) sees pending files; other roles or tenants using the same actor name do not. Verified entries carry short-lived download links and remain visible under the documented work/audience policy, with separate verified-file staff removal permission.
 
+Files appear in creation order. Send `{"work_item_id":"INC-1","page":{"page_size":2}}` for two at a time. Omit `page` or set `page_size` to zero for eight; larger sizes are capped at eight. `page.total_count` counts visible entries. For the next page send `page.next_page_token` as `page.page_token` with the same size. Stop when the next token is absent. For the previous page use `previous_page_token`; an empty string selects the first page. Numeric offsets are unsupported. A token is a visible attachment ID, so a deleted or hidden anchor returns 400. Restart without a token. Authorization is checked on every page.
+
 ## CreateAttachmentDownloadUrl
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
@@ -154,6 +158,8 @@ A matching retry checks the original work item even when the request omitted `wo
 Write · Access `worker` · Scope `tenant` · Retry `replay`
 
 Run one [worker](../worker.md) clock pass for the selected tenant. It processes pending recovery, pages, delivery eligibility, SLA timers and service impacts. Inspect `changes`, `recoveries`, `recovery_reviews`, `deadline_events`, `decision_escalations` and `journal_changes`. A new tick needs a fresh request.
+
+`expired_uploads` counts the pending file reservations removed on this pass. Each adds one to `changes`. Removing staged bytes as well as the declaration writes two journal entries. A later tick skips both.
 
 At the response deadline, an unanswered, signed [service period](decision-period.md#reviewserviceperiod) creates one private assignment. It adds one to both `decision_escalations` and `changes`. Later ticks skip that assignment.
 

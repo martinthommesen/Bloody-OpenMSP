@@ -1,0 +1,264 @@
+namespace openmsp
+
+priv fn file_work(mut t: Tx,title: str) -> str fails { Fault } {
+    let q = field("kind","TROUBLE_TICKET")
+    q.set("title",title)
+    q.set("visibility","PUBLIC_REQUESTER")
+    q.set("requester_pseudonym_id","pat")
+    commit_test(mut t,.CreateWorkItem,q)?.child("work_item").require("id")?
+}
+
+test "an older partition without the required file index cannot reopen with an empty allowance" {
+    let t = trial_tx()
+    let work = file_work(mut t,"Existing uploads")?
+    let intent = commit_test(mut t,.CreateAttachmentUploadUrl,projection_stage(work,"before-index"))?
+    let prior = parse(std.json.encode(t.data))?
+    let lookups = prior.child("lookups")
+    assert lookups.has("files")
+    lookups.remove("files")
+    prior.put("lookups",lookups)
+    let box = encrypt(t.secret,t.tenant,.Partition,prior,[0u8;44])?
+    let opened = try decrypt<Partition>(t.secret,t.tenant,.Partition,box)
+    assert opened is .Err(e) && e.status == 409 && e.message == "invalid sealed data schema"
+    let extra = t.get("attachment",intent.require("attachment_id")?)?
+    for _ in 0..32 { let _ = t.add("attachment",extra) }
+    assert t.data.lookups == rebuilt_lookups(t.data)
+    assert (try verify_live_rows(t)) is .Err(e) && e.status == 409 && e.message == "invalid work item attachment count"
+}
+
+test "attachment reservations fill a work item once and a refused writer can retry after expiry" {
+    let t = trial_tx()
+    let work = file_work(mut t,"Last slot")?
+    for i in 0..31 {
+        let _ = commit_test(mut t,.UploadAttachment,projection_upload(work,"base-$i"))?
+    }
+    let winner = projection_stage(work,"intent")
+    let second = projection_upload(work,"competitor")
+    let saved = commit_test(mut t,.CreateAttachmentUploadUrl,winner)?
+    let put = projection_file_request(saved.require("presigned_put_url")?)?
+    put.set("data","YWJj")
+    let _ = commit_test(mut t,.PutAttachment,put)?
+    let peak = attachment_usage(t,work)?
+    assert peak.work == AttachmentAmount { count:32,bytes:96 } && peak.tenant == peak.work
+    let full = std.json.encode(t.data)
+    assert refused_command(mut t,.UploadAttachment,second,409)
+    assert commit_test(mut t,.CreateAttachmentUploadUrl,winner)?.ordered() == saved.ordered()
+    assert std.json.encode(t.data) == full
+    let worker = Principal { role:.Worker,actor:"timer",tenant:"acme" }
+    let admin = t.who.clone()
+    t.who = worker
+    t.now += 299
+    let early = commit_test(mut t,.Tick,Doc {})?
+    assert early.num("expired_uploads") == 0 && std.json.encode(t.data) == full
+    t.now += 1
+    let first = commit_test(mut t,.Tick,Doc {})?
+    let id = saved.require("attachment_id")?
+    assert first.num("expired_uploads") == 1 && !t.data.has("blob",id) && !t.data.has("attachment",id)
+    assert attachment_usage(t,work)?.work == AttachmentAmount { count:31,bytes:93 }
+    let once = std.json.encode(t.data)
+    let again = commit_test(mut t,.Tick,Doc {})?
+    assert again.num("expired_uploads") == 0 && std.json.encode(t.data) == once
+    t.who = admin
+    let accepted = commit_test(mut t,.UploadAttachment,second)?
+    assert commit_test(mut t,.UploadAttachment,second)?.ordered() == accepted.ordered()
+    assert t.all("attachment").len() == 32 && t.all("blob").len() == 32
+    assert attachment_usage(t,work)?.tenant == peak.tenant
+    let _ = inspect_partition(t)?
+}
+
+test "one file page signs only visible rows and survives an earlier deletion" {
+    let t = trial_tx()
+    let work = file_work(mut t,"Files")?
+    let ids: Vec<str> = []
+    for i in 0..5 {
+        let file = commit_test(mut t,.UploadAttachment,projection_upload(work,"file-$i"))?
+        ids.push(file.require("attachment_id")?)
+    }
+    let q = field("work_item_id",work)
+    let page = field("page_size",2u64)
+    q.put("page",page.clone())
+    let first = commit_test(mut t,.ListAttachments,q)?
+    let rows = first.items("attachments")
+    assert rows.len() == 2 && rows[0].text("id") == ids[0] && rows[1].text("id") == ids[1]
+    assert rows[0].has("presigned_get_url") && rows[1].has("presigned_get_url")
+    assert first.child("page").num("total_count") == 5
+    let denied = q.clone()
+    let hidden = field("page_token",ids[1])
+    denied.put("page",hidden)
+    t.who = file_reader(.OtherTenant)
+    assert refused_command(mut t,.ListAttachments,denied,403)
+    t.who = file_reader(.Stranger)
+    assert refused_command(mut t,.ListAttachments,denied,404)
+    t.who = file_reader(.Uploader)
+    page.set("page_token",first.child("page").require("next_page_token")?)
+    let _ = commit_test(mut t,.DeleteAttachment,field("attachment_id",ids[0]))?
+    q.put("page",page)
+    let next = commit_test(mut t,.ListAttachments,q)?
+    let middle = next.items("attachments")
+    assert middle.len() == 2 && middle[0].text("id") == ids[2] && middle[1].text("id") == ids[3]
+    assert next.child("page").num("total_count") == 4
+    page.set("page_token",next.child("page").require("next_page_token")?)
+    q.put("page",page)
+    let last = commit_test(mut t,.ListAttachments,q)?
+    assert last.items("attachments").len() == 1 && last.items("attachments")[0].text("id") == ids[4]
+    assert !last.child("page").has("next_page_token")
+    page.set("page_token",ids[1])
+    q.put("page",page)
+    let _ = commit_test(mut t,.DeleteAttachment,field("attachment_id",ids[1]))?
+    assert refused_command(mut t,.ListAttachments,q,400)
+    for bad in [field("offset",0u64),field("page_token","7"),field("page_size","2"),field("page_token",3u64)] {
+        q.put("page",bad)
+        assert refused_command(mut t,.ListAttachments,q,400)
+    }
+}
+
+priv fn file_reservation(work: str,key: str,size: u64) -> Doc {
+    let q = projection_stage(work,key)
+    q.number("byte_size",size)
+    q
+}
+
+test "a work item and a company each accept the final byte exactly once" {
+    let t = trial_tx()
+    let limits = AttachmentLimits {}
+    assert limits.work.bytes == 8*MAX_ATTACHMENT && limits.tenant.bytes == 64*MAX_ATTACHMENT
+    let first = ""
+    for group in 0..8 {
+        let work = file_work(mut t,"Byte limit $group")?
+        if group == 0 { first = work.clone() }
+        for n in 0..8 {
+            let size = if n == 7 { MAX_ATTACHMENT-1 } else { MAX_ATTACHMENT }
+            let _ = commit_test(mut t,.CreateAttachmentUploadUrl,file_reservation(work,"$group-part-$n",size))?
+        }
+        let final = file_reservation(work,"$group-last",1)
+        let over = file_reservation(work,"$group-over",2)
+        assert refused_command(mut t,.CreateAttachmentUploadUrl,over,409)
+        let saved = commit_test(mut t,.CreateAttachmentUploadUrl,final)?
+        let before = std.json.encode(t.data)
+        assert commit_test(mut t,.CreateAttachmentUploadUrl,final)?.ordered() == saved.ordered()
+        assert before == std.json.encode(t.data)
+        assert attachment_usage(t,work)?.work == AttachmentAmount { count:9,bytes:8388608 }
+        assert refused_command(mut t,.CreateAttachmentUploadUrl,file_reservation(work,"$group-extra",1),409)
+    }
+    let other = file_work(mut t,"Company only")?
+    let extra = file_reservation(other,"outside",1)
+    assert attachment_usage(t,other)?.tenant == AttachmentAmount { count:72,bytes:67108864 }
+    assert refused_command(mut t,.CreateAttachmentUploadUrl,extra,409)
+    let ids = t.data.lookups.files.get(first) ?? fail missing("first file list")
+    let remove = field("attachment_id",ids[8])
+    remove.set("idempotency_key","free-byte")
+    let deleted = commit_test(mut t,.DeleteAttachment,remove)?
+    assert commit_test(mut t,.DeleteAttachment,remove)?.ordered() == deleted.ordered()
+    assert attachment_usage(t,first)?.tenant == AttachmentAmount { count:71,bytes:67108863 }
+    let _ = commit_test(mut t,.CreateAttachmentUploadUrl,extra)?
+    assert attachment_usage(t,other)?.tenant == AttachmentAmount { count:72,bytes:67108864 }
+    let _ = inspect_partition(t)?
+}
+
+test "a replacement PUT and confirmation spend one reservation and expired cleanup waits for admission" {
+    let t = trial_tx()
+    let work = file_work(mut t,"Replace staged contents")?
+    let intent = commit_test(mut t,.CreateAttachmentUploadUrl,projection_stage(work,"put-twice"))?
+    let put = projection_file_request(intent.require("presigned_put_url")?)?
+    put.set("data","YWJj")
+    let _ = commit_test(mut t,.PutAttachment,put)?
+    let wrong = put.clone()
+    wrong.set("data","ZWZk")
+    assert refused_command(mut t,.PutAttachment,wrong,400)
+    let _ = commit_test(mut t,.PutAttachment,put)?
+    let confirm = intent.only("attachment_id")
+    let _ = commit_test(mut t,.ConfirmAttachmentUpload,confirm)?
+    let _ = commit_test(mut t,.ConfirmAttachmentUpload,confirm)?
+    assert attachment_usage(t,work)?.work == AttachmentAmount { count:1,bytes:3 }
+    let stale = commit_test(mut t,.CreateAttachmentUploadUrl,projection_stage(work,"expired"))?
+    let pending = projection_file_request(stale.require("presigned_put_url")?)?
+    pending.set("data","YWJj")
+    let _ = commit_test(mut t,.PutAttachment,pending)?
+    t.now += 300
+    let usage = attachment_usage(t,work)?
+    assert usage.expired.len() == 1 && usage.work == AttachmentAmount { count:1,bytes:3 }
+    let next = projection_upload(work,"corrected")
+    next.number("byte_size",4)
+    assert refused_command(mut t,.UploadAttachment,next,400)
+    let old = stale.require("attachment_id")?
+    assert t.data.has("blob",old) && t.data.has("attachment",old)
+    next.number("byte_size",3)
+    let _ = commit_test(mut t,.UploadAttachment,next)?
+    assert !t.data.has("blob",old) && !t.data.has("attachment",old)
+    assert refused_command(mut t,.CreateAttachmentUploadUrl,projection_stage(work,"expired"),404)
+    assert attachment_usage(t,work)?.work == AttachmentAmount { count:2,bytes:6 }
+    let _ = inspect_partition(t)?
+}
+
+/// Populate unrelated work through the same row, journal and lookup writers.
+/// Reuse a checked pending declaration; these fixtures need no file bodies.
+priv fn unrelated_files(mut t: Tx,count: u64) fails { Fault } {
+    let left = count
+    while left > 0 {
+        let other = file_work(mut t,"Unrelated $left")?
+        let saved = commit_test(mut t,.CreateAttachmentUploadUrl,projection_stage(other,"unrelated-$left"))?
+        let row = t.get("attachment",saved.require("attachment_id")?)?
+        let group = std.num.min(32,left)
+        for _ in 1..group { let _ = t.add("attachment",row) }
+        left -= group
+    }
+}
+
+test "the company count and paged work index hold through an encrypted reopen with 507 unrelated files" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/files/company")?
+        let t = trial_tx()
+        t.secret = STORE_TEST_KEY
+        t.now = wall_seconds()
+        let work = file_work(mut t,"Read me")?
+        let ids: Vec<str> = []
+        for n in 0..5 {
+            let upload = projection_upload(work,"visible-$n")
+            if n == 1 { upload.set("visibility","MSP_INTERNAL") }
+            let saved = commit_test(mut t,.UploadAttachment,upload)?
+            ids.push(saved.require("attachment_id")?)
+        }
+        t.who = file_reader(.Requester)
+        let q = field("work_item_id",work)
+        q.put("page",field("page_size",2u64))
+        let small = AttachmentPageWork {}
+        let before = attachment_page(t,q,mut small)?
+        assert small.visited == 5 && small.links == 2 && before.child("page").num("total_count") == 4
+        assert before.items("attachments")[0].text("id") == ids[0] && before.items("attachments")[1].text("id") == ids[2]
+        t.who = file_reader(.Uploader)
+        unrelated_files(mut t,506)?
+        let final = file_work(mut t,"Company count limit")?
+        let _ = commit_test(mut t,.CreateAttachmentUploadUrl,projection_stage(final,"last"))?
+        let _ = inspect_partition(t)?
+        flush_segment_fixture(s.path,t.data)?
+        let checkpoint = inspect_store(s.path,s.secret,"")?
+        let extra = projection_upload(final,"one-over")
+        assert (try test_owner(s,.UploadAttachment,extra)) is .Err(e) && e.status == 409
+        assert inspect_store(s.path,s.secret,"")? == checkpoint
+        t.data = order_storage(s)?
+        assert attachment_usage(t,work)?.tenant == AttachmentAmount { count:512,bytes:1536 }
+        assert t.data.lookups == rebuilt_lookups(t.data)
+        t.who = file_reader(.Requester)
+        let cost = AttachmentPageWork {}
+        assert attachment_page(t,q,mut cost)?.ordered() == before.ordered()
+        assert cost.visited == small.visited && cost.links == small.links
+        let page = q.child("page")
+        page.set("page_token",before.child("page").require("next_page_token")?)
+        q.put("page",page)
+        let second = order_actor(s,.Requester,"pat",.ListAttachments,q)?
+        let rows = second.items("attachments")
+        assert rows.len() == 2 && rows[0].text("id") == ids[3] && rows[1].text("id") == ids[4]
+        for row in rows {
+            let grant = projection_file_request(row.require("presigned_get_url")?)?
+            assert grant.text("attachment_id") == row.text("id")
+            assert order_actor(s,.Requester,"pat",.ReadAttachment,grant)?.text("data") == "YWJj"
+        }
+        page.set("page_token",ids[1])
+        q.put("page",page)
+        assert (try order_actor(s,.Requester,"pat",.ListAttachments,q)) is .Err(e) && e.status == 400
+        assert inspect_store(s.path,s.secret,"")? == checkpoint
+        let _ = t.data.lookups.files.remove(work)
+        assert (try verify_live_rows(t)) is .Err(e) && e.status == 409
+    }
+}

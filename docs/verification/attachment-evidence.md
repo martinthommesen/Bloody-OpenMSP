@@ -35,6 +35,20 @@ Commands that address an existing attachment first resolve the live attachment, 
 | Busy command transaction | 503 `store_busy` (`database busy, retry the same command`). | Pause and retry the same request with the same key; see [retry a command](../commands.md#retry-a-command). |
 | Upload validation | 400 invalid filename, media type, size, digest or contents. | Correct input and retry. Files must be 1 to 1,048,576 bytes and pass format, UTF-8 and active-markup checks. |
 
+## File capacity and pages
+
+Run the [limit checks](../../tests/attachment_limits.blood), [two-writer race](../../tests/database/file_contention.blood), [page model](../../tests/state/file_pages.blood) and [workspace navigation](../../tests/workspace/attachments.blood):
+
+```sh
+blood test tests/attachment_limits.blood tests/database/file_contention.blood tests/state/file_pages.blood tests/workspace/attachments.blood --engine native
+```
+
+The race starts two commands against one disposable host SQLite file. Either writer can win. The reopened work item and company each start at 31 files / 93 bytes, reach 32 / 96 after one reservation and stay there after the exact retry. Advancing a simulated clock to the deadline and ticking twice gives 31 / 93 each time. Retrying the refused upload restores 32 / 96. The byte cases use pending declarations to reach each limit and reject the next byte. They exercise logical quota accounting, excluding database overhead, transport costs and filesystem exhaustion.
+
+For the requester, two results from five indexed files require five metadata visits and two signed links. The counts and page contents stay equal after adding 507 unrelated declarations and reopening the encrypted simulated store. [Selection](../../domains/attachments/page.blood) visits at most 32 metadata rows and signs at most eight downloads. The v25 adapter still reads and decodes the tenant partition. The counters start after that read.
+
+`FilePages` requires exhaustive `Proved` with 168 states and 2,184 transitions. It crosses three audiences, seven identities, public or private work, one or two rows per page and a partition serialization round trip. Each case compares visible IDs, counts, exact pending ownership, signed downloads and unchanged state across the pages. The fixture has four files. Concurrent changes and real browser sessions are outside the model. Separate tests follow rendered workspace links and delete a continuation anchor.
+
 ## Exercise the checks
 
 ```sh
