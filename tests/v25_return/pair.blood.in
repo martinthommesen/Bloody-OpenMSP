@@ -1,0 +1,120 @@
+namespace openmsp
+
+priv const RETURN_FROM: str = "05aa2321088134c89155707b53f9cce4432a838a"
+priv const RETURN_TO: str = "1ba771e2193cbdecb1125ccc21204422a0367a03"
+priv const RETURN_SRC: str = "../run/original.db"
+priv const RETURN_DST: str = "../run/destination.db"
+priv const RETURN_BACK: str = "../run/return.db"
+priv const RETURN_WITNESS: str = "../run/witness.db"
+
+priv fn pair_record(name: str,text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("../run/$name"),.CreateNew,384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,text)?
+}
+
+priv fn pair_leg(back: bool,head: str) -> ReturnLeg {
+    if back {
+        return ReturnLeg { from:RETURN_TO,to:RETURN_FROM,source:RETURN_DST,target:RETURN_BACK,generation:2,snapshot:head.clone() }
+    }
+    ReturnLeg { from:RETURN_FROM,to:RETURN_TO,source:RETURN_SRC,target:RETURN_DST,generation:1,snapshot:head.clone() }
+}
+
+priv fn pair_step(phase: str)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error,std.sys.IoError,std.Malformed } {
+    if phase == "source" {
+        let c = return_fixture(RETURN_SRC)?
+        let start = inspect_store(RETURN_SRC,STORE_TEST_KEY,"")?
+        return_restore(RETURN_SRC,"../run/closed.db",start)?
+        let packet = return_export(RETURN_SRC,c,start,false)?
+        pair_record("start",std.json.encode(start))?
+        pair_record("outbound",return_seal(pair_leg(false,start.snapshot_id),"inventory",packet)?)?
+        return
+    }
+    let start = std.json.decode<StoreInspection>(std.sys.Fs.read_text("../run/start")?) ?? fail invalid("source control")
+    let out = pair_leg(false,start.snapshot_id)
+    let wire = std.sys.Fs.read_text("../run/outbound")?
+    let packet = return_open(out,wire)?
+    let c = packet.control
+    assert inspect_store("../run/closed.db",STORE_TEST_KEY,start.snapshot_id)? == start
+    assert inspect_store(RETURN_SRC,STORE_TEST_KEY,start.snapshot_id)? == start
+    if phase == "drain" {
+        return_freeze(RETURN_SRC,start)?
+        return_held(RETURN_SRC,c,false)?
+        return
+    }
+    return_held(RETURN_SRC,c,false)?
+    if phase == "stage" {
+        let permit = return_prepare(out,wire,RETURN_WITNESS,return_pending(c))?
+        let checkpoint = inspect_store(RETURN_DST,STORE_TEST_KEY,permit.staged)?
+        return_restore(RETURN_DST,"../run/backup.db",checkpoint)?
+        pair_record("forward",std.json.encode(permit))?
+        return
+    }
+    let permit = std.json.decode<ReturnPermit>(std.sys.Fs.read_text("../run/forward")?) ?? fail invalid("forward decision")
+    if phase == "activate" {
+        assert return_reconcile(out,wire)? == permit
+        return_activate(RETURN_WITNESS,permit,c)?
+        return
+    }
+    if phase == "edit" {
+        let (current,ledger) = return_destination(out,wire)?
+        let record = ledger.records.get(c.update) ?? fail missing("independent update")
+        let proof = field("id",c.update)
+        proof.set("payload",record.payload)
+        proof.number("response",record.response ?? fail missing("response"))
+        pair_record("peer",std.json.encode(proof))?
+        pair_record("current",std.json.encode(current.origin))?
+        pair_record("inbound",return_seal(pair_leg(true,current.origin.snapshot_id),"inventory",current)?)?
+        return
+    }
+    let current = std.json.decode<StoreInspection>(std.sys.Fs.read_text("../run/current")?) ?? fail invalid("latest control")
+    let back = pair_leg(true,current.snapshot_id)
+    let reverse = std.sys.Fs.read_text("../run/inbound")?
+    assert inspect_store(RETURN_DST,STORE_TEST_KEY,current.snapshot_id)? == current
+    return_held(RETURN_DST,c,true)?
+    if phase == "restore" {
+        let checkpoint = inspect_store("../run/backup.db",STORE_TEST_KEY,permit.staged)?
+        return_restore("../run/backup.db","../run/stale.db",checkpoint)?
+        assert (try inspect_store("../run/stale.db",STORE_TEST_KEY,current.snapshot_id)) is .Err(e) && e.status == 409
+        return_held("../run/stale.db",c,false)?
+        return_restore(RETURN_DST,"../run/recent.db",current)?
+        return_compare(return_open(back,reverse)?.owners,return_ledgers("../run/recent.db",current)?,false)?
+        let proof = parse(std.sys.Fs.read_text("../run/peer")?)?
+        let ledger = RecoveryDestinationLedger { available:true }
+        ledger.records.insert(proof.require("id")?,DestinationRecord { outcome:.Completed,
+            payload:proof.require("payload")?,response:.Some(proof.read<u64>("response")?) })
+        let cleared = return_prepare(back,reverse,RETURN_WITNESS,ledger)?
+        pair_record("reverse",std.json.encode(cleared))?
+        return
+    }
+    if phase != "finish" { fail invalid("unknown rehearsal phase") }
+    let cleared = std.json.decode<ReturnPermit>(std.sys.Fs.read_text("../run/reverse")?) ?? fail invalid("return decision")
+    assert return_reconcile(back,reverse)? == cleared
+    return_activate(RETURN_WITNESS,cleared,c)?
+    return_finish(RETURN_BACK,c)?
+    return_held(RETURN_SRC,c,false)?
+    return_held(RETURN_DST,c,true)?
+    pair_record("final",std.json.encode(inspect_store(RETURN_BACK,STORE_TEST_KEY,"")?))?
+}
+
+test "v25 two build boundary" {
+    provide { std.sys.Host } {
+        let phase = std.sys.Fs.read_text("../run/phase")?
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base((period_april()?+30*86400).to_i64()*1000000000)
+            pair_step(phase) catch {
+                Fault { status,code,message } => {
+                    std.sys.Stdio.eprintln("Hold $phase: $status $code $message")
+                    fail Fault { status,code,message }
+                }
+                _ => ?
+            }
+        }
+        pair_record("$phase.ready",phase)?
+        if std.sys.Fs.exists("../run/interrupt")? {
+            std.sys.Clock.sleep(std.time.nanos(60000000000))
+            fail conflict("expected process interruption")
+        }
+    }
+}

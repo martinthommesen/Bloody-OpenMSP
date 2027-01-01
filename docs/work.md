@@ -74,7 +74,7 @@ Check for recurrence separately from incident recovery and change completion. If
 ./openmsp call ListTimelineEntries '{"tenant_id":"acme","work_item_id":"INC-1","page":{"page_size":25,"offset":0}}'
 ```
 
-For a linked article, `UpsertKnowledgeEntry` preserves `source_work_item_id` and `related_cfs_uris` when omitted on an edit. Supply a visible source to replace the link, or a string array to replace the service list. An explicit empty array clears that list. Send the current `expected_version` and check the next revision with `GetKnowledgeEntry`.
+When [editing a linked article](knowledge.md#write-and-edit-an-article), omitting `source_work_item_id` keeps the link. To detach it, send `"source_work_item_id": null`, not an empty string. Both operations require read access to the linked ticket. Omit `related_cfs_uris` to keep the service list or send `[]` to clear it. Supply the current `expected_version` to `UpsertKnowledgeEntry` and check the next revision with `GetKnowledgeEntry`.
 
 ## Coordinate a major incident
 
@@ -83,6 +83,8 @@ Use `AttachToMajorIncidentSwarm` with `master_work_item_id` and `child_work_item
 Omit `expected_membership_id` on first attach. To change a membership, pass the current ID and save its replacement. To detach, use `DetachFromMajorIncidentSwarm` with the current `membership_id`. A missing or blank ID fails validation. A stale ID or another master’s ID conflicts. Replay the original idempotency key to confirm a previous detach without disturbing a later attachment. `ListSwarmChildren` returns stable references and current membership IDs.
 
 Only opt in with `propagate_sanitized_updates` for a shared public update. `BroadcastSwarmUpdate` takes `sanitized_public_message_md` and optional `resolve_all_children`. Check each outcome's status and lifecycle. An opted-out child is skipped. Keep all customer-specific and internal details out of the message. The service rejects email-like content but cannot decide whether a message is appropriate for all tenants.
+
+For a shared disruption with separate customer duties, open **Incident command** on the coordinating ticket. [Hand over command and track updates](incident-command.md) describes the monitored cases, independent notice approvals, worker timers and recovery checks. While coordination is active, membership changes and free-text broadcasts on that master are blocked.
 
 ## Check recent changes during an incident
 

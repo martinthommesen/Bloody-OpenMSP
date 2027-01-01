@@ -1,0 +1,101 @@
+namespace openmsp
+
+priv struct SignedPeriodModel {
+    priv base: Tx
+    priv scope: DecisionScope
+    priv id: str
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SignedReader { Staff, Approver, Witness, Subscriber }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SignedRead { priv who: SignedReader,priv withdrawn: bool = false }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SignedReadStep { Switch(SignedReader), Withdraw }
+
+impl verify.Named<SignedReadStep> for SignedPeriodModel {
+    fn action_name(_m: Self,a: SignedReadStep) -> str { std.text.show(a) }
+}
+
+priv fn signed_read_matches(m: SignedPeriodModel,s: SignedRead) -> bool fails { Fault } {
+    let t = m.base.clone()
+    let lookup = field("site_id",m.scope.site_id)
+    let installation = lookup.clone()
+    installation.set("activation_id",m.scope.activation_id)
+    if s.withdrawn {
+        t.who = decision_buyer()
+        let signed = scoped_call(mut t,"GetServiceActivation",installation)?.child("activation")
+        let _ = scoped_call(mut t,"WithdrawServiceActivation",assignment_release(signed,false)?)?
+    }
+    t.who = match s.who {
+        .Staff => agreement_owner()
+        .Approver => decision_buyer()
+        .Subscriber => site_principal("subscriber")
+        .Witness => site_principal("witness")
+    }
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let live = scoped_call(mut t,"GetServiceActivation",installation)?.child("activation")
+    let revision = m.scope.activation_version
+    if live.text("id") != m.scope.activation_id || live.num("version") != (if s.withdrawn { revision+1 } else { revision }) { return false }
+    if s.who != .Staff && !refused_command(mut t,.ListServiceActivationHistory,installation,403) { return false }
+    let rows = scoped_call(mut t,"ListServiceDecisions",lookup)?.read<Vec<Doc>>("decisions")?
+    lookup.set("decision_id",m.id)
+    if s.who == .Subscriber {
+        if !rows.is_empty() || !refused_command(mut t,.GetServiceDecision,lookup,403) ||
+            !refused_command(mut t,.ListServiceDecisionHistory,lookup,403) { return false }
+    } else {
+        let current = decision_get(mut t,m.scope.site_id,m.id)?
+        let history = scoped_call(mut t,"ListServiceDecisionHistory",lookup)?.read<Vec<Doc>>("events")?
+        if rows.len() != 1 || history.len() != 2 || current.read<bool>("current")? == s.withdrawn { return false }
+        if current.has("scope") != (s.who == .Staff) || current.child("details").has("credit_bps") == (s.who == .Witness) { return false }
+        rows.push(current)
+        for event in history {
+            let prior = event.read<Doc>("decision")?
+            if prior.has("review_token") || prior.has("current") { return false }
+            rows.push(prior)
+        }
+        for row in rows {
+            if row.text("activation_id") != m.scope.activation_id || row.num("activation_version") != revision { return false }
+            if s.who == .Staff { continue }
+            let text = row.ordered()
+            if row.has("scope") || text.contains(m.scope.subscription_id) || text.contains(m.scope.site_order_id) ||
+                text.contains("private/permission") { return false }
+            if s.who == .Witness && (row.has("finance") || text.contains("credit_basis_minor") || text.contains("currency")) { return false }
+        }
+    }
+    before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+}
+
+impl verify.Model<SignedRead,SignedReadStep> for SignedPeriodModel {
+    fn init(_m: Self,mut out: Vec<SignedRead>) { out.push(SignedRead { who:.Approver }) }
+    fn actions(_m: Self,s: SignedRead,mut out: Vec<SignedReadStep>) {
+        for who in SignedReader.values() { out.push(.Switch(who)) }
+        if !s.withdrawn { out.push(.Withdraw) }
+    }
+    fn step(_m: Self,s: SignedRead,a: SignedReadStep) -> Option<SignedRead> {
+        .Some(match a {
+            .Withdraw => SignedRead { withdrawn:true,..s }
+            .Switch(who) => SignedRead { who,..s }
+        })
+    }
+    fn check(m: Self,s: SignedRead,mut errors: Vec<verify.FailureId>) {
+        if !(signed_read_matches(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("SignedRead",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: withdrawal changes the live activation but not the reviewed revision or its audience" {
+    let t = period_base()
+    let d = period_fixture(mut t)?
+    let _ = commerce_grant(mut t,"subscriber",d.site,["VIEW","SUBSCRIPTIONS"])?
+    let id = period_create(mut t,d,period_offer(d,period_april()?))?
+    let model = SignedPeriodModel { base:t,scope:d.scope,id }
+    let spec = verify.spec<SignedPeriodModel,SignedRead,SignedReadStep>(move model)
+    let run = spec.try_explore(.{name:"SignedRead",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 8 && run.space.generated_edges() == 36
+}

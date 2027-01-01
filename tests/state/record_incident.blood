@@ -1,0 +1,206 @@
+namespace openmsp
+
+priv fn incident_test_request(ticket: str,note: bool) -> Doc {
+    if note { return incident_storage_reply_request("acme",ticket,"reply-once") }
+    incident_storage_transition_request("acme",ticket,1,"RESOLVED","Verified service recovery","resolve-incident")
+}
+
+priv fn incident_model_position(t: Tx) -> RecordPosition fails { Fault } {
+    let (projection,jobs) = incident_inventory(t.data)?
+    RecordPosition {
+        sequence:t.seq(),first:t.data.first_hash(),head:t.head(),generation:t.data.receipts.len()+1,
+        rows:t.data.rows.len(),receipts:t.data.receipts.len(),jobs,incident:.Some(projection)
+    }
+}
+
+test "incident projection excludes linked work, foreign routes, incomplete queues and unrelated effects" {
+    let t = incident_storage_model_seed("acme")?
+    let p = incident_model_position(t)?
+    let scope = p.incident ?? fail missing("incident")
+    assert p.jobs.len() == 1 && p.jobs[0].subscription == scope.hub
+    assert (try delivery_index(t.data)).is_err()
+    let linked = t.clone()
+    let work = linked.get("work_item",scope.ticket)?
+    work.set("assigned_team_id","unloaded")
+    put_row(mut linked.data,"work_item",scope.ticket,work)
+    assert (try incident_inventory(linked.data)).is_err()
+    let other = t.clone()
+    let route = other.get("subscription",scope.hub)?
+    route.set("tmf_api_code","TMF642")
+    put_row(mut other.data,"subscription",scope.hub,route)
+    assert (try incident_inventory(other.data)).is_err()
+    let partial = t.clone()
+    drop_row(mut partial.data,"delivery",p.jobs[0].id)
+    assert (try incident_inventory(partial.data)).is_err()
+    assert (try verify_incident_jobs(partial.data,p,scope)).is_err()
+    let altered = t.clone()
+    let delivery = altered.get("delivery",p.jobs[0].id)?
+    delivery.set("payload","{}")
+    put_row(mut altered.data,"delivery",p.jobs[0].id,delivery)
+    assert (try incident_inventory(altered.data)).is_err()
+    let extra = t.clone()
+    let _ = extra.add("page",Doc {})
+    assert (try incident_inventory(extra.data)).is_err()
+    let q = incident_test_request(scope.ticket,false)
+    assert incident_scope(t.who,.TransitionWorkItem,q)? == "acme"
+    assert (try incident_scope(t.who,.UpdateWorkItem,q)).is_err()
+    assert (try incident_scope(incident_storage_owner(),.TransitionWorkItem,q)).is_err()
+    assert (try incident_scope(incident_storage_staff("west"),.TransitionWorkItem,q)).is_err()
+    q.remove("idempotency_key")
+    assert (try incident_scope(t.who,.TransitionWorkItem,q)).is_err()
+    let note = incident_test_request(scope.ticket,true)
+    note.set("visibility","MSP_INTERNAL")
+    assert (try incident_scope(t.who,.AppendTimelineEntry,note)).is_err()
+    note.set("visibility","PUBLIC_REQUESTER")
+    note.set("title","other edit")
+    assert (try incident_scope(t.who,.AppendTimelineEntry,note)).is_err()
+}
+
+test "incident commands refuse damaged checkpoints before dispatch and refuse partial effects" {
+    let t = incident_storage_model_seed("acme")?
+    let p = incident_model_position(t)?
+    let scope = p.incident ?? fail missing("incident")
+    let q = incident_test_request(scope.ticket,false)
+    t.op = .TransitionWorkItem
+    t.now = INCIDENT_STORAGE_RESOLUTION_TIME
+    t.data.archived = record_prefix(p)
+    t.data.journal = []
+    let before = std.json.encode(t.data)
+    for i in 0..6 {
+        let wrong = p.clone()
+        match i {
+            0 => wrong.incident = .None
+            1 => {
+                let stale = scope.clone()
+                stale.content = digest("obsolete policy")
+                wrong.incident = .Some(stale)
+            }
+            2 => wrong.jobs = []
+            3 => wrong.jobs[0].ordinal = p.rows
+            4 => wrong.jobs[0].revision += 1
+            _ => wrong.jobs[0].subscription = "foreign"
+        }
+        let plan = authorize_command(t,q)?
+        let denied = try apply_incident_command(mut t,wrong,q,move plan,.Submit)
+        assert denied is .Err(e) && e.status == 409 && std.json.encode(t.data) == before
+    }
+    let plan = authorize_command(t,q)?
+    let _ = apply_incident_command(mut t,p,q,move plan,.Submit)?
+    assert incident_effects(t,p)?.jobs.len() == 2
+    let incomplete = t.clone()
+    let _ = incomplete.data.journal.pop()?
+    assert (try incident_effects(incomplete,p)).is_err()
+    let _ = t.changed_peers.insert("west")
+    assert (try incident_effects(t,p)).is_err()
+}
+
+@derive(Copy)
+priv struct RecordIncidentModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordIncidentStep { Lose, Rollback, Observe, Replay, Changed, Foreign }
+
+@derive(Eq,Hash,Show)
+priv struct RecordIncidentState {
+    priv note: bool
+    priv data: str
+    priv reply: str = ""
+    priv observed: bool = false
+    priv broken: bool = false
+}
+
+priv fn record_incident_step(s: RecordIncidentState,a: RecordIncidentStep) -> RecordIncidentState fails { Fault } {
+    let next = s.clone()
+    let t = incident_storage_model_partition_tx("acme",s.data)?
+    let p = incident_model_position(t)?
+    let projection = p.incident ?? fail missing("projection")
+    t.who = incident_storage_staff(if a == .Foreign { "west" } else { "acme" })
+    t.op = if s.note { .AppendTimelineEntry } else { .TransitionWorkItem }
+    t.now = if s.reply.is_empty() { INCIDENT_STORAGE_RESOLUTION_TIME } else { INCIDENT_STORAGE_RESOLUTION_TIME+60 }
+    let q = incident_test_request(projection.ticket,s.note)
+    if a == .Changed { q.set(if s.note { "body_md" } else { "status_change_reason" },"changed") }
+    if a == .Foreign {
+        let result = try incident_scope(t.who,t.op,q)
+        if !(result is .Err(e) && e.status == 403) { fail conflict("foreign scope admitted") }
+        return next
+    }
+    let _ = incident_scope(t.who,t.op,q)?
+    let history = t.data.journal.clone()
+    t.data.archived = record_prefix(p)
+    t.data.journal = []
+    let before = std.json.encode(t.data)
+    let intent = match a {
+        .Observe | .Changed => IncidentIntent.Observe
+        .Replay => IncidentIntent.Replay
+        _ => IncidentIntent.Submit
+    }
+    let plan = authorize_command(t,q)?
+    let attempt = try apply_incident_command(mut t,p,q,move plan,intent)
+    if a is .Observe | .Changed | .Replay {
+        if std.json.encode(t.data) != before { fail conflict("recovery changed state") }
+        if s.reply.is_empty() {
+            if !(attempt is .Err(e) && e.code == "commit_unknown") { fail conflict("missing receipt accepted") }
+        } else if a == .Changed {
+            if !(attempt is .Err(e) && e.status == 409) { fail conflict("conflicting receipt accepted") }
+        } else {
+            let (reply,key) = attempt?
+            if key.is_some() || reply.ordered() != s.reply { fail conflict("receipt not replayed exactly") }
+            next.observed = true
+        }
+        return next
+    }
+    let (reply,key) = attempt?
+    let expected = incident_effects(t,p)?
+    if key.is_none() { fail conflict("missing new receipt") }
+    for entry in t.data.journal { history.push(entry.clone()) }
+    t.data.journal = move history
+    t.data.archived = JournalPrefix {}
+    let after = incident_model_position(t)?
+    if expected.incident != after.incident || expected.jobs != after.jobs || p.jobs[0] != after.jobs[0] ||
+        after.receipts != 1 || after.rows != p.rows+(if s.note { 1u64 } else { 2u64 }) {
+        fail conflict("changed effects differ from rebuilt inventory")
+    }
+    if a == .Lose {
+        next.data = std.json.encode(t.data)
+        next.reply = reply.ordered()
+    }
+    next
+}
+
+impl verify.Named<RecordIncidentStep> for RecordIncidentModel {
+    fn action_name(_m: Self,a: RecordIncidentStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordIncidentState,RecordIncidentStep> for RecordIncidentModel {
+    fn init(_m: Self,mut out: Vec<RecordIncidentState>) {
+        let seed = incident_storage_model_seed("acme") ?? return
+        for note in [false,true] { out.push(RecordIncidentState { note,data:std.json.encode(seed.data) }) }
+    }
+    fn actions(_m: Self,s: RecordIncidentState,mut out: Vec<RecordIncidentStep>) {
+        out.push(.Observe)
+        out.push(.Changed)
+        out.push(.Foreign)
+        if s.reply.is_empty() {
+            out.push(.Lose)
+            out.push(.Rollback)
+            out.push(.Replay)
+        } else if s.observed { out.push(.Replay) }
+    }
+    fn step(_m: Self,s: RecordIncidentState,a: RecordIncidentStep) -> Option<RecordIncidentState> {
+        let bad = s.clone()
+        bad.broken = true
+        .Some(record_incident_step(s,a) ?? bad)
+    }
+    fn check(_m: Self,s: RecordIncidentState,mut errors: Vec<verify.FailureId>) {
+        if s.broken || (s.observed && s.reply.is_empty()) {
+            errors.push(verify.FailureId.invariant("RecordIncident",.Custom("receipt or incident changed unexpectedly")))
+        }
+    }
+}
+
+test "model: incident projections preserve pending work and only replay authorized durable receipts" {
+    let spec = verify.spec<RecordIncidentModel,RecordIncidentState,RecordIncidentStep>(RecordIncidentModel {})
+    let run = spec.try_explore(.{ name:"record incident",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 6 && run.space.generated_edges() == 26
+}

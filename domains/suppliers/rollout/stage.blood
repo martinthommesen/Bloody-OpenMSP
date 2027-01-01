@@ -1,0 +1,286 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum RolloutActor { Owner, Reviewer, Supplier, ProbeA, ProbeB }
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum RolloutAction { Preview, Preauthorize, Approve, Apply, Observe, Reconcile, ApproveReversal, Reverse }
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum RolloutRecovery { NotStarted, VerifyService, InvestigateUnhealthy, ReconcileEffect, VerifiedHealthy }
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum RolloutReply { Acknowledged, Lost }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct RolloutReading {
+    priv target_uri: str
+    priv revision: str
+    priv observed_at: u64
+    priv signal: openmsp.topology.Signal
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct RolloutStep {
+    priv at: u64
+    priv site: RolloutSite
+    priv actor: RolloutActor
+    priv action: RolloutAction
+    priv scope: Option<RolloutScope> = .None
+    priv reference: str = ""
+    priv reading: Option<RolloutReading> = .None
+    priv drop_reply: bool = false
+}
+
+@derive(std.Json)
+priv struct RolloutApproval {
+    priv at: u64
+    priv actor: RolloutActor
+    priv action: RolloutAction
+    priv preview: RolloutPreview
+    @std.Json(omit_empty:true) priv readback_reference: str = ""
+}
+
+@derive(std.Json)
+priv struct RolloutAttempt {
+    priv approval_number: u64
+    priv sent_at: u64
+    priv reply: RolloutReply
+    @std.Json(omit_empty:true) priv supplier_reference: str = ""
+    @std.Json(omit_empty:true) priv confirmed_change: Option<ProfileConfirmation> = .None
+    @std.Json(omit_empty:true) priv reconciliation: Option<RolloutStep> = .None
+    priv observations: Vec<RolloutStep> = []
+}
+
+@derive(std.Json)
+priv struct RolloutStage {
+    priv preview: RolloutPreview
+    priv approvals: Vec<RolloutApproval> = []
+    priv dispatch_approved: bool = false
+    priv attempts: Vec<RolloutAttempt> = []
+    priv calls: u64 = 0
+    priv recovery: RolloutRecovery = .NotStarted
+    priv stopped: bool = false
+}
+
+@derive(std.Json)
+priv struct RolloutReport {
+    priv offline: bool = true
+    priv at: u64 = 100
+    priv site_a: RolloutStage
+    priv site_b: RolloutStage
+    priv can_continue: bool = false
+}
+
+@derive(std.Json)
+priv struct RolloutController {
+    priv calls: u64 = 0
+    priv applied: Option<ProfileConfirmation> = .None
+}
+
+@derive(std.Json)
+priv struct RolloutDrill {
+    priv report: RolloutReport
+    priv supplier_a: RolloutController = RolloutController {}
+    priv supplier_b: RolloutController = RolloutController {}
+}
+
+priv fn supplier_drill() -> RolloutDrill fails { Fault } {
+    let a = rollout_preview(.A,rollout_fixture(.A),100)?
+    let b = rollout_preview(.B,rollout_fixture(.B),100)?
+    RolloutDrill { report:RolloutReport { site_a:RolloutStage { preview:a },site_b:RolloutStage { preview:b } } }
+}
+
+priv fn rollout_can_continue(a: RolloutStage,now: u64) -> bool {
+    if a.stopped || a.recovery != .VerifiedHealthy || a.calls != 1 { return false }
+    let samples = a.attempts[0].observations
+    if samples.is_empty() { return false }
+    let reading = samples[samples.len()-1].reading ?? return false
+    now < a.preview.scope.window.ends_at && reading.observed_at <= now && now-reading.observed_at < 15
+}
+
+priv fn rollout_authorize(mut stage: RolloutStage,supplier: RolloutController,step: RolloutStep) fails { Fault } {
+    if step.action == .Preview && step.actor != .Owner { fail denied() }
+    let scope = step.scope ?? stage.preview.scope.clone()
+    let reversing = step.action == .ApproveReversal
+    if reversing {
+        if step.actor != .Reviewer { fail denied() }
+        if supplier.calls != 1 || stage.recovery == .ReconcileEffect { fail conflict("Confirm the original effect before reversal.") }
+        let original = stage.attempts[0]
+        let confirmed = original.confirmed_change ?? fail conflict("No confirmed change to reverse.")
+        let current = supplier.applied ?? fail conflict("Check the current supplier profile.")
+        let forward = stage.approvals[original.approval_number-1].preview
+        if step.at <= original.sent_at || current.target_uri != confirmed.target_uri ||
+            current.profile != confirmed.profile || current.revision != confirmed.revision {
+            fail conflict("Read back the confirmed profile and revision again.")
+        }
+        let window = ProfileWindow { starts_at:step.at,ends_at:step.at+30 }
+        if step.scope.is_some() {
+            if scope.change != forward.reversal || scope.revision != confirmed.revision ||
+                scope.binding_version != forward.scope.binding_version || scope.deliveries != forward.scope.deliveries ||
+                scope.window != window { fail conflict("Review the exact inverse in its own window.") }
+            if scope.evidence_reference != forward.scope.evidence_reference && scope.observed_at <= original.sent_at {
+                fail conflict("Refresh readiness after the original dispatch.")
+            }
+        } else {
+            scope.change = forward.reversal.clone()
+            scope.revision = confirmed.revision.clone()
+            scope.window = window
+        }
+    } else if stage.calls != 0 { fail conflict("Do not repeat a supplier change.") }
+    let preview = rollout_preview(step.site,scope,step.at,reversing)?
+    if step.action == .Preview {
+        if scope != stage.preview.scope || preview.rule == .HoldForReview { stage.dispatch_approved = false }
+        stage.preview = preview
+        return
+    }
+    if preview.rule == .HoldForReview { fail conflict("Resolve the missing evidence, window or conflict and review again.") }
+    if step.action == .Preauthorize {
+        if step.actor != .Owner || preview.rule != .EligibleForPreauthorization { fail denied() }
+    } else if step.actor != .Reviewer { fail denied() }
+    stage.approvals.push(RolloutApproval {
+        at:step.at,actor:step.actor,action:step.action,preview:preview.clone(),readback_reference:step.reference.clone()
+    })
+    stage.preview = preview
+    stage.dispatch_approved = true
+    if reversing { stage.stopped = true }
+}
+
+priv fn simulate_profile_write(mut supplier: RolloutController,scope: RolloutScope) fails { Fault } {
+    let change = scope.change
+    if supplier.applied is .Some(current) {
+        if current.target_uri != change.target_uri || current.profile != change.from_profile || current.revision != scope.revision {
+            fail conflict("The simulated supplier profile or revision changed.")
+        }
+    }
+    supplier.calls += 1
+    supplier.applied = .Some(ProfileConfirmation {
+        target_uri:change.target_uri.clone(),previous_profile:change.from_profile.clone(),previous_revision:scope.revision.clone(),
+        profile:change.to_profile.clone(),revision:"${scope.revision}.n"
+    })
+}
+
+priv fn rollout_dispatch(mut stage: RolloutStage,mut supplier: RolloutController,step: RolloutStep) fails { Fault } {
+    if step.actor != .Owner { fail denied() }
+    let reversing = step.action == .Reverse
+    if !stage.dispatch_approved || stage.approvals.is_empty() { fail denied() }
+    let approval = stage.approvals[stage.approvals.len()-1]
+    let scope = step.scope ?? stage.preview.scope.clone()
+    if reversing != (approval.action == .ApproveReversal) || stage.calls != (if reversing { 1 } else { 0 }) ||
+        stage.calls != supplier.calls || stage.recovery == .ReconcileEffect {
+        fail conflict("A held or completed attempt cannot be dispatched again.")
+    }
+    let preview = rollout_preview(step.site,scope,step.at,reversing)?
+    if scope != approval.preview.scope || scope != stage.preview.scope || step.at < scope.window.starts_at ||
+        preview.rule == .HoldForReview || (approval.action == .Preauthorize && preview.rule != .EligibleForPreauthorization) {
+        fail conflict("The reviewed scope, evidence or window changed. Obtain fresh approval.")
+    }
+    simulate_profile_write(mut supplier,scope)?
+    stage.dispatch_approved = false
+    stage.calls = supplier.calls
+    let attempt = RolloutAttempt { approval_number:stage.approvals.len(),sent_at:step.at,reply:.Lost }
+    if step.drop_reply {
+        stage.stopped = true
+        stage.recovery = .ReconcileEffect
+    } else {
+        attempt.reply = .Acknowledged
+        attempt.supplier_reference = "supplier/${scope.change.target_uri}/${stage.calls}"
+        attempt.confirmed_change = supplier.applied.clone()
+        stage.recovery = .VerifyService
+    }
+    stage.attempts.push(attempt)
+}
+
+priv fn rollout_references(stage: RolloutStage,mut prior: Vec<str>) {
+    prior.push(stage.preview.scope.evidence_reference.clone())
+    for grant in stage.approvals {
+        prior.push(grant.preview.scope.evidence_reference.clone())
+        prior.push(grant.readback_reference.clone())
+    }
+    for attempt in stage.attempts {
+        prior.push(attempt.supplier_reference.clone())
+        if attempt.reconciliation is .Some(r) { prior.push(r.reference.clone()) }
+        for sample in attempt.observations { prior.push(sample.reference.clone()) }
+    }
+}
+
+priv fn rollout_evidence(report: RolloutReport,step: RolloutStep) fails { Fault } {
+    if !exact_supplier_reference(step.reference) { fail invalid("Supply a new evidence reference.") }
+    let prior: Vec<str> = []
+    rollout_references(report.site_a,mut prior)
+    rollout_references(report.site_b,mut prior)
+    if step.action == .ApproveReversal && step.scope is .Some(scope) {
+        let current = if step.site == .A { report.site_a.preview.scope } else { report.site_b.preview.scope }
+        if scope.evidence_reference != current.evidence_reference || scope.observed_at != current.observed_at ||
+            scope.valid_until != current.valid_until {
+            if !separate_evidence(scope.evidence_reference,prior) { fail conflict("Use fresh readiness evidence.") }
+            prior.push(scope.evidence_reference.clone())
+        }
+    }
+    if !separate_evidence(step.reference,prior) { fail conflict("Use independent evidence not already recorded at either site.") }
+}
+
+priv fn rollout_outcome(mut stage: RolloutStage,supplier: RolloutController,step: RolloutStep) fails { Fault } {
+    if stage.attempts.is_empty() { fail conflict("No dispatch to verify.") }
+    let attempt = stage.attempts[stage.attempts.len()-1].clone()
+    if step.at <= attempt.sent_at { fail conflict("Check the result after dispatch.") }
+    if step.action == .Reconcile {
+        if step.actor != .Reviewer { fail denied() }
+        if stage.recovery != .ReconcileEffect { fail conflict("No unknown outcome to reconcile.") }
+        let actual = supplier.applied ?? fail conflict("Read the supplier record before deciding.")
+        let scope = stage.approvals[attempt.approval_number-1].preview.scope
+        if actual.target_uri != scope.change.target_uri || actual.previous_revision != scope.revision ||
+            actual.previous_profile != scope.change.from_profile || actual.profile != scope.change.to_profile ||
+            !safe_segment(actual.revision) || actual.revision == scope.revision { fail conflict("Unmatched supplier record.") }
+        attempt.confirmed_change = .Some(actual.clone())
+        attempt.reconciliation = .Some(step.clone())
+        stage.recovery = .VerifyService
+    } else {
+        if step.actor != (if step.site == .A { RolloutActor.ProbeA } else { RolloutActor.ProbeB }) { fail denied() }
+        if !(stage.recovery is .VerifyService | .VerifiedHealthy) { fail conflict("Check the outstanding recovery work.") }
+        let proof = attempt.confirmed_change ?? fail conflict("First reconcile the supplier outcome.")
+        let reading = step.reading ?? fail invalid("Supply an independent reading.")
+        if reading.target_uri != proof.target_uri || reading.revision != proof.revision || reading.observed_at <= attempt.sent_at ||
+            reading.observed_at > step.at || step.at-reading.observed_at >= 15 || reading.signal == .Unknown {
+            fail conflict("Check the target, resulting revision and fresh post-change reading.")
+        }
+        if !attempt.observations.is_empty() {
+            let previous = attempt.observations[attempt.observations.len()-1].reading ?? fail invalid("Missing previous reading.")
+            if reading.observed_at <= previous.observed_at { fail conflict("Supply a more recent reading.") }
+        }
+        attempt.observations.push(step.clone())
+        if reading.signal == .Healthy { stage.recovery = .VerifiedHealthy }
+        else { stage.recovery = .InvestigateUnhealthy; stage.stopped = true }
+    }
+    stage.attempts[stage.calls-1] = attempt
+}
+
+priv fn apply_rollout_step(mut drill: RolloutDrill,step: RolloutStep) fails { Fault } {
+    if step.at < drill.report.at || step.at > std.u64.MAX-30 { fail invalid("Use increasing exercise times.") }
+    if (step.drop_reply && !(step.action is .Apply | .Reverse)) ||
+        step.reading.is_some() != (step.action == .Observe) ||
+        (step.scope.is_some() && (step.action is .Observe | .Reconcile)) { fail invalid("Unexpected step fields.") }
+    let first = step.site == .A
+    let stage = if first { drill.report.site_a.clone() } else { drill.report.site_b.clone() }
+    let supplier = if first { drill.supplier_a.clone() } else { drill.supplier_b.clone() }
+    if step.action is .Observe | .Reconcile | .ApproveReversal { rollout_evidence(drill.report,step)? }
+    else if !step.reference.is_empty() { fail invalid("Unexpected evidence reference.") }
+    if !first && (step.action is .Preauthorize | .Approve | .Apply) && !rollout_can_continue(drill.report.site_a,step.at) {
+        fail conflict("Stop at site A. Check independent verification and the open window.")
+    }
+    match step.action {
+        .Preview | .Preauthorize | .Approve | .ApproveReversal => rollout_authorize(mut stage,supplier,step)?
+        .Apply | .Reverse => rollout_dispatch(mut stage,mut supplier,step)?
+        .Observe | .Reconcile => rollout_outcome(mut stage,supplier,step)?
+    }
+    if first { drill.report.site_a = stage; drill.supplier_a = supplier }
+    else { drill.report.site_b = stage; drill.supplier_b = supplier }
+    drill.report.at = step.at
+    drill.report.can_continue = drill.report.site_b.calls == 0 && rollout_can_continue(drill.report.site_a,step.at)
+}
