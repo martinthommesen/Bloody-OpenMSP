@@ -4,6 +4,48 @@
 
 Use a binding to identify a service integration and a subscription to select events to deliver. Registration alone grants no network access. Approve peers in the [worker profile](../worker.md#approve-a-destination) and use the [required transport](../transport.md). Keep credentials out of JSON configuration and URLs. See [Manage integrations](../integrations.md) for the workspace flow.
 
+## ListConnectorCatalog
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Inspect the [offline desk catalog](../connector-catalog.md). Optional `search` matches a case-insensitive substring of the manifest. Standard `page` controls apply to `entries`. Each entry includes its exact `target` and any qualification for this company. The separate `binding`, if present, shows the current revision and last or pending update regardless of the search.
+
+## QualifySandboxConnector
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Pass the exact `target` object from the catalog and an `idempotency_key`. Run the in-process suite against the built-in peer. Save `qualification.evidence_id` for this company and version. A fresh command cannot replace existing evidence or reinstate a withdrawn version.
+
+## InstallSandboxConnector
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Pass the reviewed `target`, its `evidence_id`, an `idempotency_key` and `expected_version` (zero for a first install, otherwise the current `binding.version`). Withdraw the previous version and reconcile unresolved work before replacing it. This binds only the built-in offline example, not a worker. Every successful sandbox change returns a new `binding.version` except qualification, which changes only the evidence.
+
+## WithdrawSandboxConnector
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Pass `expected_version` and an `idempotency_key`. Disable the current binding and permanently withdraw that version's qualification in this company. Keep the original update and destination available for reconciliation.
+
+## QueueSandboxUpdate
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Pass `expected_version`, `target`, an `idempotency_key` and `update` containing `request_id`, `case_id` and `note`. Both IDs are lowercase slugs of 1–64 bytes. Use one line of 1–256 UTF-8 bytes without padding for the note. Only one update can be pending. A `not_applied` retry must match the original update exactly.
+
+## DispatchSandboxUpdate
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Pass `expected_version`, `target`, `request_id`, an `idempotency_key` and `simulation` (`success`, `timeout` or `lost_ack`). The in-process peer accepts only a queued update for the installed, qualified destination. Read `binding.status`: `applied` is final, `uncertain` requires reconciliation. A keyed replay returns the saved response without another send.
+
+## ReconcileSandboxUpdate
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Pass `expected_version`, `request_id` and an `idempotency_key` for an `uncertain` update or a withdrawn `queued` update. Compare the saved request and original target with the local peer ledger. `applied` forbids another queue of that ID; `not_applied` permits an explicit unchanged retry. This command never sends an update.
+
 ## RegisterConnectorBinding
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`

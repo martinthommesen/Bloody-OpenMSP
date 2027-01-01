@@ -1,0 +1,158 @@
+namespace openmsp
+
+priv fn incident_schedule(t: Tx,member: Doc,item: Doc,plans: Vec<Doc>,lead: str) -> Doc fails { Fault } {
+    for current in t.all("incident_update") {
+        if !current.has("closed_at") && current.text("service_id") == item.text("service_id") {
+            fail conflict("This service already has an incident update schedule.")
+        }
+    }
+    let id = member.require("id")?
+    for plan in plans {
+        if plan.require("membership_id")? != id { continue }
+        declared_members(plan,"membership_id due_at interval_minutes")?
+        let due = plan.time("due_at")?
+        let interval = plan.read<u64>("interval_minutes")?
+        if due < t.now || interval == 0 || interval > 1440 {
+            fail invalid("Set the first deadline now or later and choose 1 to 1440 minutes between updates.")
+        }
+        let row = item.only("service_id site_id impact_id work_item_id duty")
+        row.set("assigned_to",lead)
+        row.set("due_at",stamp(due))
+        row.number("interval_minutes",interval)
+        row.number("round",1)
+        return row
+    }
+    fail invalid("Set one schedule per linked incident.")
+}
+
+priv fn update_delivery(t: Tx,row: Doc) -> Doc fails { Fault } {
+    if !row.has("delivery_id") { return Doc {} }
+    let d = t.get("delivery",row.require("delivery_id")?)?
+    if d.text("impact_id") != row.text("impact_id") || d.text("subscription_id") != row.text("route_id") {
+        fail conflict("Check the incident delivery reference.")
+    }
+    d
+}
+
+priv fn update_alert_id(row: Doc) -> str {
+    digest(encode_parts([row.text("id"),"${row.num("round")}"]))
+}
+
+priv fn missed_update(t: Tx,row: Doc,until: u64) -> bool fails { Fault } {
+    !row.has("finished_at") && until > row.time("due_at")? && !t.data.has("incident_alert",update_alert_id(row))
+}
+
+priv fn escalate_update(mut t: Tx,row: Doc,until: u64) -> u64 fails { Fault } {
+    if !missed_update(t,row,until)? { return 0 }
+    let alert = row.only("assigned_to due_at round work_item_id service_id")
+    alert.set("membership_id",row.require("id")?)
+    let _ = t.save("incident_alert",update_alert_id(row),alert)
+    1
+}
+
+priv fn following_window(row: Doc,d: Doc) -> Doc fails { Fault } {
+    let next = row.clone()
+    let at = d.time("updated_at")?
+    next.set("last_delivery_id",d.require("id")?)
+    next.set("last_due_at",row.require("due_at")?)
+    next.remove("delivery_id")
+    next.remove("route_id")
+    if d.read<ServiceNoticeKind>("notice_kind")? == .Restored { next.set("finished_at",stamp(at)) }
+    else {
+        next.set("due_at",stamp(at+60*row.read<u64>("interval_minutes")?))
+        next.number("round",row.num("round")+1)
+    }
+    next
+}
+
+priv fn settle_update(mut t: Tx,mut row: Doc) -> u64 fails { Fault } {
+    let d = update_delivery(t,row)?
+    let count = 0u64
+    if stored_delivery_status(d) == .Some(.Delivered) {
+        count += escalate_update(mut t,row,d.time("updated_at")?)?
+        row = following_window(row,d)?
+    }
+    count + escalate_update(mut t,row,t.now)?
+}
+
+priv fn tick_incident_updates(mut t: Tx) -> u64 fails { Fault } {
+    let count = 0u64
+    for current in t.all("incident_update") {
+        if current.has("closed_at") || current.has("finished_at") { continue }
+        let row = current.clone()
+        count += settle_update(mut t,mut row)?
+        if current.has("delivery_id") && !row.has("delivery_id") {
+            let _ = t.save("incident_update",row.require("id")?,row)
+        }
+    }
+    count
+}
+
+priv fn update_status(t: Tx,row: Doc,mut out: Doc) fails { Fault } {
+    let d = update_delivery(t,row)?
+    let window = if stored_delivery_status(d) == .Some(.Delivered) { following_window(row,d)? } else { row.clone() }
+    out.merge(window,"assigned_to round interval_minutes last_due_at finished_at")
+    if window.has("last_delivery_id") {
+        let last = t.get("delivery",window.require("last_delivery_id")?)?
+        out.put("last_delivery",route_receipt(t,last))
+    }
+    if window.has("delivery_id") { out.put("delivery",route_receipt(t,d)) }
+    if !window.has("finished_at") {
+        let due = window.time("due_at")?
+        out.set("due_at",stamp(due))
+        out.set("deadline",if t.now > due { "OVERDUE" } else if t.now == due { "DUE" } else { "SCHEDULED" })
+    }
+    let alerts: Vec<Doc> = []
+    for alert in t.all("incident_alert") {
+        if alert.text("membership_id") == row.text("id") { alerts.push(alert.only("assigned_to due_at round created_at")) }
+    }
+    out.put("escalations",alerts)
+}
+
+priv fn update_preview(t: Tx,member: Doc,row: Doc,route: Doc) -> Doc fails { Fault } {
+    if !member.flag("propagate_sanitized_updates") || row.has("closed_at") || row.has("finished_at") ||
+        !within_notice_scope(route,row) || callback_scope(route) != .ServiceNotice { fail denied() }
+    let d = update_delivery(t,row)?
+    if d.has("id") && stored_delivery_status(d) != .Some(.Cancelled) {
+        fail conflict("Wait for the current delivery or review its retry status.")
+    }
+    let id = row.require("impact_id")?
+    let action = t.get("service_action",id)?
+    let key = if action.has("restored_notice_id") { "restored_notice_id" } else { "notice_id" }
+    let source = t.get("service_notice",action.require(key)?)?
+    let candidate = field("subscription_id",route.require("id")?)
+    candidate.set("notice_id",source.require("id")?)
+    candidate.set("impact_id",id)
+    candidate.set("created_at",stamp(t.now))
+    candidate.set("payload",notice_event(t,source))
+    if notice_authority(t,route,candidate,true)?.is_some() { fail denied() }
+    let terms = route.only("tenant_id callback_url")
+    terms.set("route_id",route.require("id")?)
+    terms.number("route_version",route.read<u64>("version")?)
+    terms.set("membership_id",member.require("id")?)
+    terms.set("due_at",row.require("due_at")?)
+    terms.number("round",row.read<u64>("round")?)
+    terms.set("source_notice_id",source.require("id")?)
+    terms.put("message",source.only("site_id service_id service_name kind"))
+    terms.set("preview_token",site_decision_token(t,"incident-update",terms))
+    terms
+}
+
+priv fn queue_incident_update(mut t: Tx,member: Doc,mut row: Doc,q: Doc) -> Doc fails { Fault } {
+    let route = t.get("subscription",service_id_field(q,"route_id")?)?
+    let preview = update_preview(t,member,row,route) ?? fail conflict("Review the current destination and service evidence.")
+    if !std.crypto.ct_eq(q.require("preview_token")?,preview.require("preview_token")?) {
+        fail conflict("Preview this customer and destination again.")
+    }
+    let route_id = route.require("id")?
+    let message = preview.read<Doc>("message")?
+    message.set("repeats_notice_id",preview.require("source_notice_id")?)
+    message.set("route_id",route_id)
+    cancel_route_deliveries(mut t,route_id,.Superseded)?
+    let notice = t.add("service_notice",message)
+    let origin = DeliveryOrigin.Notice(notice.require("id")?,notice.read<ServiceNoticeKind>("kind")?,row.require("impact_id")?)
+    let delivery = enqueue_delivery(mut t,route_id,t.seq(),notice_event(t,notice),origin)?
+    row.set("delivery_id",delivery.require("id")?)
+    row.set("route_id",route_id)
+    delivery.only("id notice_id notice_kind subscription_id")
+}
