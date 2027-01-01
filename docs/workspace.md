@@ -10,7 +10,7 @@ If you return to the role list after choosing a role, open **Back here after cho
 
 Requesters and client staff start in [Overview](overview.md). Use **My requests** or **Work queue** to follow individual work. Provider staff can open **Overview** from the same navigation after choosing a company.
 
-[Provider operators](administration.md#assign-a-provider-operator) start at **Assigned companies**. Search for a company by name or ID. Each approved company shows the shift end in UTC. A separate read shows the number of active sites, services and open support cases when company policy permits it. An unavailable summary means the workspace could not read those records. Use the company name in the sidebar to switch companies.
+[Provider operators](administration.md#assign-a-provider-operator) start at **Assigned companies**. Search for a company by name or ID, or choose [Service operations](provider-operations.md) under **Shift** to see the most urgent work first. Each approved company in **Assigned companies** shows the shift end in UTC. A separate read shows the number of active sites, services and open support cases when company policy permits it. An unavailable summary means the workspace could not read those records. Use the company name in the sidebar to switch companies.
 
 When company policy requires a support ticket, select **Check ticket access**. Local operators opening a protected queue arrive at the same [ticket access screen](actions.md#temporary-support-access). Have the active ticket reference ready. Access can cover your usual role throughout this company. Choose **End access** as soon as the work is done.
 
