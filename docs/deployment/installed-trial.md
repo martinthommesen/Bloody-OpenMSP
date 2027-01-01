@@ -67,12 +67,12 @@ Separate application probes used the local ID, no pulls or network, a read-only 
 
 ## Replace local order workers
 
-Use a disposable, single-host lab. The separate worker exercise used the same local image ID and four independent `--once` processes, with no network, host mounts or external effects. Each ran in a new container with one anonymous local volume shared only by the lab. The application directory on that volume was private to UID 10001. The launcher supplied a fresh database key separately over stdin.
+Use a disposable, single-host lab. The separate worker exercise used the same local image ID and four independent `--once` processes, with no network, host mounts or external effects. An initial container held one anonymous local volume open at `/tmp`. The launcher inspected the returned volume name and mounted that same local volume at `/tmp` in each fresh worker container. The application directory on the volume was private to UID 10001. The launcher supplied the lab's database key separately over stdin.
 
 1. Initialize the empty lab once. Create the synthetic company, blueprint and order from the [installed test](../../tests/installed_linux.sh). Submit two additional orders with distinct item codes. Save the three returned IDs and revision 1. Check that all three order journals are empty.
 2. Give each [worker](../worker.md#try-a-single-cycle) its own actor and profile. Select `acme`, enable orders, disable timers and actions, set `max_per_cycle` to 1 and omit all remote peers. The first worker reported one change. One order reached revision 2.
 3. Start two more containers. Wait for both launchers to be ready before supplying their keys. Each reported one change. All three orders were `COMPLETED` at revision 2. For each order `GetOrderJournal` returned exactly one published apply step under the expected worker identity with a matching applied receipt and target. The three operation IDs were distinct.
-4. Save the verified checkpoint. A fourth worker reported zero changes, all three journals matched the previous read and `verify-store --expect` accepted the checkpoint.
+4. Save the verified checkpoint. A fourth worker reported zero changes. Each order retained the same revision, worker, operation ID and step version. The published step and applied receipt checks passed again and `verify-store --expect` accepted the checkpoint. The launcher closed the initial container last and confirmed that Docker had removed the volume.
 
 The trial took 450.888 s including Docker startup, verification and removal of the anonymous lab volume. This single run on the shared VFS builder gives no throughput estimate. If the receipts disagree, hold the queue for reconciliation. These local cycles establish restart behavior on one filesystem. A worker lost during delivery to a remote system needs the recipient's own evidence.
 
