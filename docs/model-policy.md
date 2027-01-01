@@ -24,7 +24,8 @@ history or command-line arguments.
 2. Preview a complete selection. Choose one or more distinct article kinds:
    `runbook`, `faq`, `known_error`, `postmortem` or explicitly
    `provider_shared_runbook`. The ceiling is a positive whole number of
-   questions. The preview shows what would be available **after** the change.
+   questions shared by all eligible readers at the company. One reader can
+   spend the entire allowance. The preview shows what would be available **after** the change.
    It neither turns the policy on nor reserves capacity.
 
 ```sh
@@ -55,7 +56,10 @@ The question is a nonempty string of at most 1,024 UTF-8 bytes. The company,
 current audience and allowed kinds constrain [retrieval](knowledge.md) before
 ranking. Only approved, unwithdrawn shared copies are eligible and only for
 readers with the required audience. The answer quotes untrusted text;
-`citations` identify the article and revision. Recheck the current article
+`citations` identify the article and revision. Quotes preserve the cited
+Markdown, including indentation. Blank passages never consume a unit. If
+the eligible collection exceeds 1,024 articles or 8 MiB of titles and bodies,
+browse the library or ask an administrator to narrow the policy. Recheck the current article
 before acting. No conversation, evidence cache or answer cache survives a call.
 
 The local writer transaction checks the policy and counts prior units before
