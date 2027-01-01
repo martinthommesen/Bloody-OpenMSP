@@ -2,6 +2,8 @@
 
 Use a disposable Linux x86-64 host and a private PostgreSQL 18.7 installation. The [staged runner](postgres-runner.md#exercise-the-private-database) creates its own source and restore directories. Keep the original database, keys and deployment out of this exercise. The application continues to use v25.
 
+See the [measured results and per-pair observations](durable-update-results.md) for the two-query control and one-query repeat, including setup costs, order effects and limits on interpreting the timings.
+
 ## Run the comparison
 
 Build the runner and populate the private package cache as described in the [Linux setup](record-linux.md#exercise-the-private-database). From the checkout root run:
@@ -13,7 +15,7 @@ env -i PATH="$(dirname "$(command -v blood)"):/usr/bin:/bin" HOME="$HOME" \
   .agents/skills/bin/pgcheck /opt/pgsql18/bin "$(id -un)" updates
 ```
 
-Keep `OPENMSP_*` unset. The final `updates` argument selects the [update test](../../tests/postgres/update_trial.blood). The [read comparison](record-measure-evidence.md) uses a separate invocation with its own transaction counts.
+Keep `OPENMSP_*` unset. The final `updates` argument selects the [update test](../../tests/postgres/update_trial.blood). The [read comparison](record-measure-evidence.md) uses a separate invocation with its own transaction counts. The [manual workflow](alarm-pair-workflow.md) runs that read comparison.
 
 For local comparisons on a slower host, you can prepare the native code before starting the runner. Choose an empty, private, absolute `BLOOD_CACHE_DIR` outside the checkout. With this variable set, the read evidence and update modes use one subdirectory per test file so one compilation cannot displace the preceding selection. Allow space for five compiler stores. Leave the variable unset for the default compiler cache. Use the same preparation and job count on both sides of a comparison.
 

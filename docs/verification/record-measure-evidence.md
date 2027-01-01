@@ -71,7 +71,7 @@ followed by the blank line and Blood summary. The live test asserts `recorded.va
 
 The runner decodes `openmsp.measure.evidence.v1`, rejects unknown, missing or mistyped fields at every level and requires a byte-for-byte match after canonical encoding. It checks the facts, verdict, settings, host, fixture, transaction counts and barrier observations independently. The 79-key `pg_stat_io` matrix must match in order and nullable counters on both snapshots. A substituted key fails even if the row count is correct.
 
-Publication requires Fresh, Reopen and Restored verification and confirmed cleanup. The evidence trial allows 960 seconds from start, with 60 seconds reserved for stop and 120 seconds for cleanup inside the 1,185-second outer timeout plus 15 seconds of grace. The default runner retains its 2,400-second trial budget and 2,700-second outer timeout.
+Publication requires Fresh, Reopen and Restored verification and confirmed cleanup. The evidence trial allows 960 seconds from start, with 60 seconds reserved for stop and 120 seconds for cleanup inside the 1,185-second outer timeout plus 15 seconds of grace. The default runner retains its 2,400-second trial budget and 2,700-second outer timeout. The [manual workflow](alarm-pair-workflow.md) records the host, builds and resource usage and checks both output streams before publishing the two lines.
 
 ## Check without a database
 
