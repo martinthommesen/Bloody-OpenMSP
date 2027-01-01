@@ -2,7 +2,7 @@
 
 Use this optional exercise to check a staged Linux x86-64-v3 image that includes `verify-runtime`. The Pod runs `/opt/openmsp/openmsp verify-runtime` once per start. It initializes a disposable store with synthetic data, runs a command, checks status, reopens the store and checks a named time zone. It needs no compiler, cloud identity, application credentials, external listener or persistent volume.
 
-**Scope.** This checks a local runtime in a sandbox. It does not provision a cluster or qualify any cloud, production readiness, throughput, backups or failover. Keep the [v25 store](../store-formats.md) off network filesystems. Never point this Job at an installation or use it to start replicas.
+**Scope.** This checks a local runtime in a sandbox. It does not provision a cluster or qualify any cloud, production readiness, throughput, backups or failover. Keep the [v25 store](../store-formats.md) off network filesystems. Never point this Job at an installation or use it to start replicas. See the [separate results and service recovery procedure](../verification/kubernetes.md) before interpreting a pass.
 
 ## Decide whether the lab can run it
 
@@ -26,17 +26,28 @@ The following gates apply everywhere.
 
 On a trusted build station, verify the release provenance and its [OCI image manifest](https://github.com/opencontainers/image-spec/blob/v1.1.1/manifest.md). Set `OPENMSP_MANIFEST_DIGEST` to the approved `sha256:` plus 64 lowercase hexadecimal digits. For an [image index](https://github.com/opencontainers/image-spec/blob/v1.1.1/image-index.md), select the Linux amd64 child manifest. Verify that blob against the approved digest, its configuration and layer digests, the numeric user `10001:10001` and the executable entrypoint. A digest of the index, archive, binary or image configuration cannot identify the selected manifest.
 
-Use Bash and the [pinned tooling](../development.md) from the checkout root. The [renderer](../../.agents/skills/guide-setup/kubernetes.blood) accepts only the digest and writes JSON to standard output. It makes no cluster calls and cannot establish image provenance.
+Complete the [disconnected image checks](oci.md) first. Keep the independently verified staging receipt for all seven files, the tested local image ID and the approved platform manifest digest separate. The [renderer](../../.agents/skills/guide-setup/kubernetes.blood) accepts only the digest and writes JSON to standard output. An index or configuration digest also has the right syntax. Do not transfer the rendered Job on that basis.
+
+Use Bash and the [pinned tooling](../development.md) from the trusted checkout root. This Linux check requires an OCI index as the tested local image ID, as with the Docker containerd image store. Retain `image`, `docker_bin`, `socket` and `trial` from the disconnected build. For that **locally built** image only, export its raw content-addressed blobs into a new private directory. Never unpack an untrusted archive. Keep both directories under exclusive control.
 
 ```sh
-set -eu
+set -euo pipefail
 umask 077
-bundle=$(mktemp -d)
+bundle=$(realpath "$(mktemp -d)")
+layout=$(realpath "$(mktemp -d)")
+env -i HOME="$trial/client" PATH=/usr/local/bin:/usr/bin:/bin \
+    "$docker_bin" --config "$trial/client" --host "unix://$socket" \
+    image save "${image:?use the tested OCI index ID}" -o "$layout/image.tar"
+tar -xf "$layout/image.tar" -C "$layout" blobs/sha256
 blood run .agents/skills/guide-setup/kubernetes.blood -- "${OPENMSP_MANIFEST_DIGEST:?select the approved platform manifest}" > "$bundle/job.json"
-cp deploy/kubernetes/namespace.json deploy/kubernetes/network-policy.json deploy/kubernetes/service-account.json "$bundle/"
+cp deploy/kubernetes/{namespace,network-policy,resource-quota,service-account}.json "$bundle/"
+blood run .agents/skills/guide-setup/check_job.blood -- \
+    "$image" "$OPENMSP_MANIFEST_DIGEST" "$layout/blobs/sha256" "$bundle"
 ```
 
-Require exit zero. Discard incomplete output on any failure. Compare the result with the [review copy](../../deploy/kubernetes/job.json.in). Only `MANIFEST_DIGEST` may change apart from whitespace. Transfer just the four approved JSON files to the operator. Keep the image and its release evidence separate.
+Require exit zero and just the approved platform digest on stdout. The [input check](../../.agents/skills/guide-setup/check_job.blood) verifies the index hash, exactly one Linux amd64 selection, the selected manifest, runtime configuration and every referenced compressed layer by size and SHA-256. It compares the exact renderer output with the [review copy](../../deploy/kubernetes/job.json.in) and the other four files byte for byte with the checkout. It does not execute, decompress or authenticate the publisher of an image. It makes no cluster calls.
+
+This narrow profile accepts OCI v1 metadata up to 1 MiB each, 1–32 gzip layers up to 256 MiB each and 512 MiB total, and the fixed non-root command, working directory and PATH. Use canonical absolute input directories, single-link regular files, no aliases, no extra bundle files and no edits. On failure, stop: check the tested index and approved child, regenerate from intact inputs and repeat with fresh paths. Never replace a pin with one read from a suspect copy. Transfer only the five approved JSON files as a bundle. Transfer and verify the exact image and evidence separately. Recheck after transfer before preload; if the check cannot run, leave the result blocked.
 
 Have the node administrator import the verified image offline using the node runtime's supported procedure. Preserve the exact repository and digest below in the image store used by the kubelet. A workstation's image cache is insufficient. With [crictl](https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/) configured for that same local CRI endpoint, check each eligible node.
 
@@ -55,9 +66,13 @@ Use the verified bundle directory on the operator station. Set `LAB_CONTEXT` to 
 set -eu
 kubectl --context "${LAB_CONTEXT:?select the authorized lab}" create --validate=strict -f namespace.json
 kubectl --context "$LAB_CONTEXT" create --validate=strict -f network-policy.json
+kubectl --context "$LAB_CONTEXT" create --validate=strict -f resource-quota.json
 kubectl --context "$LAB_CONTEXT" create --validate=strict -f service-account.json
+kubectl --context "$LAB_CONTEXT" -n openmsp-qualification get resourcequota one-runtime-check -o json
 kubectl --context "$LAB_CONTEXT" create --dry-run=server --validate=strict -f job.json -o json
 ```
+
+Require the [namespace quota](../../deploy/kubernetes/resource-quota.json) controller and admission plugin. Wait for `status.hard` to match the requested quantities and `status.used` to show no consumption of those resources. Stop if the lab needs Secrets, Services, claims, Pod overhead beyond the budget or other workloads. One Job and one Pod object fit, with no spare CPU, memory or ephemeral-storage allowance. Count quotas include retained objects, but cannot prevent a replacement after deletion. Verify actual admission, refusal of excess objects and resource consumption on each target; a manifest or server dry run does not prove enforcement.
 
 Confirm [server-side validation](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/) is active. Verify the [deny policy](../../deploy/kubernetes/network-policy.json) is enforced and the account remains isolated. Inspect the admitted Job for mutations. A [server dry run](https://kubernetes.io/docs/reference/using-api/api-concepts/) does not start or admit the future Pod. Require independent evidence that Pod admission will reject changes to the profile. Stop on a discrepancy.
 
@@ -84,7 +99,7 @@ From the checkout root, enter the contributor package. Run the [manifest tests a
 
 ```sh
 cd .agents/skills
-blood test guide-setup/kubernetes_test.blood --engine native
+blood test guide-setup/kubernetes_test.blood guide-setup/check_job_test.blood --engine native
 ```
 
-Require no skips or refusals for the `RuntimeJob` model. The model checks valid and invalid argument lists against the full Job layout. From the first digest it can select every input. Each other input can repeat or recover to the first digest. The generated check uses 64 trials and seed 6591. Keep any replay token. Tests also exercise rejected extra arguments, output failure, retry and the setup manifests. These checks do not execute the image or test a cluster, CPU, admission, network or storage behavior.
+Require no skips or refusals and exhaustive `Proved` for both models. `RuntimeJob` checks 14 inputs and 40 transitions against the full Job layout. From the first digest it can select every input. Each other input can repeat or recover to the first digest. The generated check uses 64 trials and seed 6591. Keep any replay token. [JobInputs](../../.agents/skills/guide-setup/check_job_test.blood) varies seven index selections and ten runtime configurations, changing either field at each step (70 states, 1,190 transitions). Linux examples check damaged or missing blobs, altered and linked manifests, quota and policy changes, unchanged files and recovery. These checks do not execute an image or test a cluster, CPU, admission, network or storage behavior.
