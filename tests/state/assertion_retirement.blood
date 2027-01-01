@@ -1,0 +1,91 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct OrphanModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OrphanState { Live, Disabled, Deleted, Expired, Superseded, Retired }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OrphanReader { Admin, Owner, Operator, Worker }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct OrphanCase {
+    priv source: OrphanState = .Deleted
+    priv reader: OrphanReader = .Admin
+    priv stale: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum OrphanEdit { Source(OrphanState), Reader(OrphanReader), Stale }
+
+impl verify.Named<OrphanEdit> for OrphanModel {
+    fn action_name(_m: Self,a: OrphanEdit) -> str { std.text.show(a) }
+}
+
+priv fn check_orphan(s: OrphanCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let feed = source_binding(mut t,"west",s.source != .Disabled)?
+    let id = feed.require("id")?
+    let broken = evidence_node("sid:cfs:app","CUSTOMER_FACING_SERVICE")
+    broken.set("attributes_json","[")
+    if s.source == .Expired { broken.set("valid_to",stamp(t.now+1)) }
+    impact_legacy_row(mut t,broken,id)?
+    let original = t.seq()
+    t.now += 1
+    if s.source is .Superseded | .Retired {
+        let next = evidence_node("sid:cfs:app","CUSTOMER_FACING_SERVICE")
+        if s.source == .Retired { next.set("assertion_kind","NODE_RETIRE") }
+        impact_legacy_row(mut t,next,id)?
+    }
+    if !(s.source is .Live | .Disabled) { remove_feed(mut t,feed)? }
+    let q = orphan_request(id,if s.stale { original+1 } else { original })
+    q.set("tenant_id","acme")
+    t.who = match s.reader {
+        .Admin => t.who.clone()
+        .Owner => Principal { actor:"owner",role:.Owner,tenant:"*" }
+        .Operator => Principal { actor:"operator",role:.Operator,tenant:"acme" }
+        .Worker => Principal { actor:"worker",role:.Worker,tenant:"acme" }
+    }
+    let active = s.source is .Live | .Disabled | .Deleted
+    if (try project(t)).is_err() != active { return false }
+    if s.reader is .Operator | .Worker { return refused_command(mut t,.IngestAssertions,q,403) }
+    // A newer, explicitly selected upsert is a valid target in its own right.
+    let accepts = (s.source == .Deleted && !s.stale) || (s.source == .Superseded && s.stale)
+    if !accepts { return refused_command(mut t,.IngestAssertions,q,409) }
+    let before = t.seq()
+    let result = commit_test(mut t,.IngestAssertions,q)?
+    if t.seq() != before+1 || (try project(t)).is_err() { return false }
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    let saved = std.json.encode(t.data)
+    let replay = commit_test(mut t,.IngestAssertions,q)?
+    result.ordered() == replay.ordered() && saved == std.json.encode(t.data)
+}
+
+impl verify.Model<OrphanCase,OrphanEdit> for OrphanModel {
+    fn init(_m: Self,mut out: Vec<OrphanCase>) { out.push(OrphanCase {}) }
+    fn actions(_m: Self,_s: OrphanCase,mut out: Vec<OrphanEdit>) {
+        out.push(.Stale)
+        for source in OrphanState.values() { out.push(.Source(source)) }
+        for reader in OrphanReader.values() { out.push(.Reader(reader)) }
+    }
+    fn step(_m: Self,s: OrphanCase,a: OrphanEdit) -> Option<OrphanCase> {
+        let next = s
+        match a {
+            .Source(value) => next.source = value
+            .Reader(value) => next.reader = value
+            .Stale => next.stale = !s.stale
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: OrphanCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_orphan(s) ?? false) { errors.push(verify.FailureId.invariant("OrphanRetirement",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: administrative retirement requires a deleted binding and the exact effective assertion" {
+    let spec = verify.spec<OrphanModel,OrphanCase,OrphanEdit>(OrphanModel {})
+    let run = spec.try_explore(.{ name:"OrphanRetirement",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 528
+}

@@ -45,43 +45,107 @@ priv fn traverse(t: Tx, g: Graph, targets: Vec<str>, limit: u64, mode: Traversal
     walk
 }
 
-priv fn subgraph(g: Graph, walk: Walk, blast: bool) -> Doc {
+priv fn impact_walk(t: Tx,targets: Vec<str>) -> (Graph,Walk) fails { Fault } {
+    let g = project(t)?
+    let walk = traverse(t,g,targets,6,.Impact)
+    (g,walk)
+}
+
+priv fn has_stale_target(walk: Walk) -> bool {
+    for uri in walk.matched { if walk.stale.contains(uri) { return true } }
+    false
+}
+
+priv fn customer_service_node(node: Doc) -> bool {
+    node.text("sid_layer") == "CUSTOMER_FACING_SERVICE"
+}
+
+// Keep the approved fields in wire order, including each original JSON type.
+priv fn impact_service_row(node: Doc,uri: str,walk: Walk) -> Doc {
+    let service = Doc {}
+    if node.fields.get_view("properties") is .Some(properties) {
+        for key in ["environment","business_criticality","sla_tier","vip_subscriber","require_client_prod_cosign"] {
+            if properties.get_view(key) is .Some(value) { service.fields.insert(key.clone(),value.to_owned()) }
+        }
+    }
+    service.set("tenant_id",node.text("tenant_id"))
+    service.set("cfs_uri",uri)
+    service.set("cfs_name",node.text("display_name"))
+    service.number("min_hop_distance",walk.distance.get(uri) ?? 0)
+    service.toggle("has_stale_topology_hop",walk.stale.contains(uri))
+    service
+}
+
+priv struct BlastSummary {
+    priv services: Vec<Doc> = []
+    priv unresolved: u64
+    priv target_is_stale: bool
+}
+
+priv fn blast_summary(t: Tx,targets: Vec<str>,require_preview: bool) -> BlastSummary fails { Fault } {
+    let (g,walk) = impact_walk(t,targets)?
+    let summary = BlastSummary { unresolved:walk.unresolved,target_is_stale:has_stale_target(walk) }
+    // Even attributes outside the policy can make the staff preview
+    // unavailable. A mutation requires the entire reached graph to fit.
+    // Local discovery checks its own, deeper envelope at claim time.
+    if require_preview {
+        let graph = subgraph(g,walk,.Blast)? ?? fail impact_depth_error()
+        summary.services = graph.read<Vec<Doc>>("authorized_impacted_services")?
+        return summary
+    }
+    for uri in walk.distance.keys_view() {
+        let node = g.nodes.get_view(uri) ?? continue
+        if customer_service_node(node) { summary.services.push(impact_service_row(node,uri,walk)) }
+    }
+    summary
+}
+
+priv fn impact_depth_error() -> Fault { invalid("impact evidence exceeds the JSON depth limit") }
+
+@derive(Copy,Eq)
+priv enum GraphView { Context, Blast, Discovery }
+
+priv fn subgraph(g: Graph,walk: Walk,output: GraphView) -> Option<Doc> fails { Fault } {
+    let blast = output != .Context
     let nodes: Vec<Doc> = []
     let edges: Vec<Doc> = []
     let services: Vec<Doc> = []
     for uri in walk.distance.keys_view() {
         let node = g.nodes.get(uri) ?? continue
-        if node.text("sid_layer") == "CUSTOMER_FACING_SERVICE" {
-            let s = node.child("properties").only("environment business_criticality sla_tier vip_subscriber require_client_prod_cosign")
-            s.set("tenant_id", node.text("tenant_id"))
-            s.set("cfs_uri", uri)
-            s.set("cfs_name", node.text("display_name"))
-            s.number("min_hop_distance", walk.distance.get(uri) ?? 0)
-            s.toggle("has_stale_topology_hop", walk.stale.contains(uri))
-            services.push(s)
-        }
+        if blast && customer_service_node(node) { services.push(impact_service_row(node,uri,walk)) }
         nodes.push(node)
     }
     for edge in g.edges {
         if walk.distance.contains(edge.text("source_uri")) && walk.distance.contains(edge.text("target_uri")) { edges.push(edge.clone()) }
     }
-    let out = field(if blast { "subgraph_nodes" } else { "nodes" }, nodes)
-    out.put(if blast { "subgraph_edges" } else { "edges" }, edges)
+    // Both reads wrap the arrays in the graph. Local discovery also
+    // stores that graph inside an action, the rows map and the partition.
+    // Only containers count in std.json.check_depth_at; the response root adds
+    // one level and the stored action adds Partition, rows and action (three).
+    let enclosing: u64 = if output == .Discovery { 4 } else { 1 }
+    let node_list = bounded_json<std.json.Value>(std.json.encode(nodes),enclosing)? ?? return .None
+    let edge_list = bounded_json<std.json.Value>(std.json.encode(edges),enclosing)? ?? return .None
+    let out = Doc {}
+    out.fields.insert(if blast { "subgraph_nodes" } else { "nodes" },node_list)
+    out.fields.insert(if blast { "subgraph_edges" } else { "edges" },edge_list)
     if blast {
-        out.put("authorized_impacted_services", services)
+        let service_list = bounded_json<std.json.Value>(std.json.encode(services),enclosing)? ?? return .None
+        out.fields.insert("authorized_impacted_services",service_list)
         out.put("redacted_summary", field("unresolved_target_count", walk.unresolved))
         out.put("matched_target_sid_uris", walk.matched)
-        let expired = for uri in walk.matched {
-            if walk.stale.contains(uri) { break true }
-        } else { false }
-        out.toggle("target_is_stale",expired)
+        out.toggle("target_is_stale",has_stale_target(walk))
     }
-    out
+    .Some(out)
 }
 
 priv fn blast_radius(t: Tx, targets: Vec<str>) -> Doc fails { Fault } {
-    let g = project(t)?
-    subgraph(g, traverse(t, g, targets, 6, .Impact), true)
+    let (g,walk) = impact_walk(t,targets)?
+    subgraph(g,walk,.Blast)? ?? fail impact_depth_error()
+}
+
+priv fn discovery_impact(t: Tx,targets: Vec<str>) -> Option<Doc> fails { Fault } {
+    let (g,walk) = impact_walk(t,targets)?
+    subgraph(g,walk,.Discovery)?
 }
 
 priv fn portal_services(g: Graph) -> Vec<Doc> {
@@ -102,7 +166,10 @@ priv fn portal_services(g: Graph) -> Vec<Doc> {
 }
 
 priv fn topology(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    if t.op == .IngestAssertions { return ingest(mut t, q, assertion_source(t,q)?)? }
+    if t.op == .IngestAssertions {
+        if q.has("retire_orphaned_node") { return retire_orphaned_node(mut t,q)? }
+        return ingest(mut t, q, assertion_source(t,q)?)?
+    }
     if t.op == .GetBlastRadius { return blast_radius(t, bounded_strings(q,"target_sid_uris")?)? }
     if t.op == .ListNodeAssertions {
         let uri = canonical(t, q.require("subject_uri")?)
@@ -110,22 +177,43 @@ priv fn topology(mut t: Tx, q: Doc) -> Doc fails { Fault } {
         rows.reverse()
         return page("assertions", rows, q)?
     }
+    if t.op == .GetServiceSubgraph {
+        let root = q.require("root_sid_uri")?
+        let requested = q.optional<u64>("max_depth")? ?? 0
+        let depth = if requested == 0 { 3 } else { std.num.min(requested,8) }
+        let graph = project(t)?
+        let walk = traverse(t,graph,[root],depth,.Context)
+        return subgraph(graph,walk,.Context)? ?? fail impact_depth_error()
+    }
     let g = project(t)?
     match t.op {
-        .GetNode => field("node", g.nodes.get(canonical(t, q.require("sid_uri")?)) ?? fail missing("node"))
+        .GetNode => {
+            let node = g.nodes.get(canonical(t, q.require("sid_uri")?)) ?? fail missing("node")
+            let bounded = bounded_json<std.json.Value>(std.json.encode(node),1)? ?? fail impact_depth_error()
+            let out = Doc {}
+            out.fields.insert("node",bounded)
+            out
+        }
         .ListNodes => {
             let rows: Vec<Doc> = []
             for k in g.nodes.keys_view() {
                 let n = g.nodes.get(k) ?? continue
                 if matches(n, q, "sid_layer subtype") { rows.push(n) }
             }
-            page("nodes", rows, q)?
+            let (lo,hi,meta) = page_range(q,rows.len())?
+            let bounded = bounded_json<std.json.Value>(std.json.encode(rows.slice(lo, hi)),1)? ?? fail impact_depth_error()
+            let out = Doc {}
+            out.fields.insert("nodes",bounded)
+            out.put("page",meta)
+            out
         }
-        .GetServiceSubgraph => {
-            let depth = if q.num("max_depth") == 0 { 3 } else { std.num.min(q.num("max_depth"), 8) }
-            subgraph(g, traverse(t, g, [q.require("root_sid_uri")?], depth, .Context), false)
+        .CorrelateRecentChanges => {
+            let changes = correlated(t, g, q)?
+            let bounded = bounded_json<std.json.Value>(std.json.encode(changes),1)? ?? fail impact_depth_error()
+            let out = Doc {}
+            out.fields.insert("changes",bounded)
+            out
         }
-        .CorrelateRecentChanges => correlated(t, g, q)?
         .ListPortalServices => field("services", portal_services(g))
         _ => fail missing("topology method")
     }
@@ -141,8 +229,10 @@ priv fn impact(t: Tx, mut w: Doc) fails { Fault } {
             for id in impacted { if !allowed.contains(id) { fail denied() } }
         }
     } else if impacted.is_empty() && !w.text("primary_resource_uri").is_empty() {
-        let report = blast_radius(t, [w.text("primary_resource_uri")])?
-        for s in report.items("authorized_impacted_services") { impacted.push(s.text("cfs_uri")) }
+        let (g,walk) = impact_walk(t,[w.text("primary_resource_uri")])?
+        for uri in walk.distance.keys_view() {
+            if g.nodes.get_view(uri) is .Some(node) && customer_service_node(node) { impacted.push(uri.clone()) }
+        }
         w.put("impacted_cfs_uris", impacted)
     }
 }

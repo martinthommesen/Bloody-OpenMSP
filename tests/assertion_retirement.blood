@@ -1,0 +1,184 @@
+namespace openmsp
+
+priv fn orphan_request(binding: str,assertion: u64) -> Doc {
+    let marker = field("source_binding_id",binding)
+    marker.set("subject_uri","sid:cfs:app")
+    marker.number("assertion_id",assertion)
+    marker.set("reason","Retired feed supplied unreadable attributes.")
+    let q = field("retire_orphaned_node",marker)
+    q.set("idempotency_key","retire-feed")
+    q
+}
+
+priv fn remove_feed(mut t: Tx,feed: Doc) fails { Fault } {
+    let q = field("connector_binding_id",feed.require("id")?)
+    q.number("expected_version",feed.read<u64>("version")?)
+    let _ = commit_test(mut t,.DeleteConnectorBinding,q)?
+}
+
+test "an administrator can retire a deleted source's exact unreadable node without altering another contribution" {
+    let t = agent_fixture()?
+    let admin = t.who.clone()
+    let feed = source_binding(mut t,"west")?
+    let binding = feed.require("id")?
+    let bad = evidence_node("sid:cfs:app","CUSTOMER_FACING_SERVICE")
+    bad.set("attributes_json","{")
+    impact_legacy_row(mut t,bad,binding)?
+    let damaged = t.seq()
+    let request = orphan_request(binding,damaged)
+    assert refused_command(mut t,.IngestAssertions,request,409)
+    remove_feed(mut t,feed)?
+    impact_reload(mut t)?
+    let history = field("subject_uri","sid:cfs:app")
+    let evidence = commit_test(mut t,.ListNodeAssertions,history)?.items("assertions")[0]
+    assert evidence.text("source_binding_id") == binding && evidence.num("assertion_id") == damaged
+    let healthy = impact_notes_service("sid:cfs:app","production",0)
+    let _ = commit_test(mut t,.IngestAssertions,field<Vec<Doc>>("assertions",[healthy]))?
+    let graph = field<Vec<str>>("target_sid_uris",["sid:db"])
+    assert refused_command(mut t,.GetBlastRadius,graph,400)
+    let proposal_input = proposal(t,"sid:db")
+    proposal_input.set("idempotency_key","once-repaired")
+    t.who = Principal { actor:"runner",role:.Worker,tenant:"acme" }
+    assert refused_command(mut t,.EvaluateAgentAction,proposal_input,400)
+    for role in [Role.Operator,.Worker,.Requester,.Client] {
+        t.who.role = role
+        assert refused_command(mut t,.IngestAssertions,request,403)
+    }
+    t.who = Principal { actor:"west",role:.Edge,tenant:"acme" }
+    assert refused_command(mut t,.StreamEdgeAssertions,request,403)
+    t.who = admin.clone()
+    let mixed = request.clone()
+    mixed.put<Vec<Doc>>("assertions",[bad.clone()])
+    assert refused_command(mut t,.IngestAssertions,mixed,400)
+    mixed = request.clone()
+    mixed.set("connector_binding_id",binding)
+    assert refused_command(mut t,.IngestAssertions,mixed,400)
+    mixed = request.clone()
+    mixed.remove("idempotency_key")
+    assert refused_command(mut t,.IngestAssertions,mixed,400)
+    for reason in ["  ","\u{200b}","\u{0001}blank",std.text.repeat("ü",257)] {
+        let selection = request.child("retire_orphaned_node")
+        selection.set("reason",reason)
+        let invalid = request.clone()
+        invalid.put("retire_orphaned_node",selection)
+        assert refused_command(mut t,.IngestAssertions,invalid,400)
+    }
+    assert refused_command(mut t,.IngestAssertions,orphan_request("",damaged),400)
+    assert refused_command(mut t,.IngestAssertions,orphan_request("missing",damaged),404)
+    assert refused_command(mut t,.IngestAssertions,orphan_request(binding,damaged-1),409)
+    let before = t.seq()
+    let saved = commit_test(mut t,.IngestAssertions,request)?
+    assert saved.num("accepted_count") == 1 && saved.num("retired_assertion_id") == damaged
+    assert t.seq() == before+1 && saved.num("latest_jetstream_seq") == t.seq()
+    impact_reload(mut t)?
+    let after = std.json.encode(t.data)
+    assert commit_test(mut t,.IngestAssertions,request)?.ordered() == saved.ordered()
+    assert std.json.encode(t.data) == after
+    let again = request.clone()
+    again.set("idempotency_key","second-retirement")
+    assert refused_command(mut t,.IngestAssertions,again,409)
+    let rows = commit_test(mut t,.ListNodeAssertions,history)?.items("assertions")
+    assert rows[0].text("assertion_kind") == "NODE_RETIRE" && rows[0].text("source_binding_id") == binding
+    assert rows[0].text("source_connector") == "administrative_retirement" && !rows[0].has("attributes_json")
+    assert rows[0].text("retirement_reason") == request.child("retire_orphaned_node").text("reason")
+    assert rows[2].ordered() == evidence.ordered()
+    let visible = commit_test(mut t,.GetBlastRadius,graph)?.items("authorized_impacted_services")
+    assert visible.len() == 1 && visible[0].text("cfs_uri") == "sid:cfs:app" && visible[0].text("environment") == "production"
+    t.who = Principal { actor:"runner",role:.Worker,tenant:"acme" }
+    let decision = commit_test(mut t,.EvaluateAgentAction,proposal_input)?
+    assert decision.text("outcome") == "REQUIRE_HUMAN_APPROVAL" && !decision.has("lease")
+    t.who = admin
+    let revived = t.save("binding",binding,feed)
+    assert revived.text("id") == binding && refused_command(mut t,.IngestAssertions,request,409)
+}
+
+test "retiring one orphan preserves refusal for another source, a newer fact and a future observation" {
+    let t = agent_fixture()?
+    let first = source_binding(mut t,"west")?
+    let second = source_binding(mut t,"east")?
+    let row = evidence_node("sid:cfs:app","CUSTOMER_FACING_SERVICE")
+    row.set("attributes_json","null")
+    impact_legacy_row(mut t,row,first.text("id"))?
+    let stale = t.seq()
+    impact_legacy_row(mut t,row,first.text("id"))?
+    let current = t.seq()
+    impact_legacy_row(mut t,row,second.text("id"))?
+    let other = t.seq()
+    t.now += 1
+    impact_legacy_row(mut t,row,first.text("id"))?
+    let future = t.seq()
+    t.now -= 1
+    remove_feed(mut t,first)?
+    remove_feed(mut t,second)?
+    assert refused_command(mut t,.IngestAssertions,orphan_request(first.text("id"),stale),409)
+    assert refused_command(mut t,.IngestAssertions,orphan_request(first.text("id"),future),409)
+    let one = orphan_request(first.text("id"),current)
+    let _ = commit_test(mut t,.IngestAssertions,one)?
+    assert (try project(t)).is_err()
+    let two = orphan_request(second.text("id"),other)
+    assert refused_command(mut t,.IngestAssertions,two,409)
+    two.set("idempotency_key","second-source")
+    let _ = commit_test(mut t,.IngestAssertions,two)?
+    assert (try project(t)).is_ok()
+    t.now += 1
+    assert (try project(t)).is_err() && refused_command(mut t,.IngestAssertions,one,409)
+    t.who = Principal { actor:"owner",role:.Owner,tenant:"*" }
+    let last = orphan_request(first.text("id"),future)
+    last.set("tenant_id","acme")
+    last.set("idempotency_key","last-source")
+    let _ = commit_test(mut t,.IngestAssertions,last)?
+    assert (try project(t)).is_ok()
+}
+
+test "an orphan retirement reopens through RPC with the original evidence and one journal change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("orphaned-evidence")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("failed-source.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()-10
+        let feed = source_binding(mut t,"west")?
+        let bad = evidence_node("sid:cfs:app","CUSTOMER_FACING_SERVICE")
+        bad.set("attributes_json","[")
+        impact_legacy_row(mut t,bad,feed.text("id"))?
+        let broken = t.seq()
+        remove_feed(mut t,feed)?
+        flush_segment_fixture(s.path,t.data)?
+        let query = field("tenant_id","acme")
+        query.set("subject_uri","sid:cfs:app")
+        let graph = field("tenant_id","acme")
+        graph.put<Vec<str>>("target_sid_uris",["sid:cfs:app"])
+        let input = orphan_request(feed.text("id"),broken)
+        input.set("tenant_id","acme")
+        let original = std.sys.Fs.read(s.path)?
+        let receipts = inspect_store(s.path,s.secret,"")?.receipts
+        let saved = provide { Web(s.clone()) } {
+            let old = exchange(http.TestReq.post("/rpc/ListNodeAssertions").json(query),200).json<Doc>()?.items("assertions")
+            assert old.len() == 1 && old[0].text("attributes_json") == "[" && old[0].num("assertion_id") == broken
+            let _ = exchange(http.TestReq.post("/rpc/GetBlastRadius").json(graph),400)
+            let _ = exchange(http.TestReq.post("/rpc/ListNodeAssertions").json(query),403,TEST_CLIENT)
+            let _ = exchange(http.TestReq.post("/rpc/IngestAssertions").json(input),403,TEST_CLIENT)
+            let wrong = input.clone()
+            wrong.set("tenant_id","other")
+            let _ = exchange(http.TestReq.post("/rpc/IngestAssertions").json(wrong),404)
+            assert std.sys.Fs.read(s.path)? == original
+            exchange(http.TestReq.post("/rpc/IngestAssertions").json(input),200).json<Doc>()?
+        }
+        let data = reopen_segment_fixture(s.path,.Complete)?
+        assert data.sequence() == t.seq()+1 && inspect_store(s.path,s.secret,"")?.receipts == receipts+1
+        assert saved.num("retired_assertion_id") == broken && saved.num("latest_jetstream_seq") == data.sequence()
+        let change = data.journal[data.journal.len()-1].change
+        assert change.actor == "tester" && change.operation == "IngestAssertions"
+        let current = std.sys.Fs.read(s.path)?
+        provide { Web(s.clone()) } {
+            let replay = exchange(http.TestReq.post("/rpc/IngestAssertions").json(input),200).json<Doc>()?
+            assert saved.ordered() == replay.ordered()
+            let result = exchange(http.TestReq.post("/rpc/GetBlastRadius").json(graph),200).json<Doc>()?
+            assert result.items("authorized_impacted_services").is_empty()
+            let records = exchange(http.TestReq.post("/rpc/ListNodeAssertions").json(query),200).json<Doc>()?.items("assertions")
+            assert records.len() == 2 && records[0].num("retired_assertion_id") == broken
+            assert records[1].num("assertion_id") == broken && records[1].text("attributes_json") == "["
+        }
+        assert std.sys.Fs.read(s.path)? == current
+    }
+}

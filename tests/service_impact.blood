@@ -1,0 +1,684 @@
+namespace openmsp
+
+priv fn impact_depth_raw(n: u64) -> str {
+    let raw = "0"
+    for _ in 0..n { raw = "[$raw]" }
+    raw
+}
+
+priv fn impact_deep_service(uri: str,environment: str,sla: str,cosign: bool,n: u64) -> Doc {
+    let app = evidence_node(uri,"CUSTOMER_FACING_SERVICE")
+    let raw = impact_depth_raw(n)
+    let flag = if cosign { "true" } else { "false" }
+    app.set("attributes_json","{\"environment\":\"$environment\",\"sla_tier\":\"$sla\",\"require_client_prod_cosign\":$flag,\"business_criticality\":$raw}")
+    app
+}
+
+priv fn impact_notes_service(uri: str,environment: str,n: u64) -> Doc {
+    let app = evidence_node(uri,"CUSTOMER_FACING_SERVICE")
+    let raw = impact_depth_raw(n)
+    app.set("attributes_json","{\"environment\":\"$environment\",\"notes\":$raw}")
+    app
+}
+
+priv fn impact_deep_change(uri: str,now: u64,n: u64) -> Doc {
+    let event = evidence_node(uri,"CHANGE_EVENT")
+    let raw = impact_depth_raw(n)
+    event.set("attributes_json","{\"occurred_at\":\"${stamp(now)}\",\"notes\":$raw}")
+    event
+}
+
+priv fn impact_depth_rows(n: u64) -> Vec<Doc> {
+    let db = evidence_node("sid:db","RESOURCE")
+    let prod = impact_deep_service("sid:cfs:app","production","silver",true,n)
+    let stage = impact_deep_service("sid:cfs:stage","staging","bronze",false,n)
+    [db.clone(),prod.clone(),stage.clone(),evidence_edge(prod,"DEPENDS_ON",db),evidence_edge(stage,"DEPENDS_ON",db)]
+}
+
+priv fn impact_stage_rows(n: u64) -> Vec<Doc> {
+    let db = evidence_node("sid:test","RESOURCE")
+    let stage = impact_deep_service("sid:cfs:stage-only","staging","bronze",false,n)
+    [db.clone(),stage.clone(),evidence_edge(stage,"DEPENDS_ON",db)]
+}
+
+priv fn impact_legacy_row(mut t: Tx,row: Doc,binding: str = "") fails { Fault } {
+    let stored = row.clone()
+    stored.set("subject_uri",canonical(t,row.require("subject_uri")?))
+    if stored.has("object_uri") { stored.set("object_uri",canonical(t,row.require("object_uri")?)) }
+    stored.set("valid_from",stamp(t.now))
+    stored.number("stale_after",t.now+600)
+    stored.set("source_binding_id",binding)
+    stored.set("source_connector",if binding.is_empty() { "manual" } else { "topology" })
+    stored.number("source_priority",if binding.is_empty() { 70 } else { 50 })
+    stored.number("assertion_id",t.seq()+1)
+    let _ = t.add("assertion",stored)
+}
+
+priv fn impact_legacy_context(mut t: Tx,rows: Vec<Doc>) fails { Fault } {
+    for row in rows { impact_legacy_row(mut t,row)? }
+}
+
+priv fn impact_boundary_tx(n: u64) -> Tx fails { Fault } {
+    let t = action_fixture(false,true)?
+    let db = evidence_node("sid:db","RESOURCE")
+    let prod = impact_deep_service("sid:cfs:app","production","silver",true,n)
+    let stage = impact_deep_service("sid:cfs:stage","staging","bronze",false,n)
+    impact_legacy_context(mut t,[db.clone(),prod.clone(),stage.clone(),evidence_edge(prod,"DEPENDS_ON",db),evidence_edge(stage,"DEPENDS_ON",db)])?
+    t
+}
+
+priv fn impact_node_tx(n: u64) -> Tx fails { Fault } {
+    let t = action_fixture(false,true)?
+    let db = evidence_node("sid:db","RESOURCE")
+    let other = evidence_node("sid:other","RESOURCE")
+    let prod = impact_deep_service("sid:cfs:app","production","silver",true,n)
+    let change = impact_deep_change("sid:change",t.now,n)
+    let shallow_change = impact_deep_change("sid:shallow-change",t.now,0)
+    impact_legacy_context(mut t,[db.clone(),other.clone(),prod.clone(),change.clone(),shallow_change.clone(),
+        evidence_edge(prod,"DEPENDS_ON",db),evidence_edge(change,"MODIFIED",db),
+        evidence_edge(shallow_change,"MODIFIED",other)])?
+    t
+}
+
+priv fn impact_reload(mut t: Tx) fails { Fault } {
+    let sealed = encrypt(STORE_TEST_KEY,t.tenant,.Partition,t.data,[7u8;44])?
+    t.data = decrypt<Partition>(STORE_TEST_KEY,t.tenant,.Partition,sealed)?
+    t.directory = std.json.decode<Partition>(std.json.encode(t.directory)) ?? fail conflict("reload directory")
+}
+
+priv fn impact_node(nodes: Vec<Doc>,uri: str) -> Option<Doc> {
+    for node in nodes { if node.text("sid_uri") == uri { return .Some(node.clone()) } }
+    .None
+}
+
+priv fn impact_service(services: Vec<Doc>,uri: str) -> Option<Doc> {
+    for service in services { if service.text("cfs_uri") == uri { return .Some(service.clone()) } }
+    .None
+}
+
+priv fn impact_check_services(services: Vec<Doc>,raw: str) -> bool {
+    if services.len() != 2 { return false }
+    let prod = impact_service(services,"sid:cfs:app") ?? return false
+    let stage = impact_service(services,"sid:cfs:stage") ?? return false
+    prod.text("environment") == "production" && prod.text("sla_tier") == "silver" &&
+        prod.flag("require_client_prod_cosign") &&
+        prod.value("business_criticality").encode() == raw &&
+        stage.text("environment") == "staging" && stage.text("sla_tier") == "bronze" &&
+        !stage.flag("require_client_prod_cosign") &&
+        stage.value("business_criticality").encode() == raw
+}
+
+priv fn impact_check_preview(blast: Doc,raw: str) -> bool fails { Fault } {
+    let services = blast.read<Vec<Doc>>("authorized_impacted_services")?
+    if !impact_check_services(services,raw) { return false }
+    let nodes = blast.read<Vec<Doc>>("subgraph_nodes")?
+    if nodes.len() != 3 { return false }
+    let prod = impact_node(nodes,"sid:cfs:app") ?? return false
+    let stage = impact_node(nodes,"sid:cfs:stage") ?? return false
+    prod.child("properties").text("environment") == "production" &&
+        prod.child("properties").value("business_criticality").encode() == raw &&
+        stage.child("properties").text("environment") == "staging" &&
+        stage.child("properties").value("business_criticality").encode() == raw
+}
+
+priv fn impact_check_policy(policy: Doc,raw: str) -> bool fails { Fault } {
+    let services = policy.read<Vec<Doc>>("authorized_blast_radius")?
+    let quorum = policy.child("required_quorum")
+    impact_check_services(services,raw) &&
+        quorum.strings("all_production_cfs_uris") == ["sid:cfs:app"] &&
+        quorum.flag("require_client_prod_cosign")
+}
+
+priv fn impact_check_stage_preview(blast: Doc,raw: str) -> bool fails { Fault } {
+    let services = blast.read<Vec<Doc>>("authorized_impacted_services")?
+    let nodes = blast.read<Vec<Doc>>("subgraph_nodes")?
+    if services.len() != 1 || nodes.len() != 2 { return false }
+    let stage = impact_service(services,"sid:cfs:stage-only") ?? return false
+    let node = impact_node(nodes,"sid:cfs:stage-only") ?? return false
+    stage.text("environment") == "staging" && stage.text("sla_tier") == "bronze" &&
+        !stage.flag("require_client_prod_cosign") &&
+        stage.value("business_criticality").encode() == raw &&
+        node.child("properties").text("environment") == "staging" &&
+        node.child("properties").value("business_criticality").encode() == raw
+}
+
+priv fn impact_check_stage_policy(policy: Doc,raw: str) -> bool fails { Fault } {
+    let services = policy.read<Vec<Doc>>("authorized_blast_radius")?
+    let quorum = policy.child("required_quorum")
+    services.len() == 1 && services[0].text("cfs_uri") == "sid:cfs:stage-only" &&
+        services[0].text("environment") == "staging" && services[0].text("sla_tier") == "bronze" &&
+        !services[0].flag("require_client_prod_cosign") &&
+        services[0].value("business_criticality").encode() == raw &&
+        quorum.strings("all_production_cfs_uris").is_empty() &&
+        !quorum.flag("require_client_prod_cosign")
+}
+
+priv fn impact_evidence_view(blast: Doc) -> Doc {
+    blast.only("subgraph_nodes subgraph_edges authorized_impacted_services matched_target_sid_uris target_is_stale redacted_summary")
+}
+
+priv fn impact_receipt_policy_holds(t: Tx,raw: str) -> bool fails { Fault } {
+    let found = false
+    for key in t.data.receipts.keys_view() {
+        let receipt = t.data.receipts.get(key) ?? return false
+        if !receipt.result.has("approval") { continue }
+        if !impact_check_policy(receipt.result.child("approval").child("policy"),raw)? { return false }
+        found = true
+    }
+    found
+}
+
+priv fn impact_node_case(n: u64) -> bool fails { Fault } {
+    let t = impact_node_tx(n)?
+    impact_reload(mut t)?
+    let before = std.json.encode(t.data)
+    let before_sealed = std.json.encode(encrypt(STORE_TEST_KEY,t.tenant,.Partition,t.data.clone(),[7u8;44])?)
+    let raw = impact_depth_raw(n)
+    let get = try commit_test(mut t,.GetNode,field("sid_uri","sid:cfs:app"))
+    let list = try commit_test(mut t,.ListNodes,Doc {})
+    let changes = try commit_test(mut t,.CorrelateRecentChanges,field("origin_sid_uri","sid:db"))
+    if n > std.json.MAX_DEPTH - 1 {
+        return get is .Err(g) && g.status == 400 &&
+            list is .Err(l) && l.status == 400 &&
+            changes is .Err(c) && c.status == 400 &&
+            before == std.json.encode(t.data) &&
+            before_sealed == std.json.encode(encrypt(STORE_TEST_KEY,t.tenant,.Partition,t.data.clone(),[7u8;44])?)
+    }
+    if n + 3 <= std.json.MAX_DEPTH {
+        let .Ok(reply) = get else { return false }
+        let decoded = parse(std.json.encode(reply))?
+        if decoded.child("node").child("properties").value("business_criticality").encode() != raw { return false }
+    } else {
+        if !(get is .Err(g) && g.status == 400) { return false }
+    }
+    if n + 4 <= std.json.MAX_DEPTH {
+        let .Ok(reply) = list else { return false }
+        let decoded = parse(std.json.encode(reply))?
+        let rows = decoded.read<Vec<Doc>>("nodes")?
+        let app = impact_node(rows,"sid:cfs:app") ?? return false
+        if app.child("properties").value("business_criticality").encode() != raw { return false }
+    } else {
+        if !(list is .Err(l) && l.status == 400) { return false }
+    }
+    if n + 3 <= std.json.MAX_DEPTH {
+        let .Ok(reply) = changes else { return false }
+        let decoded = parse(std.json.encode(reply))?
+        let rows = decoded.read<Vec<Doc>>("changes")?
+        if rows.len() != 1 || rows[0].value("notes").encode() != raw { return false }
+    } else {
+        if !(changes is .Err(c) && c.status == 400) { return false }
+    }
+    let db_reply = commit_test(mut t,.GetNode,field("sid_uri","sid:db"))?
+    if parse(std.json.encode(db_reply))?.child("node").text("sid_uri") != "sid:db" { return false }
+    let resource_reply = commit_test(mut t,.ListNodes,field("sid_layer","RESOURCE"))?
+    if parse(std.json.encode(resource_reply))?.read<Vec<Doc>>("nodes")?.len() != 2 { return false }
+    let shallow_reply = commit_test(mut t,.CorrelateRecentChanges,field("origin_sid_uri","sid:other"))?
+    let shallow_rows = parse(std.json.encode(shallow_reply))?.read<Vec<Doc>>("changes")?
+    if shallow_rows.len() != 1 || shallow_rows[0].value("notes").encode() != "0" { return false }
+    std.json.encode(t.data) == before &&
+        before_sealed == std.json.encode(encrypt(STORE_TEST_KEY,t.tenant,.Partition,t.data.clone(),[7u8;44])?)
+}
+
+test "accepted near-depth service attributes round-trip through ingestion, persistence, reopen and GetBlastRadius" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("service-impact")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("impact.db")?)?
+        let body = field("tenant_id","acme")
+        body.put<Vec<Doc>>("assertions",impact_depth_rows(8))
+        body.set("idempotency_key","accepted-impact")
+        provide { Web(s.clone()) } {
+            let ingested = exchange(http.TestReq.post("/rpc/IngestAssertions").json(body),200).json<Doc>()?
+            assert ingested.num("accepted_count") == 5
+        }
+        let reopened = reopen_segment_fixture(s.path,.Complete)?
+        assert reopened.all("assertion").len() == 5
+        let before = inspect_store(s.path,s.secret,"")?
+        let bytes = std.sys.Fs.read(s.path)?
+        let raw = impact_depth_raw(8)
+        let roots = field("tenant_id","acme")
+        roots.put<Vec<str>>("target_sid_uris",["sid:db"])
+        provide { Web(s.clone()) } {
+            let blast = exchange(http.TestReq.post("/rpc/GetBlastRadius").json(roots),200).json<Doc>()?
+            assert impact_check_preview(blast,raw)?
+            let context = field("tenant_id","acme")
+            context.set("root_sid_uri","sid:db")
+            let plain = exchange(http.TestReq.post("/rpc/GetServiceSubgraph").json(context),200).json<Doc>()?
+            assert plain.read<Vec<Doc>>("nodes")?.len() == 3 && plain.read<Vec<Doc>>("edges")?.len() == 2
+        }
+        assert inspect_store(s.path,s.secret,"")? == before && std.sys.Fs.read(s.path)? == bytes
+    }
+}
+
+test "too-deep service attribute batch rejects atomically and corrected retry reuses the key" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("service-impact-limit")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("limit.db")?)?
+        let seed = field("tenant_id","acme")
+        seed.put<Vec<Doc>>("assertions",[evidence_node("sid:seed","RESOURCE")])
+        seed.set("idempotency_key","seed")
+        provide { Web(s.clone()) } {
+            let seeded = exchange(http.TestReq.post("/rpc/IngestAssertions").json(seed),200).json<Doc>()?
+            assert seeded.num("accepted_count") == 1
+        }
+        let bad = field("tenant_id","acme")
+        bad.put<Vec<Doc>>("assertions",impact_depth_rows(9))
+        bad.set("idempotency_key","deep-retry")
+        let before = inspect_store(s.path,s.secret,"")?
+        let bytes = std.sys.Fs.read(s.path)?
+        provide { Web(s.clone()) } {
+            let _ = exchange(http.TestReq.post("/rpc/IngestAssertions").json(bad),400)
+        }
+        assert inspect_store(s.path,s.secret,"")? == before && std.sys.Fs.read(s.path)? == bytes
+        let good = field("tenant_id","acme")
+        good.put<Vec<Doc>>("assertions",impact_depth_rows(8))
+        good.set("idempotency_key","deep-retry")
+        let accepted = provide { Web(s.clone()) } {
+            exchange(http.TestReq.post("/rpc/IngestAssertions").json(good.clone()),200).json<Doc>()?
+        }
+        assert accepted.num("accepted_count") == 5
+        let after = inspect_store(s.path,s.secret,"")?
+        let after_bytes = std.sys.Fs.read(s.path)?
+        let replay = provide { Web(s.clone()) } {
+            exchange(http.TestReq.post("/rpc/IngestAssertions").json(good),200).json<Doc>()?
+        }
+        assert replay.ordered() == accepted.ordered() &&
+            inspect_store(s.path,s.secret,"")? == after && std.sys.Fs.read(s.path)? == after_bytes
+        let reopened = reopen_segment_fixture(s.path,.Complete)?
+        assert reopened.all("assertion").len() == 6
+    }
+}
+
+test "production and nonproduction evidence agree through proposal approval reload and dispatch" {
+    let t = action_fixture(false,true)?
+    let _ = commit_test(mut t,.IngestAssertions,field("assertions",impact_depth_rows(8)))?
+    let raw = impact_depth_raw(8)
+    let targets: Vec<str> = ["sid:db"]
+    let preview = commit_test(mut t,.GetBlastRadius,field("target_sid_uris",targets.clone()))?
+    assert impact_check_preview(preview.clone(),raw)?
+    let q = proposal(t,"sid:db")
+    q.set("idempotency_key","prod-control")
+    t.who = Principal { actor:"runner",tenant:"acme",role:.Worker }
+    let result = commit_test(mut t,.EvaluateAgentAction,q)?
+    assert result.text("outcome") == "REQUIRE_HUMAN_APPROVAL"
+    let action_id = result.require("agent_action_id")?
+    let approval_id = result.require("approval_request_id")?
+    let action = t.get("action",action_id)?
+    let approval = t.get("approval",approval_id)?
+    assert action.child("policy").text("outcome") == "REQUIRE_HUMAN_APPROVAL" &&
+        action.child("policy").ordered() == approval.child("policy").ordered() &&
+        impact_check_policy(action.child("policy"),raw)?
+    impact_reload(mut t)?
+    t.who = Principal { actor:"chief",tenant:"acme",role:.Admin }
+    let preview_after = commit_test(mut t,.GetBlastRadius,field("target_sid_uris",targets.clone()))?
+    assert impact_evidence_view(preview_after.clone()).ordered() == impact_evidence_view(preview.clone()).ordered() &&
+        impact_check_preview(preview_after,raw)?
+    let action_after = t.get("action",action_id)?
+    let approval_after = t.get("approval",approval_id)?
+    assert action_after.child("policy").ordered() == action.child("policy").ordered() &&
+        approval_after.child("policy").ordered() == action.child("policy").ordered() &&
+        impact_check_policy(action_after.child("policy"),raw)?
+    t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+    let vote = action_voter(approval_after)
+    vote.number("expected_version",approval_after.num("version"))
+    vote.set("idempotency_key","client-vote")
+    let first = commit_test(mut t,.DecideApprovalRequest,vote)?
+    assert !first.flag("quorum_fully_satisfied") && first.child("approval").text("status") == "PENDING"
+    impact_reload(mut t)?
+    assert impact_receipt_policy_holds(t,raw)?
+    t.who = Principal { actor:"operator",tenant:"acme",role:.Operator }
+    let pending = t.get("approval",approval_id)?
+    let second_vote = action_voter(pending)
+    second_vote.number("expected_version",pending.num("version"))
+    second_vote.set("idempotency_key","operator-vote")
+    let approved = commit_test(mut t,.DecideApprovalRequest,second_vote)?
+    assert approved.flag("quorum_fully_satisfied") && approved.child("approval").text("status") == "APPROVED"
+    impact_reload(mut t)?
+    assert impact_receipt_policy_holds(t,raw)?
+    let ready = t.get("action",action_id)?
+    assert ready.text("status") == "READY" &&
+        ready.child("policy").ordered() == action_after.child("policy").ordered() &&
+        impact_check_policy(ready.child("policy"),raw)?
+    t.who = Principal { actor:"runner",tenant:"acme",role:.Worker }
+    let pins = action_claim(t)
+    let claimed = commit_test(mut t,.ClaimAgentAction,pins)?
+    assert claimed.flag("has_action") && claimed.has("lease")
+    let leased = t.get("action",action_id)?
+    assert leased.text("status") == "LEASED" &&
+        leased.child("policy").ordered() == ready.child("policy").ordered() &&
+        impact_check_policy(leased.child("policy"),raw)?
+}
+
+test "nonproduction service evidence keeps automatic dispatch without production signoff" {
+    let t = action_fixture(false,true)?
+    let _ = commit_test(mut t,.IngestAssertions,field("assertions",impact_stage_rows(8)))?
+    let raw = impact_depth_raw(8)
+    let targets: Vec<str> = ["sid:test"]
+    let preview = commit_test(mut t,.GetBlastRadius,field("target_sid_uris",targets.clone()))?
+    assert impact_check_stage_preview(preview.clone(),raw)?
+    let q = proposal(t,"sid:test")
+    q.set("idempotency_key","stage-control")
+    t.who = Principal { actor:"runner",tenant:"acme",role:.Worker }
+    let result = commit_test(mut t,.EvaluateAgentAction,q)?
+    assert result.text("outcome") == "ALLOW_AUTO"
+    let action_id = result.require("agent_action_id")?
+    let action = t.get("action",action_id)?
+    assert action.text("status") == "READY" && t.all("charge").len() == 1 &&
+        action.child("policy").text("outcome") == "ALLOW_AUTO" &&
+        impact_check_stage_policy(action.child("policy"),raw)?
+    impact_reload(mut t)?
+    t.who = Principal { actor:"chief",tenant:"acme",role:.Admin }
+    let preview_after = commit_test(mut t,.GetBlastRadius,field("target_sid_uris",targets))?
+    assert impact_evidence_view(preview_after.clone()).ordered() == impact_evidence_view(preview).ordered() &&
+        impact_check_stage_preview(preview_after,raw)?
+    let ready = t.get("action",action_id)?
+    assert ready.child("policy").ordered() == action.child("policy").ordered() &&
+        impact_check_stage_policy(ready.child("policy"),raw)?
+    t.who = Principal { actor:"runner",tenant:"acme",role:.Worker }
+    let pins = action_claim(t)
+    let claimed = commit_test(mut t,.ClaimAgentAction,pins)?
+    assert claimed.flag("has_action") && claimed.has("lease")
+    let leased = t.get("action",action_id)?
+    assert leased.text("status") == "LEASED" &&
+        leased.child("policy").ordered() == action.child("policy").ordered() &&
+        impact_check_stage_policy(leased.child("policy"),raw)?
+}
+
+test "historical deep service evidence cannot authorize a proposal and corrected retry reuses the key" {
+    let t = agent_fixture()?
+    let db = evidence_node("sid:db","RESOURCE")
+    let app = impact_deep_service("sid:cfs:app","production","silver",true,std.json.MAX_DEPTH-1)
+    impact_legacy_context(mut t,[db.clone(),app.clone(),evidence_edge(app,"DEPENDS_ON",db)])?
+    t.who.role = .Worker
+    let q = proposal(t,"sid:db")
+    q.set("idempotency_key","retry-impact")
+    let before = std.json.encode(t.data)
+    let rejected = try commit_test(mut t,.EvaluateAgentAction,q)
+    assert rejected is .Err(e) && e.status == 400
+    assert std.json.encode(t.data) == before && t.all("action").is_empty() &&
+        t.all("charge").is_empty() && t.all("approval").is_empty()
+    t.who.role = .Admin
+    let shallow = impact_deep_service("sid:cfs:app","production","silver",true,0)
+    let _ = commit_test(mut t,.IngestAssertions,field<Vec<Doc>>("assertions",[shallow]))?
+    t.who.role = .Worker
+    let accepted = commit_test(mut t,.EvaluateAgentAction,q)?
+    assert accepted.text("outcome") == "REQUIRE_HUMAN_APPROVAL" && t.all("charge").is_empty() &&
+        t.all("action").len() == 1 && t.all("approval").len() == 1
+}
+
+test "deep evidence refuses an amendment without changing the pending action and corrected retry succeeds" {
+    let t = action_fixture(false,true)?
+    let pending = submitted_action(mut t)?
+    let action_id = pending.require("agent_action_id")?
+    let action_before = t.get("action",action_id)?
+    let deep = impact_deep_service("sid:cfs:app","production","silver",true,std.json.MAX_DEPTH-1)
+    impact_legacy_context(mut t,[deep])?
+    t.who.actor = "editor"
+    let edit = field("approval_request_id",pending.require("id")?)
+    edit.set("expected_payload_digest",pending.require("payload_digest")?)
+    edit.number("expected_version",pending.read<u64>("version")?)
+    edit.put("modified_input",ActionInput { target_uris:["sid:db"],expected_revision:"v1",parameters:field("replicas",5u64) })
+    edit.set("idempotency_key","amend-retry")
+    let before = std.json.encode(t.data)
+    let rejected = try commit_test(mut t,.DecideApprovalRequest,edit)
+    assert rejected is .Err(e) && e.status == 400
+    assert std.json.encode(t.data) == before && t.all("charge").is_empty() &&
+        t.get("action",action_id)?.ordered() == action_before.ordered() &&
+        t.get("approval",pending.require("id")?)?.ordered() == pending.ordered()
+    t.who.role = .Admin
+    let shallow = impact_deep_service("sid:cfs:app","production","silver",true,0)
+    let _ = commit_test(mut t,.IngestAssertions,field<Vec<Doc>>("assertions",[shallow]))?
+    let updated = commit_test(mut t,.DecideApprovalRequest,edit)?.child("approval")
+    assert updated.require("payload_digest")? != pending.text("payload_digest") &&
+        updated.child("policy").child("required_quorum").flag("require_client_prod_cosign") &&
+        updated.text("status") == "PENDING"
+}
+
+test "subgraph traversal checks unsigned depth separately from the projected node envelope" {
+    let t = impact_boundary_tx(0)?
+    let q = field("root_sid_uri","sid:db")
+    let initial = std.json.encode(t.data)
+    let ordinary = commit_test(mut t,.GetServiceSubgraph,q)?
+    q.number("max_depth",0)
+    assert commit_test(mut t,.GetServiceSubgraph,q)?.ordered() == ordinary.ordered()
+    q.number("max_depth",8)
+    let capped = commit_test(mut t,.GetServiceSubgraph,q)?
+    q.number("max_depth",std.u64.MAX)
+    assert commit_test(mut t,.GetServiceSubgraph,q)?.ordered() == capped.ordered()
+    for invalid in ["\"3\"","null","true","-1","1.5","{}","[]"] {
+        let bad = parse("{\"root_sid_uri\":\"sid:db\",\"max_depth\":$invalid}")?
+        assert refused_command(mut t,.GetServiceSubgraph,bad,400)
+    }
+    assert initial == std.json.encode(t.data)
+    t.who.role = .Requester
+    q.set("max_depth","3")
+    assert refused_command(mut t,.GetServiceSubgraph,q,403)
+}
+
+test "unavailable impact after approval cancels dispatch and a corrected proposal can proceed" {
+    let t = agent_fixture()?
+    let q = approved_action(mut t)?
+    let action_id = q.require("agent_action_id")?
+    let original = t.get("action",action_id)?
+    let approval = t.all("approval")[0].ordered()
+    let runner = t.who.clone()
+    t.who = Principal { role:.Admin,tenant:"acme",actor:"chief" }
+    let deep = impact_deep_service("sid:cfs:app","production","silver",true,std.json.MAX_DEPTH-1)
+    impact_legacy_context(mut t,[deep])?
+    t.who = runner.clone()
+    let pins = action_claim(t)
+    let refused = commit_test(mut t,.ClaimAgentAction,pins)?
+    assert !refused.flag("has_action") && !refused.has("lease")
+    let cancelled = t.get("action",action_id)?
+    assert cancelled.text("status") == "CANCELLED" && !cancelled.has("lease_hash") &&
+        cancelled.child("policy").ordered() == original.child("policy").ordered()
+    assert t.all("approval")[0].ordered() == approval
+    t.who = Principal { role:.Admin,tenant:"acme",actor:"chief" }
+    let shallow = impact_deep_service("sid:cfs:app","production","silver",true,0)
+    let _ = commit_test(mut t,.IngestAssertions,field<Vec<Doc>>("assertions",[shallow]))?
+    t.who = runner
+    let fresh = proposal(t,"sid:db")
+    fresh.set("idempotency_key","after-unavailable-impact")
+    let offer = commit_test(mut t,.EvaluateAgentAction,fresh)?
+    assert offer.text("outcome") == "REQUIRE_HUMAN_APPROVAL" && t.all("charge").is_empty() &&
+        t.all("action").len() == 2
+}
+
+test "unrepresentable local discovery cannot complete or replace a ready action and correction succeeds" {
+    let t = agent_fixture()?
+    t.who = Principal { actor:"runner",tenant:"acme",role:.Worker }
+    let lookup = field("agent_execution_id",t.all("execution")[0].text("id"))
+    lookup.set("idempotency_key","graph")
+    lookup.put("mcp_tool_name",AgentTool.Discover)
+    lookup.put("tool_input",ActionInput { target_uris:["sid:db"] })
+    let query = commit_test(mut t,.EvaluateAgentAction,lookup)?.only("agent_action_id")
+    let action_id = query.require("agent_action_id")?
+    let deep = impact_notes_service("sid:cfs:app","production",std.json.MAX_DEPTH-1)
+    impact_legacy_context(mut t,[deep])?
+    let before = t.get("action",action_id)?
+    let refused = try commit_test(mut t,.ClaimAgentAction,query)
+    assert refused is .Err(e) && e.status == 400
+    let initial = t.get("action",action_id)?
+    assert initial.ordered() == before.ordered() && initial.text("status") == "READY" &&
+        !initial.has("impact") && !initial.has("lease_hash")
+    t.who.role = .Admin
+    let shallow = impact_notes_service("sid:cfs:app","production",0)
+    let _ = commit_test(mut t,.IngestAssertions,field<Vec<Doc>>("assertions",[shallow]))?
+    t.who.role = .Worker
+    let result = commit_test(mut t,.ClaimAgentAction,query)?
+    let done = result.child("action")
+    let stored = t.get("action",action_id)?
+    assert result.flag("has_action") && !result.has("lease") && done.text("status") == "SUCCEEDED" &&
+        stored.text("status") == "SUCCEEDED" &&
+        stored.child("impact").items("subgraph_nodes").len() == 2
+}
+
+test "legacy attributes at the stored policy envelope survive receipt reload and dispatch" {
+    let t = impact_boundary_tx(120)?
+    let raw = impact_depth_raw(120)
+    let targets: Vec<str> = ["sid:db"]
+    let preview = commit_test(mut t,.GetBlastRadius,field<Vec<str>>("target_sid_uris",targets))?
+    assert impact_check_preview(preview.clone(),raw)?
+    let context = commit_test(mut t,.GetServiceSubgraph,field("root_sid_uri","sid:db"))?
+    assert context.read<Vec<Doc>>("nodes")?.len() == 3
+    let q = proposal(t,"sid:db")
+    q.set("idempotency_key","boundary-120")
+    t.who = Principal { actor:"runner",tenant:"acme",role:.Worker }
+    let result = commit_test(mut t,.EvaluateAgentAction,q)?
+    assert result.text("outcome") == "REQUIRE_HUMAN_APPROVAL"
+    let action_id = result.require("agent_action_id")?
+    let approval_id = result.require("approval_request_id")?
+    let action = t.get("action",action_id)?
+    let approval = t.get("approval",approval_id)?
+    assert action.child("policy").ordered() == approval.child("policy").ordered() &&
+        impact_check_policy(action.child("policy"),raw)?
+    impact_reload(mut t)?
+    t.who = Principal { actor:"client",tenant:"acme",role:.Client }
+    let vote = action_voter(t.get("approval",approval_id)?)
+    vote.number("expected_version",approval.num("version"))
+    vote.set("idempotency_key","boundary-client")
+    let first = commit_test(mut t,.DecideApprovalRequest,vote)?
+    assert !first.flag("quorum_fully_satisfied")
+    impact_reload(mut t)?
+    assert impact_receipt_policy_holds(t,raw)?
+    t.who = Principal { actor:"operator",tenant:"acme",role:.Operator }
+    let pending = t.get("approval",approval_id)?
+    let second_vote = action_voter(pending)
+    second_vote.number("expected_version",pending.num("version"))
+    second_vote.set("idempotency_key","boundary-operator")
+    let approved = commit_test(mut t,.DecideApprovalRequest,second_vote)?
+    assert approved.flag("quorum_fully_satisfied")
+    impact_reload(mut t)?
+    assert impact_receipt_policy_holds(t,raw)?
+    let ready = t.get("action",action_id)?
+    assert ready.text("status") == "READY" && ready.child("policy").ordered() == action.child("policy").ordered() &&
+        impact_check_policy(ready.child("policy"),raw)?
+    t.who = Principal { actor:"runner",tenant:"acme",role:.Worker }
+    let claimed = commit_test(mut t,.ClaimAgentAction,action_claim(t))?
+    assert claimed.flag("has_action") && claimed.has("lease")
+    let leased = t.get("action",action_id)?
+    assert leased.text("status") == "LEASED" && leased.child("policy").ordered() == action.child("policy").ordered() &&
+        impact_check_policy(leased.child("policy"),raw)?
+}
+
+test "one past stored policy envelope rejects before writes and corrected key succeeds" {
+    let t = impact_boundary_tx(121)?
+    let raw = impact_depth_raw(121)
+    let targets: Vec<str> = ["sid:db"]
+    let preview = commit_test(mut t,.GetBlastRadius,field<Vec<str>>("target_sid_uris",targets))?
+    assert impact_check_preview(preview,raw)?
+    let context = commit_test(mut t,.GetServiceSubgraph,field("root_sid_uri","sid:db"))?
+    assert context.read<Vec<Doc>>("nodes")?.len() == 3
+    let q = proposal(t,"sid:db")
+    q.set("idempotency_key","boundary-121")
+    t.who = Principal { actor:"runner",tenant:"acme",role:.Worker }
+    let before = std.json.encode(t.data)
+    let rejected = try commit_test(mut t,.EvaluateAgentAction,q.clone())
+    assert rejected is .Err(e) && e.status == 400 &&
+        std.json.encode(t.data) == before && t.all("action").is_empty() &&
+        t.all("charge").is_empty() && t.all("approval").is_empty() && t.data.receipts.is_empty()
+    let shallow_db = evidence_node("sid:db","RESOURCE")
+    let shallow_prod = impact_deep_service("sid:cfs:app","production","silver",true,0)
+    let shallow_stage = impact_deep_service("sid:cfs:stage","staging","bronze",false,0)
+    impact_legacy_context(mut t,[shallow_db,shallow_prod,shallow_stage])?
+    let accepted = commit_test(mut t,.EvaluateAgentAction,q)?
+    assert accepted.text("outcome") == "REQUIRE_HUMAN_APPROVAL" &&
+        t.all("action").len() == 1 && t.all("approval").len() == 1 && t.all("charge").is_empty()
+}
+
+test "parseable historical arrays keep service ids while undecodable rows reject impact" {
+    let t = impact_boundary_tx(std.json.MAX_DEPTH - 1)?
+    let raw = impact_depth_raw(std.json.MAX_DEPTH - 1)
+    let projected = project(t)?
+    let node = projected.nodes.get_view("sid:cfs:app") ?? fail missing("node")
+    assert node.child("properties").value("business_criticality").encode() == raw
+    let work = field("primary_resource_uri","sid:db")
+    impact(t,mut work)?
+    let impacted = work.strings("impacted_cfs_uris")
+    impacted.sort()
+    assert impacted == ["sid:cfs:app","sid:cfs:stage"]
+    let targets: Vec<str> = ["sid:db"]
+    let graph = try commit_test(mut t,.GetBlastRadius,field<Vec<str>>("target_sid_uris",targets.clone()))
+    let context = try commit_test(mut t,.GetServiceSubgraph,field("root_sid_uri","sid:db"))
+    assert graph is .Err(g) && g.status == 400 && context is .Err(c) && c.status == 400
+
+    let unavailable = impact_boundary_tx(std.json.MAX_DEPTH)?
+    let before = std.json.encode(unavailable.data)
+    let projected_bad = try project(unavailable)
+    let graph_bad = try commit_test(mut unavailable,.GetBlastRadius,field<Vec<str>>("target_sid_uris",targets.clone()))
+    let context_bad = try commit_test(mut unavailable,.GetServiceSubgraph,field("root_sid_uri","sid:db"))
+    let lookup = proposal(unavailable,"sid:db")
+    lookup.set("idempotency_key","unavailable-128")
+    unavailable.who = Principal { actor:"runner",tenant:"acme",role:.Worker }
+    let proposal_bad = try commit_test(mut unavailable,.EvaluateAgentAction,lookup)
+    assert projected_bad is .Err(p) && p.status == 400 &&
+        graph_bad is .Err(g) && g.status == 400 &&
+        context_bad is .Err(c) && c.status == 400 &&
+        proposal_bad is .Err(e) && e.status == 400
+    assert std.json.encode(unavailable.data) == before && unavailable.all("action").is_empty() &&
+        unavailable.all("approval").is_empty() && unavailable.data.receipts.is_empty()
+}
+
+test "historical projected node reads bound visible responses, reopen and unchanged state" {
+    for n in [0u64,124u64,125u64,126u64,127u64,128u64] {
+        assert impact_node_case(n)?
+    }
+}
+
+test "a remote lease requires the complete preview even when only non-policy notes are deep" {
+    for n in [124u64,125u64] {
+        let t = agent_fixture()?
+        let admin = t.who.clone()
+        let id = approved_action(mut t)?.require("agent_action_id")?
+        let worker = t.who.clone()
+        let original = t.get("action",id)?
+        let vote = t.all("approval")[0].ordered()
+        t.who = admin
+        impact_legacy_row(mut t,impact_notes_service("sid:cfs:app","production",n))?
+        impact_reload(mut t)?
+        let graph = try commit_test(mut t,.GetBlastRadius,field<Vec<str>>("target_sid_uris",["sid:db"]))
+        t.who = worker
+        let pins = action_claim(t)
+        let claim = commit_test(mut t,.ClaimAgentAction,pins)?
+        if n == 124 {
+            assert graph.is_ok() && claim.flag("has_action") && claim.has("lease")
+        } else {
+            assert graph is .Err(e) && e.status == 400
+            assert !claim.flag("has_action") && !claim.has("lease")
+            let cancelled = t.get("action",id)?
+            assert cancelled.text("status") == "CANCELLED" && !cancelled.has("lease_hash")
+            assert cancelled.child("policy").ordered() == original.child("policy").ordered()
+            assert t.all("approval")[0].ordered() == vote
+        }
+    }
+}
+
+test "malformed and non-object historical observations block impact until the source corrects them" {
+    for bad in ["{","[]","null","\"text\"","true","1"] {
+        let t = agent_fixture()?
+        let admin = t.who.clone()
+        let row = evidence_node("sid:cfs:app","CUSTOMER_FACING_SERVICE")
+        row.set("attributes_json",bad)
+        impact_legacy_row(mut t,row)?
+        impact_reload(mut t)?
+        let before = std.json.encode(t.data)
+        let graph = field<Vec<str>>("target_sid_uris",["sid:db"])
+        assert (try project(t)) is .Err(e) && e.status == 400
+        assert refused_command(mut t,.GetBlastRadius,graph,400)
+        let q = proposal(t,"sid:db")
+        q.set("idempotency_key","reconsider")
+        t.who = Principal { actor:"runner",role:.Worker,tenant:"acme" }
+        assert refused_command(mut t,.EvaluateAgentAction,q,400)
+        assert std.json.encode(t.data) == before
+        t.who = admin
+        row.set("attributes_json",r#"{"environment":"production","notes":"repaired"}"#)
+        let _ = commit_test(mut t,.IngestAssertions,field<Vec<Doc>>("assertions",[row]))?
+        impact_reload(mut t)?
+        let result = commit_test(mut t,.GetBlastRadius,graph)?
+        let app = impact_node(result.items("subgraph_nodes"),"sid:cfs:app") ?? fail missing("app")
+        assert app.child("properties").text("notes") == "repaired"
+        t.who = Principal { actor:"runner",role:.Worker,tenant:"acme" }
+        assert commit_test(mut t,.EvaluateAgentAction,q)?.text("outcome") == "REQUIRE_HUMAN_APPROVAL"
+    }
+}
