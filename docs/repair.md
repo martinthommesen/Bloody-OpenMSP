@@ -27,6 +27,8 @@ send=$(jq -c '{actor:"OWNER",at:101,action:"APPLY",dispatch,delivery:"LOST"}' <<
 
 The [worker](../adapters/database/repair.blood) commits the reservation before the simulated call and checks it again under the writer lock. Only the reserving invocation can send. A restart never resumes a reservation, even if the interruption came before the call. In that case the attempt is spent but the supplier has zero calls. Preserve the file and investigate; no record means no confirmation.
 
+If SQLite cannot confirm a commit (`503 commit_unknown`), stop writers and inspect with `./openmsp rehearse-repair "$trial"`. Do not resend: even the result may already be on disk. `503 repair_held` means the reservation committed but the result did not. In either case keep the original exercise for reconciliation. `503 store_busy` means this invocation could not write; check status once the other writer finishes.
+
 Here the controller applied the change and dropped its reply. Expect `reserved_at: 101`, `supplier_calls: 1`, `RECONCILE_EFFECT`, no confirmed revision and no successful recovery. Try the same dispatch in this synthetic drill only: `./openmsp rehearse-repair "$trial" "$send"` must exit nonzero. Read status again. The hold and call count are unchanged. Do not use a missing reply to infer failure or to reverse.
 
 ```sh
