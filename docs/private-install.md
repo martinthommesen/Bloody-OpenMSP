@@ -1,5 +1,7 @@
 # Keep a private workspace across restarts
 
+**Installing on a clean Linux host?** [Run the single-server guide](deployment/single-server.md) with two selected, staged builds. It checks the installed files, times a real loopback restart, upgrade and rollback and shows how to reopen the verified copy. The source-build exercise below uses one executable, not a release selection or a measured upgrade.
+
 Use this Linux walkthrough to create a synthetic company, exchange a ticket and recover it on the same computer. The [demo](workspace.md#compare-two-companies) resets when you stop it. Here, River requests help and Ada administers Acme. Their ticket and reply stay in an encrypted database on disk.
 
 Use one private account on a trusted local computer, called `acme-lab` here. Start with the [source build](../README.md#build) in the checkout root, Bash, GNU coreutils, a memory-backed `/dev/shm` and a local browser. Stop the demo and leave port 3000 free. Keep workers and remote access off.
