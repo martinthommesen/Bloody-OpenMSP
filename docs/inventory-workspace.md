@@ -24,6 +24,8 @@ Open **History** and inspect an accepted report for exact source keys. History r
 3. Review the complete plan, give a reason and select **Save installation**. The form carries the unfinished plan. Navigating away discards the draft. Only the final [save](reference/inventory.md#setexpectedinventory) writes a new installation. If another operator changes it first, reopen the current plan and review your changes again.
 4. Collect a new report acquired in a **later second**. An earlier or same-second report stays in history without confirming this installation.
 
+**Keyboard and refresh.** Pressing Enter in a text field leaves the draft unchanged. To remove a position, move to its **Remove** button and activate it. After a preview or error, the workspace **Refresh** link reopens the saved installation for this company and source. Refresh discards unsaved changes.
+
 **Correct a rejected position.** The error links back to the unit search, keys and reason. An invalid entry keeps both pages, the staged plan, the reason and the selected unit if its revision is still listed. Correct the keys and choose **Add position**, or choose **Discard pending position** to clear just the selection and both keys. Discard keeps your mapped positions, search, pages and reason. Check the plan before choosing **Save installation**.
 
 **Find units** applies any edited filters and returns to the first page. Paging through units moves focus to the new range. If the unit or page changed, use **Find units** and confirm its current placement before selecting again. A unit transferred away cannot be added here. The draft stays on the original site. If the installation changed, reopen it to review the latest plan.
