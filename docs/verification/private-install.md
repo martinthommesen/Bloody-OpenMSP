@@ -2,6 +2,29 @@
 
 The [operator guide](../deployment/single-server.md) and [driver](../../evidence/private-install/rehearse.py) exercised the **installed** Linux executables, not the demo, a development wrapper or a simulated listener. One synthetic company, one requester, one administrator, one incident, no workers or remote traffic. The proposed times were met for this tiny local drill. They are not staffing, durability or service commitments.
 
+## Measure the optional process exercise
+
+The [process exercise](../deployment/single-server.md#optional-process-exercise)
+starts after the four closed copies agree and the refusal checks pass. Its
+`process_exercise.seconds` is separate from `seconds.total`. Record the two
+build selections and the original and post-edit checkpoints. Keep the raw
+report private.
+
+| Clock, in seconds | Start and end |
+| --- | --- |
+| `application.accepted_to_matching_replay_seconds` | From Ada’s accepted reply through process loss to the identical retry response on the surviving listener. The subsequent read and restore are checked separately. |
+| `store_path.outage_exercise_seconds` | From the last ready observation through the unavailable-path checks and first successful readiness probe after return. |
+| `store_path.restore_to_ready_seconds` | From the start of the directory restore through that successful probe. |
+| `workers.first_progress_to_all_verified_seconds` | From the first worker’s progress report through process loss, independent restarts and reads of all three completed orders. |
+
+Record the observed revisions, worker per order, restart changes and readiness
+sequence alongside the times. The application edit adds one retry receipt.
+The three local order steps have separate applied receipts in `GetOrderJournal`.
+The worker claim has no command retry receipt. A duplicate local step or
+changed idle checkpoint fails the exercise. An interrupted or refused run has
+no passing report. None of these intervals measures staff time, continuous
+traffic interruption, external delivery or recovery of a shared database.
+
 ## Which builds can exchange a closed copy?
 
 The original measured pair predates [indexed traces](../store-formats.md#check-an-existing-installation). **Do not use either historical build to open a current installation.** The [separate logical transfer exercise](store-format.md) is not a compatible replacement or a migration command.

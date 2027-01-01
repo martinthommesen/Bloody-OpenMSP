@@ -4,6 +4,8 @@ import argparse
 import json
 import os
 import re
+import select
+import signal
 import shutil
 import socket
 import stat
@@ -18,6 +20,8 @@ from time import monotonic, sleep
 from uuid import UUID
 
 ADDRESS = ("127.0.0.1", 3000)
+STANDBY = ("127.0.0.1", 3001)
+WORKER = "Check local worker progress, order revisions and the verified backup. Do not replay orders."
 FORMAT = "openmsp/v25/aes-256-gcm"
 TITLE = "Lost access at reception"
 PRIVATE = "Use a canonical, owner-only directory (0700), regular files (0600) and executable (0700)."
@@ -86,9 +90,10 @@ class Release:
         except (OSError, subprocess.TimeoutExpired):
             raise Stop(action)
         if refusal:
-            need(result.returncode == 1 and not result.stdout and
-                 json.loads(result.stderr)["status"] == refusal, STORE)
-            return
+            need(result.returncode == 1 and not result.stdout, STORE)
+            fault = json.loads(result.stderr)
+            need(fault["status"] == refusal, STORE)
+            return fault
         need(result.returncode == 0 and not result.stderr, action)
         return result.stdout
 
@@ -117,7 +122,7 @@ class Release:
         need(report["snapshot_id"] == checkpoint and report["format"] == FORMAT, STORE)
 
 
-def loopback(pid):
+def loopback(pid, address):
     proc = Path("/proc") / str(pid)
     sockets = set()
     for entry in (proc / "fd").iterdir():
@@ -131,11 +136,11 @@ def loopback(pid):
             row = line.split()
             if row[3] == "0A" and f"socket:[{row[9]}]" in sockets:
                 listeners.append(row[1])
-    return listeners == [f"0100007F:{ADDRESS[1]:04X}"]
+    return listeners == [f"0100007F:{address[1]:04X}"]
 
 
-def request(route, body=None, token=None):
-    conn = HTTPConnection(*ADDRESS, timeout=5)
+def request(route, body=None, token=None, *, address=ADDRESS, expected=200):
+    conn = HTTPConnection(*address, timeout=5)
     try:
         if body is None:
             conn.request("GET", route)
@@ -143,7 +148,7 @@ def request(route, body=None, token=None):
             conn.request("POST", "/rpc/" + route, json.dumps(body),
                          {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
         response = conn.getresponse()
-        need(response.status == 200, STORE)
+        need(response.status == expected, STORE)
         data = response.read()
         if body is not None:
             return json.loads(data)["work_item"]
@@ -151,31 +156,39 @@ def request(route, body=None, token=None):
         conn.close()
 
 
+def stop(child):
+    if child.poll() is None:
+        child.terminate()
+    try:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+        raise Stop("Shutdown timed out. Check all connections and SQLite sidecars.")
+
+
 @contextmanager
-def serving(build, db, keys):
+def serving(build, db, keys, address=ADDRESS, *, lose=False):
     env = environment(db, keys)
     env["OPENMSP_KEYS"] = json.dumps({
         key(keys, "ada"): {"actor": "ada", "tenant": "acme", "role": "admin"},
         key(keys, "river"): {"actor": "river", "tenant": "acme", "role": "requester"},
     })
-    child = subprocess.Popen(build.command("serve", str(ADDRESS[1])), cwd=build.path, env=env,
+    child = subprocess.Popen(build.command("serve", str(address[1])), cwd=build.path, env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = monotonic() + 10
-        while not loopback(child.pid):
+        while not loopback(child.pid, address):
             need(child.poll() is None and monotonic() < deadline, LISTENER)
             sleep(0.01)
-        request("/readyz")
+        request("/readyz", address=address)
         yield
         need(child.poll() is None, LISTENER)
-    finally:
-        child.terminate()
-        try:
-            child.wait(timeout=5)
-        except subprocess.TimeoutExpired:
+        if lose:
             child.kill()
-            child.wait()
-            raise Stop("Shutdown timed out. Check all connections and SQLite sidecars.")
+            need(child.wait(timeout=5) == -signal.SIGKILL, LISTENER)
+    finally:
+        stop(child)
 
 
 def read_incident(keys, ticket):
@@ -211,7 +224,7 @@ def confirm(pauses, step, message):
         pauses[step] = round(monotonic() - start, 3)
 
 
-def preflight(parent, old, new, pauses):
+def preflight(parent, old, new, pauses, processes):
     need(sys.platform == "linux" and os.uname().machine == "x86_64" and os.geteuid() != 0,
          "Use an unprivileged account on the selected Linux x86-64 host.")
     need(not any(name.startswith("OPENMSP_") for name in os.environ), "Start a clean shell without OpenMSP settings.")
@@ -219,17 +232,19 @@ def preflight(parent, old, new, pauses):
     need(all(os.access("/proc/self/net/" + table, os.R_OK) for table in ["tcp", "tcp6"]), LISTENER)
     private(parent, 0o700, directory=True)
     need(not any(parent.iterdir()), "Preserve this directory. Select a fresh, empty private lab parent.")
-    need(shutil.disk_usage(parent).free >= 64 * 1024**2, "Check the intended local mount; provide 64 MiB free for this drill.")
+    space = 128 if processes else 64
+    need(shutil.disk_usage(parent).free >= space * 1024**2, f"Check the local mount and allow {space} MiB free.")
     need(any(line.split()[1:3] == ["/dev/shm", "tmpfs"] for line in Path("/proc/mounts").read_text().splitlines()),
          "Provide a private memory-backed /dev/shm for the temporary keys.")
     old.check()
     new.check()
     confirm(pauses, "install", "Confirm the new volume, separate key storage and isolated listener.")
-    with socket.socket() as probe:
-        try:
-            probe.bind(ADDRESS)
-        except OSError:
-            raise Stop(LISTENER)
+    for address in [ADDRESS, STANDBY] if processes else [ADDRESS]:
+        with socket.socket() as probe:
+            try:
+                probe.bind(address)
+            except OSError:
+                raise Stop(f"Reserve 127.0.0.1:{address[1]} in the isolated lab and retry.")
 
 
 def install(parent, old):
@@ -258,10 +273,175 @@ def install(parent, old):
     return live, keys, ticket
 
 
-def rehearse(parent, old, new, pauses):
+def exercise_application(build, db, keys, ticket):
+    before = build.store(db, keys, "verify-store")
+    title = "Reception badge still unavailable"
+    edit = {"work_item_id": ticket, "title": title, "expected_version": 2, "idempotency_key": "reception-edit"}
+    with serving(build, db, keys, STANDBY):
+        with serving(build, db, keys, lose=True):
+            accepted = request("UpdateWorkItem", edit, key(keys, "ada"))
+            need((accepted["id"], accepted["version"], accepted["title"]) == (ticket, 3, title), STORE)
+            last = monotonic()
+        replay = request("UpdateWorkItem", edit, key(keys, "ada"), address=STANDBY)
+        need(replay == accepted, STORE)
+        matched = monotonic()
+        latest = request("GetWorkItem", {"id_or_display_key": "INC-1"}, key(keys, "river"), address=STANDBY)
+        need((latest["id"], latest["version"], latest["title"]) == (ticket, 3, title), STORE)
+    after = build.store(db, keys, "verify-store")
+    need(after["receipts"] == before["receipts"] + 1 and after["snapshot_id"] != before["snapshot_id"], STORE)
+    changed = closed(db)
+    restored = copy(db, "after-edit", changed)
+    build.verify(restored, keys, after["snapshot_id"])
+    with serving(build, restored, keys):
+        replayed = request("UpdateWorkItem", edit, key(keys, "ada"))
+        recovered = request("GetWorkItem", {"id_or_display_key": "INC-1"}, key(keys, "river"))
+        need(replayed == accepted and (recovered["id"], recovered["version"], recovered["title"]) == (ticket, 3, title),
+             STORE)
+    need(closed(restored) == changed and closed(db) == changed, STORE)
+    return {"accepted_revision": accepted["version"], "restored_revision": recovered["version"],
+            "additional_receipts": after["receipts"] - before["receipts"], "snapshot_id": after["snapshot_id"],
+            "accepted_to_matching_replay_seconds": round(matched - last, 3)}
+
+
+def exercise_dependency(build, db, keys, checkpoint, image):
+    # Only this private copy is in use. No workers, other clients or SQLite sidecars.
+    held = db.parent.with_name("offline")
+    need(not os.path.lexists(held) and closed(db) == image, STORE)
+    with serving(build, db, keys):
+        last = monotonic()
+        db.parent.rename(held)
+        request("/readyz", expected=503)
+        request("/livez")
+        fault = build.run("status", env=environment(db, keys), refusal=503)
+        need(fault["code"] == "store_missing", STORE)
+        need(not os.path.lexists(db.parent) and closed(held / db.name) == image, STORE)
+        returning = monotonic()
+        held.rename(db.parent)
+        request("/readyz")
+        ready = monotonic()
+        build.verify(db, keys, checkpoint)
+    need(closed(db) == image, STORE)
+    return {"liveness": 200, "readiness": [200, 503, 200], "status_error": fault["code"], "unchanged": True,
+            "outage_exercise_seconds": round(ready - last, 3), "restore_to_ready_seconds": round(ready - returning, 3)}
+
+
+@contextmanager
+def order_worker(build, db, keys, actor, lose=False):
+    profile = db.parent.parent / (actor + ".json")
+    with profile.open("x") as handle:
+        json.dump({"tenant_id": "acme", "actor": actor, "orders": True, "timers": False, "actions": False,
+                   "interval_ms": 60000, "max_per_cycle": 1}, handle)
+    child = subprocess.Popen(build.command("worker", str(profile)), cwd=build.path, env=environment(db, keys),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        yield child
+        need(child.poll() is None, WORKER)
+        if lose:
+            child.kill()
+            need(child.wait(timeout=5) == -signal.SIGKILL, WORKER)
+    finally:
+        stop(child)
+        child.stdout.close()
+
+
+def first_cycle(child):
+    data = bytearray()
+    until = monotonic() + 20
+    while not data.endswith(b"\n"):
+        remaining = until - monotonic()
+        need(remaining > 0 and select.select([child.stdout], [], [], remaining)[0], WORKER)
+        chunk = os.read(child.stdout.fileno(), 8192)
+        need(chunk and len(data) + len(chunk) <= 8192, WORKER)
+        data.extend(chunk)
+    return checked_cycle(json.loads(data), 1)
+
+
+def checked_cycle(cycle, expected):
+    need(cycle["tenant_id"] == "acme" and cycle["supplier_handoffs"] == []
+         and type(cycle["order_changes"]) is int and cycle["order_changes"] == expected, WORKER)
+    for field, value in cycle.items():
+        if field not in ("tenant_id", "supplier_handoffs", "order_changes"):
+            need(type(value) is int and value == 0, WORKER)
+    return expected
+
+
+def exercise_workers(build, db, keys):
+    def call(method, **fields):
+        return build.store(db, keys, "call", method, json.dumps({"tenant_id": "acme", **fields}))
+
+    def completed():
+        results = {}
+        for display, identity in orders.items():
+            item = call("GetWorkItem", id_or_display_key=display)["work_item"]
+            need(item["id"] == identity and item["tenant_id"] == "acme", WORKER)
+            journal = call("GetOrderJournal", order_work_item_id=display)
+            need(journal["order_version"] == item["version"], WORKER)
+            if item["lifecycle_state"] == "COMPLETED":
+                need(item["version"] == 2 and len(journal["steps"]) == 1, WORKER)
+                step = journal["steps"][0]
+                receipt = step["receipt"]
+                need(step["work_item_id"] == identity and step["direction"] == "apply" and step["phase"] == "published"
+                     and receipt["outcome"] == "applied" and receipt["operation_id"] == step["operation_id"], WORKER)
+                results[display] = (item["version"], step["actor"], step["operation_id"], step["version"])
+            else:
+                need(item["version"] == 1 and not journal["steps"], WORKER)
+        return results
+
+    build.store(db, keys, "call", "ApplyBlueprint", json.dumps({
+        "key": "access.demo", "title": "Trial access", "json_schema": '{"type":"object","properties":{}}',
+        "fulfillment_workflow_name": "recordInventoryWorkflow",
+    }))
+    orders = {}
+    for number in range(1, 4):
+        item = call("CreateWorkItem", title=f"Access {number}", kind="SERVICE_ORDER",
+                    order_items=[{"item_code": f"trial{number}", "blueprint_id": "access.demo",
+                                  "order_action": "ADD"}])["work_item"]
+        need(item["display_key"] == f"ORD-{number}" and item["version"] == 1, WORKER)
+        orders[item["display_key"]] = item["id"]
+    need(len(set(orders.values())) == 3 and not completed(), WORKER)
+    before = build.store(db, keys, "verify-store")
+    with order_worker(build, db, keys, "worker-one", lose=True) as one:
+        counts = [first_cycle(one)]
+        last = monotonic()
+    partial = completed()
+    need(len(partial) == 1 and next(iter(partial.values()))[1] == "worker-one", WORKER)
+    with order_worker(build, db, keys, "worker-two") as two, order_worker(build, db, keys, "worker-three") as three:
+        counts.extend([first_cycle(two), first_cycle(three)])
+    done = completed()
+    elapsed = monotonic() - last
+    need(len(done) == 3 and partial.items() <= done.items(), WORKER)
+    owners = {order: row[1] for order, row in done.items()}
+    need(set(owners.values()) == {"worker-one", "worker-two", "worker-three"}, WORKER)
+    need(len({row[2] for row in done.values()}) == 3, WORKER)
+    after = build.store(db, keys, "verify-store")
+    need(after["receipts"] == before["receipts"] and after["snapshot_id"] != before["snapshot_id"], WORKER)
+    idle = build.store(db, keys, "worker", str(db.parent.parent / "worker-one.json"), "--once")
+    need(checked_cycle(idle, 0) == 0 and completed() == done, WORKER)
+    build.verify(db, keys, after["snapshot_id"])
+    return {"completed_revisions": {order: row[0] for order, row in done.items()}, "worker_by_order": owners,
+            "progress_per_worker": counts, "published_local_receipts": len(done), "restart_changes": idle["order_changes"],
+            "first_progress_to_all_verified_seconds": round(elapsed, 3), "snapshot_id": after["snapshot_id"]}
+
+
+def exercise_processes(build, backup, keys, ticket, checkpoint, image):
+    def fresh(name):
+        db = copy(backup, name, image)
+        build.verify(db, keys, checkpoint)
+        return db
+
+    start = monotonic()
+    pair = exercise_application(build, fresh("pair"), keys, ticket)
+    dependency = exercise_dependency(build, fresh("dependency"), keys, checkpoint, image)
+    workers = exercise_workers(build, fresh("workers"), keys)
+    need(closed(backup) == image, STORE)
+    return {"application": pair, "store_path": dependency, "workers": workers,
+            "seconds": round(monotonic() - start, 3)}
+
+
+def rehearse(parent, old, new, pauses, processes):
     start = monotonic()
     os.umask(0o077)
-    preflight(parent, old, new, pauses)
+    preflight(parent, old, new, pauses, processes)
     live, keys, ticket = install(parent, old)
     with serving(old, live, keys):
         installed = read_incident(keys, ticket)
@@ -303,11 +483,15 @@ def rehearse(parent, old, new, pauses):
         "recovery": returned - upgraded_read, "recovery_downtime": returned - last_read,
         "original_to_return": returned - original_read, "total": monotonic() - start,
     }
-    print(json.dumps({
+    report = {
         "old_manifest": old.pin, "new_manifest": new.pin, "incident": ticket, "revision": 2,
         "snapshot_id": checkpoint, "closed_sha256": image, "prompt_seconds": pauses,
         "seconds": {name: round(value, 3) for name, value in seconds.items()},
-    }, indent=2))
+    }
+    if processes:
+        report["process_exercise"] = exercise_processes(new, backup, keys, ticket, checkpoint, image)
+        need(all(closed(db) == image for db in [live, backup, upgraded, restored]), STORE)
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
@@ -316,9 +500,11 @@ if __name__ == "__main__":
     for name in ["old", "new"]:
         parser.add_argument("--" + name, nargs=4, required=True, metavar=("PATH", "COMMIT", "EXE_SHA", "MANIFEST_SHA"))
     parser.add_argument("--attended", action="store_true")
+    parser.add_argument("--processes", action="store_true",
+                        help="Also stop disposable application and worker processes and disconnect a lab copy.")
     args = parser.parse_args()
     try:
-        rehearse(args.parent, Release(*args.old), Release(*args.new), {} if args.attended else None)
+        rehearse(args.parent, Release(*args.old), Release(*args.new), {} if args.attended else None, args.processes)
     except (Stop, OSError, ValueError, LookupError, TypeError, EOFError, HTTPException,
             subprocess.SubprocessError, KeyboardInterrupt) as error:
         print("Stopped. Preserve the lab.", error if isinstance(error, Stop) else
