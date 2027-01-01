@@ -1,0 +1,189 @@
+namespace openmsp
+
+priv fn trace_delivery(report: Doc,branch: CarrierBranch) -> Doc fails { Fault } {
+    for row in report.items("deliveries") {
+        if row.text("site_id") == branch.site && row.text("service_id") == branch.delivery.text("id") { return row.clone() }
+    }
+    fail missing("exposed delivery")
+}
+
+priv fn trace_control(mut t: Tx,base: DecisionFixture,carrier: Doc,failed: u64) -> CarrierControl
+    needs { std.sys.Fs,std.test.Asserts } fails { Fault } {
+    let terms = carrier_input("carrier_contract")?
+    let supplier = terms.child("supplier_agreement")
+    let rule = carrier_terms(mut t,base,period_april()?,supplier.require("clause_id")?)?
+    let standing = rule.child("standing")
+    standing.merge(supplier,"standing_reference standing_version file_before maximum_minor")
+    rule.put("standing",standing)
+    rule.set("boundary",terms.child("customer_agreement").require("duty")?)
+    let warehouse = carrier_branch(mut t,base,base.activation.office.outside,"warehouse",carrier,rule)?
+    let store = carrier_period(mut t,base.site,base.activation.delivery,base.activation.primary,decision_buyer(),rule,carrier)?
+    let site = site_fixture(mut t,"","clinic")?
+    let clinic = carrier_branch(mut t,base,site,"clinic",carrier,rule)?
+    let branches: Vec<CarrierBranch> = [warehouse.clone(),store.clone(),clinic.clone()]
+    for b in branches {
+        let target = ResponseFixture { site:b.site.clone(),service:b.delivery.clone(),monitor:b.monitor.clone(),node:carrier.clone() }
+        let _ = enroll_response(mut t,target)?
+        let policy = action_configuration(target)
+        policy.number("handover_version",t.get("site_readiness",b.site)?.num("version"))
+        let _ = apply_reviewed_policy(mut t,policy)?
+    }
+    t.now = failed
+    let _ = monitor_sample(mut t,warehouse.monitor,"DECLARED",true)?
+    let _ = monitor_sample(mut t,store.monitor,"DECLARED",false)?
+    let _ = assess_response(mut t)?
+    t.now += 3600
+    for b in branches { let _ = monitor_sample(mut t,b.monitor,"DECLARED",true)? }
+    t.now += 1
+    for b in branches { let _ = monitor_sample(mut t,b.monitor,"DECLARED",true)? }
+    let _ = assess_response(mut t)?
+    let early = scoped_call(mut t,"GetOutageTimeline",incident_query(carrier,failed))?.child("timeline")
+    assert early.items("deliveries").len() == 3 && early.flag("resource")
+    for b in branches {
+        let row = trace_delivery(early,b)?
+        assert row.ordered().contains("RECOVERED")
+        assert !row.items("periods")[0].has("selected") && row.items("periods")[0].items("remedies").is_empty()
+    }
+    let sites = carrier_input("carrier_network")?.read<Vec<Doc>>("sites")?
+    let c = CarrierControl {
+        branches,sites:sites.slice(0,3),meter:carrier_input("operator_stream")?,witness:carrier_input("witness_stream")?,
+        variation:Doc {},expected:carrier_input("expected_answers")?.read<Doc>("expected_by_site")?
+    }
+    for source in [c.meter.clone(),c.witness.clone()] {
+        for code in ["warehouse","store"] {
+            let b = controlled_branch(c,code)?
+            let event = carrier_message(source,code)?
+            t.who = if event.text("action") == "SubmitPeriodWitness" { b.witness.clone() } else { agreement_owner() }
+            t.now = event.time("received_at")?
+            let _ = period_request(mut t,b.site,b.period,event.require("action")?,carrier_observation(event))?
+        }
+    }
+    carrier_review(mut t,c,false)?
+    let first = c.meter.items("supplier_claim_attempts")[0]
+    t.now = first.time("at")?
+    let claim = decision_request(mut t,warehouse.site,warehouse.period,first.child("input"))?
+    let reply = scoped_call(mut t,"ProposePeriodRemedy",claim)?
+    assert scoped_call(mut t,"ProposePeriodRemedy",claim)?.ordered() == reply.ordered()
+    let duplicate = decision_request(mut t,store.site,store.period,first.child("input"))?
+    assert refused_command(mut t,.ProposePeriodRemedy,duplicate,409)
+    c
+}
+
+priv fn trace_correction(mut t: Tx,d: DecisionFixture,store: CarrierBranch,bill: Doc)
+    needs { std.test.Asserts } fails { Fault } {
+    t.who = decision_financier()
+    let choice = credit_export(mut t,d,store.period,bill)?
+    let _ = scoped_call(mut t,"AuthorizeDecisionExport",choice)?
+    let credit = decision_get(mut t,store.site,store.period)?.items("finance")[0]
+    let early = decision_request(mut t,d.site,store.period,decision_confirmation(credit,"SETTLE","bank/early",t.now))?
+    assert refused_command(mut t,.RecordDecisionSettlement,early,409)
+    let receipt = decision_confirmation(credit,"ACCEPT","offline/credit",t.now)
+    let _ = period_request(mut t,d.site,store.period,"RecordDecisionReceipt",receipt)?
+    t.who = period_owner()
+    let reduction = field("proposal_id",credit.require("id")?)
+    reduction.number("amount_minor",1000)
+    reduction.number("source_version",1)
+    reduction.set("reason","Revised customer allowance")
+    reduction.set("evidence_reference","offline/correction")
+    let proposed = period_request(mut t,d.site,store.period,"ProposeDecisionAdjustment",reduction)?
+    t.who = store.buyer.clone()
+    let vote = field("proposal_id",proposed.items("finance")[1].require("id")?)
+    vote.set("decision","APPROVE")
+    vote.set("reason","Reviewed the proposed correction")
+    let _ = period_request(mut t,d.site,store.period,"DecideDecisionAdjustment",vote)?
+    t.who = decision_financier()
+}
+
+priv fn trace_settlement(base: Tx,query: Doc,warehouse: CarrierBranch,store: CarrierBranch)
+    needs { std.test.Asserts } fails { Fault } {
+    let t = base.clone()
+    let id = decision_get(mut t,warehouse.site,warehouse.period)?.items("finance")[0].require("id")?
+    let approved = period_request(mut t,warehouse.site,warehouse.period,"AuthorizeDecisionExport",finance_permission(id,3500))?
+    let item = approved.items("finance")[0]
+    let ack = decision_confirmation(item,"ACCEPT","offline/supplier-ack",t.now)
+    let _ = period_request(mut t,warehouse.site,warehouse.period,"RecordDecisionReceipt",ack)?
+    let receipt = decision_confirmation(item,"SETTLE","offline/supplier-settlement",t.now)
+    let bad = receipt.clone()
+    bad.number("amount_minor",3499)
+    let wrong = decision_request(mut t,warehouse.site,warehouse.period,bad)?
+    assert refused_command(mut t,.RecordDecisionSettlement,wrong,409)
+    let accepted = scoped_call(mut t,"GetOutageTimeline",query)?.child("timeline")
+    assert !trace_delivery(accepted,warehouse)?.items("periods")[0].items("remedies")[0].flag("settlement_recorded")
+    let _ = period_request(mut t,warehouse.site,warehouse.period,"RecordDecisionSettlement",receipt)?
+    let settled = scoped_call(mut t,"GetOutageTimeline",query)?.child("timeline")
+    let claim = trace_delivery(settled,warehouse)?.items("periods")[0].items("remedies")[0]
+    assert claim.flag("settlement_recorded") && claim.items("receipts")[1].text("external_reference") == "offline/supplier-settlement"
+    assert !trace_delivery(settled,store)?.ordered().contains("SETTLED")
+    let later = query.clone()
+    later.number("at",query.num("at")+1)
+    assert !scoped_call(mut t,"GetOutageTimeline",later)?.ordered().contains("SUPPLIER_CLAIM")
+}
+
+test "the carrier timeline reopens twice with one shared proposal, one reviewed bill line and no settlement" {
+    provide { std.sys.Host } {
+        let t = period_base()
+        let d = period_fixture(mut t)?
+        let carrier = t.find("service_resource","monitor_id",d.activation.primary)?
+        let at = carrier_input("carrier_network")?.child("carrier_resource").time("failure_starts_at")?
+        let c = trace_control(mut t,d,carrier,at)?
+        let store = controlled_branch(c,"store")?
+        let warehouse = controlled_branch(c,"warehouse")?
+        let clinic = controlled_branch(c,"clinic")?
+        let query = incident_query(carrier,at)
+        t.who = agreement_owner()
+        let proposed = scoped_call(mut t,"GetOutageTimeline",query)?.child("timeline")
+        let original = trace_delivery(proposed,store)?.items("periods")[0].items("remedies")[0]
+        assert original.text("status") == "PROPOSED" && original.num("amount_minor") == 10000 && !original.has("line")
+        let bill = april_statement(mut t,d)?
+        trace_correction(mut t,d,store,bill)?
+        trace_settlement(t,query,warehouse,store)?
+        t.who = period_owner()
+        let support = scoped_call(mut t,"GetOutageTimeline",query)?.child("timeline")
+        assert support.items("deliveries").len() == 3 && support.ordered().contains("PERMISSION")
+        for hidden in ["carrier-break-14","supplier","remedies","reserved_minor","offline/credit",bill.text("id")] {
+            assert !support.ordered().contains(hidden)
+        }
+        t.who = trial_tx().who
+        assert refused_command(mut t,.GetOutageTimeline,query,403)
+        let company = scoped_call(mut t,"GetOutageTimeline",incident_query(store.delivery,at))?.child("timeline")
+        assert company.items("deliveries").len() == 1 && !company.ordered().contains("supplier") && !company.ordered().contains("remedies")
+        let dir = std.r#test.TempDir.with_prefix("outage-timeline")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+            let s = transport_fixture(dir.join("trial.db")?)?
+            flush_segment_fixture(s.path,t.data)?
+            let before = std.json.encode(reopen_segment_fixture(s.path,.Complete)?)
+            let report = test_owner(s,.GetOutageTimeline,query)?.child("timeline")
+            for _ in 0..2 {
+                let again = test_owner(s,.GetOutageTimeline,query)?.child("timeline")
+                assert again.ordered() == report.ordered()
+                assert std.json.encode(reopen_segment_fixture(s.path,.Complete)?) == before
+            }
+            let lost = trace_delivery(report,store)?
+            let period = lost.items("periods")[0]
+            assert lost.child("revised").text("status") == "FAILED"
+            assert period.child("selected").num("unavailable") == 60 && period.child("selected").text("availability") == "99.8611%"
+            assert period.child("reported_loss").num("start") == at && period.child("reported_loss").num("end") == at+3600
+            assert lost.items("cases").len() == 1 && lost.items("cases")[0].text("lifecycle_state") == "RESOLVED"
+            assert !lost.items("cases")[0].items("supplier").is_empty() && !lost.ordered().contains("INBOX_NOTICE")
+            assert lost.ordered().contains("\"notice_allowed\":false") && lost.ordered().contains("\"case_allowed\":true")
+            let credit = period.items("remedies")[0]
+            let correction = period.items("remedies")[1]
+            assert credit.text("id") == original.text("id") && credit.text("status") == "ACCEPTED" && !credit.flag("settlement_recorded")
+            assert credit.child("line").text("bill_id") == bill.text("id") && credit.child("line").num("line_number") == 1
+            assert credit.child("line").text("digest") == bill.text("digest") && credit.child("line").num("reserved_minor") == 10000
+            assert correction.text("parent_id") == credit.text("id") && correction.flag("buyer_approved") && correction.num("amount_minor") == 1000
+            let protected = trace_delivery(report,warehouse)?
+            let claim = protected.items("periods")[0].items("remedies")[0]
+            assert protected.child("revised").text("status") == "REDUNDANCY_LOST" && protected.items("cases").is_empty()
+            assert claim.text("event_id") == "carrier-break-14" && claim.num("amount_minor") == 3500 && claim.text("status") == "PROPOSED"
+            assert report.ordered().split("SUPPLIER_CLAIM").len() == 2 && !report.ordered().contains("SETTLED")
+            let unknown = trace_delivery(report,clinic)?
+            assert unknown.child("revised").text("status") == "UNKNOWN" && !unknown.items("checks").is_empty()
+            assert unknown.items("periods")[0].text("status") == "UNRESOLVED" && !unknown.items("periods")[0].has("selected")
+            assert t.get("site_bill",bill.text("id"))?.ordered() == bill.ordered()
+            trace_download(s,warehouse,store,clinic,carrier,at)?
+        }
+    }
+}
