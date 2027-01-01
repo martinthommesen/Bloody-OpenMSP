@@ -31,10 +31,14 @@ The [encrypted index](../../adapters/database/postgres/credit_projection.blood) 
 | --- | --- |
 | Identity, both paths | Two sites and six site grants. Admission also accounts for subjects and users and rejects deleted identities. |
 | Credit terms | 29 rows: the current decision and two bills; subscription, order, offering, two plans, two blueprints and work item; two deliveries, two resources, two monitors, two series, activation and its index; team, knowledge, onboarding, readiness, two parties, agreement and revision. This is a bounded superset, not a claim that every command needs all 29. |
-| Stock | Two units, purchase and receiving evidence. The supported mutation assigns one unit from stock; it does not relocate it. A terms selection with equipment-bound resources also loads and authenticates stock so a working device is not reported as missing. A separate rollback-only comparison checks the live monitor result against v25. |
+| Stock | Two units, purchase and receiving evidence. The supported mutation assigns a unit from stock; it does not install or relocate it. At import, seal whether a resource binds equipment or the decision site has an installed unit. Either condition requires the stock group with terms. |
 | Additional lookups | A write looks up its keyed reply. A history read loads only the requested event revisions, newest first, at most 12. A balance read derives the reservation from the decision and frozen bill line, not a copy of the balance. |
 
 The whole dependency set is limited to 64 selected current records, one service period and one customer credit. The fixture selects 41. Only the team named by the signed topology can establish this period's reviewer. Unknown dependencies, unsupported routes and oversized selections stop qualification rather than truncating the result. The initial import and complete readback still walk **all** records. This is not a general index for arbitrary service graphs.
+
+The owner can list assets and service resources across the company or filter by site. Compare both lists to v25 in full and in two one-item pages, including continuation tokens. A nonexistent site yields no assets. A missing site on a decision read or a stock assignment still fails with 400. The domain applies its own scope rules to each list.
+
+Two rollback-only sources check why stock matters. A live, monitored device must report `UNAFFECTED`, not `UNKNOWN`. Separately, install the second unit at the decision site without binding it to a resource. The handover no longer covers the installation. The decision must show `current=false` and the original approval must return 409 without a receipt, journal entry or reservation. Both checks compare with v25 and require an unchanged source and empty target after disconnect.
 
 ## Compare the outcomes
 
@@ -46,17 +50,19 @@ The whole dependency set is limited to 64 selected current records, one service 
 
 ## Measurement boundary
 
+Whole-session counters include the successful connection identity query, its one row and the text bytes of all eight verified fields. The byte count depends on the client name. A two-row query returning eight text bytes checks the difference from the post-connect baseline separately.
+
 `CREDIT_STALE` and `CREDIT_APPROVE` count actual in-transaction queries, returned rows and text field bytes, including qualification, authority, the source header, checkpoint and SQL `RETURNING` fields. They exclude connection identity, `BEGIN`, `COMMIT`, measurement queries, tenant setup and full inventory checks. `scans` and `fetches` are PostgreSQL's transaction-local `seq_tup_read` and `idx_tup_fetch` for the record leaves only. `sealed` sums the new encrypted values for changed rows, not index, wire, WAL or disk bytes. `blocked_ns` times the independent connection and West command between two observations of the lock wait. It is not total wait time. The two companies must occupy distinct hash partitions. No fairness or same-partition progress claim follows.
 
 One Linux x86-64 sweep with Blood 0.0.23 gave the following counts on **both** sealed versions. Values separated by a slash are **stale / approved**. Each added team contributes a current record, row-order slot and journal entry. The owner counted 339, 387 and 531 records after both companies committed. All six runs restarted the server and reconciled the same two receipts.
 
 | Extra Acme teams | Queries | Returned rows | Returned bytes | Sequential / index tuples, stale | Sequential / index tuples, approved | Changed sealed bytes |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 47 / 55 | 46 / 54 | 59,578 / 60,090 | 0 / 43 | 0 / 45 | 0 / 24,372 |
-| 16 | 47 / 55 | 46 / 54 | 59,582 / 60,094 | 0 / 43 | 0 / 45 | 0 / 24,380 |
-| 64 | 47 / 55 | 46 / 54 | 59,582 / 60,094 | 0 / 43 | 0 / 45 | 0 / 24,380 |
+| 0 | 47 / 55 | 46 / 54 | 59,626 / 60,138 | 0 / 43 | 0 / 45 | 0 / 24,396 |
+| 16 | 47 / 55 | 46 / 54 | 59,630 / 60,142 | 0 / 43 | 0 / 45 | 0 / 24,404 |
+| 64 | 47 / 55 | 46 / 54 | 59,638 / 60,150 | 0 / 43 | 0 / 45 | 0 / 24,408 |
 
-Approval changed eight records: six inserts and two updates, with no deletes. The stale command changed none. Adding 64 teams cost no extra query, tuple or write. Both commands returned four more bytes and approval wrote eight more sealed bytes. The observed West intervals while the rival waited were 35.2, 50.6 and 52.8 ms on 17.12 and 24.9, 48.0 and 26.5 ms on 18.7, in table order. These single observations on a shared development host are not latency percentiles or a growth trend.
+Approval changed eight records: six inserts and two updates, with no deletes. The stale command changed none. Adding 64 teams cost no extra query, tuple or write. Both commands returned 12 more bytes and approval wrote 12 more sealed bytes. The observed West intervals while the rival waited were 62.6, 73.9 and 22.3 ms on 17.12 and 36.7, 29.5 and 43.0 ms on 18.7, in table order. These single observations on a shared development host are not latency percentiles or a growth trend.
 
 ## Evidence and limits
 
