@@ -69,30 +69,34 @@ For each of **revocation, service revision, order approval and transfer confirma
 
 On a fresh run, require one `BUSINESS_ORDER_READ` line after the four group counters. The [comparison](../../tests/postgres/business_live.blood) opens the same approved order as the provider owner immediately before and after the existing three-byte upload. Each read runs in a separate read-only transaction, checks its complete v25 reply at the corresponding journal position and verifies an unchanged company inventory. The upload runs once. These two additional reads are outside the group totals.
 
-Require `extra_queries=0 extra_rows=0`. The line reports the shared query and result-row counts per read and the two returned byte counts (`before_bytes` and `after_bytes`). The checkpoint still contains the file addresses, so returned bytes can grow. Record both counts on each PostgreSQL release before drawing conclusions. The paired measurements are pending. This comparison covers one upload and leaves other order, inventory and authority dependencies in place.
+Require `extra_queries=0 extra_rows=0`. The line reports the shared query and result-row counts per read and the two returned byte counts (`before_bytes` and `after_bytes`). The checkpoint still contains the file addresses, so returned bytes can grow. In each of the six fresh runs, each read issued 19 queries and returned 19 rows, before and after the upload. Returned field bytes rose from 17,588 to 17,712 (+124). This comparison covers one upload and leaves other order, inventory and authority dependencies in place.
 
 The counters cover 39 Acme calls: 19 committed changes, 10 successful reads and 10 expected refusals. They include in-transaction qualification, header, authority, checkpoint, selected rows and SQL results. They exclude connection setup, `BEGIN`, `COMMIT`, full import and readback, census queries, forced rollback attempts, rivals, West, subject checks and recovery calls. `rows` and `bytes` count returned rows and text field bytes. `scans` and `fetches` count transaction-local sequential and index tuples on the record leaves. `sealed` counts new encrypted values of changed rows, not wire, index, WAL or disk bytes.
 
-The following Blood 0.0.23 Linux x86-64 measurements on **both** versions used the earlier fixture that registered West’s first site before transfer. Repeat the sweep with the smaller source header, new company digest and separate file selection before comparing bytes or wait times. Byte columns show **0 or 16 / 64** extra unrelated Acme teams. All other counts were unchanged. No sequential record tuples or deletes were observed.
+The [measured tree](https://github.com/martinthommesen/Bloody-OpenMSP/commit/1053786593a3232c75c4e9c0f54305a89235f7a0) used Blood 0.0.23 native development builds on Linux x86-64. [Six observations](../../evidence/record-business/observations.txt) cover PostgreSQL 18.7 followed by 17.12, each with 0, 16 and 64 unrelated Acme teams in that order. Each case used a fresh private cluster and reopened it once. The network-disabled runner had limits of three CPUs and 10 GiB of memory on a shared four-CPU host. Another local rehearsal ran concurrently. There was no cache flush or warm-up.
+
+West began with only a provider directory entry. All six cases passed first-site recovery, five rollbacks, four writer races and five lost commit replies, followed by replay and authority checks after restart. The counts below agree across both versions. The byte columns show **0 or 16 / 64** unrelated teams. The adapter observed no sequential record tuples or deletes.
+
+An earlier 64-team reopen exceeded the native test runner’s 30-second limit. Each aggregate business case now allows 120 seconds. The 480-second stage budget and the database transaction, statement and lock deadlines did not change. A separate interrupted sweep ran out of local disk. Both incomplete runs are excluded from the table.
 
 | Group | Calls / writes / refused | Queries | Rows | Index tuples | Inserts / updates | Returned bytes | Changed sealed bytes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Access | 6 / 2 / 3 | 84 | 81 | 52 | 8 / 3 | 46,117 / 46,117 | 9,693 / 9,693 |
-| Plant | 12 / 7 / 2 | 275 | 266 | 185 | 42 / 8 | 167,306 / 167,306 | 42,494 / 42,494 |
-| Orders | 10 / 3 / 3 | 229 | 224 | 170 | 19 / 4 | 182,350 / 182,350 | 23,825 / 23,829 |
-| Charges | 11 / 7 / 2 | 255 | 246 | 174 | 37 / 9 | 187,650 / 187,670 | 55,038 / 55,078 |
-| Total | 39 / 19 / 10 | 843 | 817 | 581 | 106 / 24 | 583,423 / 583,443 | 131,050 / 131,094 |
+| Access | 6 / 2 / 3 | 84 | 81 | 52 | 8 / 3 | 48,301 / 48,301 | 10,197 / 10,197 |
+| Plant | 12 / 7 / 2 | 275 | 266 | 185 | 42 / 8 | 172,426 / 172,426 | 44,242 / 44,242 |
+| Orders | 10 / 3 / 3 | 229 | 224 | 170 | 19 / 4 | 185,970 / 185,970 | 24,573 / 24,577 |
+| Charges | 11 / 7 / 2 | 255 | 246 | 174 | 37 / 9 | 192,478 / 192,498 | 56,774 / 56,814 |
+| Total | 39 / 19 / 10 | 843 | 817 | 581 | 106 / 24 | 599,175 / 599,195 | 135,786 / 135,830 |
 
-`blocked_ns` measures only West's connection and command between two observations of the rival's lock wait. The companies occupy distinct hash partitions. These are single observations on a shared host, not total wait times, percentiles or evidence of fairness for companies sharing a partition.
+`blocked_ns` measures only West's connection and command between two observations of the rival's lock wait. The companies occupy distinct hash partitions. These single observations do not establish total wait times, percentiles or fairness for companies sharing a partition.
 
 | PostgreSQL | Extra teams | Access (ms) | Plant (ms) | Orders (ms) | Charges (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 17.12 | 0 | 19.7 | 28.4 | 25.9 | 20.0 |
-| 17.12 | 16 | 27.7 | 25.0 | 22.6 | 24.3 |
-| 17.12 | 64 | 31.6 | 20.6 | 20.4 | 21.9 |
-| 18.7 | 0 | 63.3 | 25.3 | 42.6 | 55.2 |
-| 18.7 | 16 | 57.4 | 29.6 | 31.7 | 55.7 |
-| 18.7 | 64 | 60.7 | 24.2 | 88.3 | 27.0 |
+| 17.12 | 0 | 55.0 | 35.4 | 32.4 | 31.2 |
+| 17.12 | 16 | 35.0 | 35.0 | 48.6 | 59.6 |
+| 17.12 | 64 | 25.3 | 39.2 | 409.0 | 32.8 |
+| 18.7 | 0 | 71.2 | 80.7 | 57.4 | 34.3 |
+| 18.7 | 16 | 280.1 | 40.9 | 65.3 | 47.3 |
+| 18.7 | 64 | 67.0 | 46.0 | 50.5 | 65.2 |
 
 ## What still blocks a wider rollout
 
