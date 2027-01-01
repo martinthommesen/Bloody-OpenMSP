@@ -19,12 +19,24 @@ priv fn request_choice_server() -> Server needs { std.sys.Fs,std.sys.Clock,std.s
     s
 }
 
-priv fn request_choice_body(editor: str,service: str) -> str fails { Fault } {
+priv fn request_choice_body(editor: str,service: str,fields: str = "priority=2&title=Offline+clinic&description_md=Room+3") -> str fails { Fault } {
     let controls = create_controls(editor)?
-    let body = "priority=2&title=Offline+clinic&description_md=Room+3"
+    let body = fields.clone()
     for key in controls.fields.keys_view() { append_query(mut body,key,controls.require(key)?) }
     append_query(mut body,"impacted_cfs_uri",service)
     body
+}
+
+priv fn service_page_button(editor: str,label: str) -> str fails { Fault } {
+    for part in editor.split("<button ") {
+        let button = part.split("</button>")[0]
+        if !button.ends_with(">$label") { continue }
+        let tag = " ${button.split(">")[0]}"
+        assert rendered_attribute(tag,"type")? == "submit" && tag.contains(" formnovalidate")
+        assert rendered_attribute(tag,"name")? == "service_offset" && !tag.contains("formaction")
+        return rendered_attribute(tag,"value")?
+    }
+    fail missing(label)
 }
 
 test "requesters can select the last subscribed service in both forms and save it once" {
@@ -43,13 +55,18 @@ test "requesters can select the last subscribed service in both forms and save i
             let cookie = form_cookie(http.call_req(form_request("/login","persona=requester")))?
             for path in ["/app/new?tenant=northstar",WEB_NEW] {
                 let first = create_editor(visit(path,cookie).body_text()?)?
-                assert first.contains("Next services") && !first.contains(last) && first.contains("offset=25")
+                assert !first.contains(last) && service_page_button(first,"Next services")? == "25"
                 assert !first.contains("private context") && !first.contains("sid:unavailable")
                 let editor = create_editor(visit("$path&offset=25",cookie).body_text()?)?
                 assert editor.contains(last) && editor.contains("Previous services") && !editor.contains("Next services")
                 assert editor.contains("Clinic &lt;A&gt; &amp; B")
                 let past = create_editor(visit("$path&offset=50",cookie).body_text()?)?
-                assert past.contains("First page of services")
+                assert service_page_button(past,"First page of services")? == "0"
+                let empty = request_choice_body(first,"","priority=3&title=&description_md=")?
+                let more = http.call_req(form_request("/app/new","$empty&service_offset=25",cookie))
+                let next_form = create_editor(more.body_text()?)?
+                assert more.status == 200 && next_form.contains(last) && service_page_button(next_form,"Previous services")? == "0"
+                assert create_controls(first)?.ordered() == create_controls(next_form)?.ordered()
                 let body = request_choice_body(editor,last)?
                 let response = http.call_req(form_request("/app/new",body,cookie))
                 assert response.status == 303
@@ -60,6 +77,74 @@ test "requesters can select the last subscribed service in both forms and save i
             let expected = [last]
             for ticket in work { assert ticket.strings("impacted_cfs_uris") == expected }
         }
+    }
+}
+
+priv fn replacement_service_draft(s: Server,path: str)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,http.App } fails { Fault,std.Malformed } {
+    let cookie = form_cookie(http.call_req(form_request("/login","persona=requester")))?
+    let editor = create_editor(visit(path,cookie).body_text()?)?
+    let selected = "sid:clinic:1"
+    assert editor.contains("value=\"$selected\"")
+    let customer = evidence_node("sid:customer","PARTY")
+    let old = evidence_edge(customer,"SUBSCRIBES_TO",evidence_node(selected,"CUSTOMER_FACING_SERVICE"))
+    old.set("assertion_kind","EDGE_RETIRE")
+    let next = evidence_node("sid:clinic:z","CUSTOMER_FACING_SERVICE")
+    let alternate = evidence_edge(customer,"SUBSCRIBES_TO",next)
+    let _ = sample_command(s,.IngestAssertions,field<Vec<Doc>>("assertions",[old,next,alternate]))?
+    let services = sample_command(s,.ListPortalServices,Doc {})?.items("services")
+    assert services.len() == 26
+    let last = services[25].require("sid_uri")?
+    let before = inspect_store(s.path,s.secret,"")?
+    let fields = "priority=2&title=Offline+%3Cclinic%3E&description_md=Room+3+%26+4"
+    let response = http.call_req(form_request("/app/new",request_choice_body(editor,selected,fields)?,cookie))
+    assert response.status == 403
+    let draft = create_editor(response.body_text()?)?
+    assert !draft.contains("value=\"$selected\"") && !draft.contains("value=\"$last\"")
+    let offset = service_page_button(draft,"Next services")?
+    let browse = "${request_choice_body(draft,"",fields)?}&service_offset=$offset"
+    let other = form_cookie(http.call_req(form_request("/login","persona=requester")))?
+    let denied_page = http.call_req(form_request("/app/new",browse,other))
+    assert denied_page.status == 403 && !denied_page.body_text()?.contains("Offline")
+    assert !visit(path,other).body_text()?.contains("Room 3")
+    let second = http.call_req(form_request("/app/new",browse,cookie))
+    assert second.status == 200 && second.header("Cache-Control") == .Some("no-store")
+    let page = second.body_text()?
+    let replacement = create_editor(page)?
+    assert replacement.contains("value=\"$last\"") && !replacement.contains("value=\"$selected\"")
+    let corrected = request_choice_body(replacement,last,fields)?
+    for form in [draft,replacement] {
+        assert form.contains("value=\"Offline &lt;clinic&gt;\"") && form.contains(">Room 3 &amp; 4</textarea>")
+        assert form.contains("value=\"2\" selected") && create_controls(form)?.ordered() == create_controls(editor)?.ordered()
+    }
+    for link in page.split("<a ") {
+        let target = link.split(">")[0]
+        assert !target.contains("Offline") && !target.contains("Room")
+    }
+    assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+    let saved = http.call_req(form_request("/app/new",corrected,cookie))
+    assert saved.status == 303
+    assert http.call_req(form_request("/app/new",corrected,cookie)).header("Location") == saved.header("Location")
+    let tickets = sample_command(s,.ListWorkItems,Doc {})?.items("work_items")
+    assert tickets.len() == 1 && tickets[0].strings("impacted_cfs_uris") == [last]
+    assert inspect_store(s.path,s.secret,"")?.receipts == before.receipts+1
+}
+
+test "ordinary form keeps rejected service draft through page two" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(614)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = request_choice_server()?
+        provide { Web(s.clone()) } { replacement_service_draft(s,"/app/new?tenant=northstar")? }
+    }
+}
+
+test "Blood Web form keeps rejected service draft through page two" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(615)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = request_choice_server()?
+        provide { Web(s.clone()) } { replacement_service_draft(s,WEB_NEW)? }
     }
 }
 

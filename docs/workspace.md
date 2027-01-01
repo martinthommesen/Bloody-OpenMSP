@@ -70,7 +70,7 @@ Choose a suggested assignee or confirm the exact ID if it falls outside the list
 
 ## Ask for help before submitting
 
-In **New request**, choose **Affected service** if you know which service failed. Browse the service pages before entering a title and details: changing pages clears the form. If a service is withdrawn before you submit, the workspace keeps your draft so you can choose another service or submit without one.
+In **New request**, choose **Affected service** if you know which service failed. **Next services** and **Previous services** keep your title, description and priority without saving or sending the ticket. Choose the service on the page you submit. If a service is withdrawn, you can browse for a replacement or submit without one. Leaving the form discards the draft.
 
 When reopening an incident, give a visible reason. The form identifies who can read it. A rejected edit retains your draft, but you must confirm any new assignee outside the suggestions again.
 
