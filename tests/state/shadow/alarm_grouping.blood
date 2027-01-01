@@ -1,0 +1,154 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct AlarmGroupingModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AlarmRelation { Shared, Independent, StaleLink, StaleSource, StaleRoot, Boundary, ActiveRepair, ExpiredRepair }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RootPaging { Immediate, Late, Absent }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CustomerLabel { SameIncident, SecondFault, Unresolved }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AlarmGroupingCase {
+    priv relation: AlarmRelation = .Shared
+    priv paging: RootPaging = .Immediate
+    priv label: CustomerLabel = .SameIncident
+    priv reverse: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AlarmGroupingEdit { Relation(AlarmRelation), Paging(RootPaging), Label(CustomerLabel), Reverse }
+
+impl verify.Named<AlarmGroupingEdit> for AlarmGroupingModel {
+    fn action_name(_m: Self,a: AlarmGroupingEdit) -> str { std.text.show(a) }
+}
+
+priv fn grouping_trace(s: AlarmGroupingCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let team = pager_team(mut t)?
+    let _ = pager_policy(mut t,team.require("id")?,true)?
+    let start = t.now
+    let root = evidence_node("sid:carrier","RESOURCE",if s.relation == .StaleRoot { 2 } else { 600 })
+    let child = evidence_node("sid:child","RESOURCE",if s.relation == .StaleSource { 2 } else { 600 })
+    let rows: Vec<Doc> = [root.clone(),child.clone()]
+    if s.relation != .Independent {
+        rows.push(evidence_edge(child,"DEPENDS_ON",root,if s.relation == .StaleLink { 2 } else { 600 }))
+    }
+    record_incident_context(mut t,rows)?
+    if s.relation is .ActiveRepair | .ExpiredRepair {
+        let window = storage_window(start,"sid:child")
+        if s.relation == .ExpiredRepair { window.number("ends_at",start+6) }
+        let _ = book_repair(mut t,window)?
+    }
+    let standby = commit_test(mut t,.IngestAlarm,disk_issue("sid:standby","backup"))?.child("alarm").require("id")?
+    let backup = grouping_label("standby",start,[standby])
+    backup.evidence_class = .ProtectedBackup
+    let q = disk_issue("sid:carrier","carrier")
+    if s.paging != .Immediate { q.set("perceived_severity","WARNING") }
+    let carrier = commit_test(mut t,.IngestAlarm,q)?.child("alarm").require("id")?
+    t.now = start + (if s.relation == .Boundary { 10u64 } else { 4u64 })
+    let signal = disk_issue("sid:child","branch")
+    let branch = commit_test(mut t,.IngestAlarm,signal)?.child("alarm").require("id")?
+    if s.relation == .ExpiredRepair {
+        t.now = start+6
+        let repeated = commit_test(mut t,.IngestAlarm,signal)?
+        if !repeated.flag("deduplicated") || repeated.child("alarm").text("id") != branch { return false }
+    }
+    if s.paging == .Late {
+        t.now = start+12
+        q.set("perceived_severity","MAJOR")
+        let _ = commit_test(mut t,.IngestAlarm,q)?
+    }
+    t.now = start+15
+    let labels: Vec<openmsp.shadow.ExpectedImpact> = [grouping_label("carrier",start,[carrier]),backup]
+    if s.label == .SameIncident { labels[0].alarm_ids.push(branch) }
+    else {
+        let extra = grouping_label("branch",start,[branch])
+        if s.label == .Unresolved { extra.evidence_class = .Unknown }
+        labels.push(extra)
+    }
+    if s.reverse {
+        labels[0].alarm_ids.reverse()
+        labels.reverse()
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    }
+    let report = read_grouping(mut t,grouping_query(start,t.now,labels,10))?
+    let expected_reason: openmsp.shadow.GroupReason = match s.relation {
+        .Shared => .SharedDependency
+        .Independent => .NoSharedAlarmedDependency
+        .StaleLink | .StaleRoot => .StaleDependency
+        .StaleSource => .StaleSource
+        .Boundary => .OutsideGroupingWindow
+        .ActiveRepair => .MaintenanceActive
+        .ExpiredRepair => .MaintenanceExpired
+    }
+    let member = grouping_member(report,"sid:child")?
+    let root_paged = s.paging != .Absent
+    let child_paged = s.relation != .ActiveRepair
+    let grouped = s.relation == .Shared
+    let kept = child_paged && !grouped
+    if member.reason != expected_reason || report.groups.len() != (if grouped { 2 } else { 3 }) ||
+        member.pages.len() != (if child_paged { 1 } else { 0 }) || (child_paged && member.pages[0].retained != kept) { return false }
+    let same = s.label == .SameIncident
+    let separate = s.label == .SecondFault
+    let delayed = grouped && same && s.paging == .Late
+    let duplicate = grouped && same && s.paging == .Immediate
+    if report.suppressed_duplicates != (if duplicate { 1 } else { 0 }) ||
+        report.proposed.delayed_impacts != (if delayed { 1 } else { 0 }) { return false }
+    for proposed in [false,true] {
+        let lane = if proposed { report.proposed } else { report.baseline }
+        let child_found = if proposed { kept } else { child_paged }
+        let primary_found = root_paged || (same && child_found)
+        let found = (if primary_found { 1u64 } else { 0 }) + (if separate && child_found { 1u64 } else { 0 })
+        let expected: u64 = if separate { 2 } else { 1 }
+        let pages = 1u64 + (if root_paged { 1u64 } else { 0 }) + (if child_found { 1u64 } else { 0 })
+        if lane.pages != pages || lane.confirmed_impacts != found || lane.missed_impacts != expected-found ||
+            lane.unnecessary_pages != (if same && root_paged && child_found { 2 } else { 1 }) ||
+            lane.unresolved_pages != (if s.label == .Unresolved && child_found { 1 } else { 0 }) { return false }
+    }
+    let reason: openmsp.shadow.ReductionReason = if report.proposed.missed_impacts > 0 { .MissedImpact }
+        else if delayed { .DelayedImpact }
+        else if grouped && s.label == .Unresolved { .UnresolvedEvidence }
+        else { .Evaluated }
+    let reduction = report.reduction
+    if reduction.reason != reason { return false }
+    if delayed && grouping_impact(report,"carrier")?.delay_secs != 8 { return false }
+    if reason != .Evaluated { return reduction.observed_bps.is_none() && reduction.meets_hypothesis.is_none() }
+    reduction.observed_bps == .Some(if duplicate { 5000 } else { 0 }) && reduction.meets_hypothesis == .Some(false)
+}
+
+impl verify.Model<AlarmGroupingCase,AlarmGroupingEdit> for AlarmGroupingModel {
+    fn init(_m: Self,mut out: Vec<AlarmGroupingCase>) { out.push(AlarmGroupingCase {}) }
+    fn actions(_m: Self,_s: AlarmGroupingCase,mut out: Vec<AlarmGroupingEdit>) {
+        for value in AlarmRelation.values() { out.push(.Relation(value)) }
+        for value in RootPaging.values() { out.push(.Paging(value)) }
+        for value in CustomerLabel.values() { out.push(.Label(value)) }
+        out.push(.Reverse)
+    }
+    fn step(_m: Self,s: AlarmGroupingCase,a: AlarmGroupingEdit) -> Option<AlarmGroupingCase> {
+        let next = s
+        match a {
+            .Relation(value) => next.relation = value
+            .Paging(value) => next.paging = value
+            .Label(value) => next.label = value
+            .Reverse => next.reverse = !s.reverse
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AlarmGroupingCase,mut errors: Vec<verify.FailureId>) {
+        if !(grouping_trace(s) ?? false) {
+            errors.push(verify.FailureId.invariant("AlarmGrouping",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: shadow grouping scores independent impact and keeps every page and case unchanged" {
+    let spec = verify.spec<AlarmGroupingModel,AlarmGroupingCase,AlarmGroupingEdit>(AlarmGroupingModel {})
+    let run = spec.try_explore(.{ name:"AlarmGrouping",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 144 && run.space.generated_edges() == 2160
+}
