@@ -51,6 +51,35 @@ For the requester, two results from five indexed files require five metadata vis
 
 `FilePages` requires exhaustive `Proved` with 168 states and 2,184 transitions. It crosses three audiences, seven identities, public or private work, one or two rows per page and a partition serialization round trip. Each case compares visible IDs, counts, exact pending ownership, signed downloads and unchanged state across the pages. Jumping to each visible ID must reproduce its page. The fixture has four files. Concurrent changes and real browser sessions are outside the model. Separate tests follow rendered workspace links, retry a later upload, retain both positions after deletion and recover from missing or hidden targets.
 
+## Restore a file on an installed desk
+
+Run the [file exercise](../../evidence/private-install/files.py) with its sibling [installation helper](../../evidence/private-install/rehearse.py) from the same reviewed checkout. Select one [staged Linux build](../deployment/native.md) independently. Use the [single-server lab prerequisites](../deployment/single-server.md#1-receive-two-selected-builds), including Python 3.11 or later, a private memory-backed `/dev/shm`, an unused loopback port 3000 and an unprivileged account. Keep network access and port forwarding off. Use an empty environment apart from trusted system paths. Never point the lab at a real store.
+
+Set `volume` to an absolute private directory on a disposable local filesystem with 64 MiB free. Supply the canonical stage path, exact source commit, executable SHA-256 and independently selected manifest SHA-256. The launcher creates two synthetic companies with different incidents that both display as `INC-1` and name River as requester. It uses the installed CLI and the same HTTP routes as the workspace.
+
+```bash
+set -euo pipefail
+umask 077
+lab=$(mktemp -d "${volume:?select the lab volume}/files.XXXXXXXX")
+printf 'Private lab %s\n' "$lab"
+python3 -I -B evidence/private-install/files.py "$lab" \
+  --stage "${STAGE:?}" "${REVISION:?}" "${EXE_SHA:?}" "${MANIFEST_SHA:?}"
+```
+
+Require exit zero and both final confirmations. Check each handoff before using the result.
+
+| Observation | Recovery decision |
+| --- | --- |
+| River uploads a 63,488-byte log to Acme. An identical retry succeeds and a changed retry returns 409. One verified file is visible. Neither retry changes the checkpoint recorded after the first upload. | Retain the file and its receipt with the database. A conflicting retry needs investigation. |
+| River receives 403 for West both before and after recovery. West's incident stays at version 1 with no files. | Compare company and persistent incident IDs. The same ticket number and requester can appear at another company. |
+| Responses require `no-store`. Ada receives 403 for River's link and can use her own link for the same bytes. A ninth requester session receives 429 without displacing the first. | Use the current audience and sign in under the correct account. A cached page or another person's link cannot grant access. |
+| The stopped writer's backup passes the post-upload checkpoint. The restored copy rejects the earlier checkpoint and passes the selected one. | Keep the original, backup and restored files separate. Hold traffic if their closed bytes, ticket, attachment ID, uploader, digest or checkpoint disagree. |
+| After restart all nine old session handles receive 401 for the file. River signs in again and a new page provides a working download. | Recreate sessions from current authority. A restart can discard the session pool without discarding the file. |
+
+On 1 January 2027 the optimized [Linux amd64 build](https://github.com/martinthommesen/Bloody-OpenMSP/commit/0a0f04ec17e9c38dc6c845b3b16157765577e5d4) passed in a disconnected Debian 13 container. The executable SHA-256 was `3204bd94e20e0c5befde458fc896a8ab14fa993cec0d4b26d0ecf6f6108af95d` and the manifest SHA-256 was `9439d3574b7fcd36ef2ed8632bdc03dfef8277ed70e0b09e52a06535f4e63c80`. GNU time reported 23.71 seconds and 32,372 KiB peak RSS for one invocation of the script. This excludes provisioning, building and operator effort. It exercises local storage only. A remote object service or shared session store requires separate qualification.
+
+On failure preserve the private lab and key directory for inspection. Never initialize over a rejected copy. Follow [store recovery](../store-recovery.md) for the matching build and key. After reconciliation retire only this disposable lab and its separate temporary keys.
+
 ## Exercise the checks
 
 ```sh
