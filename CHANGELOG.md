@@ -98,8 +98,8 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Changed
 
-- **Service decision queue.** Overdue actions appear first across all matching decisions. The review page explains who can act, the deadline and what is holding up the decision. ([#630](https://github.com/martinthommesen/Bloody-OpenMSP/issues/630))
 - **Work item files.** Uploads reserve space against work item and company limits. Follow the file links to browse eight at a time. The new [file index](docs/attachments.md#store-compatibility) requires a matching store. ([#612](https://github.com/martinthommesen/Bloody-OpenMSP/issues/612))
+- **Service decision queue.** Overdue actions appear first across all matching decisions. The review page explains who can act, the deadline and what is holding up the decision. ([#630](https://github.com/martinthommesen/Bloody-OpenMSP/issues/630))
 - **Release packages.** Packagers must add `BLOOD-WEB-NOTICE.txt` for the bundled Blood Web notice to native releases, OCI build contexts and Windows artifact layouts; staging and verification check it without creating a Windows archive.
 - **Build dependencies.** Both packages now use Blood’s verification library only for tests. The [dependency guide](docs/verification/dependencies.md) explains the remaining HTTP process grant and how to check a monitor across three server processes. ([#615](https://github.com/martinthommesen/Bloody-OpenMSP/issues/615))
 - **Build and recovery checks.** Local checks flag the wrong compiler, missing or changed lockfiles and storage calls outside approved modules. They also verify a restored copy against its checkpoint. CI skips duplicate verification for matching full PR results and caches validated macOS OpenSSL builds from main.
