@@ -34,6 +34,12 @@ The [incident drill](../verification/record-incident.md) reuses the record envel
 
 An unpartitioned trial saw a serialization abort at the supposed winner's commit while another company posted a reply. The incident profile splits the record heap and indexes by a hash of the opaque company scope. These two companies must occupy different partitions; that is not a guarantee for arbitrary companies. Keep serializable isolation, check committed inventory independently and require receipt reconciliation after shutdown and restart. Socket readiness alone establishes no outcome.
 
+## Reserve a reviewed service credit
+
+The [credit comparison](../verification/record-credit.md) adds a separate, opt-in layout. Freeze the admitted identity, commercial and stock selections in the encrypted checkpoint. Rebuild and compare them on full readback. Reject an unknown dependency or oversized selection rather than making a decision from an incomplete set. Authorization, the review token, service relationships and the exact remaining balance must still agree inside the transaction. A decision changes the reservation, not the issued statement.
+
+Commit the current record, immutable event, both journal entries, append order, reply and next generation together. Observation and replay must not submit a missing command. Keep the incident and alarm layouts distinct. This is a bounded comparison with trusted synthetic inputs, not a general directory writer, settlement mechanism or migration route.
+
 ## Protect records
 
 The [schema](../../adapters/database/postgres/schema.sql) separates records from ordered membership. The application role has no database ownership or schema creation rights. Row policies restrict queries to the transaction's selected scopes. The adapter supplies those scopes, so the policies cannot authenticate an end user or protect against an untrusted application role with arbitrary SQL access.

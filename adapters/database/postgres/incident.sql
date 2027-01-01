@@ -5,9 +5,17 @@ BEGIN;
 SELECT pg_catalog.format('CREATE TABLE work.incident_%s PARTITION OF work.records FOR VALUES WITH (MODULUS 16, REMAINDER %s)', n, n)
 FROM pg_catalog.generate_series(0, 15) n
 \gexec
+\if :{?openmsp_credit}
+ALTER POLICY revise_records ON work.records
+    USING (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position','service_decision','asset'))
+    WITH CHECK (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position','service_decision','asset'));
+\set profile 'credit-qualification/1'
+\else
 ALTER POLICY revise_records ON work.records
     USING (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position'))
     WITH CHECK (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position'));
+\set profile 'incident-qualification/1'
+\endif
 
 CREATE VIEW work.incident_catalog AS
 WITH relations AS (
@@ -39,7 +47,7 @@ CREATE TABLE work.incident_install (
 );
 INSERT INTO work.incident_install(layout) SELECT layout FROM work.incident_catalog;
 CREATE VIEW work.incident_layout AS
-    SELECT 'incident-qualification/1'::text AS profile
+    SELECT :'profile'::text AS profile
     FROM work.incident_install JOIN work.incident_catalog USING (layout);
 GRANT SELECT ON work.incident_layout TO openmsp;
 COMMIT;

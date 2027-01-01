@@ -1,0 +1,112 @@
+namespace openmsp
+
+priv fn credit_effects(t: Tx,p: RecordPosition,q: Doc) -> RecordPosition fails { Fault } {
+    let index = p.credit.clone() ?? fail conflict("missing credit projection")
+    let entries = t.data.journal
+    if entries.len() != 2 || !t.changed_peers.is_empty() { fail conflict("unexpected credit effects") }
+    let (family,id) = match t.op {
+        .AuthorizeDecisionExport => ("service_decision",q.require("decision_id")?)
+        .TransitionAsset => ("asset",q.require("asset_id")?)
+        _ => fail conflict("unexpected credit operation")
+    }
+    let update = entries[0].change
+    let append = entries[1].change
+    if update.collection != family || update.entity_id != id || append.collection != "${family}_event" {
+        fail conflict("unexpected credit history")
+    }
+    for entry in entries {
+        let change = entry.change
+        if change.deleted || !matches_recorded_change(t.tenant,change,t.get(change.collection,change.entity_id)?) {
+            fail conflict("credit row differs from history")
+        }
+    }
+    let version = t.get(family,id)?.read<u64>("version")?
+    let event = t.get(append.collection,append.entity_id)?
+    if version < 2 || version-1 != q.read<u64>("expected_version")? || event.num("version") != 1 {
+        fail conflict("unexpected credit revision")
+    }
+    if t.op == .AuthorizeDecisionExport {
+        if append.entity_id != publication_key(id,version) || event.num("revision") != version ||
+            event.child("record").ordered() != t.get(family,id)?.child("record").ordered() {
+            fail conflict("unexpected approval evidence")
+        }
+        index.terms.content = credit_content(t.data,index.terms.paths)?
+    } else {
+        if event.text("asset_id") != id || event.num("asset_version") != version { fail conflict("unexpected asset evidence") }
+        index.stock.content = credit_content(t.data,index.stock.paths)?
+    }
+    let next = p.clone()
+    next.credit = .Some(index)
+    next
+}
+
+priv fn save_credit_effects(mut db: openmsp.postgres.Session,t: Tx,p: RecordPosition,q: Doc,key: str)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let next = credit_effects(t,p,q)?
+    let replies = stage_record_reply(mut db,t,p,.Some(key.clone()))?
+    for i in 0..2 {
+        let change = t.data.journal[i].change
+        let family = change.collection
+        let id = change.entity_id
+        let address = record_location(t.secret,t.tenant,RecordKey { family:family.clone(),id:id.clone() })
+        let row = t.get(family,id)?
+        let previous: Option<u64> = if i == 0 { .Some(q.read<u64>("expected_version")?) } else {
+            append_row_key(mut db,t.secret,t.tenant,p.rows,"$family/$id")?
+            .None
+        }
+        store_record(mut db,t.secret,t.tenant,address,row.num("version"),row,previous)?
+    }
+    save_prefix(mut db,t.secret,t.tenant,next,t.data.journal,1,replies)?
+}
+
+priv fn apply_credit_change(mut t: Tx,p: RecordPosition,q: Doc,move plan: AuthorizedCommand,intent: IncidentIntent)
+    -> (Doc,Option<str>) fails { Fault } {
+    let identity = plan.retry ?? fail invalid("a keyed credit change is required")
+    if t.data.receipts.contains(identity.key) { return (execute_authorized(mut t,q,move plan)?,.None) }
+    if intent != .Submit { fail record_problem(.Uncertain) }
+    if p.sequence > std.u64.MAX-2 { fail conflict("journal exhausted") }
+    let key = identity.key.clone()
+    (execute_authorized(mut t,q,move plan)?,.Some(key))
+}
+
+priv fn process_record_credit(mut db: openmsp.postgres.Session,secret: str,who: Principal,op: Operation,q: Doc,
+    intent: IncidentIntent) -> Doc needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random }
+    fails { Fault,openmsp.postgres.Error } {
+    let tenant = credit_scope(who,op,q)?
+    let write = op.route().writes()
+    let lock = write && intent != .Observe
+    select_record_company(mut db,secret,tenant,!lock,CREDIT_SCHEMA)?
+    let t = Tx { who:who.clone(),op,secret:secret.clone(),tenant:tenant.clone(),now:0 }
+    defer std.text.zeroize(mut t.secret)
+    if lock {
+        let precheck = t.clone()
+        defer std.text.zeroize(mut precheck.secret)
+        let before = record_position(mut db,secret,tenant,false)?
+        let _ = incident_authorization(mut db,mut precheck,before,q)?
+    }
+    let p = record_position(mut db,secret,tenant,lock)?
+    let plan = incident_authorization(mut db,mut t,p,q)?
+    load_credit_command(mut db,mut t,q,p)?
+    if !write { return execute_authorized(mut t,q,move plan)? }
+    let identity = plan.retry ?? fail invalid("a keyed credit change is required")
+    let _ = read_alarm_retry(mut db,mut t,identity.key)?
+    let (result,created) = apply_credit_change(mut t,p,q,move plan,intent)?
+    if created is .Some(key) { save_credit_effects(mut db,t,p,q,key)? }
+    result
+}
+
+priv fn run_record_credit(config: openmsp.postgres.Config,secret: str,who: Principal,op: Operation,q: Doc,
+    intent: IncidentIntent = .Submit) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Env } fails { Fault } {
+    let db = openmsp.postgres.connect(config) catch { e => fail record_problem(e) }
+    let command = try {
+        openmsp.postgres.start(mut db,!op.route().writes() || intent == .Observe) catch { e => fail record_problem(e) }
+        process_record_credit(mut db,secret,who,op,q,intent) catch {
+            Fault { status,code,message } => fail Fault { status,code,message }
+            openmsp.postgres.Error.Conflict(cause) => fail record_problem(.Conflict(cause))
+            openmsp.postgres.Error.Uncertain => fail record_problem(.Uncertain)
+            openmsp.postgres.Error.Failed => fail record_problem(.Failed)
+        }
+    }
+    finish_record_transaction(move db,move command)?
+}

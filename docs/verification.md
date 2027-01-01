@@ -55,6 +55,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Ordered transfer](verification/record-order.md) | Reconcile the frozen source, original order, generations and saved replies. |
 | [Service links and ticket visibility](verification/record-services.md) | Check which tickets remain visible to each actor after restoring a company. |
 | [Issued bills](verification/record-finance.md) | Reconcile the signed amount, history and saved replies across a transfer. |
+| [Credit reservation and inventory](verification/record-credit.md) | Compare approval, stale refusal, stock assignment, concurrent resolution and receipt recovery against v25. |
 | [Database row visibility](verification/record-scope.md) | Check the application role before and after selecting a company and rolling back provisional writes. |
 | [Projected time zones](verification/record-zones.md) | Require the same calendar and roster time zones for fresh commands and retries. |
 | [Sealed field capacity](verification/record-capacity.md) | Reserve space for alarm acknowledgements, nested payloads and delivery leases. |
