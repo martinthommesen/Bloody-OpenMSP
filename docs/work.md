@@ -74,6 +74,8 @@ Omit `expected_membership_id` on first attach. To change a membership, pass the 
 
 Only opt in with `propagate_sanitized_updates` for a shared public update. `BroadcastSwarmUpdate` takes `sanitized_public_message_md` and optional `resolve_all_children`. Check each outcome's status and lifecycle. An opted-out child is skipped. Keep all customer-specific and internal details out of the message. The service rejects email-like content but cannot decide whether a message is appropriate for all tenants.
 
+For a shared disruption with separate customer duties, open **Incident command** on the coordinating ticket. [Hand over command and track updates](incident-command.md) describes the monitored cases, independent notice approvals, worker timers and recovery checks. While coordination is active, membership changes and free-text broadcasts on that master are blocked.
+
 ## Check recent changes during an incident
 
 Run `CorrelateRecentChanges` with an `origin_sid_uri` in the incident tenant. The search starts at the origin and follows only `DEPENDS_ON` and `REALIZED_BY` in both directions. A change linked by `MODIFIED` can explain several symptoms. It occupies one place in the results and lists all matching targets. Treat it as a lead for investigation.
