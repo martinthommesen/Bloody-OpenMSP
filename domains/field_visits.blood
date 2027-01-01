@@ -1,0 +1,188 @@
+namespace openmsp
+
+priv fn visit_conflict() -> Fault {
+    conflict("Review this visit with dispatch. Check the shift and installed unit, then open a new assignment. Do not transfer the photo.")
+}
+
+priv fn visit_technician(row: Doc) -> Principal fails { Fault } {
+    Principal { role:.ProviderOperator,tenant:"_provider",actor:row.require("technician")? }
+}
+
+priv fn visit_installation(t: Tx,w: Doc,row: Doc) -> Doc fails { Fault } {
+    let site = require_site(t,row.require("site_id")?,.View)?
+    let unit = t.get("asset",row.require("asset_id")?)?
+    let technician = visit_technician(row)?
+    if row.text("work_item_id") != w.text("id") || w.text("kind") != "TROUBLE_TICKET" ||
+        automation_stopped(w) || w.text("visibility") != "TENANT_INTERNAL" || w.has("service_case_id") ||
+        row.text("visibility") != w.text("visibility") || w.text("assignee_pseudonym_id") != technician.actor ||
+        row.read<u64>("expected_work_version")? != w.num("version") ||
+        row.read<u64>("expected_site_version")? != site.num("version") ||
+        row.read<u64>("asset_version")? != unit.num("version") || unit.text("tenant_id") != t.tenant ||
+        unit.text("site_id") != site.text("id") || !(unit.read<AssetStatus>("status")? is .Installed | .InService | .Maintenance) ||
+        decision_staff_assignment(t,technician)? != row.require("assignment_id")? { fail visit_conflict() }
+    check_file_audience(t,w,.TenantInternal)?
+    let shift = t.get("operator_assignment",row.require("assignment_id")?)?
+    let end = shift.time("ends_at")?
+    if w.has("planned_end_at") { end = std.num.min(end,w.time("planned_end_at")?) }
+    if t.now >= end || t.now < w.time("planned_start_at")? { fail visit_conflict() }
+    let out = asset_summary(unit)
+    out.set("site_name",site.require("name")?)
+    if t.who.role == .ProviderOperator {
+        out.number("ends_at",end)
+        let tag = unit.text("asset_tag")
+        out.set("identifier",if tag.is_empty() { unit.text("id") } else { tag })
+    }
+    out
+}
+
+priv fn assign_field_visit(mut t: Tx,w: Doc,q: Doc) -> Doc fails { Fault } {
+    let fields = "work_item_id expected_work_version site_id expected_site_version asset_id asset_version assignment_id"
+    service_input(q,"$fields expected_version")?
+    for key in ["assignment_id","site_id","asset_id"] { let _ = service_id_field(q,key)? }
+    let id = w.require("id")?
+    let prior = t.get("field_visit",id) ?? Doc {}
+    if q.read<u64>("expected_version")? != prior.num("version") { fail visit_conflict() }
+    let row = q.only(fields)
+    row.set("technician",w.require("assignee_pseudonym_id")?)
+    row.set("assigned_by",t.who.actor)
+    row.set("visibility","TENANT_INTERNAL")
+    let _ = visit_installation(t,w,row)?
+    let saved = t.save("field_visit",id,row)
+    saved.only("work_item_id version")
+}
+
+priv fn visit_signer(t: Tx,row: Doc) -> AmendmentAuthority fails { Fault } {
+    if t.who.role != .Client || !independent_site_reviewer(t,row.require("technician")?,row.require("assigned_by")?) {
+        fail denied()
+    }
+    decision_consent(t,row.require("site_id")?,t.who,[.View,.SignOff])?
+}
+
+priv fn visit_review(t: Tx,row: Doc,until: u64) -> str fails { Fault } {
+    let terms = field("visit",row)
+    terms.set("epoch",t.epoch())
+    terms.number("capture_until",until)
+    if t.who.role == .Client { terms.put("authority",visit_signer(t,row)?) }
+    if t.who.role == .ProviderOperator {
+        let policy = ticket_policy(t.settings()?)?
+        terms.put("policy",policy)
+        if policy.requires_ticket { terms.set("access",t.get("jit",t.who.actor)?.require("request_stamp")?) }
+    }
+    site_decision_token(t,"field-visit",terms)
+}
+
+priv fn visit_photo(t: Tx,row: Doc) -> Doc fails { Fault } {
+    let (a,w,owner,pending) = readable_attachment(t,row)?
+    if pending || owner != visit_technician(row)? || w.text("id") != row.text("work_item_id") ||
+        a.text("visibility") != row.text("visibility") || a.text("sha256_digest") != row.require("photo_digest")? ||
+        checked_attachment_blob(t,a.require("id")?,a)?.is_none() { fail visit_conflict() }
+    a
+}
+
+priv fn visit_contents(q: Doc,identifier: str) -> AttachmentFormat fails { Fault } {
+    if q.read<str>("identifier")? != identifier { fail invalid("The label does not match. Scan or type the assigned identifier.") }
+    if required_explanation(q,"summary")?.len() > 512 { fail invalid("Use up to 512 bytes for the work summary.") }
+    let kind = file_format(q.read<str>("filename")?,q.read<str>("content_type")?)?
+    if !(kind is .Png | .Jpeg | .Webp) { fail invalid("Choose a JPEG, PNG or WebP photo.") }
+    kind
+}
+
+priv fn sync_field_visit(mut t: Tx,row: Doc,unit: Doc,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"work_item_id expected_version review_token capture_until identifier summary filename content_type data")?
+    if t.who != visit_technician(row)? { fail denied() }
+    if row.has("attachment_id") { fail visit_conflict() }
+    let _ = visit_contents(q,unit.require("identifier")?)?
+    let upload = q.only("work_item_id filename content_type data")
+    upload.set("visibility",row.require("visibility")?)
+    let file = create_attachment(mut t,upload)?.require("attachment_id")?
+    let next = row.clone()
+    next.set("attachment_id",file)
+    next.set("photo_digest",t.get("attachment",file)?.require("sha256_digest")?)
+    next.set("summary",tokenize(t,required_explanation(q,"summary")?))
+    t.save("field_visit",row.text("id"),next).only("work_item_id version attachment_id")
+}
+
+priv fn decide_field_visit(mut t: Tx,row: Doc,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"work_item_id expected_version review_token decision")?
+    let authority = visit_signer(t,row)?
+    if !row.has("attachment_id") || row.has("decision") { fail visit_conflict() }
+    let _ = visit_photo(t,row)?
+    let choice = q.read<str>("decision")?
+    if !(choice is "ACCEPT" | "DECLINE") { fail invalid("Accept the reviewed visit or request a new visit.") }
+    let vote = row.only("work_item_id site_id asset_id asset_version attachment_id photo_digest")
+    vote.number("reviewed_version",row.read<u64>("version")?)
+    vote.set("reviewed_digest",digest(row.ordered()))
+    vote.set("decision",choice)
+    vote.set("reviewer",t.who.actor)
+    vote.put("authority",authority)
+    let next = row.clone()
+    next.set("decision_id",t.add("field_decision",vote).require("id")?)
+    next.set("decision",choice)
+    next.number("reviewed_version",row.num("version"))
+    t.save("field_visit",row.text("id"),next).only("work_item_id version attachment_id decision_id decision reviewed_version")
+}
+
+priv fn visit_access(t: Tx,row: Doc) fails { Fault } {
+    if t.who.role == .Client {
+        let _ = visit_signer(t,row)?
+        if !row.has("attachment_id") { fail denied() }
+    } else if !site_admin(t) && t.who != visit_technician(row)? { fail denied() }
+}
+
+priv fn field_visits(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let id = service_id_field(q,"work_item_id")?
+    let w = retained_parent(t,id)?
+    if t.op == .AssignFieldVisit { return assign_field_visit(mut t,w,q)? }
+    let row = t.get("field_visit",id)?
+    visit_access(t,row)?
+    if t.op == .GetFieldVisit {
+        service_input(q,"work_item_id")?
+        if site_admin(t) { return row.only("work_item_id version") }
+    }
+    let unit = visit_installation(t,w,row)?
+    if t.op == .GetFieldVisit {
+        let out = row.only("work_item_id version visibility summary attachment_id photo_digest decision reviewed_version")
+        out.set("display_key",w.require("display_key")?)
+        out.put("unit",unit)
+        if row.has("attachment_id") {
+            let photo = visit_photo(t,row)?
+            out.merge(photo,"filename byte_size")
+            add_download(mut out,t,photo)?
+        } else {
+            let until = unit.read<u64>("ends_at")?
+            if ticket_policy(t.settings()?)?.requires_ticket {
+                until = std.num.min(until,t.get("jit",t.who.actor)?.read<u64>("until")?)
+            }
+            out.number("capture_until",std.num.min(until,std.u64.checked_add(t.now,900) ?? fail visit_conflict()))
+        }
+        out.set("review_token",visit_review(t,row,out.num("capture_until"))?)
+        return out
+    }
+    let lease = if t.op == .SyncFieldVisit { q.read<u64>("capture_until")? } else { 0u64 }
+    if t.op == .SyncFieldVisit && t.now >= lease { fail visit_conflict() }
+    let token = visit_review(t,row,lease)?
+    if q.read<u64>("expected_version")? != row.num("version") || !std.crypto.ct_eq(q.require("review_token")?,token) {
+        fail visit_conflict()
+    }
+    if t.op == .SyncFieldVisit { return sync_field_visit(mut t,row,unit,q)? }
+    if t.op == .DecideFieldVisit { return decide_field_visit(mut t,row,q)? }
+    fail denied()
+}
+
+priv fn check_visit_retry(t: Tx,q: Doc,saved: Doc) fails { Fault } {
+    let id = q.require("work_item_id")?
+    let row = t.get("field_visit",id)?
+    visit_access(t,row)?
+    let _ = visit_installation(t,retained_parent(t,id)?,row)?
+    if t.op == .AssignFieldVisit {
+        if saved.num("version") != row.num("version") { fail visit_conflict() }
+        return
+    }
+    if saved.require("attachment_id")? != row.text("attachment_id") { fail visit_conflict() }
+    let _ = visit_photo(t,row)?
+    if t.op == .DecideFieldVisit {
+        let vote = t.get("field_decision",row.require("decision_id")?)?
+        if vote.text("id") != saved.require("decision_id")? || vote.text("reviewer") != t.who.actor ||
+            vote.read<AmendmentAuthority>("authority")? != visit_signer(t,row)? { fail denied() }
+    }
+}

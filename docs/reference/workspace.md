@@ -127,6 +127,30 @@ Remove one relationship by `link_id`. The operation checks both work items and p
 
 A matching retry requires current access to **both** original work items. The encrypted receipt retains their canonical IDs. A missing endpoint, a change in access or a reappearing link prevents replay.
 
+## AssignFieldVisit
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Supply the canonical `work_item_id`, `expected_work_version`, `site_id`, `expected_site_version`, `asset_id`, `asset_version`, active provider `assignment_id` and `expected_version` (0 initially, otherwise the current visit revision). The [visit](../field-visits.md) takes the existing technician from the incident. Returns `work_item_id` and the new `version`. A fresh assignment replaces the current visit, never its earlier evidence or decision.
+
+## GetFieldVisit
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Send the canonical `work_item_id`. Administrators get only `work_item_id` and `version` for dispatch, including when a replacement needs review. The assigned provider operator gets the live `unit` with `identifier`, `display_key`, `version`, `visibility`, `review_token` and, before sync, `capture_until` (exclusive Unix second). After sync the operator and eligible client can read `summary`, `attachment_id`, `photo_digest`, `filename`, `byte_size`, a temporary download URL and any `decision` and `reviewed_version`. Clients do not see the inventory tag. The work detail command returns `has_field_visit: true` for eligible participants; opening it rechecks the current visit.
+
+## SyncFieldVisit
+
+Write · Access `operations` · Scope `tenant` · Retry `require_key`
+
+As the assigned provider operator, send `work_item_id`, `expected_version`, `review_token`, `capture_until`, the exact `identifier`, `summary` (up to 512 bytes), `filename`, `content_type` and standard base64 `data` for one PNG, JPEG or WebP. The server derives the `TENANT_INTERNAL` audience. Returns `work_item_id`, `attachment_id` and `version`. Reuse the exact body and key after a lost response. A new key cannot add a second photo to this assignment.
+
+## DecideFieldVisit
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+As an independent `client` with active `VIEW` and `SIGN_OFF` at this site, supply `work_item_id`, `expected_version`, the client's own `review_token` and `decision` (`ACCEPT` or `DECLINE`). The reviewed visit, photo, grant and current assignment must still agree. Returns `work_item_id`, `version`, `decision_id`, `decision`, `reviewed_version` and `attachment_id`. A decision does not sign off the installation or close the ticket.
+
 ## UploadAttachment
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
