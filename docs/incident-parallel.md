@@ -24,6 +24,8 @@ The source position orders edits, the per-incident revision detects a competing 
 
 ## Recover a frozen or stalled source
 
+While the source owns the queue or is frozen, each mapped team must keep its slug and identity. This includes standby groups without an assigned ticket. A display name or membership change requires a fresh review. Removing a directory group still removes its memberships and grants. The empty team remains available for reconciliation.
+
 If the source cannot finish a freeze, keep the local tickets read-only. An administrator can cancel the freeze even with pending deliveries. An administrator can also recheck a queue still owned by the source after the site or a mapped team changes revision.
 
 1. Read the queue again. Retain the **last recorded** full source export, including any undelivered changes. Check the desk can resume at `run.source_position`. Do not use an earlier confirmed copy when `lag` is positive.
