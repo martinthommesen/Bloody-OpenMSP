@@ -18,7 +18,7 @@ Require exit code zero and exactly one line on standard output.
 {"ready":true}
 ```
 
-The command takes no arguments. It ignores `OPENMSP_DB`, `OPENMSP_SECRET` and `OPENMSP_KEYS`. Treat a nonzero exit as a failed check. The command omits the generated key, path, store contents and location fingerprint from its report.
+The command takes no arguments. It ignores `OPENMSP_DB`, `OPENMSP_SECRET` and `OPENMSP_KEYS`. Treat a nonzero exit as a failed check. The command omits the generated key, path, store contents and location fingerprint from its report. This does not identify a particular release. For a staged Linux build, also [compare the release receipt](verify-release.md).
 
 ## What gets checked
 
@@ -28,7 +28,17 @@ The command takes no arguments. It ignores `OPENMSP_DB`, `OPENMSP_SECRET` and `O
 
 On Linux and macOS, the command always uses `/tmp`. Provide writable space there that supports private directories with mode `0700`, file locking and stable file identities. For a container with a read-only root, use a writable temporary mount at `/tmp`. The deployment exercise targets a 64 MiB scratch volume. The command sets no filesystem quota.
 
-If verification fails, check time zone data, operating system randomness, scratch space and permissions, then retry. A changed directory identity, unexpected entry or failed cleanup can leave a temporary directory behind. Review ownership before cleaning up. Never clear a shared temporary directory or reset the configured database to fix this check.
+## Diagnose a refusal
+
+| Failure | Next safe step |
+| --- | --- |
+| Loader error before any JSON | Compare the CPU, loader and system libraries with the build record. Install the matching libraries on a disposable host and repeat the receiving checks. |
+| Missing or wrong Oslo transition | Restore system tzdata on Linux or macOS, or the approved `resources\zoneinfo.zip` on Windows. Repeat the same command. |
+| Scratch directory unavailable | Check the selected root, local permissions and free space. On Windows check the first nonempty variable above. |
+| Temporary store failed | Check operating system randomness, local locking and available space. This is not a request for your installation key. |
+| Unconfirmed cleanup, occupied directory or interrupted check | Stop. Inspect just this run's scratch directory, identity, owner and contents. Preserve unexpected files. Never clear a shared temporary directory. Start a fresh check after resolving the cause. |
+
+Do not reset a configured database to repair a runtime check.
 
 Use [`status` or `/readyz`](../runtime.md#check-readiness) separately to check the configured store. The disposable check says nothing about a mounted application volume, service credentials, network reachability or a running worker.
 

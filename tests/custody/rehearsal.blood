@@ -1,0 +1,160 @@
+namespace openmsp
+
+priv fn custody_refusals(box: Envelope,key: str,review: CustodyReview,policy: CustodyPolicy,other: str,target_key: str)
+    needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { std.sys.IoError } {
+    let path = policy.approved
+    let held = policy.clone()
+    held.held = true
+    let stale = review.clone()
+    stale.current = review.backup.clone()
+    let changed = review.clone()
+    changed.supply.set("status","REVOKED")
+    let missing_receipt = review.clone()
+    missing_receipt.added = Map.new()
+    let missing_withdrawal = review.clone()
+    missing_withdrawal.assignment.put("decision",OperatorDecision.Approve)
+    assert (try custody_restore(box,"",2,review,policy,path,target_key)) is .Err(e) && e.message == "key unavailable"
+    assert (try custody_restore(box,key,2,review,policy,other,target_key)) is .Err(e) && e.message == "unapproved location"
+    assert (try custody_restore(box,key,2,review,held,path,target_key)) is .Err(e) && e.message == "retention hold"
+    assert (try custody_restore(box,key,2,stale,policy,path,target_key)) is .Err(e) && e.message == "stale authority"
+    assert (try custody_restore(box,key,2,changed,policy,path,target_key)) is .Err(e) && e.message == "supply changed"
+    assert (try custody_restore(box,key,2,missing_withdrawal,policy,path,target_key)) is .Err(e) && e.message == "invalid withdrawal"
+    assert (try custody_restore(box,key,2,missing_receipt,policy,path,target_key)) is .Err(e) && e.message == "unreconciled company history"
+    assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists(other)?
+}
+
+priv fn custody_readback(copy: CompanyCopy,current: CustodySnapshot,key: str)
+    needs { std.test.Asserts,std.sys.Clock } fails { Fault } {
+    assert same_alarm_partition(copy.data,current.acme,false)
+    assert copy.data.lookups.work.len() == 1 && copy.data.lookups.files.len() == 1
+    assert copy.data.get("shared_inlet",copy.supply.require("inlet_id")?)?.text("offer_id") == copy.supply.require("id")?
+    let actor = assigned_responder()
+    let schedule = operator_index_id("acme",actor.actor)
+    let t = Tx {
+        tenant:"acme",op:.ListWorkItems,who:actor.clone(),now:wall_seconds(),secret:key.clone(),data:copy.data.clone()
+    }
+    defer std.text.zeroize(mut t.secret)
+    put_row(mut t.directory,"tenant","acme",current.directory.get("tenant","acme")?)
+    put_row(mut t.directory,"operator_schedule",schedule,current.directory.get("operator_schedule",schedule)?)
+    assert (try execute(mut t,field("tenant_id","acme"))) is .Err(e) && e.status == 403
+    t.who = custody_admin()
+    let works = execute(mut t,Doc {})?.items("work_items")
+    assert works.len() == 1 && works[0].text("title") == "Incident 1"
+    t.op = .ListOperatorAssignments
+    let grants = execute(mut t,Doc {})?.items("assignments")
+    assert grants.len() == 1 && grants[0].text("status") == "REVOKED"
+    assert !verify_journal(t).flag("chain_intact")
+    let files = t.all("attachment")
+    assert files.len() == 1 && files[0].text("visibility") == "MSP_INTERNAL"
+    t.op = .CreateAttachmentDownloadUrl
+    let file = field("attachment_id",files[0].require("id")?)
+    let link = execute(mut t,file)?.require("presigned_get_url")?
+    t.op = .ReadAttachment
+    assert execute(mut t,file_request(link)?)?.require("data")? == "YWJj"
+    assert verify_live_rows(t)? == 0
+    t.who = file_reader(.Requester)
+    t.op = .CreateAttachmentDownloadUrl
+    assert (try execute(mut t,file)).is_err()
+    assert same_alarm_partition(copy.data,t.data,true)
+}
+
+test "company custody restores only Acme with current permissions and leaves West readable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("custody")?
+        defer dir.close_quiet()
+        let s = Server { path:dir.join("source.db")?,secret:custody_key()?,keys:Map.new() }
+        defer std.text.zeroize(mut s.secret)
+        let stop = custody_fixture(s)?
+        let before = custody_snapshot(s,inspect_store(s.path,s.secret,"")?.snapshot_id)?
+        let supply = custody_supply(before)?
+        assert supply.text("status") == "ACCEPTED" && reopened_operator(s,true)?
+        let west = TrainingSession { tenant:"west",server:s.clone() }
+        defer std.text.zeroize(mut west.server.secret)
+        let auditor = Principal { tenant:"west",actor:"records",role:.Auditor }
+        let west_bytes = stored_text(s.path,"west")?
+        let history = train_as(west,auditor,.ListAuditEntries,field("verify",true))?
+        assert history.child("verification").flag("chain_intact") && history.num("head_seq") == 8
+        assert before.west.lookups.files.is_empty() && before.west.lookups.work.len() == 1
+        let outgoing = prepare_sample(west,.ListSharedExports,Doc {})?.items("offers")
+        let incoming = test_owner(s,.ListSharedOffers,Doc {})?.items("offers")
+        assert outgoing.len() == 1 && incoming.len() == 1 && outgoing[0].text("id") == supply.text("id")
+        assert incoming[0].text("id") == supply.text("id") && !supply.has("resource_id")
+        std.sys.Stdio.eprintln("Acme ${custody_counts(before.acme)}; West ${custody_counts(before.west)}; directory ${custody_counts(before.directory)}")
+        let old_key = custody_key()?
+        defer std.text.zeroize(mut old_key)
+        let original = custody_export(before.checkpoint,1)
+        let backup = custody_seal(old_key,original,CompanyCopy { data:before.acme.clone(),supply:supply.clone() })?
+        assert !std.json.encode(backup).contains("Incident 1")
+        let _ = run_command(s.path,s.secret,custody_admin(),.RevokeOperatorAssignment,stop)?
+        let current = custody_snapshot(s,inspect_store(s.path,s.secret,"")?.snapshot_id)?
+        std.sys.Stdio.eprintln("withdrawn ${custody_counts(current.acme)}; directory ${custody_counts(current.directory)}")
+        assert reopened_operator(s,false)?
+        assert custody_supply(current)?.ordered() == supply.ordered()
+        let review = custody_review(before,current)?
+        let path = dir.join("acme.readback")?
+        let policy = CustodyPolicy { approved:path.clone(),latest:current.checkpoint.clone(),generation:2 }
+        let key = custody_key()?
+        defer std.text.zeroize(mut key)
+        let target_key = custody_key()?
+        defer std.text.zeroize(mut target_key)
+        let second = custody_export(before.checkpoint,2)
+        let opened = decrypt<CompanyCopy>(old_key,"acme",original,backup)?
+        assert same_alarm_partition(opened.data,before.acme,true)
+        assert !std.json.encode(opened).contains("West trunk") && !std.json.encode(opened).contains("Incident 2")
+        let rotated = custody_seal(key,second,opened)?
+        assert (try decrypt<CompanyCopy>(old_key,"acme",second,rotated)).is_err()
+        assert (try decrypt<CompanyCopy>(key,"west",second,rotated)).is_err()
+        assert (try decrypt<CompanyCopy>(key,"acme",original,rotated)).is_err()
+        assert (try decrypt<CompanyCopy>(key,"acme",custody_export(current.checkpoint,2),rotated)).is_err()
+        assert (try decrypt<CompanyCopy>(s.secret,"acme",second,rotated)).is_err()
+        assert (try custody_restore(backup,old_key,1,review,policy,path,target_key)) is .Err(e) && e.message == "retired generation"
+        std.text.zeroize(mut old_key)
+        assert old_key.is_empty()
+        let frozen = std.sys.Fs.read(s.path)?
+        custody_refusals(rotated,key,review,policy,dir.join("west.readback")?,target_key)?
+        assert std.sys.Fs.read(s.path)? == frozen
+        custody_restore(rotated,key,2,review,policy,path,target_key)?
+        let wire = std.sys.Fs.read_text(path)?
+        assert !wire.contains("Incident 1") && !wire.contains("principal.log")
+        assert (try custody_read(path,key,policy,review)) is .Err(e) && e.status == 409
+        let copy = custody_read(path,target_key,policy,review)?
+        custody_readback(copy,current,target_key)?
+        std.sys.Stdio.eprintln("restored ${custody_counts(copy.data)}; revoked responder refused")
+        let audit = Tx { tenant:"acme",who:custody_admin(),op:.VerifyAuditChain,secret:s.secret.clone(),now:wall_seconds(),data:copy.data.clone() }
+        defer std.text.zeroize(mut audit.secret)
+        assert inspect_partition(audit)?.anchors == 1 && inclusion(audit,1)?.flag("proof_verified")
+        assert (try custody_restore(rotated,key,2,review,policy,path,target_key)) is .Err(e) && e.message == "target not fresh"
+        policy.held = true
+        assert (try custody_discard(policy,digest(wire),mut target_key)) is .Err(e) && e.message == "retention hold"
+        assert std.sys.Fs.read_text(path)? == wire && std.sys.Fs.read(s.path)? == frozen
+        policy.held = false
+        assert (try custody_discard(policy,digest("other"),mut target_key)) is .Err(e) && e.message == "different restored copy"
+        let file = field("attachment_id",copy.data.all("attachment")[0].require("id")?)
+        let _ = test_owner(s,.DeleteAttachment,file)?
+        let erased = custody_snapshot(s,inspect_store(s.path,s.secret,"")?.snapshot_id)?
+        assert !erased.acme.has("attachment",file.text("attachment_id")) && !erased.acme.has("blob",file.text("attachment_id"))
+        assert erased.acme.lookups.files.is_empty() && (try test_owner(s,.CreateAttachmentDownloadUrl,file)) is .Err(e) && e.status == 404
+        assert test_owner(s,.GetMerkleProof,field("tenant_seq",1u64))?.flag("proof_verified")
+        policy.latest = erased.checkpoint.clone()
+        assert (try custody_read(path,target_key,policy,review)) is .Err(e) && e.message == "stale authority"
+        policy.erased = true
+        assert (try custody_read(path,target_key,policy,review)) is .Err(e) && e.message == "erased content"
+        custody_discard(policy,digest(wire),mut target_key)?
+        assert target_key.is_empty() && !std.sys.Fs.exists(path)?
+        let fresh = custody_key()?
+        defer std.text.zeroize(mut fresh)
+        assert (try custody_restore(rotated,key,2,review,policy,path,fresh)) is .Err(e) && e.message == "erased content"
+        let without_marker = policy.clone()
+        without_marker.erased = false
+        assert (try custody_restore(rotated,key,2,review,without_marker,path,fresh)) is .Err(e) && e.message == "stale authority"
+        assert !std.sys.Fs.exists(path)? && (try custody_review(before,erased)).is_err()
+        std.text.zeroize(mut key)
+        assert key.is_empty()
+        assert inspect_store(s.path,s.secret,erased.checkpoint)?.anchors == 2 && reopened_operator(s,false)?
+        assert stored_text(s.path,"west")? == west_bytes && same_alarm_partition(before.west,erased.west,true)
+        assert train_as(west,auditor,.ListAuditEntries,field("verify",true))?.ordered() == history.ordered()
+        assert train_as(west,auditor,.GetMerkleProof,field("tenant_seq",1u64))?.flag("proof_verified")
+        assert custody_supply(erased)?.ordered() == supply.ordered()
+        std.sys.Stdio.eprintln("erased ${custody_counts(erased.acme)}; West and supply unchanged")
+    }
+}

@@ -1,0 +1,127 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WorkflowModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum GraphShape {
+    Five, Six, Seventh, WrongField, WrongType, MissingTimeout, BadDeadline, SelfApproval,
+    Bypass, UnknownOperation, Disconnected, Cycle, MissingTarget, ExtraField, FutureVersion
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct WorkflowCase {
+    priv shape: GraphShape = .Six
+    priv sample: ServiceExample = .Approved
+    priv eligible: bool = true
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum WorkflowChange { Select(GraphShape), Example(ServiceExample), Eligibility }
+
+priv fn graph_variant(shape: GraphShape) -> Doc fails { Fault } {
+    let form = new_workflow()?
+    if shape is .Five | .Disconnected {
+        for key in ["on_false","on_refused","on_recovered"] { form.set(key,"close") }
+        if shape == .Five { form.set("steps","5") }
+    }
+    let m = workflow_from_editor(form)?.child("manifest")
+    let graph = m.child("workflow_graph")
+    let steps = graph.items("steps")
+    match shape {
+        .Five | .Six | .Disconnected => {}
+        .Seventh => steps.push(steps[5].clone())
+        .WrongField => steps[0].set("field","other")
+        .WrongType => steps[0].number("equals",1)
+        .MissingTimeout => steps[1].remove("on_timeout")
+        .BadDeadline => steps[1].number("deadline_seconds",2592001)
+        .SelfApproval => steps[1].toggle("independent",false)
+        .Bypass => steps[1].set("on_refused","fulfill")
+        .UnknownOperation => steps[2].set("operation","unregistered")
+        .Cycle => steps[3].set("on_recovered","approve")
+        .MissingTarget => steps[2].set("on_failed","unknown")
+        .ExtraField => steps[5].set("operation","recordInventoryWorkflow")
+        .FutureVersion => graph.number("version",2)
+    }
+    graph.put("steps",steps)
+    m.put("workflow_graph",graph)
+    m
+}
+
+priv fn workflow_holds(s: WorkflowCase) -> bool fails { Fault } {
+    let t = catalog_provider()
+    let before = std.json.encode(t.data)
+    let q = release_request(graph_variant(s.shape)?)
+    let error = match s.shape {
+        .Five | .Six => ""
+        .Seventh => "Step 7"
+        .WrongField | .WrongType => "Step check"
+        .MissingTimeout | .BadDeadline | .SelfApproval | .Bypass => "Step approve"
+        .UnknownOperation | .MissingTarget => "Step fulfill"
+        .Cycle => "Step recover"
+        .Disconnected | .ExtraField => "Step decline"
+        .FutureVersion => "unsupported workflow graph version"
+    }
+    if !error.is_empty() {
+        let validation = try commit_test(mut t,.ValidateBlueprintManifest,q)
+        if !(validation is .Err(e) && e.status == 400 && e.message.contains(error)) { return false }
+        if !refused_command(mut t,.PlanBlueprintRelease,q,400) { return false }
+        q.set("expected_plan_digest","invalid")
+        if !refused_command(mut t,.PublishBlueprintRelease,q,400) { return false }
+        let trial = workflow_trial(q,s.sample,s.eligible)
+        return refused_command(mut t,.SimulateBlueprintWorkflow,trial,400) && before == std.json.encode(t.data)
+    }
+    let plan = commit_test(mut t,.PlanBlueprintRelease,q)?
+    let trace = commit_test(mut t,.SimulateBlueprintWorkflow,workflow_trial(plan,s.sample,s.eligible))?
+    let end = if s.shape == .Five { "close" } else { "decline" }
+    let expected = if !s.eligible { "check $end" } else {
+        match s.sample {
+            .Approved => "check approve fulfill close"
+            .Refused => "check approve $end"
+            .Timeout => "check approve recover $end"
+            .FulfillmentFailed => "check approve fulfill recover $end"
+        }
+    }
+    let outcome = if !s.eligible { "NOT_ELIGIBLE" } else {
+        match s.sample {
+            .Approved => "FULFILLED"
+            .Refused => "REFUSED"
+            .Timeout => "TIMED_OUT"
+            .FulfillmentFailed => "FULFILLMENT_FAILED"
+        }
+    }
+    workflow_path(trace) == expected && trace.text("outcome") == outcome && !trace.read<bool>("live_effects")? &&
+        before == std.json.encode(t.data)
+}
+
+impl verify.Named<WorkflowChange> for WorkflowModel {
+    fn action_name(_m: Self,a: WorkflowChange) -> str { std.text.show(a) }
+}
+
+impl verify.Model<WorkflowCase,WorkflowChange> for WorkflowModel {
+    fn init(_m: Self,mut out: Vec<WorkflowCase>) { out.push(WorkflowCase {}) }
+    fn actions(_m: Self,_s: WorkflowCase,mut out: Vec<WorkflowChange>) {
+        for shape in GraphShape.values() { out.push(.Select(shape)) }
+        for sample in ServiceExample.values() { out.push(.Example(sample)) }
+        out.push(.Eligibility)
+    }
+    fn step(_m: Self,s: WorkflowCase,a: WorkflowChange) -> Option<WorkflowCase> {
+        let next = s
+        match a {
+            .Select(shape) => next.shape = shape
+            .Example(sample) => next.sample = sample
+            .Eligibility => next.eligible = !s.eligible
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: WorkflowCase,mut errors: Vec<verify.FailureId>) {
+        if !(workflow_holds(s) ?? false) { errors.push(verify.FailureId.invariant("Workflow",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: five and six steps trace only permitted offline paths; malformed graphs cannot publish" {
+    let spec = verify.spec<WorkflowModel,WorkflowCase,WorkflowChange>(WorkflowModel {})
+    let run = spec.try_explore(.{name:"Workflow",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 120 && run.space.generated_edges() == 2400
+}
