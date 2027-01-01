@@ -43,7 +43,7 @@ done
 
 Require exit 0, `STANDBY sync=flush lag=observed primary=immediate` with both times, and `PostgreSQL standby trial passed.` with exactly one uncached, executed and passing case in **each** phase. An offline test alone cannot produce this evidence. Each native stage has 480 seconds, the exercise 1,140 seconds. Allow time for **both** owned servers to stop. On uncertainty, [preserve both paths](postgres-runner.md#if-the-runner-is-interrupted); never point the runner at either one.
 
-If startup fails, check stderr for the failed stage. The runner identifies initialization, primary spawn or follower spawn without forwarding child output. A follower spawn failure still requires the primary to stop before cleanup.
+If startup fails, check stderr for the failed stage. The runner distinguishes initialization, server launch and readiness failures without forwarding child output. If a server exits before readiness, check which server failed. The runner requires both directories to be clear of shutdown markers before cleanup, even when the follower never starts.
 
 Check the command guard independently from the checkout root:
 
