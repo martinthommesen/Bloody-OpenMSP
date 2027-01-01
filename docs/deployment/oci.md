@@ -24,10 +24,11 @@ container. Exit zero means Docker reports cgroup v2, a supported driver
 and CPU quota, CPU period, memory and PID controls. The full check below
 must still read the limits inside the selected image.
 
-Exit 2 means the arguments or host OS need attention. On exit 1, check
-the selected socket and the daemon's controller delegation. Hold the
-image trial until the check passes. A [native installation](native.md)
-can be evaluated separately.
+Exit 2 means the arguments or host OS need attention. On exit 1, follow
+the diagnostic. If the query failed, check the local socket path and
+daemon availability. If the report failed validation, check the cgroup
+driver and controller delegation. Hold the image trial until the check
+passes. A [native installation](native.md) can be evaluated separately.
 
 For Kubernetes, check the export path separately. If a previously
 approved disposable build is available, rehearse the [offline image
