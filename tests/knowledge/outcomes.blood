@@ -1,0 +1,254 @@
+namespace openmsp
+
+priv fn outcome_incident(mut t: Tx,visibility: str = "PUBLIC_REQUESTER") -> str fails { Fault } {
+    let q = field("kind","TROUBLE_TICKET")
+    q.set("title","Relay is down")
+    q.set("description_md","Private incident narrative")
+    q.set("visibility",visibility)
+    commit_test(mut t,.CreateWorkItem,q)?.child("work_item").require("id")?
+}
+
+priv fn outcome_input(id: str,work: str,result: str = "HELPED",version: u64 = 1) -> Doc {
+    let q = field("knowledge_entry_id",id)
+    q.set("work_item_id",work)
+    q.set("outcome",result)
+    q.number("cited_version",version)
+    q
+}
+
+priv fn runbook_draft(t: Tx,id: str,work: str,owner: str = "ada") -> Doc {
+    let q = outcome_input(id,work,"NEEDS_CORRECTION")
+    q.set("correction_title","Relay inspection")
+    q.set("correction_body_markdown","Check the fuse first.")
+    q.set("review_owner",owner)
+    q.set("due_at",stamp(t.now+86400))
+    q
+}
+
+priv fn runbook_review_input(id: str,proposal: str,decision: str = "publish",article: u64 = 1) -> Doc {
+    let q = field("knowledge_entry_id",id)
+    q.set("revision_id",proposal)
+    q.number("expected_version",1)
+    q.number("expected_article_version",article)
+    q.set("decision",decision)
+    q
+}
+
+priv fn outcome_summary(mut t: Tx,id: str,days: u64 = 30) -> Doc fails { Fault } {
+    let q = field("knowledge_entry_id",id)
+    q.number("window_days",days)
+    q.set("tenant_id","acme")
+    commit_test(mut t,.GetRunbookOutcomeSummary,q)?.read<Doc>("summary")?
+}
+
+test "reading stays read-only; a requester confirmation, assisted resolutions and reopens are distinct evidence" {
+    let t = trial_tx()
+    let id = save_article(mut t,article_input("Relay repair","Check the relay."))?
+    let key = field("knowledge_entry_id",id)
+    let work = outcome_incident(mut t)?
+    let repeated = outcome_incident(mut t)?
+    let reopen = outcome_incident(mut t)?
+    let before = std.json.encode(t.data)
+    t.who = Principal { actor:"reader",role:.Requester,tenant:"acme" }
+    let _ = commit_test(mut t,.SearchKnowledgeEntries,field("query_text","relay"))?
+    let _ = commit_test(mut t,.GetKnowledgeEntry,key)?
+    assert refused_command(mut t,.GetRunbookOutcomeSummary,key,403)
+    assert refused_command(mut t,.RecordRunbookOutcome,outcome_input(id,work),403)
+    assert std.json.encode(t.data) == before
+    t.who = Principal { actor:"responder",role:.Operator,tenant:"acme" }
+    let empty = outcome_summary(mut t,id)?
+    assert empty.num("reuse") == 0 && empty.num("reported_success") == 0 && empty.num("confirmed_self_service") == 0
+    let answer = outcome_input(id,"INC-1")
+    answer.set("idempotency_key","helped")
+    let result = commit_test(mut t,.RecordRunbookOutcome,answer)?
+    assert result.text("work_item_id") == work && result.num("cited_version") == 1
+    let saved = std.json.encode(t.data)
+    assert commit_test(mut t,.RecordRunbookOutcome,answer)?.ordered() == result.ordered()
+    answer.set("outcome","FAILED")
+    assert refused_command(mut t,.RecordRunbookOutcome,answer,409) && std.json.encode(t.data) == saved
+    let _ = commit_test(mut t,.RecordRunbookOutcome,outcome_input(id,work))?
+    let _ = request_move(mut t,work,"RESOLVED","Applied the guidance")?
+    t.who = Principal { actor:"second",role:.Operator,tenant:"acme" }
+    let _ = commit_test(mut t,.RecordRunbookOutcome,outcome_input(id,reopen,"FAILED"))?
+    let _ = request_move(mut t,reopen,"RESOLVED","Temporary recovery")?
+    let _ = request_move(mut t,reopen,"OPEN","Fault returned")?
+    let link = field("link_kind","duplicate_of")
+    link.set("source_work_item_id",repeated)
+    link.set("target_work_item_id",work)
+    let _ = commit_test(mut t,.LinkWorkItems,link)?
+    reopen_knowledge(mut t)?
+    let counts = outcome_summary(mut t,id)?
+    assert counts.num("reuse") == 2 && counts.num("explicit_outcomes") == 3 && counts.num("resolved") == 2
+    assert counts.num("reported_success") == 1 && counts.num("failed") == 1 && counts.num("reopens") == 1
+    assert counts.num("linked_repeat_requests") == 1 && counts.num("confirmed_self_service") == 0
+    assert counts.items("recent_outcomes")[0].flag("reopened") && !counts.ordered().contains("Private incident")
+    let confirmation = field("knowledge_entry_id",id)
+    confirmation.number("cited_version",1)
+    confirmation.set("idempotency_key","solved-without-ticket")
+    assert refused_command(mut t,.ConfirmKnowledgeSelfService,confirmation,403)
+    t.who = Principal { actor:"requester",role:.Requester,tenant:"acme" }
+    let confirmed = commit_test(mut t,.ConfirmKnowledgeSelfService,confirmation)?
+    assert commit_test(mut t,.ConfirmKnowledgeSelfService,confirmation)?.ordered() == confirmed.ordered()
+    assert t.all("knowledge_self_service").len() == 1
+    confirmation.set("idempotency_key","second-click")
+    let _ = commit_test(mut t,.ConfirmKnowledgeSelfService,confirmation)?
+    t.who = Principal { actor:"reviewer",role:.Admin,tenant:"acme" }
+    let total = outcome_summary(mut t,id)?
+    assert total.num("confirmed_self_service") == 1 && total.num("reported_success") == 1 && !total.ordered().contains("requester")
+    t.now += 30*86400
+    assert outcome_summary(mut t,id)?.num("reuse") == 2
+    t.now += 1
+    let aged = outcome_summary(mut t,id)?
+    assert aged.num("reuse") == 0 && aged.num("linked_repeat_requests") == 0 &&
+        aged.num("reopens") == 0 && aged.num("confirmed_self_service") == 0
+    assert outcome_summary(mut t,id,31)?.num("reuse") == 2
+    for invalid_days in [0u64,91] {
+        let q = key.clone()
+        q.number("window_days",invalid_days)
+        assert refused_command(mut t,.GetRunbookOutcomeSummary,q,400)
+    }
+}
+
+test "only later permitted evidence counts even when transitions and citations have the same timestamp" {
+    let t = trial_tx()
+    let id = save_article(mut t,article_input("Relay repair","Check the relay."))?
+    let work = outcome_incident(mut t)?
+    let public = outcome_incident(mut t)?
+    let hidden = outcome_incident(mut t,"MSP_INTERNAL")?
+    let _ = request_move(mut t,work,"RESOLVED","First attempt")?
+    let _ = request_move(mut t,work,"OPEN","Fault returned")?
+    let duplicate = field("link_kind","duplicate_of")
+    duplicate.set("source_work_item_id",work)
+    duplicate.set("target_work_item_id",public)
+    let _ = commit_test(mut t,.LinkWorkItems,duplicate)?
+    let _ = commit_test(mut t,.RecordRunbookOutcome,outcome_input(id,work))?
+    let initial = outcome_summary(mut t,id)?
+    assert initial.num("resolved") == 0 && initial.num("reopens") == 0 && initial.num("linked_repeat_requests") == 0
+    duplicate.set("target_work_item_id",hidden)
+    let _ = commit_test(mut t,.LinkWorkItems,duplicate)?
+    let transition = field("work_item_id",work)
+    transition.set("comment_visibility","MSP_INTERNAL")
+    transition.set("status_change_reason","Private observation")
+    for state in ["RESOLVED","OPEN","RESOLVED","OPEN"] {
+        transition.set("target_lifecycle_state",state)
+        transition.number("expected_version",t.get("work_item",work)?.num("version"))
+        let _ = commit_test(mut t,.TransitionWorkItem,transition)?
+    }
+    let staff = outcome_summary(mut t,id)?
+    assert staff.num("resolved") == 1 && staff.num("reopens") == 1 && staff.num("linked_repeat_requests") == 1
+    let _ = commit_test(mut t,.RecordRunbookOutcome,outcome_input(id,work,"FAILED"))?
+    let recent = outcome_summary(mut t,id)?.items("recent_outcomes")
+    assert !recent[0].flag("resolved") && !recent[0].flag("reopened")
+    assert recent[1].flag("resolved") && recent[1].flag("reopened")
+    t.who.role = .Client
+    let client = outcome_summary(mut t,id)?
+    assert client.num("reuse") == 1 && client.num("resolved") == 0 && client.num("reopens") == 0 &&
+        client.num("linked_repeat_requests") == 0 && !client.ordered().contains(hidden)
+}
+
+test "a proposal is private to reviewers and publication carries no incident text or new links" {
+    let t = trial_tx()
+    let work = outcome_incident(mut t)?
+    let source = outcome_incident(mut t)?
+    let article = article_input("Relay repair","Check the relay.")
+    article.set("source_work_item_id",source)
+    article.put<Vec<str>>("related_cfs_uris",["sid:relay"])
+    let id = save_article(mut t,article)?
+    let original = t.get("knowledge",id)?.ordered()
+    t.who = Principal { actor:"client",role:.Client,tenant:"acme" }
+    let draft = runbook_draft(t,id,work,"operator")
+    draft.set("idempotency_key","draft")
+    let reply = commit_test(mut t,.RecordRunbookOutcome,draft)?
+    let rid = reply.require("revision_id")?
+    assert !reply.ordered().contains("fuse") && !std.json.encode(t.data.receipts).contains("fuse")
+    let review = runbook_review_input(id,rid)
+    review.set("idempotency_key","approval")
+    assert refused_command(mut t,.ReviewRunbookRevision,review,403)
+    assert !outcome_summary(mut t,id)?.ordered().contains("fuse")
+    assert commit_test(mut t,.SearchKnowledgeEntries,field("query_text","fuse"))?.items("results").is_empty()
+    assert t.get("knowledge",id)?.ordered() == original
+    assert !t.get("runbook_revision",rid)?.ordered().contains("Private incident")
+    t.who = Principal { actor:"other",role:.Operator,tenant:"acme" }
+    assert refused_command(mut t,.ReviewRunbookRevision,review,403)
+    assert outcome_summary(mut t,id)?.items("pending_revisions").is_empty()
+    t.who.actor = "operator"
+    t.now += 86401
+    let pending = outcome_summary(mut t,id)?.items("pending_revisions")
+    assert pending.len() == 1 && pending[0].text("review_owner") == "operator" && pending[0].flag("overdue")
+    assert pending[0].text("work_display_key") == "INC-1" && pending[0].text("due_at") == draft.text("due_at")
+    let published = commit_test(mut t,.ReviewRunbookRevision,review)?
+    assert published.text("status") == "PUBLISHED" && published.num("article_version") == 2
+    let stored = std.json.encode(t.data)
+    assert commit_test(mut t,.ReviewRunbookRevision,review)?.ordered() == published.ordered()
+    assert std.json.encode(t.data) == stored && outcome_summary(mut t,id)?.items("pending_revisions").is_empty()
+    let row = t.get("knowledge",id)?
+    assert row.text("source_work_item_id") == source && row.strings("related_cfs_uris") == ["sid:relay"]
+    assert row.text("visibility") == "PUBLIC_REQUESTER" && row.text("entry_kind") == "runbook"
+    assert row.text("body_tokenized_markdown") == "Check the fuse first." && !row.ordered().contains(work)
+    assert !row.ordered().contains("Private incident") && !row.ordered().contains("review_owner")
+    t.who.role = .Requester
+    let read = commit_test(mut t,.GetKnowledgeEntry,field("knowledge_entry_id",id))?
+    assert read.ordered().contains("Check the fuse first.") && !read.ordered().contains(rid)
+    assert refused_command(mut t,.ListIncidentRunbookCitations,field("work_item_id",work),403)
+}
+
+test "invalid drafts and stale feedback never prevent a normal resolution" {
+    let t = trial_tx()
+    let work = outcome_incident(mut t)?
+    let id = save_article(mut t,article_input("Relay repair","Check the relay."))?
+    let q = runbook_draft(t,id,work)
+    q.set("idempotency_key","refused")
+    for key in ["review_owner","due_at","correction_title","correction_body_markdown"] {
+        let incomplete = q.clone()
+        incomplete.remove(key)
+        assert refused_command(mut t,.RecordRunbookOutcome,incomplete,400)
+    }
+    for (key,value) in [
+        ("review_owner","ada\nother"),("review_owner"," ada "),("due_at",stamp(t.now)),
+        ("due_at",stamp(t.now+90*86400+1)),("outcome","FAILED"),("outcome","OPENED"),
+        ("correction_title","[subject:client]"),("correction_body_markdown","Call staff@example.invalid"),
+        ("attachment_id","file-1"),("description_md","Private incident narrative")
+    ] {
+        let bad = q.clone()
+        bad.set(key,value)
+        assert refused_command(mut t,.RecordRunbookOutcome,bad,400)
+    }
+    assert refused_command(mut t,.RecordRunbookOutcome,outcome_input(id,work,"HELPED",2),409)
+    assert t.all("runbook_outcome").is_empty() && t.all("runbook_revision").is_empty()
+    assert request_move(mut t,work,"RESOLVED","Service restored")?.text("lifecycle_state") == "RESOLVED"
+}
+
+test "the last visible citation survives report caps and expiry, not an unrelated ID or a hidden incident" {
+    let t = trial_tx()
+    let work = outcome_incident(mut t)?
+    let later = outcome_incident(mut t)?
+    let id = save_article(mut t,article_input("Relay repair","Check the relay."))?
+    let _ = commit_test(mut t,.RecordRunbookOutcome,outcome_input(id,work))?
+    let item = t.all("runbook_outcome")[0].clone()
+    for n in 1..1024 {
+        item.set("id","test-$n")
+        put_row(mut t.data,"runbook_outcome",item.text("id"),item)
+    }
+    let full = outcome_summary(mut t,id)?
+    assert full.num("explicit_outcomes") == 1024 && !full.flag("outcomes_limited")
+    let _ = commit_test(mut t,.RecordRunbookOutcome,outcome_input(id,later,"FAILED"))?
+    let over = outcome_summary(mut t,id)?
+    assert over.num("reuse") == 1 && over.flag("outcomes_limited") && over.items("recent_outcomes").len() == 16
+    let key = field("knowledge_entry_id",id)
+    let remove = key.clone()
+    remove.number("expected_version",1)
+    let _ = commit_test(mut t,.DeleteKnowledgeEntry,remove)?
+    assert !t.get("knowledge_retirement",id)?.ordered().contains("Relay repair")
+    t.now += 91*86400
+    let history = outcome_summary(mut t,id)?
+    assert history.flag("retired") && history.num("reuse") == 0 && history.items("recent_outcomes").is_empty()
+    assert history.child("last_citation").text("work_item_id") == later && !history.ordered().contains("Check the relay")
+    assert refused_command(mut t,.GetRunbookOutcomeSummary,field("knowledge_entry_id","fake"),404)
+    key.number("cited_version",2)
+    assert refused_command(mut t,.GetRunbookOutcomeSummary,key,404)
+    key.number("cited_version",1)
+    drop_row(mut t.data,"work_item",later)
+    assert outcome_summary(mut t,id)?.child("last_citation").text("work_item_id") == work
+    drop_row(mut t.data,"work_item",work)
+    assert refused_command(mut t,.GetRunbookOutcomeSummary,key,404)
+}
