@@ -1,0 +1,144 @@
+namespace openmsp
+
+priv fn operations_shift(s: Server,slug: str,seconds: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let offer = assignment_terms(wall_seconds())
+    offer.set("tenant_id",slug)
+    offer.set("ends_at",stamp(wall_seconds()+seconds))
+    offer.set("idempotency_key","offer-$slug")
+    let proposed = run_command(s.path,s.secret,agreement_owner(),.ProposeOperatorAssignment,offer)?
+    let reviewer = Principal { role:.Admin,actor:"reviewer",tenant:slug.clone() }
+    let q = field("assignment_id",proposed.child("assignment").require("id")?)
+    let review = run_command(s.path,s.secret,reviewer,.GetOperatorAssignment,q)?
+    q.set("review_token",review.require("review_token")?)
+    q.number("expected_version",1)
+    q.set("decision","APPROVE")
+    q.set("reason","Verified desk rotation")
+    q.set("idempotency_key","approve-$slug")
+    let _ = run_command(s.path,s.secret,reviewer,.DecideOperatorAssignment,q)?
+}
+
+priv fn operations_company(s: Server,slug: str,group: str)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let membership = field("company_group_id",group)
+    membership.set("idempotency_key","join-$slug")
+    if slug == "acme" || slug == "west" {
+        membership.set("tenant_id",slug)
+        membership.number("expected_version",1)
+        let _ = run_command(s.path,s.secret,agreement_owner(),.UpdateTenant,membership)?
+    } else {
+        membership.set("slug",slug)
+        membership.set("display_name","Dock $slug")
+        let _ = run_command(s.path,s.secret,agreement_owner(),.CreateTenant,membership)?
+    }
+    let t = trial_tx()
+    t.tenant = slug.clone()
+    t.who = agreement_owner()
+    t.directory.rows.insert("tenant/$slug",office_tenant(s,slug)?)
+    let item = response_setup(mut t)?
+    let _ = enroll_response(mut t,item)?
+    t.now += 2
+    t.who = Principal { actor:"source-1",role:.Worker,tenant:slug.clone() }
+    let sample = sample_input(t,item.monitor,"DECLARED",slug != "west")?
+    let _ = commit_test(mut t,.RecordMonitorSnapshot,sample)?
+    save_office_company(s,t)?
+}
+
+priv fn operations_ids(body: str) -> Vec<str> fails { Fault } {
+    let ids: Vec<str> = []
+    let links = body.split("/app/queue?tenant=")
+    for i in 1..links.len() {
+        let end = std.text.split_once(links[i],"\"") ?? fail missing("queue link")
+        ids.push(end.before.clone())
+    }
+    ids
+}
+
+priv fn ranked_pair(path: str,cookie: str,expected: Vec<str>) -> str
+    needs { http.App,std.test.Asserts } fails { Fault,std.Malformed } {
+    let response = visit(path,cookie)
+    assert response.status == 200 && response.header("Cache-Control") == .Some("no-store")
+    let first = response.body_text()?
+    let ids = operations_ids(first)?
+    assert ids.len() == 8 && ids[0] == "west"
+    assert first.contains("1 unavailable") && first.split("1 healthy").len() == 8
+    assert first.contains("8 of 9 companies") && first.contains("9 checked")
+    let next = activity_link(first,"next")?
+    assert next.contains("offset=8") && next.contains("selection=")
+    assert !next.contains("west") && !next.contains("acme")
+    let last = visit(next,cookie).body_text()?
+    assert last.contains("1 of 9 companies") && last.contains("9 checked")
+    assert last.contains("1 healthy") && !last.contains("Next companies")
+    for id in operations_ids(last)? { ids.push(id.clone()) }
+    assert ids == expected
+    let previous = activity_link(last,"prev")?
+    assert operations_ids(visit(previous,cookie).body_text()?)? == expected.slice(0,8)
+    next
+}
+
+test "the ninth delivery ranks first before paging and leaves the assigned view at the shift boundary" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(562)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = rotation_server()?
+        let input = group_input("harbor")
+        input.set("idempotency_key","harbor-group")
+        let group = test_owner(s,.CreateCompanyGroup,input)?.child("group").require("id")?
+        let expected: Vec<str> = ["golf","delta","west","foxtrot","acme","bravo","echo","alpha","charlie"]
+        for id in expected { operations_company(s,id,group)? }
+        expected.sort_by { a,b =>
+            if a == "west" && b != "west" { std.Ordering.Less }
+            else if b == "west" && a != "west" { std.Ordering.Greater }
+            else { a.cmp(b) }
+        }
+        std.sim.ClockCtrl.advance(2000000000)
+        for id in expected { operations_shift(s,id,if id == "west" { 10 } else { 3600 })? }
+        let before = stored_text(s.path,"_provider")?
+        let snapshots: Vec<str> = []
+        for id in expected { snapshots.push(stored_text(s.path,id)?) }
+        provide { Web(s.clone()) } {
+            let owner = office_login(TEST_OWNER)?
+            let responder = office_login("desk")?
+            let unassigned = office_login("other_desk")?
+            let path = "$PROVIDER_URI&tab=operations"
+            let assigned = "$ROTATION_HOME&tab=operations"
+            let next = ranked_pair(path,owner,expected)?
+            let grouped = ranked_pair("$path&group=$group",owner,expected)?
+            assert grouped.contains("group=$group")
+            assert operations_ids(visit("$path&group=$group&q=West",owner).body_text()?)? == ["west"]
+            assert visit("$path&group=~",owner).body_text()?.contains("0 of 0 companies")
+            let saved = ranked_pair(assigned,responder,expected)?
+            assert saved.contains("tenant=_provider")
+            assert visit("$assigned&group=$group",responder).status == 403
+            let empty = visit(assigned,unassigned).body_text()?
+            assert empty.contains("0 of 0 companies") && !empty.contains("West")
+            let detail = "/app/overview?tenant=west"
+            let opened = visit(detail,responder)
+            assert opened.status == 200 && opened.header("Cache-Control") == .Some("no-store")
+            assert visit(detail,unassigned).status == 403
+            let changed = visit("$next&window=2&window_unit=hours",owner).body_text()?
+            assert changed.contains("Selection changed") && operations_ids(changed)? == expected.slice(0,8)
+            std.sim.ClockCtrl.advance(9000000000)
+            assert operations_ids(visit(assigned,responder).body_text()?)?[0] == "west"
+            std.sim.ClockCtrl.advance(1000000000)
+            for link in [assigned,saved.clone()] {
+                let refreshed = visit(link,responder).body_text()?
+                assert refreshed.contains("8 of 8 companies") && refreshed.contains("8 checked")
+                assert !refreshed.contains("West") && !refreshed.contains("tenant=west")
+                assert operations_ids(refreshed)? == expected.slice(1,9)
+                assert refreshed.contains("Selection changed") == (link == saved)
+            }
+            let refused = visit(detail,responder)
+            assert refused.status == 403 && refused.header("Cache-Control") == .Some("no-store")
+            assert !refused.body_text()?.contains("West")
+            assert visit("/app/queue?tenant=west",responder).status == 403
+            assert operations_ids(visit(path,owner).body_text()?)?[0] == "west"
+            std.sim.ClockCtrl.advance(11000000000)
+            let aged = visit(grouped,owner).body_text()?
+            assert aged.contains("Selection changed") && aged.contains("8 of 9 companies")
+            assert aged.contains("9 checked · 0 stale") && aged.contains("1 unknown")
+        }
+        assert stored_text(s.path,"_provider")? == before
+        for i in 0..expected.len() { assert stored_text(s.path,expected[i])? == snapshots[i] }
+    }
+}

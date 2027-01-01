@@ -54,9 +54,10 @@ sha256sum --check --strict SHA256SUMS
 cat RELEASE.json
 ```
 
-Compare the source revision and library list with the intended deployment. Stop on a mismatch. Only after both match, check the command registry in the same shell.
+Compare the source revision and library list with the intended deployment. Stop on a mismatch. Only after both match, [check the installed executable and runtime](verify-release.md) and inspect the command registry in the same shell.
 
 ```bash
+env -i ./openmsp verify-release --expect "$MANIFEST_SHA256"
 env -i ./openmsp methods --json | jq -e 'any(.[]; .name == "CreateTenant" and .write)'
 ```
 
