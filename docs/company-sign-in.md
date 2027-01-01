@@ -91,8 +91,9 @@ python3 -I -B "$run/issuer.py" "$run/desk" \
 
 1. Acme revokes the original grant, enrolls the same responder with a new
    issuer and subject, then retains the new grant. West retains its own
-   grant. A closed backup and a separate restored copy must both verify
-   against the latest checkpoint.
+   grant. The driver records the verified checkpoint in `desk/checkpoint`
+   before copying. A closed backup and a separate restored copy must both
+   verify against it.
 2. Expect both active grants and all three review decisions in the
    restored desk. The check compares the full policies and review records,
    including grant IDs, reviewer, reason, times and next review dates.
@@ -102,9 +103,11 @@ python3 -I -B "$run/issuer.py" "$run/desk" \
    must still match byte for byte.
 
 Stop on any mismatch. Preserve the run directory and the separate keys
-named by `desk/key-directory` before reboot. Reconcile the build, checkpoint
-and review history. Use a new directory for a repeat. After reviewing the
-results, dispose of the lab and temporary keys privately.
+named by `desk/key-directory` before reboot. Check the build, saved
+checkpoint and review history. If the checkpoint is missing, hold the
+copy and repeat in a fresh directory. Never derive the expected checkpoint
+from the copy under review. After reviewing the results, dispose of the
+lab and temporary keys privately.
 
 ## Tested combinations
 

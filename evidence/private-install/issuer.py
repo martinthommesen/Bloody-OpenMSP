@@ -178,6 +178,8 @@ def exercise(parent, build):
     lab.need(lab.hex64(checkpoint), lab.STORE)
     build.verify(live, keys, checkpoint)
     image = lab.closed(live)
+    with (parent / "checkpoint").open("x") as handle:
+        handle.write(checkpoint + "\n")
     backup = lab.copy(live, "backup", image)
     build.verify(backup, keys, checkpoint)
     db = lab.copy(backup, "restored", image)
