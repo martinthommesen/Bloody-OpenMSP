@@ -82,6 +82,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Outcome units](verification/decision-outcome.md) | Follow proof and finality across attempts, reopening and a proposed charge. |
 | [Charges, invoices and usage](verification/finance.md) | Check meter rates, reversals, exact totals, delivery and usage statements. |
 | [Collection, performance and alarms](verification/collection.md) | Check collection schedules, evidence quality and condition lifecycles. |
+| [Dependency and restart checks](verification/dependencies.md) | Rebuild with test-only proof dependencies, check exact polling and supplier assertions, and compare a partition reload with a process restart. |
 | [Blast radius targets](verification/blast-targets.md) | Bound the number and size of targets before following dependencies. |
 | [Service maps and shared infrastructure](verification/topology.md) | Check service membership, dependency forecasts, shared evidence and reliability. |
 | [Service impact](verification/service-impact.md) | Check intake limits, projected evidence, the affected services and their required signers through approval and dispatch. |
