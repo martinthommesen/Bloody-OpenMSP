@@ -8,6 +8,8 @@ Only register event destinations trusted to handle internal company records. In 
 
 For a disposable company, [search and qualify an offline connector](connector-catalog.md) through the command interface. This separate sandbox cannot register a worker, load a package or contact a remote desk.
 
+[Private case email and chat](support.md#try-email-and-chat-offline) are offline simulations only. Neither is an available connector binding or webhook destination.
+
 ## Register a connector
 
 For named transitions on enrolled equipment see [permitted supplier changes](managed-changes.md#define-the-permitted-change).

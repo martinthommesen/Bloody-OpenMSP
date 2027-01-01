@@ -1,0 +1,173 @@
+namespace openmsp
+
+priv fn case_opt_in(view: Doc,peer: str,version: u64 = 0,enabled: bool = true) -> Doc {
+    let input = view.only("site_id case_id")
+    input.set("peer",peer)
+    input.number("expected_version",version)
+    input.toggle("enabled",enabled)
+    input.set("idempotency_key","consent-$peer-$version")
+    input
+}
+
+priv fn simulated_reply(view: Doc,link: Doc,version: u64,body: str,sender: str = "lee") -> Doc {
+    let input = view.only("site_id case_id")
+    input.number("expected_version",version)
+    input.set("message",body)
+    let reply = link.clone()
+    reply.set("sender",sender)
+    reply.set("audience","REPORTER_AND_STAFF")
+    reply.set("delivery_id","first")
+    input.put("offline_reply",reply)
+    input.set("idempotency_key","reply-${link.text("peer")}")
+    input
+}
+
+priv fn case_attempt(view: Doc,dispatch: Doc,outcome: str = "ACCEPTED") -> Doc {
+    let input = view.only("site_id case_id")
+    input.set("delivery_id",dispatch.text("id"))
+    input.set("outcome",outcome)
+    input.number("expected_version",dispatch.num("version"))
+    input.set("idempotency_key","attempt-${dispatch.text("id")}-${dispatch.num("version")}")
+    input
+}
+
+test "a private link binds one company, case, channel and reporter role; ambiguous evidence never updates the case" {
+    let t = trial_tx()
+    let d = supported_delivery(mut t)?
+    let site = d.item.site
+    let other = site_permission(t,"lee","site_id",site,["VIEW","SUPPORT"])
+    other.set("subject_role","client")
+    let _ = scoped_call(mut t,"GrantSiteAccess",other)?
+    let _ = scoped_call(mut t,"GrantSiteAccess",site_permission(t,"sam","site_id",site,["VIEW","SUPPORT"]))?
+    t.who = site_principal("lee")
+    let first = scoped_call(mut t,"RequestServiceSupport",request_for(d))?.child("case").require("id")?
+    let second = request_for(d)
+    second.set("idempotency_key","same-subject")
+    let id = scoped_call(mut t,"RequestServiceSupport",second)?.child("case").require("id")?
+    let view = conversation(site,first)
+    let opt = case_opt_in(view,"OFFLINE_EMAIL")
+    let unsupported = opt.clone()
+    unsupported.set("endpoint_url","https://offline.invalid")
+    assert refused_command(mut t,.SetCaseChannelConsent,unsupported,400)
+    let before_consent = simulated_reply(view,field("peer","OFFLINE_EMAIL"),1,"Matching case only")
+    assert refused_command(mut t,.PostServiceCaseMessage,before_consent,403)
+    let link = scoped_call(mut t,"SetCaseChannelConsent",opt)?.child("channel_link")
+    let next = case_opt_in(conversation(site,id),"OFFLINE_EMAIL")
+    next.set("idempotency_key","second-channel")
+    let _ = scoped_call(mut t,"SetCaseChannelConsent",next)?
+    let _ = scoped_call(mut t,"SetCaseChannelConsent",case_opt_in(view,"OFFLINE_CHAT"))?
+    let open = view.clone()
+    open.put("channel_link",link)
+    assert scoped_call(mut t,"GetServiceCase",open)?.items("messages").len() == 1
+    let posted = simulated_reply(view,link,1,"Our floor is still wet.")
+    for who in [site_principal("sam"),Principal { tenant:"acme",actor:"lee",role:.Client }] {
+        t.who = who.clone()
+        assert refused_command(mut t,.GetServiceCase,open,404)
+        assert refused_command(mut t,.PostServiceCaseMessage,posted,404)
+        assert refused_command(mut t,.SetCaseChannelConsent,opt,404)
+        assert refused_command(mut t,.ListCaseChannelActivity,view,403)
+    }
+    t.who = site_principal("lee")
+    let foreign = posted.clone()
+    foreign.set("tenant_id","west")
+    assert refused_command(mut t,.PostServiceCaseMessage,foreign,403)
+    let switched = posted.clone()
+    switched.set("case_id",id)
+    assert refused_command(mut t,.PostServiceCaseMessage,switched,403)
+    let wrong = link.clone()
+    wrong.set("peer","OFFLINE_CHAT")
+    assert refused_command(mut t,.PostServiceCaseMessage,simulated_reply(view,wrong,1,"Wrong channel"),403)
+    assert refused_command(mut t,.SetCaseChannelConsent,case_opt_in(view,"SMTP"),400)
+    let extra = posted.clone()
+    let forged = posted.child("offline_reply")
+    forged.toggle("verified",true)
+    extra.put("offline_reply",forged)
+    assert refused_command(mut t,.PostServiceCaseMessage,extra,400)
+    let before = t.get("service_case",first)?.ordered()
+    let work = std.json.encode(t.all("work_item"))
+    for missing in ["token","sender","audience"] {
+        let q = posted.clone()
+        let evidence = posted.child("offline_reply")
+        evidence.remove(missing)
+        evidence.set("delivery_id",missing)
+        q.put("offline_reply",evidence)
+        q.set("idempotency_key",missing)
+        assert scoped_call(mut t,"PostServiceCaseMessage",q)?.text("status") == "HELD"
+        q.set("idempotency_key","repeat-$missing")
+        assert scoped_call(mut t,"PostServiceCaseMessage",q)?.text("status") == "HELD"
+    }
+    assert t.all("case_inbound").len() == 3 && before == t.get("service_case",first)?.ordered()
+    assert work == std.json.encode(t.all("work_item")) && scoped_call(mut t,"GetServiceCase",open)?.items("messages").len() == 1
+    assert scoped_call(mut t,"PostServiceCaseMessage",posted)?.text("status") == "ACCEPTED"
+    let duplicate = posted.clone()
+    duplicate.set("idempotency_key","new-key")
+    duplicate.set("message","Replaced body")
+    assert refused_command(mut t,.PostServiceCaseMessage,duplicate,409)
+    t.who = trial_tx().who
+    assert refused_command(mut t,.GetServiceCase,open,403)
+    assert refused_command(mut t,.PostServiceCaseMessage,posted,403)
+    assert scoped_call(mut t,"ListCaseChannelActivity",view)?.items("activity").len() == 3
+}
+
+test "failed case deliveries stay ordered across retries and leave only authenticated pointers at the peer" {
+    let t = trial_tx()
+    let d = supported_delivery(mut t)?
+    let site = d.item.site
+    t.who = site_principal("lee")
+    let id = scoped_call(mut t,"RequestServiceSupport",request_for(d))?.child("case").require("id")?
+    let view = conversation(site,id)
+    let link = scoped_call(mut t,"SetCaseChannelConsent",case_opt_in(view,"OFFLINE_CHAT"))?.child("channel_link")
+    t.who = trial_tx().who
+    let work = t.get("service_case",id)?.require("work_item_id")?
+    let note = field("work_item_id",work)
+    note.set("body_md","Internal isolation instructions")
+    note.set("visibility","MSP_INTERNAL")
+    let _ = scoped_call(mut t,"AppendTimelineEntry",note)?
+    let file = field("work_item_id",work)
+    file.set("filename","provider-only.txt")
+    file.set("visibility","MSP_INTERNAL")
+    file.set("data","b2s=")
+    let _ = scoped_call(mut t,"UploadAttachment",file)?
+    assert t.all("case_dispatch").is_empty()
+    let _ = scoped_call(mut t,"PostServiceCaseMessage",case_message(site,id,1,"We will inspect the site."))?
+    let _ = scoped_call(mut t,"PostServiceCaseMessage",case_message(site,id,2,"Technician arrived."))?
+    let pending = scoped_call(mut t,"ListCaseChannelActivity",view)?.items("activity")
+    assert pending.len() == 2 && pending[0].num("position") == 3 && pending[1].num("position") == 2
+    let attempt = case_attempt(view,pending[1],"UNAVAILABLE")
+    let failed = scoped_call(mut t,"SimulateCaseDelivery",attempt)?.child("delivery")
+    assert failed.text("status") == "RETRY" && failed.num("attempts") == 1 && t.all("case_peer_log").is_empty()
+    let last = case_attempt(view,pending[0])
+    assert refused_command(mut t,.SimulateCaseDelivery,last,409)
+    let retry = case_attempt(view,failed)
+    let delivered = scoped_call(mut t,"SimulateCaseDelivery",retry)?
+    assert delivered.child("delivery").text("status") == "DELIVERED" && delivered.child("delivery").num("attempts") == 2
+    assert delivered.ordered() == scoped_call(mut t,"SimulateCaseDelivery",retry)?.ordered()
+    let copied = retry.clone()
+    copied.set("idempotency_key","second-attempt")
+    assert refused_command(mut t,.SimulateCaseDelivery,copied,409)
+    let _ = scoped_call(mut t,"SimulateCaseDelivery",last)?
+    let log = t.all("case_peer_log")
+    assert log.len() == 2 && log[0].text("id") == pending[1].text("id") && log[1].text("id") == pending[0].text("id")
+    assert log[0].child("channel_link").ordered() == link.ordered() && !std.json.encode(log).contains("Technician")
+    t.who = site_principal("lee")
+    let read = log[0].only("site_id case_id channel_link")
+    let customer = scoped_call(mut t,"GetServiceCase",read)?
+    assert customer.items("messages").len() == 3 && customer.items("messages")[0].flag("from_staff")
+    for private in ["Internal isolation","provider-only.txt",work.clone(),"deliveries","attempts","held_message"] {
+        assert !customer.ordered().contains(private) && !std.json.encode(log).contains(private)
+    }
+    assert refused_command(mut t,.ListCaseChannelActivity,view,403)
+    assert refused_command(mut t,.SimulateCaseDelivery,retry,403)
+    let answer = simulated_reply(view,link,3,"Thanks for coming.")
+    let _ = scoped_call(mut t,"PostServiceCaseMessage",answer)?
+    let history = scoped_call(mut t,"GetServiceCase",read)?.items("messages")
+    assert history[0].text("channel") == "OFFLINE_CHAT" && history[0].flag("mine") && history[0].num("position") == 4
+    assert t.all("case_dispatch").len() == 2 && t.all("delivery").is_empty()
+    let _ = scoped_call(mut t,"SetCaseChannelConsent",case_opt_in(view,"OFFLINE_CHAT",1,false))?
+    assert refused_command(mut t,.GetServiceCase,read,403)
+    let direct = scoped_call(mut t,"GetServiceCase",view)?
+    assert !direct.items("channels")[0].flag("active") && direct.items("messages").len() == 4
+    t.who = trial_tx().who
+    let _ = scoped_call(mut t,"PostServiceCaseMessage",case_message(site,id,4,"Checking the seals."))?
+    assert t.all("case_dispatch").len() == 2 && std.json.encode(t.all("case_peer_log")) == std.json.encode(log)
+}
