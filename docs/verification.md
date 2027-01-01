@@ -44,6 +44,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Local commit outcome](verification/command-commit.md) | Check confirmed rollback, uncertain commit guidance, store initialization uncertainty, keyed replay, no-receipt reconciliation, edge 503 classification and workspace failure guidance on local stores. |
 | [Directory epochs](verification/directory-epoch.md) | Compare provider and company guards before and after replacing only the directory. Check the first write and the limits of detecting identical initial states. |
 | [Sealed record envelope](verification/record-encryption.md) | Check record identity, revision binding and separation from v25 storage contexts. |
+| [Company recovery](verification/company-custody.md) | Restore a read-only company copy, reconcile a withdrawn assignment and test placement, hold and deletion decisions. |
 | [Sealed records](verification/records.md) | Check identity, revision and tenant binding for individual records. |
 | [Provider directory](verification/record-directory.md) | Check settings and operator assignments during a concurrent edit, through rollback and after restart. |
 | [Staged PostgreSQL runner](verification/record-linux.md) | Compare alarm commands with the local store and replay saved results after restart and logical restore on a disposable Linux cluster with sealed prefixes, private locked package cache, bounded stages and fail-closed cleanup. |
