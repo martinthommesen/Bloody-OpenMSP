@@ -1,0 +1,165 @@
+namespace openmsp
+
+test "incident command requires a complete swarm, accountable roles and acknowledgement by the proposed lead" {
+    let t = command_swarm()?
+    let start = start_command(t)
+    let duplicate = start.clone()
+    let plan = start.items("schedules")[0].clone()
+    duplicate.put<Vec<Doc>>("schedules",[plan.clone(),plan])
+    assert command_unchanged(mut t,duplicate,400)
+    assert change_command(mut t,start)?.num("version") == 1
+    let broadcast = command_query()
+    broadcast.set("sanitized_public_message_md","Use the separate schedules")
+    assert unchanged_map_error(mut t,"BroadcastSwarmUpdate",broadcast,409)
+    let detach = command_query()
+    detach.set("child_work_item_id","INC-1")
+    detach.set("membership_id",t.all("swarm")[0].text("id"))
+    assert unchanged_map_error(mut t,"DetachFromMajorIncidentSwarm",detach,409)
+    let report = command_report(mut t)?
+    let team = report.child("command")
+    assert team.text("incident_lead") == "jules" && team.text("technical_lead") == "mar" && team.text("communications_lead") == "lee-comms"
+    let a = report.items("audiences")[0]
+    let b = report.items("audiences")[1]
+    assert a.text("tenant_id") == "acme" && a.text("duty") == "repair" && a.items("previews").len() == 1
+    assert b.text("tenant_id") == "west" && b.text("duty") == "continuity" && b.items("previews").is_empty()
+    let decision = command_step("DECIDE",1)
+    decision.set("reason","Do not discuss the private failover on the public bridge")
+    t.who = command_lead("mar")
+    let _ = change_command(mut t,decision)?
+    assert command_unchanged(mut t,command_step("REQUEST",2),403)
+    t.who = command_lead("jules")
+    let _ = change_command(mut t,command_step("REQUEST",2))?
+    assert command_unchanged(mut t,command_step("REQUEST",3),409)
+    assert command_unchanged(mut t,command_step("ACKNOWLEDGE",3),403)
+    assert command_unchanged(mut t,command_step("CLOSE",3),409)
+    t.who = command_lead("dara")
+    assert command_unchanged(mut t,command_step("ACKNOWLEDGE",2),409)
+    let ack = command_step("ACKNOWLEDGE",3)
+    let accepted = change_command(mut t,ack)?
+    let seq = t.seq()
+    assert change_command(mut t,ack)?.ordered() == accepted.ordered() && seq == t.seq()
+    let current = command_report(mut t)?
+    assert current.child("command").text("incident_lead") == "dara" && !current.child("command").has("incoming_lead")
+    assert !current.child("command").has("handover_note")
+    assert current.items("decisions").len() == 4 && current.items("decisions")[2].text("actor") == "mar"
+    assert current.items("decisions")[2].text("reason") == decision.text("reason")
+    t.who = site_principal("lee")
+    assert unchanged_map_error(mut t,"GetIncidentCommand",command_query(),403)
+    assert command_unchanged(mut t,command_step("DECIDE",4),403)
+}
+
+test "settling a late receiver report on handover retains the breached owner and starts an independent next round" {
+    let t = command_swarm()?
+    let start = start_command(t,t.now+1)
+    let _ = change_command(mut t,start)?
+    let send = command_send(command_report(mut t)?,0)?
+    let _ = change_command(mut t,send)?
+    let route = t.get("subscription",send.text("route_id"))?
+    let d = polling_worker(mut t,"ClaimDelivery",notice_peers(route),NOTICE_WORKER)?.child("delivery")
+    let _ = change_command(mut t,command_step("REQUEST",2))?
+    t.now += 2
+    let _ = polling_worker(mut t,"CompleteDelivery",delivery_report(d,200),NOTICE_WORKER)?
+    t.who = command_lead("dara")
+    let _ = change_command(mut t,command_step("ACKNOWLEDGE",3))?
+    let first = command_report(mut t)?.items("audiences")[0]
+    assert first.items("escalations").len() == 1 && first.items("escalations")[0].text("assigned_to") == "jules"
+    assert first.num("round") == 2 && first.time("due_at")? == t.now+900 && first.text("assigned_to") == "dara"
+    t.now += 901
+    assert polling_worker(mut t,"Tick",Doc {})?.num("incident_update_escalations") == 1
+    assert polling_worker(mut t,"Tick",Doc {})?.num("incident_update_escalations") == 0
+    let alerts = command_report(mut t)?.items("audiences")[0].items("escalations")
+    assert alerts.len() == 2 && alerts[1].text("assigned_to") == "dara"
+}
+
+test "each preview selects exactly one allowed audience and revocation cancels its queued update" {
+    let t = command_swarm(true)?
+    let _ = change_command(mut t,start_command(t))?
+    let report = command_report(mut t)?
+    let a = command_send(report,0)?
+    let b = command_send(report,1)?
+    let forged = a.clone()
+    forged.set("preview_token",b.text("preview_token"))
+    assert command_unchanged(mut t,forged,409)
+    forged.set("preview_token",a.text("preview_token"))
+    forged.set("body","Private bridge summary: west is restored")
+    assert command_unchanged(mut t,forged,400)
+    let before = std.json.encode(t.peers)
+    let _ = change_command(mut t,a)?
+    let _ = change_command(mut t,a)?
+    assert std.json.encode(t.peers) == before && t.all("delivery").len() == 1
+    let route = t.get("subscription",a.text("route_id"))?
+    let stop = notice_route_key(route)
+    stop.number("expected_version",route.num("version"))
+    stop.set("reason","Permission ended")
+    let _ = scoped_call(mut t,"RevokeServiceNoticeRoute",stop)?
+    assert polling_worker(mut t,"ClaimDelivery",notice_peers(route),NOTICE_WORKER)?.flag("idle")
+    let after = command_report(mut t)?
+    assert after.items("audiences")[0].child("delivery").text("status") == "cancelled"
+    assert after.items("audiences")[0].items("previews").is_empty()
+    let unchanged = command_send(after,1)?
+    assert unchanged.text("preview_token") == b.text("preview_token")
+    assert command_unchanged(mut t,command_step("CLOSE",2),409)
+    let local = std.json.encode(t.data)
+    let _ = change_command(mut t,unchanged)?
+    let peer = t.peers.get("west") ?? fail missing("peer")
+    assert peer.all("delivery").len() == 1 && !peer.all("delivery")[0].text("payload").contains("acme")
+    assert !peer.all("delivery")[0].text("payload").contains("Private bridge")
+    assert t.all("delivery").len() == 1 && std.json.encode(t.data) != local
+}
+
+test "command closure freezes each service proof and outstanding supplier duties without moving a case or supplier clock" {
+    let t = command_swarm()?
+    let _ = change_command(mut t,start_command(t))?
+    let close = command_step("CLOSE",1)
+    let pending = command_send(command_report(mut t)?,0)?
+    assert command_unchanged(mut t,close,409)
+    t.now += 2
+    command_signal(mut t,true)?
+    assert command_unchanged(mut t,pending,409)
+    assert command_report(mut t)?.items("audiences")[0].items("previews").is_empty()
+    t.now += 3
+    command_signal(mut t,true)?
+    let report = command_report(mut t)?
+    assert report.items("audiences")[0].flag("verified") && !report.items("audiences")[1].flag("verified")
+    assert report.items("audiences")[0].items("previews")[0].child("message").text("kind") == "RESTORED"
+    assert command_unchanged(mut t,close,409)
+    let west = incident_company(t,t.all("swarm")[1])?
+    west.now += 2
+    command_signal(mut west,true)?
+    west.now += 3
+    command_signal(mut west,true)?
+    t.now = west.now
+    t.peers.insert("west",west.data)
+    let unnamed = close.clone()
+    unnamed.put<Vec<Doc>>("prevention",[field("task","Review")])
+    assert command_unchanged(mut t,unnamed,400)
+    let expired = t.clone()
+    expired.now += 86400
+    assert command_unchanged(mut expired,close,409)
+    let restoration = command_send(command_report(mut t)?,0)?
+    let _ = change_command(mut t,restoration)?
+    let finish = command_step("CLOSE",2)
+    assert command_unchanged(mut t,finish,409)
+    let route = t.get("subscription",restoration.text("route_id"))?
+    let receipt = polling_worker(mut t,"ClaimDelivery",notice_peers(route),NOTICE_WORKER)?.child("delivery")
+    assert receipt.text("notice_kind") == "RESTORED"
+    let _ = polling_worker(mut t,"CompleteDelivery",delivery_report(receipt,200),NOTICE_WORKER)?
+    let duties = std.json.encode(t.all("work_duty"))
+    let cases = std.json.encode(t.all("service_case"))
+    let _ = change_command(mut t,finish)?
+    let end = command_report(mut t)?
+    let members = end.items("audiences")
+    assert members.len() == 2 && members[0].text("proof_hash") != members[1].text("proof_hash")
+    assert members[0].has("finished_at") && !members[0].has("due_at")
+    for row in members {
+        assert row.flag("verified") && row.has("recovered_at") && row.has("impact_id") && row.has("lifecycle_state")
+        assert row.items("supplier_duties").len() == 1 && row.items("supplier_duties")[0].text("state") == "OPEN"
+        assert !row.has("previews")
+    }
+    assert end.child("command").items("prevention")[0].text("owner") == "mar"
+    assert duties == std.json.encode(t.all("work_duty")) && cases == std.json.encode(t.all("service_case"))
+    assert command_unchanged(mut t,command_step("DECIDE",3),409)
+    t.now += 3000
+    assert polling_worker(mut t,"Tick",Doc {})?.num("incident_update_escalations") == 0
+    assert std.json.encode(command_report(mut t)?.items("audiences")) == std.json.encode(members)
+}

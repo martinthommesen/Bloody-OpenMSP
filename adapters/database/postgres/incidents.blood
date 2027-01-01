@@ -1,0 +1,173 @@
+namespace openmsp
+
+@derive(Copy,Eq)
+priv enum IncidentIntent { Submit, Observe, Replay }
+
+priv fn incident_scope(who: Principal,op: Operation,q: Doc) -> str fails { Fault } {
+    if who.role != .Operator || !valid_slug(who.tenant) || who.actor.trim().is_empty() { fail denied() }
+    match op {
+        .TransitionWorkItem => {
+            service_input(q,"work_item_id expected_version target_lifecycle_state status_change_reason comment_md comment_visibility")?
+            if q.read<WorkStatus>("target_lifecycle_state")? != .Resolved ||
+                q.require("comment_visibility")? != "PUBLIC_REQUESTER" {
+                fail invalid("qualify a public incident resolution")
+            }
+            let _ = q.read<u64>("expected_version")?
+            let _ = q.require("status_change_reason")?
+            let _ = q.require("comment_md")?
+        }
+        .AppendTimelineEntry => {
+            service_input(q,"work_item_id body_md visibility")?
+            if q.require("visibility")? != "PUBLIC_REQUESTER" { fail invalid("qualify a public incident reply") }
+            let _ = q.require("body_md")?
+        }
+        _ => fail invalid("command outside incident qualification")
+    }
+    let _ = service_id_field(q,"work_item_id")?
+    let _ = service_id_field(q,"idempotency_key")?
+    resolve_scope(who,q,op.route())?
+}
+
+priv fn incident_effects(t: Tx,p: RecordPosition) -> RecordPosition fails { Fault } {
+    let prior = p.incident ?? fail conflict("missing incident projection")
+    let families: Vec<str> = match t.op {
+        .TransitionWorkItem => ["timeline","work_item","delivery"]
+        .AppendTimelineEntry => ["timeline"]
+        _ => fail conflict("unexpected incident operation")
+    }
+    let entries = t.data.journal
+    if entries.len() != families.len() || !t.changed_peers.is_empty() { fail conflict("unexpected incident effects") }
+    let next = p.clone()
+    let rows = p.rows
+    for i in 0..entries.len() {
+        let change = entries[i].change
+        if change.deleted || change.collection != families[i] { fail conflict("unexpected incident journal") }
+        let row = t.get(change.collection,change.entity_id)?
+        if !matches_recorded_change(t.tenant,change,row) { fail conflict("incident row differs from history") }
+        if change.collection == "work_item" {
+            if change.entity_id != prior.ticket || row.num("version") != 2 { fail conflict("unexpected incident revision") }
+        } else {
+            if row.num("version") != 1 || rows == std.u64.MAX { fail conflict("invalid incident append") }
+            if change.collection == "delivery" {
+                next.jobs.push(incident_job(t.data,row,rows)?)
+            } else if row.text("work_item_id") != prior.ticket || row.text("visibility") != "PUBLIC_REQUESTER" {
+                fail conflict("unexpected incident note")
+            }
+            rows += 1
+        }
+    }
+    check_delivery_order(next.jobs,rows)?
+    next.incident = .Some(incident_projection(t.data)?)
+    next
+}
+
+priv fn save_incident_effects(mut db: openmsp.postgres.Session,t: Tx,p: RecordPosition,key: str)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let next = incident_effects(t,p)?
+    let replies = stage_record_reply(mut db,t,p,.Some(key.clone()))?
+    let ordinal = p.rows
+    for entry in t.data.journal {
+        let family = entry.change.collection
+        let id = entry.change.entity_id
+        let row = t.get(family,id)?
+        let address = record_location(t.secret,t.tenant,RecordKey { family:family.clone(),id:id.clone() })
+        let previous: Option<u64> = if family == "work_item" { .Some(1) } else {
+            append_row_key(mut db,t.secret,t.tenant,ordinal,"$family/$id")?
+            ordinal += 1
+            .None
+        }
+        store_record(mut db,t.secret,t.tenant,address,row.num("version"),row,previous)?
+    }
+    save_prefix(mut db,t.secret,t.tenant,next,t.data.journal,ordinal-p.rows,replies)?
+}
+
+priv fn incident_authorization(mut db: openmsp.postgres.Session,mut t: Tx,p: RecordPosition,q: Doc)
+    -> AuthorizedCommand needs { openmsp.postgres.Pg,std.sys.Clock } fails { Fault,openmsp.postgres.Error } {
+    t.now = wall_seconds()
+    t.data.archived = record_prefix(p)
+    read_alarm_directory(mut db,mut t)?
+    read_alarm_authority(mut db,mut t)?
+    authorize_command(t,q)?
+}
+
+priv fn apply_incident_command(mut t: Tx,position: RecordPosition,q: Doc,move plan: AuthorizedCommand,
+    intent: IncidentIntent) -> (Doc,Option<str>) fails { Fault } {
+    let projection = position.incident ?? fail conflict("missing incident projection")
+    if projection.ticket != q.text("work_item_id") { fail missing("work item") }
+    if incident_projection(t.data)? != projection { fail conflict("stale incident projection") }
+    verify_incident_jobs(t.data,position,projection)?
+    let identity = plan.retry ?? fail invalid("a keyed incident change is required")
+    if t.data.receipts.contains(identity.key) {
+        return (execute_authorized(mut t,q,move plan)?,.None)
+    }
+    if intent != .Submit { fail record_problem(.Uncertain) }
+    if t.op == .TransitionWorkItem {
+        let work = t.get("work_item",projection.ticket)?
+        service_revision(work,q)?
+        if work.text("lifecycle_state") != "OPEN" { fail conflict("incident already resolved") }
+    }
+    if position.sequence > std.u64.MAX-4 { fail conflict("journal exhausted") }
+    let key = identity.key.clone()
+    (execute_authorized(mut t,q,move plan)?,.Some(key))
+}
+
+priv fn process_record_incident(mut db: openmsp.postgres.Session,secret: str,who: Principal,op: Operation,q: Doc,
+    intent: IncidentIntent) -> Doc needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random }
+    fails { Fault,openmsp.postgres.Error } {
+    let tenant = incident_scope(who,op,q)?
+    let read_only = intent == .Observe
+    openmsp.postgres.check_qualification(mut db,read_only)?
+    check_incident_layout(mut db)?
+    let header = read_transfer(mut db,secret)? ?? fail conflict("missing incident source")
+    if header.schema != INCIDENT_SCHEMA || header.source.format != FORMAT || !digest_text(header.source.snapshot_id) ||
+        header.source.partitions != header.owners.len() || !header.owners.contains(tenant) {
+        fail conflict("incompatible incident source")
+    }
+    selected_company(mut db,secret,tenant)?
+    let t = Tx { who:who.clone(),op,secret:secret.clone(),tenant:tenant.clone(),now:0 }
+    defer std.text.zeroize(mut t.secret)
+    if !read_only {
+        let precheck = t.clone()
+        defer std.text.zeroize(mut precheck.secret)
+        let before = record_position(mut db,secret,tenant,false)?
+        let _ = incident_authorization(mut db,mut precheck,before,q)?
+    }
+    let position = record_position(mut db,secret,tenant,!read_only)?
+    let plan = incident_authorization(mut db,mut t,position,q)?
+    let identity = plan.retry ?? fail invalid("a keyed incident change is required")
+    let projection = position.incident ?? fail conflict("missing incident projection")
+    load_document(mut db,secret,tenant,mut t.data,"work_item",projection.ticket)?
+    load_document(mut db,secret,tenant,mut t.data,"sla_policy",projection.policy)?
+    load_document(mut db,secret,tenant,mut t.data,"subscription",projection.hub)?
+    if position.jobs.len() > 2 { fail conflict("unsupported incident queue") }
+    for slot in position.jobs { load_document(mut db,secret,tenant,mut t.data,"delivery",slot.id)? }
+    load_zones(mut t,q,position.zone_names)?
+    let _ = read_alarm_retry(mut db,mut t,identity.key)?
+    let (result,new_key) = apply_incident_command(mut t,position,q,move plan,intent)?
+    if new_key is .Some(key) { save_incident_effects(mut db,t,position,key)? }
+    result
+}
+
+priv fn run_record_incident(config: openmsp.postgres.Config,secret: str,who: Principal,op: Operation,q: Doc,
+    intent: IncidentIntent) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Env } fails { Fault } {
+    let db = openmsp.postgres.connect(config) catch { e => fail record_problem(e) }
+    let command = try {
+        openmsp.postgres.start(mut db,intent == .Observe) catch { e => fail record_problem(e) }
+        process_record_incident(mut db,secret,who,op,q,intent) catch {
+            Fault { status,code,message } => fail Fault { status,code,message }
+            openmsp.postgres.Error.Conflict(cause) => fail record_problem(.Conflict(cause))
+            openmsp.postgres.Error.Uncertain => fail record_problem(.Uncertain)
+            openmsp.postgres.Error.Failed => fail record_problem(.Failed)
+        }
+    }
+    finish_record_transaction(move db,move command)?
+}
+
+priv fn recover_record_incident(config: openmsp.postgres.Config,secret: str,who: Principal,op: Operation,q: Doc)
+    -> Doc needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Env } fails { Fault } {
+    let observed = run_record_incident(config,secret,who,op,q,.Observe)?
+    let replay = run_record_incident(config,secret,who,op,q,.Replay)?
+    if observed.ordered() != replay.ordered() { fail conflict("incident receipt changed during recovery") }
+    replay
+}
