@@ -1,0 +1,168 @@
+namespace openmsp
+
+priv const FORMAT_TRIAL: str = "openmsp/test/incident-credit/1"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TrialLedger {
+    priv owner: str
+    priv rows: Map<str,Doc>
+    priv journal: Vec<Entry>
+    priv receipts: Map<str,Receipt>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TrialCase {
+    priv site: str
+    priv service: str
+    priv work: str
+    priv file: str
+    priv decision: str
+    priv bill: str
+    priv authorization: Doc
+    priv reply: Doc
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TrialPacket {
+    priv contract: str
+    priv format: str
+    priv snapshot: str
+    priv incident: TrialCase
+    priv ledgers: Vec<TrialLedger>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TrialApproval {
+    priv snapshot: str
+    priv package_digest: str
+    priv source_build: str
+    priv target_build: str
+}
+
+priv fn trial_owner(who: Principal) fails { Fault } {
+    if who.role != .Owner || who.tenant != "*" || who.actor.is_empty() { fail denied() }
+}
+
+priv fn trial_ledgers(path: str,snapshot: str) -> Vec<TrialLedger>
+    needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    let source = open_verified_source(path,STORE_TEST_KEY,snapshot)?
+    defer close_verified_source(move source)
+    let ledgers: Vec<TrialLedger> = []
+    for owner in ["_provider","acme"] {
+        let item = next_source_partition(mut source)? ?? fail conflict("missing trial partition")
+        if item.ordinal != ledgers.len() || item.owner != owner { fail conflict("unmatched trial owner") }
+        ledgers.push(TrialLedger {
+            owner:move item.owner,rows:move item.data.rows,journal:move item.data.journal,receipts:move item.data.receipts
+        })
+    }
+    if next_source_partition(mut source)?.is_some() { fail conflict("unexpected trial partition") }
+    ledgers
+}
+
+priv fn trial_binding(approval: TrialApproval) -> Purpose {
+    .Record(RecordBinding {
+        schema:FORMAT_TRIAL,collection:"incident-credit",
+        key:encode_parts([approval.source_build.clone(),approval.target_build.clone(),approval.snapshot.clone()]),revision:1
+    })
+}
+
+priv fn trial_export(who: Principal,path: str,snapshot: str,incident: TrialCase,from: str,to: str) -> (TrialApproval,str)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    trial_owner(who)?
+    let ledgers = trial_ledgers(path,snapshot)?
+    check_trial_case(path,incident,false)?
+    let packet = TrialPacket { contract:FORMAT_TRIAL,format:FORMAT,snapshot:snapshot.clone(),incident:incident.clone(),ledgers }
+    let approval = TrialApproval { snapshot:snapshot.clone(),source_build:from.clone(),target_build:to.clone(),package_digest:"" }
+    let random = std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable")
+    let wire = std.json.encode(encrypt(STORE_TEST_KEY,"acme",trial_binding(approval),packet,random)?)
+    approval.package_digest = digest(wire)
+    (approval,wire)
+}
+
+priv fn trial_open(who: Principal,approval: TrialApproval,wire: str,from: str,to: str) -> TrialPacket fails { Fault } {
+    trial_owner(who)?
+    if approval.source_build != from || approval.target_build != to { fail conflict("unapproved build pair") }
+    if approval.package_digest != digest(wire) { fail conflict("trial package changed") }
+    let sealed = std.json.decode<Envelope>(wire) ?? fail conflict("invalid trial envelope")
+    let packet = decrypt<TrialPacket>(STORE_TEST_KEY,"acme",trial_binding(approval),sealed)?
+    if packet.snapshot != approval.snapshot { fail conflict("unmatched source checkpoint") }
+    move packet
+}
+
+priv fn trial_partition(ledger: TrialLedger) -> Partition {
+    let data = fixture().data
+    data.rows = ledger.rows.clone()
+    data.journal = ledger.journal.clone()
+    data.receipts = ledger.receipts.clone()
+    data.lookups = rebuilt_lookups(data)
+    data
+}
+
+priv fn trial_inventory(packet: TrialPacket) fails { Fault } {
+    if packet.contract != FORMAT_TRIAL || packet.format != FORMAT { fail conflict("unsupported trial format") }
+    if packet.ledgers.len() != 2 || packet.ledgers[0].owner != "_provider" || packet.ledgers[1].owner != "acme" {
+        fail conflict("unmatched trial owner")
+    }
+    let company = packet.ledgers[1].rows
+    let id = packet.incident.file
+    if !company.contains("attachment/$id") || !company.contains("blob/$id") { fail conflict("missing trial file") }
+    if !company.contains("work_item/${packet.incident.work}") ||
+        !company.contains("service_decision/${packet.incident.decision}") ||
+        !company.contains("site_bill/${packet.incident.bill}") {
+        fail conflict("unmatched trial record")
+    }
+}
+
+priv fn trial_stage(path: str,packet: TrialPacket,interrupt: bool)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault,bsqlite.Error } {
+    trial_inventory(packet)?
+    initialize_store(path,STORE_TEST_KEY)?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    begin_partition_access(mut db,true)?
+    trial_blocked(path,packet.incident)?
+    for ledger in packet.ledgers {
+        write_partition(mut db,STORE_TEST_KEY,ledger.owner,trial_partition(ledger))?
+        if interrupt { fail conflict("trial interrupted after directory") }
+    }
+    require_commit(finish_commit(mut db))?
+}
+
+priv fn trial_reconcile(path: str,packet: TrialPacket) -> str
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let target = inspect_store(path,STORE_TEST_KEY,"")?
+    check_trial_case(path,packet.incident,false)?
+    let observed = trial_ledgers(path,target.snapshot_id)?
+    if std.json.encode(observed) != std.json.encode(packet.ledgers) {
+        fail conflict("trial rows, history or retry receipts differ")
+    }
+    target.snapshot_id.clone()
+}
+
+priv fn trial_blocked(path: str,c: TrialCase)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let attempt = try trial_command(path,.UpdateWorkItem,trial_edit(c.work,true))
+    if !(attempt is .Err(e) && e.status == 503 && e.code == "store_busy") {
+        fail conflict("trial writer not fenced")
+    }
+}
+
+priv fn trial_head(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let parts: Vec<str> = [FORMAT]
+    for owner in stored_partitions(mut db)? {
+        let text = partition_text(mut db,owner)? ?? fail conflict("missing trial partition")
+        parts.push(encode_parts([owner.clone(),digest(text)]))
+    }
+    digest(encode_parts(parts))
+}
+
+priv fn trial_switch(who: Principal,approved: str,reconciled: str,source: str,target: str) fails { Fault } {
+    trial_owner(who)?
+    if !digest_text(approved) || approved != source { fail conflict("trial source changed") }
+    if !digest_text(reconciled) || source == target { fail conflict("trial target not reconciled") }
+    if reconciled != target { fail conflict("hold switch: reconcile later destination work") }
+}
