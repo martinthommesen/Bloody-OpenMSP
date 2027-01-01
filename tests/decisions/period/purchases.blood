@@ -1,0 +1,149 @@
+namespace openmsp
+
+priv fn parallel_purchase(mut t: Tx,d: DecisionFixture) -> DecisionFixture fails { Fault } {
+    let order = fulfill_purchase(mut t,d.activation.offer,"parallel")?
+    let subscription = order.require("subscription_id")?
+    t.now += 1
+    let _ = monitor_sample(mut t,d.activation.primary,"DECLARED",true)?
+    let change = contract_edit(t.get("commercial_subscription",subscription)?,"CHANGE",t.now)
+    change.number("quantity",d.scope.quantity)
+    let _ = revised_contract(mut t,change)?
+    let assigned = assignment_request(storefront_view(mut t,order)?,d.activation.delivery,d.activation.handover)?
+    let pending = scoped_call(mut t,"ProposeServiceActivation",assigned)?.child("activation")
+    t.who = site_principal("lee")
+    let vote = assignment_consent(assignment_view(mut t,pending)?)?
+    let _ = scoped_call(mut t,"DecideServiceActivation",vote)?
+    t.who = agreement_owner()
+    let query = field("site_id",d.site)
+    let choices = scoped_call(mut t,"ListServiceDecisionScopes",query)?
+    for choice in choices.items("scopes") {
+        let scope = choice.read<DecisionScope>("scope")?
+        if scope.subscription_id == subscription && scope.service_id == d.service &&
+            scope.item_code == d.scope.item_code && scope.duty == d.scope.duty {
+            return DecisionFixture { subscription,scope,..d.clone() }
+        }
+    }
+    fail missing("parallel purchase")
+}
+
+test "period schedules distinguish purchases of the same item and retain the reviewed activation" {
+    let t = period_base()
+    let original = period_fixture(mut t)?
+    let other = parallel_purchase(mut t,original)?
+    assert original.scope.term_index == other.scope.term_index && original.scope.activation_id != other.scope.activation_id
+    let rule = period_offer(original,period_april()?)
+    let first = decision_open(mut t,.ProposeServicePeriod,original,rule)?
+    let receipt = commit_test(mut t,.ProposeServicePeriod,first)?
+    let left = receipt.child("decision").require("id")?
+    let duplicate = decision_open(mut t,.ProposeServicePeriod,original,rule)?
+    assert refused_command(mut t,.ProposeServicePeriod,duplicate,409)
+    let second = decision_open(mut t,.ProposeServicePeriod,other,rule)?
+    let right = commit_test(mut t,.ProposeServicePeriod,second)?.child("decision").require("id")?
+    assert left != right
+    t.who = decision_buyer()
+    let site = field("site_id",original.site)
+    let rows = scoped_call(mut t,"ListServiceDecisions",site)?.items("decisions")
+    assert rows.len() == 2
+    for row in rows {
+        let active = if row.text("id") == left { original.scope.clone() } else { other.scope.clone() }
+        let rendered = decision_index_row(supplier_view(t),row)?.into_str()
+        assert rendered.contains(active.activation_id) && !rendered.contains(active.subscription_id)
+    }
+    let vote = decision_request(mut t,original.site,right,period_note("APPROVE"))?
+    let approved = commit_test(mut t,.DecideMeasurementSchedule,vote)?
+    assert approved.child("decision").num("version") == 2
+    let stale = vote.clone()
+    stale.set("idempotency_key","stale-vote")
+    assert refused_command(mut t,.DecideMeasurementSchedule,stale,409)
+    site.set("decision_id",right)
+    let events = scoped_call(mut t,"ListServiceDecisionHistory",site)?.items("events")
+    assert events.len() == 2 && events[0].num("revision") == 2 && events[1].num("revision") == 1
+    for event in events {
+        let view = event.child("decision")
+        assert view.require("activation_id")? == other.scope.activation_id
+        assert view.read<u64>("activation_version")? == other.scope.activation_version
+        assert !view.has("scope") && !view.has("review_token") && !view.ordered().contains("private/permission")
+    }
+    assert decision_get(mut t,original.site,left)?.num("version") == 1
+    t.who = agreement_owner()
+    let saved = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    t.data = std.json.decode<Partition>(saved)?
+    assert commit_test(mut t,.ProposeServicePeriod,first)?.ordered() == receipt.ordered()
+    assert saved == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+}
+
+test "the buyer confirms the selected activation without publishing purchase or supplier details" {
+    let t = period_base()
+    let d = period_fixture(mut t)?
+    let parallel = parallel_purchase(mut t,d)?
+    let rule = period_offer(d,period_april()?)
+    let a = decision_open(mut t,.ProposeServicePeriod,d,rule)?
+    let original = commit_test(mut t,.ProposeServicePeriod,a)?.child("decision").require("id")?
+    let b = decision_open(mut t,.ProposeServicePeriod,parallel,rule)?
+    let selected = commit_test(mut t,.ProposeServicePeriod,b)?.child("decision").require("id")?
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("period-review")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+            let s = transport_fixture(dir.join("store")?)?
+            s.keys.insert("signatory",decision_buyer())
+            flush_segment_fixture(s.path,t.data)?
+            provide { Web(s.clone()) } {
+                let cookie = desk_login("signatory")?
+                let path = "$DECISION_DESK?tenant=acme&site=${d.site}&id=$selected"
+                let page = visit(path,cookie).body_text()?
+                let input = help_payload(page,"DecideMeasurementSchedule")?
+                let answer = "&field.decision=APPROVE&field.reason=Confirmed+assignment&field.evidence_reference=april&field.source_version=1"
+                let confirmation = http.call_req(form_request(DECISION_DESK,"$input$answer",cookie)).body_text()?
+                let history = visit("$path&tab=history",cookie).body_text()?
+                for body in [page,confirmation.clone(),history] {
+                    assert body.contains("${parallel.scope.activation_id} · v${parallel.scope.activation_version}")
+                    assert !body.contains(d.scope.activation_id) && !body.contains(parallel.subscription)
+                    assert !body.contains(parallel.scope.site_order_id) && !body.contains("private/permission")
+                }
+                let fields = help_payload(confirmation,"confirm-DecideMeasurementSchedule")?
+                assert http.call_req(form_request(DECISION_DESK,"$fields&confirm=on",cookie)).status == 303
+            }
+            t.data = reopen_segment_fixture(s.path,.Complete)?
+            assert service_decision(t,d.site,original)?.status == "AWAITING_APPROVAL"
+            assert service_decision(t,d.site,selected)?.status == "MEASURING"
+            assert verify_journal(t).flag("chain_intact")
+        }
+    }
+}
+
+test "a schedule receipt requires the current rights for the approved or declined rule" {
+    let base = period_base()
+    let d = period_fixture(mut base)?
+    for credit in [true,false] {
+        let rule = period_offer(d,period_april()?,30,false)
+        if !credit {
+            rule.number("credit_bps",0)
+            rule.number("credit_basis_minor",0)
+        }
+        for choice in ["APPROVE","DECLINE"] {
+            let t = base.clone()
+            let _ = commerce_grant(mut t,"reviewer",d.site,["VIEW","SIGN_OFF"])?
+            let open = decision_open(mut t,.ProposeServicePeriod,d,rule)?
+            let id = commit_test(mut t,.ProposeServicePeriod,open)?.child("decision").require("id")?
+            t.who = decision_buyer()
+            let vote = decision_request(mut t,d.site,id,period_note(choice))?
+            let reply = commit_test(mut t,.DecideMeasurementSchedule,vote)?
+            t.who = agreement_owner()
+            let _ = site_revoke(mut t,d.reviewer_grant)?
+            t.who = decision_buyer()
+            let before = std.json.encode(t.data)
+            let directory = std.json.encode(t.directory)
+            t.data = std.json.decode<Partition>(before)?
+            let current = decision_get(mut t,d.site,id)?
+            assert !current.has("finance") && !current.child("details").flag("approval_current")
+            if credit { assert refused_command(mut t,.DecideMeasurementSchedule,vote,403) }
+            else { assert commit_test(mut t,.DecideMeasurementSchedule,vote)?.ordered() == reply.ordered() }
+            t.who.role = .Client
+            assert refused_command(mut t,.DecideMeasurementSchedule,vote,403)
+            assert before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+        }
+    }
+}
