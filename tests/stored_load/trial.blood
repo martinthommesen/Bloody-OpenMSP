@@ -1,0 +1,140 @@
+namespace openmsp
+
+@derive(std.Json)
+priv struct StoredRun {
+    priv workers: u64
+    priv concentrated: bool
+    priv start: u64
+    priv cutoff: u64
+    priv elapsed_ns: u64
+    priv peak_active: u64
+    priv pending_at_cutoff: u64
+    priv live_bytes: u64
+    priv backup_bytes: u64
+    priv restored_bytes: u64
+    priv restore_check_ns: u64
+    priv peak_rss: Option<u64>
+    priv groups: Vec<LoadProgress>
+}
+
+priv fn load_schedule(tier: LoadTier) -> Vec<u64> {
+    if tier == .Small { return [0,2,5,6,7,10,12,15,16,17] }
+    let slots: Vec<u64> = []
+    for id in 0..LOAD_COUNT { slots.push(id) }
+    slots
+}
+
+priv fn load_run(s: Server,tier: LoadTier,workers: u64,concentrated: bool,period: u64) -> u64
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.tasks.Tasks,std.sys.Stdio,std.sys.Env,std.sys.Process }
+    fails { Fault,std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("stored-run")?
+    defer dir.close_quiet()
+    load_headroom(dir.path())?
+    let live = s.clone()
+    live.path = dir.join("live.db")?
+    std.sys.Fs.write(live.path,std.sys.Fs.read(s.path)?)?
+    let before = inspect_store(live.path,s.secret,"")?
+    let purchases = load_orders(live,tier)?
+    let slots = load_schedule(tier)
+    let single_target = tier == .Small || concentrated
+    let burst = if tier == .Small { 1u64 } else { 10u64 }
+    for id in slots {
+        if id < 2 || id >= 10 { continue }
+        let warm = load_execute(live,load_intent(id,tier == .Small,purchases),std.sys.Clock.now())
+        if warm.result != .Verified { fail conflict("warm-up ${warm.operation}") }
+    }
+    let start = std.sys.Clock.now()+50000000
+    let cutoff = start+slots.len()/burst*period
+    let samples = std.tasks.for_n_bounded<LoadSample>(slots.len(),workers,|i: u64| {
+        load_execute(live,load_intent(slots[i],single_target,purchases),start+i/burst*period)
+    })
+    let last = cutoff
+    let pending = 0u64
+    let peak = 0u64
+    let operations = Set.new<str>()
+    let groups: Vec<LoadProgress> = []
+    if samples.len() != slots.len() { fail conflict("incomplete schedule") }
+    for i in 0..samples.len() {
+        let row = samples[i]
+        if row.id != slots[i] || row.due != start+i/burst*period { fail conflict("wrong offer") }
+        let intent = load_intent(row.id,single_target,purchases)
+        if row.tenant != intent.who.tenant || row.operation != intent.op.wire() { fail conflict("changed offer") }
+        if row.written_bytes.is_none() || row.cpu_ns.is_none() || (row.result == .Verified && (row.read_bytes == 0 ||
+            (intent.op == .AppendTimelineEntry && row.written_bytes == .Some(0)))) {
+            std.sys.Stdio.eprintln("STORED_INCOMPLETE=${std.json.encode(row)}")
+            fail conflict("incomplete resource measurement")
+        }
+        if operations.insert(row.operation.clone()) { groups.push(load_progress(samples,cutoff,row.operation)?) }
+        last = std.num.max(last,row.ended)
+        if row.ended > cutoff { pending += 1 }
+        let active = 0u64
+        for other in samples { if other.started <= row.started && other.ended > row.started { active += 1 } }
+        peak = std.num.max(peak,active)
+    }
+    for i in 0..load_shape(tier).companies { groups.push(load_progress(samples,cutoff,load_tenant(i))?) }
+    if tier == .Pilot { groups.push(load_progress(samples,cutoff,"*")?) }
+    let all = load_progress(samples,cutoff,"all")?
+    groups.push(all.clone())
+    let backup = dir.join("backup.db")?
+    let copy = live.clone()
+    copy.path = dir.join("restore.db")?
+    let saved = inspect_store(live.path,s.secret,"")?
+    std.sys.Fs.write(backup,std.sys.Fs.read(live.path)?)?
+    let restoring = std.sys.Clock.now()
+    std.sys.Fs.write(copy.path,std.sys.Fs.read(backup)?)?
+    if inspect_store(copy.path,s.secret,saved.snapshot_id)? != saved { fail conflict("different restored checkpoint") }
+    load_check(copy,tier,samples,concentrated)?
+    let restore_check_ns = std.sys.Clock.now()-restoring
+    let writes = load_progress(samples,cutoff,"AppendTimelineEntry")?
+    if saved.receipts != before.receipts+writes.by_cutoff+writes.after_cutoff ||
+        peak > workers || all.failed+all.unresolved+all.unknown_admission != 0 {
+        fail conflict("unreconciled stored run")
+    }
+    let run = StoredRun { workers,concentrated,start,cutoff,elapsed_ns:last-start,peak_active:peak,
+        pending_at_cutoff:pending,live_bytes:std.sys.Fs.stat(live.path)?.len,backup_bytes:std.sys.Fs.stat(backup)?.len,
+        restored_bytes:std.sys.Fs.stat(copy.path)?.len,restore_check_ns,peak_rss:std.perf.peak_rss_bytes(),groups }
+    std.sys.Stdio.eprintln("STORED_RUN=${std.json.encode(run)}")
+    for row in samples { std.sys.Stdio.eprintln("STORED_SAMPLE=${std.json.encode(row)}") }
+    all.by_cutoff+all.after_cutoff
+}
+
+@timeout(ms:600000)
+test "trial: stored tenant placement and worker crossover" {
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let raw = std.sys.Env.var_bytes("OPENMSP_TEST_STORED_LOAD") ?? return
+        let mode = raw.to_str() ?? fail invalid("trial mode")
+        let tier = match mode {
+            "pilot" | "pressure" => LoadTier.Pilot
+            "small" => LoadTier.Small
+            _ => fail invalid("use pilot, pressure or small")
+        }
+        let total: Option<u64> = .None
+        if std.sys.Env.var_bytes("OPENMSP_TEST_LOAD_COST_MINOR") is .Some(price) {
+            total = .Some(std.num.parse_u64(price.to_str() ?? fail invalid("cost")) ?? fail invalid("cost"))
+        }
+        let dir = std.r#test.TempDir.with_prefix("stored-seed")?
+        defer dir.close_quiet()
+        load_headroom(dir.path())?
+        let begin = std.sys.Clock.now()
+        let s = load_fixture(dir.join("seed.db")?,tier)?
+        let installed = std.sys.Clock.now()-begin
+        load_check(s,tier,[],false)?
+        let verified = inspect_store(s.path,s.secret,"")?
+        let size = std.sys.Fs.stat(s.path)?.len
+        std.sys.Stdio.eprintln("STORED_SEED=$mode bytes=$size install_ns=$installed receipts=${verified.receipts} journal=${verified.journal_entries} rows=${verified.rows}")
+        let completed = 0u64
+        let offers = load_schedule(tier).len()
+        if tier == .Small {
+            completed = load_run(s,tier,1,false,LOAD_PERIOD)?
+        } else {
+            if std.tasks.Tasks.width() < 9 { fail invalid("set BLOOD_THREADS=12") }
+            let period = if mode == "pressure" { LOAD_PERIOD/4 } else { LOAD_PERIOD }
+            for workers in [1u64,8,8,1] {
+                for concentrated in [false,true] { completed += load_run(s,tier,workers,concentrated,period)? }
+            }
+            offers *= 8
+        }
+        assert inspect_store(s.path,s.secret,"")? == verified
+        std.sys.Stdio.eprintln("STORED_TOTAL=$offers successes=$completed minor_per_success=${load_unit_cost(total,completed)}")
+    }
+}
