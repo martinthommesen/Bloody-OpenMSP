@@ -60,7 +60,11 @@ Index `i` in the receipt is the pair ID: seed `64500+i`, v25 first on even IDs, 
 
 Reconciliation checks the entire reply and durable partition, including ordered rows, journal chain, active jobs and receipt contents, **before** retrying keys. Every retry must return the original answer, with one pending delivery and no second transition. Reusing a key with changed input and crossing company scope must fail without changing state. Recovery reconstructs the local reference, checks it against the reopened and restored stores and independently compares the administrator's inventory and sealed source digest. The two-delivery idle-timeout control runs in ordinary recovery, not on this 42-delivery fixture.
 
-A call taking ≥30 s counts as a timeout by elapsed budget, not a diagnosis of the internal error. Below that threshold 4xx counts as refusal; other errors, unusable clocks and mismatched successful replies count as failures. Any such event invalidates the whole batch; the runner can print counts but no timings. A missing receipt, state mismatch, failed recovery, inconclusive counter or failed runner stage rejects the **run**, not a single observation to drop and replace.
+A call taking at least 30 seconds counts as a timeout by elapsed budget. Below that threshold a 4xx counts as a refusal. Other errors, unusable clocks and mismatched successful replies count as failures. One native case has 180 seconds for the full phase inside the 480-second build and execution limit. Database timeouts and the individual call threshold are unchanged.
+
+If timing finishes and reconciliation then finds a missing receipt, look for the failed phase and stage followed by `Attempted pairs=42 refusals=0 timeouts=0 failures=0 rejected_runs=1`. The first four fields count timed work. The last counts the rejected run, including all its observations. A failed warm-up batch records six attempts. Reopen and restore reuse the original counts because neither times another pair. Keep the rejection in run totals. No timings qualify from a rejected run.
+
+The runner can recover counts only when the fresh child returns one complete count marker. A stop before that point, a truncated result or an ambiguous marker can leave counts unknown. Report unknown counts separately from zero.
 
 ## Admission and collector checks
 
