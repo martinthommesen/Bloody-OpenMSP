@@ -60,7 +60,7 @@ Supply `site_id` and `notice_id`. Requires current site view access, including o
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Client or requester with `VIEW` and `SUPPORT` at the delivery site. Supply `site_id`, `service_id`, `service_version`, `duty`, a single-line `subject` and a plain-text `message` (1 to 4,000 bytes after trimming). Optionally include a visible `related_case_id` on this service. Requires current sign-off, eligible support terms and an active purchase if previously linked. Returns a private `case` reference and version.
+Client or requester with `VIEW` and `SUPPORT` at the delivery site. Supply `site_id`, `service_id`, `service_version`, `duty`, a single-line `subject` and a plain-text `message` (1 to 4,000 bytes after trimming). `duty` uses the same 1-to-64-character lowercase slug contract as agreement publication and listing; an out-of-contract historical label is rejected and must be replaced or withdrawn. Optionally include a visible `related_case_id` on this service. On a fresh request, the company, active site, delivery, access and support eligibility are checked before supplier-only calendar or zone files are read; a missing delivery and one outside the selected site receive the same customer-facing refusal. An admitted request still fails when an applicable calendar zone is unavailable, while a saved reply rechecks authorization and case visibility before returning its stored result. Requires current sign-off, eligible support terms and an active purchase if previously linked. Returns a private `case` reference and version.
 
 ## PostServiceCaseMessage
 

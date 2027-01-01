@@ -16,10 +16,10 @@ Provider staff can filter by **Needs a reply**. Use **Send reply** to write to t
 
 1. Select the company site. Use a client or requester account with both `VIEW` and `SUPPORT` at that site.
 2. Find the affected [delivery](service-map.md). Check its current version and [support coverage](agreement-workspace.md) for the duty you need.
-3. Use [RequestServiceSupport](reference/assurance.md#requestservicesupport). Supply a plain subject and the symptoms, location and business impact. Leave out passwords and personal data. A word containing `@` is redacted. Other text can still identify people.
+3. Use [RequestServiceSupport](reference/assurance.md#requestservicesupport). Supply a plain subject and the symptoms, location and business impact. Leave out passwords and personal data. A word containing `@` is redacted. Other text can still identify people. Duty names use the same lowercase slug contract as agreement publication and listing. Older out-of-contract labels remain in agreement history but are not offered or accepted for new support requests; publish a replacement or withdraw the agreement.
 4. Save the returned case reference. Use the same idempotency key and unchanged input if the response was lost. Use a new key for each new report or reply.
 
-The site and connected inputs must have current [support sign-off](readiness.md). A purchased delivery must retain an active assignment with current acceptance and readiness. For a service with no purchase history the agreement can grant support directly. A restriction on automated case creation or announcements leaves a valid customer support grant intact.
+The site and connected inputs must have current [support sign-off](readiness.md). A purchased delivery must retain an active assignment with current acceptance and readiness. For a service with no purchase history the agreement can grant support directly. A restriction on automated case creation or announcements leaves a valid customer support grant intact. On a fresh support request, the company, active site, delivery, access and support eligibility are checked before supplier-only calendar or zone files are read. A missing delivery and one outside the selected site receive the same customer-facing refusal. An admitted request still fails when an applicable customer or supplier calendar zone is unavailable. A saved reply rechecks authorization and case visibility before returning its stored result.
 
 ## Continue the conversation
 

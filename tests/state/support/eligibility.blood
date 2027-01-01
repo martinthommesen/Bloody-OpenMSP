@@ -1,0 +1,632 @@
+namespace openmsp
+
+// Finite production-linked check for support duty validation, delivery/site/
+// access/support precedence before supplier calendars, two-site obligation
+// binding, denied-state preservation, corrected retry and replay after reopen,
+// and historical duty preservation. Each probe runs the real public command
+// boundary on an isolated Tx. State and action are both probe selections:
+// step returns action a, so every state has an edge to every probe state
+// including itself (all-to-all selection, not accumulated state transitions).
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SupportEligibilityProbe {
+    DutyPreviewBoundary, DutyPreviewInvalid, DutyPublishBoundary, DutyPublishInvalid,
+    DutyListBoundary, DutySubmitBoundary, DutyCoverageInvalid,
+    MissingOutsideRefusal, AccessDeniedBeforeCalendar, SuspendedCompanyBeforeCalendar,
+    SuspendedSiteBeforeCalendar, SupportWithdrawnBeforeCalendar, SupportDeniedBeforeCalendar,
+    NoSignOffBeforeCalendar, LostGrantBeforeCalendar, InvalidDutyBeforeCalendar,
+    EligibleTwoSiteBinding, IndependentDeadlines,
+    DeniedNoEffects, CorrectedRetryReopen, ReplayAfterReopen,
+    LegacyHistoryPreserved, MalformedStoredEvidenceRejected, LegacySavedReplyTiming
+}
+
+@derive(Copy)
+priv struct SupportEligibilityModel {}
+
+priv fn support_eligibility_duty_fixture(mut t: Tx) -> (str,str) fails { Fault } {
+    let site = site_fixture(mut t,"","duty")?
+    let provider = agreement_party_id(mut t,"duty-provider","PROVIDER")?
+    (site,provider)
+}
+
+priv fn support_eligibility_preview_valid() -> bool fails { Fault } {
+    let t = agreement_tx()
+    let (site,provider) = support_eligibility_duty_fixture(mut t)?
+    let duties: Vec<str> = ["a",eligibility_duty(64)]
+    for index in 0..duties.len() {
+        let duty = duties[index].clone()
+        let offer = eligibility_duty_offer(provider,site,duty.clone(),"duty-preview")
+        let before = std.json.encode(t.data)
+        let preview = agreement_call(mut t,"PreviewAgreement",offer)?.child("preview")
+        if preview.items("clauses")[0].text("duty") != duty || std.json.encode(t.data) != before {
+            return false
+        }
+    }
+    true
+}
+
+priv fn support_eligibility_preview_invalid() -> bool fails { Fault } {
+    let t = agreement_tx()
+    let (site,provider) = support_eligibility_duty_fixture(mut t)?
+    let invalid: Vec<str> = ["","Repair"," repair ","repair\n","repair service","-repair","repair-","repair_1",eligibility_duty(65)]
+    let before = std.json.encode(t.data)
+    for index in 0..invalid.len() {
+        let offer = eligibility_duty_offer(provider,site,invalid[index].clone(),"invalid-preview-${index}")
+        if !eligibility_error(try agreement_call(mut t,"PreviewAgreement",offer),
+            400,"invalid_argument",ELIGIBILITY_DUTY_ERROR) ||
+            std.json.encode(t.data) != before {
+            return false
+        }
+    }
+    true
+}
+
+priv fn support_eligibility_publish_valid() -> bool fails { Fault } {
+    let t = agreement_tx()
+    let (site,provider) = support_eligibility_duty_fixture(mut t)?
+    let duties: Vec<str> = ["a",eligibility_duty(64)]
+    let codes: Vec<str> = ["duty-short","duty-long"]
+    for index in 0..duties.len() {
+        let offer = eligibility_duty_offer(provider,site,duties[index].clone(),codes[index].clone())
+        let saved = agreement_call(mut t,"PublishAgreement",offer)?.child("agreement")
+        if saved.num("version") != 1 { return false }
+    }
+    true
+}
+
+priv fn support_eligibility_publish_invalid() -> bool fails { Fault } {
+    let t = agreement_tx()
+    let (site,provider) = support_eligibility_duty_fixture(mut t)?
+    let invalid: Vec<str> = ["","Repair"," repair ","repair\n","repair service","-repair","repair-","repair_1",eligibility_duty(65)]
+    let before = std.json.encode(t.data)
+    let receipts = t.data.receipts.len()
+    for index in 0..invalid.len() {
+        let offer = eligibility_duty_offer(provider,site,invalid[index].clone(),"invalid-publish-${index}")
+        if !eligibility_error(try agreement_call(mut t,"PublishAgreement",offer),
+            400,"invalid_argument",ELIGIBILITY_DUTY_ERROR) ||
+            std.json.encode(t.data) != before || !t.all("agreement").is_empty() ||
+            !t.all("agreement_revision").is_empty() || t.data.receipts.len() != receipts {
+            return false
+        }
+    }
+    true
+}
+
+priv fn support_eligibility_list_valid() -> bool fails { Fault } {
+    let t = agreement_tx()
+    let (site,provider) = support_eligibility_duty_fixture(mut t)?
+    let long = eligibility_duty(64)
+    let _ = agreement_call(mut t,"PublishAgreement",
+        eligibility_duty_offer(provider,site,"a","duty-short"))?
+    let _ = agreement_call(mut t,"PublishAgreement",
+        eligibility_duty_offer(provider,site,long.clone(),"duty-long"))?
+    let _ = site_delegate(mut t,"reader",site)?
+    t.who = site_principal("reader")
+    let before = std.json.encode(t.data)
+    let labels = agreement_call(mut t,"ListSupportDuties",field("site_id",site))?.items("duties")
+    labels.len() == 2 && labels[0].text("duty") == "a" && labels[1].text("duty") == long &&
+        std.json.encode(t.data) == before
+}
+
+priv fn support_eligibility_submit_boundary() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,false)?
+    let owner = agreement_owner()
+    t.who = owner
+    let duties: Vec<str> = ["a",eligibility_duty(64)]
+    for index in 0..duties.len() {
+        let duty = duties[index].clone()
+        let _ = agreement_call(mut t,"PublishAgreement",
+            eligibility_duty_offer(fixture.first.customer_party,fixture.first.site,
+                duty,"boundary-${index}"))?
+    }
+    t.who = site_principal("lee")
+    for index in 0..duties.len() {
+        let duty = duties[index].clone()
+        let q = eligibility_request(fixture.first,"boundary-submit-${index}",duty.clone())
+        let receipt = scoped_call(mut t,"RequestServiceSupport",q)?
+        let id = receipt.child("case").require("id")?
+        if t.get("service_case",id)?.text("duty") != duty { return false }
+        let coverage_q = field("site_id",fixture.first.site)
+        coverage_q.set("service_id",fixture.first.service)
+        coverage_q.set("duty",duty)
+        if scoped_call(mut t,"GetSupportCoverage",coverage_q)?.child("coverage").text("support") != "ALLOWED" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn support_eligibility_coverage_invalid() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,true)?
+    let invalid: Vec<str> = ["","Repair"," repair ","repair\n","repair service","-repair","repair-","repair_1",eligibility_duty(65)]
+    let before = std.json.encode(t.data)
+    t.who = site_principal("lee")
+    for index in 0..invalid.len() {
+        let q = field("site_id",fixture.first.site)
+        q.set("service_id",fixture.first.service)
+        q.set("duty",invalid[index].clone())
+        if !eligibility_error(try scoped_call(mut t,"GetSupportCoverage",q),
+            400,"invalid_argument",ELIGIBILITY_DUTY_ERROR) || std.json.encode(t.data) != before { return false }
+    }
+    true
+}
+
+priv fn support_eligibility_missing_outside() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,true)?
+    let owner = agreement_owner()
+    t.who = owner
+    let resolve_q = field("site_id",fixture.first.site)
+    resolve_q.set("service_id",fixture.first.service)
+    resolve_q.set("duty","repair")
+    if !eligibility_error(try agreement_call(mut t,"ResolveAgreement",resolve_q),
+        400,"invalid_argument","invalid time zone") { return false }
+    let before = std.json.encode(t.data)
+    t.who = site_principal("lee")
+    let missing = eligibility_request(fixture.first,"missing-delivery")
+    missing.set("service_id","missing-delivery")
+    let outside = eligibility_request(fixture.first,"outside-delivery")
+    outside.set("service_id",fixture.second.service)
+    eligibility_error(try scoped_call(mut t,"RequestServiceSupport",missing),
+        403,"permission_denied","access denied") &&
+        eligibility_error(try scoped_call(mut t,"RequestServiceSupport",outside),
+            403,"permission_denied","access denied") &&
+        std.json.encode(t.data) == before
+}
+
+priv fn support_eligibility_access_denied_calendar() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,true)?
+    let before = std.json.encode(t.data)
+    t.who = site_principal("pat")
+    let q = eligibility_request(fixture.first,"viewer-before-calendar")
+    eligibility_error(try scoped_call(mut t,"RequestServiceSupport",q),
+        403,"permission_denied","access denied") && std.json.encode(t.data) == before
+}
+
+priv fn support_eligibility_suspended_company_calendar() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,true)?
+    t.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+    let before = std.json.encode(t.data)
+    t.who = site_principal("lee")
+    let q = eligibility_request(fixture.first,"suspended-company-before-calendar")
+    eligibility_error(try scoped_call(mut t,"RequestServiceSupport",q),
+        403,"permission_denied","access denied") && std.json.encode(t.data) == before
+}
+
+priv fn support_eligibility_suspended_site_calendar() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,true)?
+    let owner = agreement_owner()
+    t.who = owner
+    let version = t.get("site",fixture.first.site)?.num("version")
+    let suspend = field("site_id",fixture.first.site)
+    suspend.number("expected_version",version)
+    suspend.set("reason","Site handover")
+    suspend.set("status","SUSPENDED")
+    let _ = agreement_call(mut t,"UpdateSite",suspend)?
+    let before = std.json.encode(t.data)
+    t.who = site_principal("lee")
+    let q = eligibility_request(fixture.first,"suspended-site-before-calendar")
+    eligibility_error(try scoped_call(mut t,"RequestServiceSupport",q),
+        403,"permission_denied","access denied") && std.json.encode(t.data) == before
+}
+
+priv fn support_eligibility_withdrawn_calendar() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,true)?
+    t.who = agreement_owner()
+    let _ = agreement_call(mut t,"WithdrawAgreement",end_repair(fixture.first.customer_agreement,1))?
+    let before = std.json.encode(t.data)
+    t.who = site_principal("lee")
+    let q = eligibility_request(fixture.first,"withdrawn-before-calendar")
+    eligibility_error(try scoped_call(mut t,"RequestServiceSupport",q),
+        403,"permission_denied","access denied") && std.json.encode(t.data) == before
+}
+
+priv fn support_eligibility_denied_calendar() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,true)?
+    t.who = agreement_owner()
+    let term = repair_term(fixture.first.customer_party,fixture.first.site)
+    term.set("duty","deny-duty")
+    term.set("support","DENY")
+    term.set("automatic_case","DENY")
+    term.set("notification","DENY")
+    let _ = agreement_call(mut t,"PublishAgreement",repair_offer(term,"deny-duty"))?
+    let before = std.json.encode(t.data)
+    t.who = site_principal("lee")
+    let q = eligibility_request(fixture.first,"denied-before-calendar","deny-duty")
+    eligibility_error(try scoped_call(mut t,"RequestServiceSupport",q),
+        403,"permission_denied","access denied") && std.json.encode(t.data) == before
+}
+
+priv fn support_eligibility_no_signoff_calendar() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,true)?
+    t.who = site_principal("lee")
+    let version = t.get("site_readiness",fixture.first.site)?.num("version")
+    let withdraw = field("site_id",fixture.first.site)
+    withdraw.number("expected_version",version)
+    withdraw.set("reason","Handover review")
+    let _ = scoped_call(mut t,"WithdrawSiteReadiness",withdraw)?
+    let before = std.json.encode(t.data)
+    let q = eligibility_request(fixture.first,"no-signoff-before-calendar")
+    eligibility_error(try scoped_call(mut t,"RequestServiceSupport",q),
+        409,"aborted","review service readiness") && std.json.encode(t.data) == before
+}
+
+priv fn support_eligibility_lost_grant_calendar() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,true)?
+    t.who = agreement_owner()
+    let _ = site_revoke(mut t,fixture.first.grant)?
+    let before = std.json.encode(t.data)
+    t.who = site_principal("lee")
+    let q = eligibility_request(fixture.first,"lost-grant-before-calendar")
+    eligibility_error(try scoped_call(mut t,"RequestServiceSupport",q),
+        403,"permission_denied","access denied") && std.json.encode(t.data) == before
+}
+
+priv fn support_eligibility_invalid_duty_calendar() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,true)?
+    let before = std.json.encode(t.data)
+    t.who = site_principal("lee")
+    let q = eligibility_request(fixture.first,"invalid-duty-before-calendar","Bad Duty")
+    eligibility_error(try scoped_call(mut t,"RequestServiceSupport",q),
+        400,"invalid_argument",ELIGIBILITY_DUTY_ERROR) && std.json.encode(t.data) == before
+}
+
+priv fn support_eligibility_two_site_binding() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,false)?
+    let before_rows = t.data.rows.len()
+    let before_seq = t.seq()
+    let before_receipts = t.data.receipts.len()
+    t.who = site_principal("lee")
+    let q = eligibility_request(fixture.first,"two-site-binding")
+    let receipt = scoped_call(mut t,"RequestServiceSupport",q)?
+    let case_id = receipt.child("case").require("id")?
+    let case = t.get("service_case",case_id)?
+    let work_id = case.require("work_item_id")?
+    let customer = eligibility_duty_row(t.data,"CUSTOMER")?
+    let supplier = eligibility_duty_row(t.data,"SUPPLIER")?
+    let customer_clock = eligibility_clock(customer.clone(),0)?
+    let supplier_clock = eligibility_clock(supplier.clone(),0)?
+    let saved_parts: Vec<str> = [
+        std.json.encode(t.all("service_case")),std.json.encode(t.all("work_item")),
+        std.json.encode(t.all("work_agreement")),std.json.encode(t.all("work_duty")),
+        std.json.encode(t.all("service_case_message"))
+    ]
+    let saved_text = std.text.join(saved_parts,"")
+    let second_hidden = !saved_text.contains(fixture.second.site) &&
+        !saved_text.contains(fixture.second.service) &&
+        !saved_text.contains(fixture.second.customer_agreement) &&
+        !saved_text.contains(fixture.second.supplier_agreement) &&
+        !saved_text.contains(fixture.second.customer_party) &&
+        !saved_text.contains(fixture.second.supplier_party) &&
+        !saved_text.contains(fixture.second.customer_calendar) &&
+        !saved_text.contains(fixture.second.supplier_calendar)
+    t.seq() == before_seq+7 && t.data.rows.len() == before_rows+7 &&
+        t.data.receipts.len() == before_receipts+1 &&
+        t.all("service_case").len() == 1 && t.all("work_item").len() == 1 &&
+        t.all("work_agreement").len() == 1 && t.all("work_duty").len() == 2 &&
+        t.all("work_duty_event").len() == 1 && t.all("service_case_message").len() == 1 &&
+        t.all("service_notice").is_empty() && case.text("site_id") == fixture.first.site &&
+        case.text("service_id") == fixture.first.service && case.text("duty") == "repair" &&
+        case.text("origin") == "CUSTOMER" && case.require("work_item_id")? == work_id &&
+        customer.text("agreement_id") == fixture.first.customer_agreement &&
+        customer.text("clause_id") == "restore" && customer.text("party_id") == fixture.first.customer_party &&
+        supplier.text("agreement_id") == fixture.first.supplier_agreement &&
+        supplier.text("clause_id") == "restore" && supplier.text("party_id") == fixture.first.supplier_party &&
+        customer_clock.text("calendar_id") == fixture.first.customer_calendar &&
+        customer_clock.num("calendar_version") == 1 &&
+        customer_clock.child("timer").num("target_duration_secs") == fixture.first.customer_target &&
+        supplier_clock.text("calendar_id") == fixture.first.supplier_calendar &&
+        supplier_clock.num("calendar_version") == 1 &&
+        supplier_clock.child("timer").num("target_duration_secs") == fixture.first.supplier_target &&
+        second_hidden
+}
+
+priv fn support_eligibility_independent_deadlines() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,false)?
+    t.who = site_principal("lee")
+    let receipt = scoped_call(mut t,"RequestServiceSupport",eligibility_request(fixture.first,"independent-clocks"))?
+    let case_id = receipt.child("case").require("id")?
+    let work_id = t.get("service_case",case_id)?.require("work_item_id")?
+    let detail_q = field("site_id",fixture.first.site)
+    detail_q.set("case_id",case_id)
+    let detail = scoped_call(mut t,"GetServiceCase",detail_q)?
+    let deadlines = detail.items("deadlines")
+    let supplier_visible = detail.ordered().contains(fixture.first.supplier_calendar) ||
+        detail.ordered().contains(fixture.first.supplier_party)
+    let customer = eligibility_duty_row(t.data,"CUSTOMER")?
+    let supplier = eligibility_duty_row(t.data,"SUPPLIER")?
+    let customer_clock = eligibility_clock(customer,0)?
+    let supplier_clock = eligibility_clock(supplier,0)?
+    t.who = agreement_owner()
+    let work_detail = agreement_call(mut t,"GetWorkAgreement",field("work_item_id",work_id))?
+    deadlines.len() == 1 && deadlines[0].num("target_duration_secs") == fixture.first.customer_target &&
+        deadlines[0].flag("business_time") && !supplier_visible &&
+        work_detail.items("customer").len() == 1 && work_detail.items("supplier").len() == 1 &&
+        work_detail.items("customer")[0].items("clocks")[0].child("timer").num("target_duration_secs") ==
+            fixture.first.customer_target &&
+        work_detail.items("supplier")[0].items("clocks")[0].child("timer").num("target_duration_secs") ==
+            fixture.first.supplier_target &&
+        customer_clock.text("calendar_id") == fixture.first.customer_calendar &&
+        supplier_clock.text("calendar_id") == fixture.first.supplier_calendar &&
+        fixture.first.customer_calendar != fixture.first.supplier_calendar &&
+        fixture.first.customer_target != fixture.first.supplier_target
+}
+
+priv fn support_eligibility_denied_no_effects() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,true)?
+    let before = std.json.encode(t.data)
+    let receipts = t.data.receipts.len()
+    let cases = t.all("service_case").len()
+    let work = t.all("work_item").len()
+    let bindings = t.all("work_agreement").len()
+    let duties = t.all("work_duty").len()
+    let notices = t.all("service_notice").len()
+    t.who = site_principal("lee")
+    let q = eligibility_request(fixture.first,"denied-no-effects","Bad Duty")
+    let failed = eligibility_error(try scoped_call(mut t,"RequestServiceSupport",q),
+        400,"invalid_argument",ELIGIBILITY_DUTY_ERROR)
+    failed && std.json.encode(t.data) == before &&
+        t.all("service_case").len() == cases && t.all("work_item").len() == work &&
+        t.all("work_agreement").len() == bindings && t.all("work_duty").len() == duties &&
+        t.all("service_notice").len() == notices && t.data.receipts.len() == receipts
+}
+
+priv fn support_eligibility_corrected_retry_reopen() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,false)?
+    let before = std.json.encode(t.data)
+    let before_receipts = t.data.receipts.len()
+    let before_seq = t.seq()
+    t.who = site_principal("lee")
+    let invalid = eligibility_request(fixture.first,"corrected-retry","Bad Duty")
+    if !eligibility_error(try scoped_call(mut t,"RequestServiceSupport",invalid),
+        400,"invalid_argument",ELIGIBILITY_DUTY_ERROR) || std.json.encode(t.data) != before {
+        return false
+    }
+    let corrected = eligibility_request(fixture.first,"corrected-retry")
+    let created = scoped_call(mut t,"RequestServiceSupport",corrected.clone())?
+    let case_id = created.child("case").require("id")?
+    let after = std.json.encode(t.data)
+    if t.seq() != before_seq+7 || t.data.receipts.len() != before_receipts+1 ||
+        t.get("service_case",case_id)?.text("duty") != "repair" ||
+        t.all("work_duty").len() != 2 || !t.all("service_notice").is_empty() {
+        return false
+    }
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    let replay = scoped_call(mut t,"RequestServiceSupport",corrected)?
+    replay.ordered() == created.ordered() && std.json.encode(t.data) == after &&
+        verify_journal(t).flag("chain_intact")
+}
+
+priv fn support_eligibility_replay_after_reopen() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,false)?
+    t.who = site_principal("lee")
+    let q = eligibility_request(fixture.first,"replay-after-reopen")
+    let created = scoped_call(mut t,"RequestServiceSupport",q.clone())?
+    let after = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    let replay = scoped_call(mut t,"RequestServiceSupport",q)?
+    replay.ordered() == created.ordered() && std.json.encode(t.data) == after &&
+        verify_journal(t).flag("chain_intact")
+}
+
+priv fn support_eligibility_legacy_history() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,false)?
+    let owner = agreement_owner()
+    t.who = owner.clone()
+    let legacy = eligibility_store_revision(mut t,"legacy-repair","legacy-repair",
+        fixture.first.site,fixture.first.customer_party,"Repair")?
+    let legacy_inspect = eligibility_store_revision(mut t,"legacy-inspect","legacy-inspect",
+        fixture.first.site,fixture.first.customer_party,"Inspect")?
+    let legacy_at = stamp(t.now)
+    t.who = site_principal("lee")
+    let first_labels = scoped_call(mut t,"ListSupportDuties",field("site_id",fixture.first.site))?.items("duties")
+    let second_labels = scoped_call(mut t,"ListSupportDuties",field("site_id",fixture.second.site))?.items("duties")
+    if first_labels.len() != 1 || first_labels[0].text("duty") != "repair" ||
+        second_labels.len() != 1 || second_labels[0].text("duty") != "repair" { return false }
+    let cover_q = field("site_id",fixture.first.site)
+    cover_q.set("service_id",fixture.first.service)
+    cover_q.set("duty","Repair")
+    if !eligibility_error(try scoped_call(mut t,"GetSupportCoverage",cover_q.clone()),
+        400,"invalid_argument",ELIGIBILITY_DUTY_ERROR) { return false }
+    cover_q.set("duty","repair")
+    if scoped_call(mut t,"GetSupportCoverage",cover_q.clone())?.child("coverage").text("support") != "ALLOWED" {
+        return false
+    }
+    if !eligibility_error(try scoped_call(mut t,"RequestServiceSupport",
+        eligibility_request(fixture.first,"legacy-upper","Repair")),
+        400,"invalid_argument",ELIGIBILITY_DUTY_ERROR) { return false }
+    let receipt = scoped_call(mut t,"RequestServiceSupport",eligibility_request(fixture.first,"legacy-valid"))?
+    let case_id = receipt.child("case").require("id")?
+    if t.get("service_case",case_id)?.text("duty") != "repair" { return false }
+    t.who = owner.clone()
+    let history = agreement_call(mut t,"GetAgreement",field("agreement_id",legacy))?
+    if history.child("publication").child("revision").items("clauses")[0].text("duty") != "Repair" { return false }
+    let resolve_q = field("site_id",fixture.first.site)
+    resolve_q.set("service_id",fixture.first.service)
+    resolve_q.set("duty","Repair")
+    if agreement_call(mut t,"ResolveAgreement",resolve_q.clone())?.child("decision").text("support") != "ALLOWED" {
+        return false
+    }
+    t.now += 10
+    let term = repair_term(fixture.first.customer_party,fixture.first.site)
+    term.set("duty","restore")
+    let replaced = agreement_call(mut t,"PublishAgreement",repair_revision(term,legacy,1))?
+    if replaced.child("agreement").num("version") != 2 { return false }
+    let old_q = field("agreement_id",legacy)
+    old_q.number("version",1)
+    if agreement_call(mut t,"GetAgreement",old_q)?.child("publication").child("revision")
+        .items("clauses")[0].text("duty") != "Repair" { return false }
+    let historic = resolve_q.clone()
+    historic.set("at",legacy_at)
+    if agreement_call(mut t,"ResolveAgreement",historic)?.child("decision").text("support") != "ALLOWED" {
+        return false
+    }
+    let current = agreement_call(mut t,"ResolveAgreement",resolve_q)?
+    let kept = false
+    for row in current.child("decision").items("inactive") {
+        if row.child("clause").text("duty") == "Repair" { kept = true }
+    }
+    if current.child("decision").text("support") != "MISSING" || !kept { return false }
+    let _ = agreement_call(mut t,"WithdrawAgreement",end_repair(legacy_inspect,1))?
+    let withdrawn = agreement_call(mut t,"GetAgreement",field("agreement_id",legacy_inspect))?
+    if !withdrawn.child("agreement").has("withdrawn_at") ||
+        withdrawn.child("publication").child("revision").items("clauses")[0].text("duty") != "Inspect" {
+        return false
+    }
+    t.who = site_principal("lee")
+    let still_first = scoped_call(mut t,"ListSupportDuties",field("site_id",fixture.first.site))?.items("duties")
+    let still_second = scoped_call(mut t,"ListSupportDuties",field("site_id",fixture.second.site))?.items("duties")
+    t.who = owner
+    let second_q = field("site_id",fixture.second.site)
+    second_q.set("service_id",fixture.second.service)
+    second_q.set("duty","repair")
+    still_first.len() == 2 && still_first[0].text("duty") == "repair" &&
+        still_first[1].text("duty") == "restore" && still_second.len() == 1 &&
+        still_second[0].text("duty") == "repair" &&
+        agreement_call(mut t,"ResolveAgreement",second_q)?.child("decision").text("support") == "ALLOWED"
+}
+
+priv fn support_eligibility_malformed_history() -> bool fails { Fault } {
+    let malformed: Vec<str> = [""," repair ","repair\n"]
+    for index in 0..malformed.len() {
+        let t = trial_tx()
+        let fixture = eligibility_fixture(mut t,false)?
+        let owner = agreement_owner()
+        t.who = owner.clone()
+        let id = "malformed-${index}"
+        let _ = eligibility_store_revision(mut t,id,id,fixture.first.site,
+            fixture.first.customer_party,malformed[index].clone())?
+        let before = std.json.encode(t.data)
+        let expected = "Each clause needs a distinct identifier, a party and a duty."
+        t.who = site_principal("lee")
+        if !eligibility_error(try scoped_call(mut t,"ListSupportDuties",field("site_id",fixture.first.site)),
+            400,"invalid_argument",expected) || std.json.encode(t.data) != before { return false }
+        t.who = owner
+        let resolve_q = field("site_id",fixture.first.site)
+        resolve_q.set("service_id",fixture.first.service)
+        resolve_q.set("duty","repair")
+        if !eligibility_error(try agreement_call(mut t,"ResolveAgreement",resolve_q),
+            400,"invalid_argument",expected) || std.json.encode(t.data) != before { return false }
+        let term = repair_term(fixture.first.customer_party,fixture.first.site)
+        term.set("duty","restore")
+        if !eligibility_error(try agreement_call(mut t,"PublishAgreement",repair_revision(term,id,1)),
+            400,"invalid_argument",expected) || std.json.encode(t.data) != before { return false }
+    }
+    true
+}
+
+priv fn support_eligibility_legacy_saved_reply() -> bool fails { Fault } {
+    let t = trial_tx()
+    let fixture = eligibility_fixture(mut t,false)?
+    let owner = agreement_owner()
+    t.who = owner.clone()
+    let legacy = eligibility_store_revision(mut t,"legacy-saved","legacy-saved",
+        fixture.first.site,fixture.first.customer_party,"Repair")?
+    t.who = site_principal("lee")
+    let q = eligibility_request(fixture.first,"legacy-saved-reply")
+    let created = scoped_call(mut t,"RequestServiceSupport",q.clone())?
+    let case_id = created.child("case").require("id")?
+    let work_id = t.get("service_case",case_id)?.require("work_item_id")?
+    t.now += 10
+    t.who = owner.clone()
+    let term = repair_term(fixture.first.customer_party,fixture.first.site)
+    term.set("duty","restore")
+    let _ = agreement_call(mut t,"PublishAgreement",repair_revision(term,legacy,1))?
+    let changed = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    t.who = site_principal("lee")
+    let replay = scoped_call(mut t,"RequestServiceSupport",q)?
+    if replay.ordered() != created.ordered() || std.json.encode(t.data) != changed { return false }
+    let detail_q = field("site_id",fixture.first.site)
+    detail_q.set("case_id",case_id)
+    let detail = scoped_call(mut t,"GetServiceCase",detail_q)?
+    if detail.items("deadlines").len() != 1 ||
+        detail.items("deadlines")[0].num("target_duration_secs") != fixture.first.customer_target { return false }
+    t.who = owner
+    let work_detail = agreement_call(mut t,"GetWorkAgreement",field("work_item_id",work_id))?
+    let old_q = field("agreement_id",legacy)
+    old_q.number("version",1)
+    let old = agreement_call(mut t,"GetAgreement",old_q)?
+    work_detail.items("customer")[0].items("clocks")[0].child("timer").num("target_duration_secs") ==
+            fixture.first.customer_target &&
+        work_detail.items("supplier")[0].items("clocks")[0].child("timer").num("target_duration_secs") ==
+            fixture.first.supplier_target &&
+        old.child("publication").child("revision").items("clauses")[0].text("duty") == "Repair" &&
+        verify_journal(t).flag("chain_intact")
+}
+
+priv fn support_eligibility_probe_holds(probe: SupportEligibilityProbe) -> bool fails { Fault } {
+    match probe {
+        .DutyPreviewBoundary => support_eligibility_preview_valid()?
+        .DutyPreviewInvalid => support_eligibility_preview_invalid()?
+        .DutyPublishBoundary => support_eligibility_publish_valid()?
+        .DutyPublishInvalid => support_eligibility_publish_invalid()?
+        .DutyListBoundary => support_eligibility_list_valid()?
+        .DutySubmitBoundary => support_eligibility_submit_boundary()?
+        .DutyCoverageInvalid => support_eligibility_coverage_invalid()?
+        .MissingOutsideRefusal => support_eligibility_missing_outside()?
+        .AccessDeniedBeforeCalendar => support_eligibility_access_denied_calendar()?
+        .SuspendedCompanyBeforeCalendar => support_eligibility_suspended_company_calendar()?
+        .SuspendedSiteBeforeCalendar => support_eligibility_suspended_site_calendar()?
+        .SupportWithdrawnBeforeCalendar => support_eligibility_withdrawn_calendar()?
+        .SupportDeniedBeforeCalendar => support_eligibility_denied_calendar()?
+        .NoSignOffBeforeCalendar => support_eligibility_no_signoff_calendar()?
+        .LostGrantBeforeCalendar => support_eligibility_lost_grant_calendar()?
+        .InvalidDutyBeforeCalendar => support_eligibility_invalid_duty_calendar()?
+        .EligibleTwoSiteBinding => support_eligibility_two_site_binding()?
+        .IndependentDeadlines => support_eligibility_independent_deadlines()?
+        .DeniedNoEffects => support_eligibility_denied_no_effects()?
+        .CorrectedRetryReopen => support_eligibility_corrected_retry_reopen()?
+        .ReplayAfterReopen => support_eligibility_replay_after_reopen()?
+        .LegacyHistoryPreserved => support_eligibility_legacy_history()?
+        .MalformedStoredEvidenceRejected => support_eligibility_malformed_history()?
+        .LegacySavedReplyTiming => support_eligibility_legacy_saved_reply()?
+    }
+}
+
+impl verify.Named<SupportEligibilityProbe> for SupportEligibilityModel {
+    fn action_name(_m: Self,a: SupportEligibilityProbe) -> str { std.text.show(a) }
+}
+
+impl verify.Model<SupportEligibilityProbe,SupportEligibilityProbe> for SupportEligibilityModel {
+    fn init(_m: Self,mut out: Vec<SupportEligibilityProbe>) {
+        for case in SupportEligibilityProbe.values() { out.push(case) }
+    }
+    fn actions(_m: Self,_s: SupportEligibilityProbe,mut out: Vec<SupportEligibilityProbe>) {
+        for case in SupportEligibilityProbe.values() { out.push(case) }
+    }
+    fn step(_m: Self,_s: SupportEligibilityProbe,a: SupportEligibilityProbe) -> Option<SupportEligibilityProbe> {
+        .Some(a)
+    }
+    fn check(_m: Self,s: SupportEligibilityProbe,mut errors: Vec<verify.FailureId>) {
+        if !(support_eligibility_probe_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("SupportEligibility",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: support eligibility binds duty contracts two-site clocks denial preservation retry replay and legacy history" {
+    let spec = verify.spec<SupportEligibilityModel,SupportEligibilityProbe,SupportEligibilityProbe>(SupportEligibilityModel {})
+    let run = spec.try_explore(.{ name:"support eligibility",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 576
+    for probe in SupportEligibilityProbe.values() {
+        assert (support_eligibility_probe_holds(probe) ?? false)
+    }
+}
