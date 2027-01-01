@@ -2,17 +2,17 @@
 
 Start with a user action you can repeat on a disposable store. For example, if you [cancel a service order](docs/orders.md) halfway through, which changes should the provider reverse? Describe what the requester sees and which records should stay unchanged.
 
-Search [GitHub Issues](https://github.com/martinthommesen/Bloody-OpenMSP/issues) for the same behavior. Follow [private reporting](SECURITY.md#reporting) for sensitive issues.
+Follow [private reporting](SECURITY.md#reporting) for sensitive issues. Otherwise [propose a change](#propose-a-change-without-repository-access) or, as a collaborator, [start a branch](#start-a-change).
 
 ## Propose a change without repository access
 
-On 31 December 2026, [GitHub repository metadata](https://api.github.com/repos/martinthommesen/Bloody-OpenMSP) showed `pull_request_creation_policy: collaborators_only`. Issues were enabled. A fork is useful for development; it gives no permission to open a pull request here.
+On 1 January 2027, [GitHub repository metadata](https://api.github.com/repos/martinthommesen/Bloody-OpenMSP) showed `pull_request_creation_policy: collaborators_only` and `has_issues: true`. A fork lets you develop a change, not open a pull request here. You don't need a fork to propose work.
 
-1. Find the relevant issue or start one. Give the revision, platform, synthetic inputs, steps, expected outcome and observed result. Include a small redacted diff or a link to a specific commit if helpful. Ask for a maintainer to assess it. Use the [private reporting route](SECURITY.md#reporting) for sensitive behavior, even if a similar public issue exists.
-2. A maintainer checks scope and asks for missing evidence on the issue. They can sponsor the change on a repository branch, preserving the author's attribution, linking the proposal and identifying any adaptations. Repeated collaboration may lead to a separate invitation at the owner's discretion. An invitation is unnecessary for sponsorship.
-3. Subscribe to the issue and follow the linked review for revisions, disposition and the merge commit. If participation is restricted, retain the reproducer and follow public updates until the maintainer reopens the channel. Respect the restriction.
+1. **Choose the channel.** Use [private reporting](SECURITY.md#reporting) for sensitive behavior, even if a similar public issue exists. Otherwise [search open and closed issues](https://github.com/martinthommesen/Bloody-OpenMSP/issues?q=is%3Aissue). If you can't participate, keep your draft and follow public updates. Don't work around a restriction.
+2. **Ask for maintainer review** on the relevant issue, or open one if none matches. Give the revision, platform, synthetic inputs, steps, expected outcome and observed result. Include a small redacted diff or a link to a specific commit if helpful.
+3. **Follow the decision.** Subscribe to the issue. A maintainer assesses scope, asks for missing evidence and can sponsor a change on a repository branch, linking the proposal, crediting the author and explaining any adaptations. Follow the linked PR for revisions and the decision, including the merge commit if accepted. Repeated collaboration may lead to a separate invitation at the owner's discretion. Sponsorship doesn't require one.
 
-For a practice run, stop before posting. Example: a cancelled synthetic order still shows a pending task. Locate the issue search, draft the two observations and identify where to follow the decision. A collaborator can instead [start a change](#start-a-change) and link the issue from the PR.
+For a practice run, start at the [README](README.md) and **stop before posting**. Suppose a cancelled synthetic order still shows a pending task. Draft the expected and observed outcomes, identify who could carry the change and find where to follow the decision. A collaborator can instead [start a change](#start-a-change) and link the issue from the PR.
 
 ## Review external changes safely
 
@@ -74,6 +74,8 @@ CI runs [the changelog check](.agents/skills/changelog.blood) against the PR bas
 
 ## Prepare a pull request
 
+Only collaborators can open a PR here. If you don't have that access, [ask for sponsorship on an issue](#propose-a-change-without-repository-access) instead. Sponsorship does not replace [safe review](#review-external-changes-safely) or independent approval.
+
 Run the [full checks](docs/development.md#build-and-test) from the new worktree. This command checks both packages and exercises a temporary database. The [editor tasks](docs/editors.md) use the same runner.
 
 ```sh
@@ -84,6 +86,16 @@ Open a pull request against `main` with the [PR template](.github/pull_request_t
 
 ## Review a release candidate
 
-`main` is the integration branch. There is no supported release yet. Keep changes independently testable. Routine edits need a focused check and the selected CI jobs. For storage or recovery, customer visibility, money, timers, irreversible external effects or release tooling, require passing checks, independent human review and operator acceptance before approving a release. A solo maintainer must arrange an outside qualified review or defer the release. Automated review can supply findings; it cannot give human approval.
+`main` is the integration branch. There is no supported release yet. Split changes by independently testable outcome. For routine edits, record a focused check and the selected CI jobs. If one contract must change atomically, explain why, test each outcome separately and identify the common rollback point.
 
-Record the exact candidate commit, reviewer, independently reproduced refusal or rollback, and operator's workflow result. If outcomes must change together, explain why, test each separately and identify the common rollback point. A changed revision needs fresh checks and approval. Verify branch protections and any bypass permissions before relying on enforcement. This checklist describes the release decision; it does not configure GitHub.
+For storage or recovery, customer visibility, money, timers, irreversible external effects or release tooling, require all three before approving a release:
+
+| Evidence for the exact candidate commit | What to record |
+| --- | --- |
+| Passing checks | Link the run and record the tested tree and [CI scope](docs/development.md#what-ci-verifies). Distinguish reruns from reused results. Automated review can flag defects, not give human approval. |
+| Independent approval | A non-author familiar with the affected workflow records the steps and observed result of reproducing a failure, refusal or rollback, then their decision. A solo maintainer must arrange qualified outside review or defer the release. |
+| Operator acceptance | The operator records the changed critical task, what they observed and whether they accept it. A test result is not their decision. |
+
+Before relying on enforcement, identify the branch used to build the release and check its effective rules, whose reviews count and who can bypass them. This guide does not configure GitHub.
+
+On a disposable PR under the same rules, record the commit and GitHub's merge decision at each step. Passing checks alone should leave the PR blocked. With qualified approval, check that the same revision can pass. Change the behavior, wait for checks again and see whether the old approval still counts. Repeat the checks, review and affected operator exercise for the new candidate even if GitHub allows the merge.
