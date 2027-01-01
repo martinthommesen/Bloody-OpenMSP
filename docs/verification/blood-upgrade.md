@@ -26,7 +26,9 @@ The £100 customer credit and £35 supplier claim are separate **proposals**, ne
 
 ## Reproduce on two clean checkouts
 
-Use the [0.0.23 baseline](https://github.com/martinthommesen/Bloody-OpenMSP/commit/2e3fcebda3ae50e2e0060d3da9ee78bd8f508107) and the migration commit identified in the upgrade PR. Both include the [same fixtures](https://github.com/martinthommesen/Bloody-OpenMSP/commit/fdaa708158be829c04ff5f7e3f952dd131726b81), the [impact fixture fix](https://github.com/martinthommesen/Bloody-OpenMSP/pull/693) and [test-only verification dependencies](dependencies.md). Before that fixture fix, both compilers rejected `Partition {}` because its required `lookups` field was missing.
+Use the [0.0.23 baseline](https://github.com/martinthommesen/Bloody-OpenMSP/commit/2e3fcebda3ae50e2e0060d3da9ee78bd8f508107) and [0.0.30 migration](https://github.com/martinthommesen/Bloody-OpenMSP/commit/a648a8c8349d38eac017bdae8abbc7a2e6da5251). Both include the [same fixtures](https://github.com/martinthommesen/Bloody-OpenMSP/commit/fdaa708158be829c04ff5f7e3f952dd131726b81), the [impact fixture fix](https://github.com/martinthommesen/Bloody-OpenMSP/pull/693) and [test-only verification dependencies](dependencies.md). Before that fixture fix, both compilers rejected `Partition {}` because its required `lookups` field was missing.
+
+The counts and method comparison below apply to **that pair**, not later `main`. Both predate [indexed execution traces](../store-formats.md#check-an-existing-installation). The same v25 label does not make a later store readable by either build. Repeat the checks with a separate, fresh store for the revision actually under review.
 
 Use [safe external review](../../CONTRIBUTING.md#review-external-changes-safely) for contributed work. For trusted code, use separate fresh worktrees and follow **each revision's** [host setup](../development.md) in a new shell. The three contributor targets are Linux x86-64, Apple Silicon macOS and x64 Windows (experimental upstream); a pass on one does not qualify another.
 
@@ -108,6 +110,12 @@ blood run .agents/skills/guide-setup/try_store.blood
 ```
 
 After both refusals the baseline binary and locks matched their original digests. All 4 incident and 11 carrier checks passed again with identical records. The CLI found one `INC-1` after replay and reopen, verified the audit chain, retained four items and three links, and restored the same Oslo calendar and snapshot from a closed copy.
+
+As a separate [process restart check](dependencies.md#restart-the-server), run `python3 evidence/monitor-restart/check.py` from each built checkout. On both builds three successive loopback processes preserved the alarm streak, the exact push retry and the single-use poll lease. This tests completed commands, not interruption during commit.
+
+## Recheck later integrations
+
+The [incident workload meter](../../tests/incident_latency/instrument.blood) must follow BSQLite's [main file open mode](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/pkg/bsqlite/storage/snapshot_guard.blood#L361-L368). With 0.0.30, watching `ReadWrite` missed every handle and the server returned no timing headers. Watching `ReadWriteNoFollow` restored the queue, detail and reply measurements without changing the [HTTP assertions](../../tests/incident_latency/fixture.blood). The [published latency results](../incident-latency.md) describe their original build, not this compiler.
 
 ## Decide who can support the pin
 
