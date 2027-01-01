@@ -1,0 +1,71 @@
+namespace openmsp
+
+test "an archived alias deletion without a retained destination leaves a gap, not a new identity" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("map-archive")?
+        defer dir.close_quiet()
+        let server = transport_fixture(dir.join("map.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()-10
+        let pair = parallel_supplies(mut t)?
+        let _ = map_standby_supply(mut t,PRIMARY_SUPPLY)?
+        let at = t.now
+        t.now += 1
+        t.delete("alias",STANDBY_SUPPLY)?
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE+1)
+        flush_segment_fixture(server.path,t.data)?
+        assert reopen_segment_fixture(server.path,.Current)?.archived.count > 0
+        let report = test_owner(server,.ReconstructServiceMap,incident_query(pair.standby,at))?
+        let known = report.child("known")
+        assert known.text("status") == "UNKNOWN" && known.items("nodes")[0].child("evidence").text("gap") == "ALIAS"
+        assert report.child("current").text("status") == "UNAFFECTED"
+    }
+}
+
+priv fn competing_map_edit(s: Server,edit: Doc,name: str,start: std.sync.Latch) -> u64
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    let input = edit.clone()
+    input.set("name",name)
+    input.set("idempotency_key",name)
+    start.count_down()
+    if !start.wait_timeout(std.time.millis(8000)) { return 0 }
+    let result = try test_owner(s,.UpdateServiceDelivery,input)
+    match result {
+        .Ok(reply) => if reply.child("delivery").num("version") == 2 { 200 } else { 0 }
+        .Err(e) => e.status
+    }
+}
+
+test "two competing edits preserve a single incident revision and one winning live map after encrypted reopen" {
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("map-writers")?
+        defer folder.close_quiet()
+        let s = transport_fixture(folder.join("maps.db")?)?
+        let at = wall_seconds()-2
+        let branch = provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base((at*1000000000).to_i64())
+            let site = enrolled_office(s)?.require("id")?
+            let service = map_input(site,"branch")
+            service.set("idempotency_key","initial")
+            test_owner(s,.RegisterServiceDelivery,service)?.child("delivery")
+        }
+        let query = incident_query(branch,at)
+        let captured = test_owner(s,.ReconstructServiceMap,query)?.child("known")
+        let edit = map_edit(branch)?
+        let start = std.sync.Latch.new(2)
+        let (a,b) = scope {
+            let other = fork { competing_map_edit(s,edit,"North",start) }
+            let here = competing_map_edit(s,edit,"West",start)
+            let there = std.tasks.Task.join_ok<u64>(move other)
+            (there,here)
+        }
+        assert (a == 200 && b == 409) || (a == 409 && b == 200)
+        let winner = if a == 200 { "North" } else { "West" }
+        let state = inspect_store(s.path,s.secret,"")?
+        let report = test_owner(s,.ReconstructServiceMap,query)?
+        assert report.child("current").text("name") == winner && report.child("current").num("version") == 2
+        assert report.child("known").ordered() == captured.ordered() && report.child("revised").ordered() == captured.ordered()
+        assert test_owner(s,.ReconstructServiceMap,query)?.child("known").ordered() == captured.ordered()
+        assert inspect_store(s.path,s.secret,"")? == state && order_storage(s)?.all("service_revision").len() == 1
+    }
+}
