@@ -1,0 +1,129 @@
+namespace openmsp
+
+priv fn encoded_hub_limit() -> str {
+    "eventType=${std.text.repeat("%61",80)}abcde&contains=${std.text.repeat("%C3%A9",126)}abc"
+}
+
+priv fn decoded_hub_limit() -> str {
+    "eventType=${std.text.repeat("e",128)}&contains=${std.text.repeat("ä",119)}x"
+}
+
+test "hub matching shares the lowercase payload for maximum searches and skips unrelated types" {
+    let exact = std.text.repeat("a",255)
+    let yes = hub_filter(field("query_filter","contains=${exact}b"))?
+    let no = hub_filter(field("query_filter","contains=${exact}c"))?
+    let wrong = hub_filter(field("query_filter","eventType=OTHER&contains=${exact}b"))?
+    let malformed = field("contains","${exact}bc")
+    let payload = "${std.text.repeat("A",16384)}B"
+    for _ in 0..8 {
+        let lower = ""
+        assert !hub_matches(wrong,"other",payload,mut lower) && lower.is_empty()
+        assert !hub_matches(malformed,"other",payload,mut lower) && lower.is_empty()
+        assert hub_matches(Doc {},"other",payload,mut lower) && lower.is_empty()
+        for _ in 0..8 {
+            assert !hub_matches(no,"other",payload,mut lower)
+            assert hub_matches(yes,"other",payload,mut lower)
+        }
+        assert lower == std.text.lower(payload)
+    }
+}
+
+test "both hub interfaces reject excess filter bytes before saving and accept exact corrected retries" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hub-limits")?
+        defer dir.close_quiet()
+        let encoded = encoded_hub_limit()
+        assert encoded.len() == 1024
+        let exact: Vec<str> = [encoded,decoded_hub_limit(),"eventType=${std.text.repeat("é",64)}",
+            "eventType=${std.text.repeat("%61",128)}","contains=${std.text.repeat("a",256)}",
+            "contains=${std.text.repeat("é",128)}","contains=${std.text.repeat("%C3%A9",128)}"]
+        for tmf in [true,false] {
+            let server = transport_fixture(dir.join(if tmf { "tmf.db" } else { "rpc.db" })?)?
+            server.keys.insert("hub-admin",Principal { role:.Admin,tenant:"acme",actor:"dispatch" })
+            provide { Web(server.clone()) } {
+                for i in 0..exact.len() {
+                    let key = "boundary-$i"
+                    let before = inspect_store(server.path,server.secret,"")?
+                    let bytes = std.sys.Fs.read(server.path)?
+                    let oversized = "${exact[i]}x"
+                    let rejected = http.call_req(query_budget_hub_request(tmf,oversized,key).bearer("hub-admin"))
+                    assert rejected.status == 400 && rejected.json<Fault>()?.code == "invalid_argument"
+                    assert std.sys.Fs.read(server.path)? == bytes && inspect_store(server.path,server.secret,"")? == before
+                    let saved = http.call_req(query_budget_hub_request(tmf,exact[i],key).bearer("hub-admin"))
+                    assert saved.status == (if tmf { 201 } else { 200 })
+                    let committed = inspect_store(server.path,server.secret,"")?
+                    assert committed.journal_entries == before.journal_entries+1 && committed.receipts == before.receipts+1
+                    let retry = http.call_req(query_budget_hub_request(tmf,exact[i],key).bearer("hub-admin"))
+                    assert retry.status == saved.status && retry.body_text()? == saved.body_text()?
+                    assert inspect_store(server.path,server.secret,"")? == committed
+                }
+                let original = std.sys.Fs.read(server.path)?
+                for raw in ["contains=x&eventType=y&other=%zz","eventType=x&%65ventType=y","contains=y&con%74ains=x",
+                    "contains=%","contains=%AB","contains=%00%FF","eventType=%zz","unknown=x","contains=",
+                    "eventType","=x","&&"] {
+                    let request = query_budget_hub_request(tmf,raw,"corrected")
+                    assert http.call_req(request.bearer("hub-admin")).status == 400
+                    assert std.sys.Fs.read(server.path)? == original
+                }
+                let accepted = http.call_req(query_budget_hub_request(tmf,"","corrected").bearer("hub-admin"))
+                assert accepted.status == (if tmf { 201 } else { 200 })
+            }
+            let reopened = order_storage(server)?
+            assert reopened.all("subscription").len() == exact.len()+1 && reopened.all("delivery").is_empty()
+        }
+    }
+}
+
+test "reopened hub filters match the exact wire type and lowercase text independently on repeated events" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hub-events")?
+        defer dir.close_quiet()
+        let server = transport_fixture(dir.join("events.db")?)?
+        server.keys.insert("hub-admin",Principal { role:.Admin,tenant:"acme",actor:"dispatch" })
+        let kind = "io.openmsp.v1.work_item.upserted"
+        let text = "Print%20%26%20Scan"
+        let filters: Vec<str> = ["","eventType=$kind","contains=$text","eventType=$kind&contains=$text",
+            "contains=$text&eventType=io.openmsp.v1.WORK_ITEM.upserted","contains=%C3%84NDERUNG"]
+        provide { Web(server.clone()) } {
+            for tmf in [true,false] {
+                for i in 0..filters.len() {
+                    let request = query_budget_hub_request(tmf,filters[i],"filters-$tmf-$i")
+                    let saved = http.call_req(request.bearer("hub-admin"))
+                    assert saved.status == (if tmf { 201 } else { 200 })
+                }
+                let omitted = http.call_req(hub_request(tmf,HUB_RECEIVER))
+                assert omitted.status == (if tmf { 201 } else { 200 })
+            }
+        }
+        let before = order_storage(server)?
+        assert before.all("subscription").len() == 14 && before.all("delivery").is_empty()
+        for _ in 0..3 {
+            for title in ["pRINT & sCAN","Änderung","Unrelated"] {
+                let ticket = field("kind","TROUBLE_TICKET")
+                ticket.set("title",title)
+                let _ = test_owner(server,.CreateWorkItem,ticket)?
+            }
+        }
+        let after = order_storage(server)?
+        let deliveries = after.all("delivery")
+        for sub in after.all("subscription") {
+            let filter = sub.child("filter")
+            let expected: u64 = if filter.has("eventType") && filter.text("eventType") != kind { 0 }
+                else if filter.has("contains") { 3 } else { 9 }
+            let count = 0u64
+            for item in deliveries {
+                if item.text("subscription_id") == sub.text("id") {
+                    let event = parse(item.require("payload")?)?
+                    assert event.text("eventType") == kind
+                    if filter.has("contains") {
+                        assert event.child("event").text("title") == (if filter.text("contains") == "ÄNDERUNG" {
+                            "Änderung"
+                        } else { "pRINT & sCAN" })
+                    }
+                    count += 1
+                }
+            }
+            assert count == expected
+        }
+    }
+}
