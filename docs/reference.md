@@ -25,6 +25,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Close a company month, compare statements and record transfer receipts | [Billing controls and external receipts](reference/finance.md) |
 | Provision and deprovision users or groups | [Directory provisioning](reference/directory.md) |
 | Inspect an execution, review a proposal or confirm recovery | [Agent execution, approval and dispatch](reference/automation.md) |
+| Limit a company's offline questions or ask for cited passages | [Local model policy](reference/model-policy.md) |
 | Bind a destination, subscribe to events or retry delivery | [Connectors and event delivery](reference/delivery.md) |
 | Map a delivery, reconstruct an incident, explain a failure or check recovery evidence | [Service inventory and impact](reference/service-map.md) |
 | Resolve identifiers or explain which services a change affects | [Service context and impact](reference/context.md) |
