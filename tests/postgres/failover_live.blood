@@ -1,0 +1,94 @@
+namespace openmsp
+
+priv fn failover_reopen(config: openmsp.postgres.Config)
+    needs { std.sys.Host,openmsp.postgres.Pg,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error,std.sys.IoError,std.Malformed } {
+    let before = postgres_incident_snapshot(config,STORE_TEST_KEY)?
+    let accepted = Set.new<str>()
+    for tenant in ["acme","west"] {
+        let (data,p) = failover_state(config,tenant)?
+        let projection = p.incident ?? fail missing("incident")
+        assert p.jobs.len() == 2 && p.receipts == 1 && data.all("timeline").len() == 1
+        assert p.dispatch.is_some() == (tenant == "west")
+        let q = failover_request(tenant,projection.ticket)
+        let replay = recover_record_incident(config,STORE_TEST_KEY,incident_storage_staff(tenant),.TransitionWorkItem,q)?
+        assert replay.child("work_item").num("version") == 2
+        for slot in p.jobs {
+            let row = data.get("delivery",slot.id)?
+            let hash = digest(row.require("payload")?)
+            assert accepted.insert(slot.id.clone()) && safe_segment(slot.id)
+            assert std.sys.Fs.read_text("${config.directory}/peer-${slot.id}")? == "send ${slot.id} $hash"
+            if p.dispatch is .Some(held) && held.id == slot.id {
+                assert row.text("status") == "sending" && row.num("attempt_count") == 1 && row.num("next_attempt_at") <= wall_seconds()
+            } else {
+                assert row.text("status") == "delivered" && row.num("last_http_status") == 204
+                assert !row.has("lease_hash") && !row.has("lease_actor")
+            }
+        }
+        let claim = try failover_claim(config,failover_worker_profile(tenant,"returning",projection.hub)?)
+        if tenant == "west" { assert claim is .Err(e) && e.code == "reconciliation_required" }
+        else { assert claim?.flag("idle") }
+    }
+    assert accepted.len() == 4 && postgres_incident_snapshot(config,STORE_TEST_KEY)? == before
+    assert output("FAILOVER_REOPEN replayed=2 accepted=4 duplicates=0 held=1 unchanged=true") == 0
+}
+
+@target(os: "linux")
+test "independent incident processes recover interrupted requests and fence uncertain sends" {
+    provide { std.sys.Host,openmsp.postgres.Pg } {
+        let flag = read_alarm_setting("OPENMSP_TEST_FAILOVER")
+        if alarm_setting_text(flag,"OPENMSP_TEST_FAILOVER")? is .Some(role) {
+            let trial = incident_trial_selection()? ?? fail invalid("use the incident-failover runner")
+            let config = trial.config
+            assert std.os.target() is .Linux && openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid())
+            assert trial.teams == 0 && openmsp.postgres.control_preflight(config)?
+            match role {
+                "run" => {
+                    if trial.reopen { failover_reopen(config)? }
+                    else {
+                        let dir = std.r#test.TempDir.with_prefix("failover")?
+                        defer dir.close_quiet()
+                        let b = failover_child(config,"survivor")?
+                        defer b.abort()
+                        let f = provide { std.sim.SimClockStore,std.sim.SimClock } {
+                            std.sim.ClockCtrl.set_wall_base(FAILOVER_EPOCH)
+                            let f = incident_storage_fixture(dir.join("source.db")?)?
+                            incident_install(config,f,dir.join("enrolled.db")?)?
+                            std.sim.ClockCtrl.advance(7_000_000_000)
+                            failover_apps(config,f,mut b)?
+                            f
+                        }
+                        let a = failover_child(config,"returning")?
+                        defer a.abort()
+                        assert a.pid() != b.pid()
+                        failover_probe(mut a,f,"acme")?
+                        let before = failover_interrupt_worker(config,"acme",mut b,f)?
+                        let accepted = failover_interrupt_worker(config,"west",mut a,f)?
+                        failover_replace_worker(config,before)?
+                        failover_replace_worker(config,accepted)?
+                        failover_probe(mut a,f,"acme")?
+                        failover_probe(mut b,f,"west")?
+                        a.write_all("stop\n")?
+                        b.write_all("stop\n")?
+                        assert a.wait_within(5_000_000_000)? == .Some(std.sys.Exit.Code { code:0 })
+                        assert b.wait_within(5_000_000_000)? == .Some(std.sys.Exit.Code { code:0 })
+                    }
+                }
+                "original" | "replacement" => {
+                    assert !trial.reopen
+                    failover_worker(config,role)?
+                }
+                "before_commit" | "after_commit" | "survivor" => {
+                    assert !trial.reopen
+                    provide { std.sim.SimClockStore,std.sim.SimClock } {
+                        std.sim.ClockCtrl.set_wall_base(FAILOVER_EPOCH+7_000_000_000)
+                        failover_app(config,role)?
+                    }
+                    if role == "survivor" { failover_replay_service(config)? }
+                }
+                "returning" => { assert !trial.reopen; failover_replay_service(config)? }
+                _ => fail invalid("unrecognized failover participant")
+            }
+        }
+    }
+}
