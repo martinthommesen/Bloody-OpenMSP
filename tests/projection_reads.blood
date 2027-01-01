@@ -1,0 +1,168 @@
+namespace openmsp
+
+@derive(Copy,Eq)
+priv struct ProjectionCost {
+    priv allocations: u64
+    priv bytes: u64
+    priv copies: u64
+}
+
+priv fn measure_projection(mut t: Tx,op: Operation,q: Doc,count: u64,width: u64) -> (Doc,ProjectionCost)
+    needs { std.sys.Stdio,std.test.Asserts } fails { Fault } {
+    t.op = op
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let allocations = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    let copies = std.perf.buffer_copies()
+    let result = execute(mut t,q)?
+    let cost = ProjectionCost {
+        allocations:std.perf.heap_allocs()-allocations,bytes:std.perf.heap_bytes()-bytes,copies:std.perf.buffer_copies()-copies
+    }
+    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
+    std.sys.Stdio.eprintln("${op.wire()} rows=$count fields=$width allocations=${cost.allocations} bytes=${cost.bytes} copies=${cost.copies}")
+    (result,cost)
+}
+
+priv fn projection_fixture(mut t: Tx,op: Operation) -> Doc fails { Fault } {
+    if op == .GetInventoryReconciliation {
+        let site = site_fixture(mut t,"","north")?
+        let source = inventory_register(mut t,site)?
+        let review = field("source_id",source)
+        review.put("status",InventoryReviewState.Open)
+        let _ = t.add("inventory_review",review)
+        return field("source_id",source)
+    }
+    let q = field("page",field("page_size",1u64))
+    if op == .ListSharedOutages {
+        t.who = supply_owner()
+        let site = site_fixture(mut t,"","north")?
+        for code in ["one","two"] {
+            let node = map_resource(mut t,site,code)?
+            let signal = SharedReading { revision:1,company_revision:1,signal:.Failed,observed_at:t.now,valid_until:t.now+60 }
+            advance_shared_outage(mut t,node.require("id")?,signal)?
+        }
+        q.set("site_id",site)
+        q.set("tenant_id",t.tenant)
+        q.set("status","OPEN")
+        return q
+    }
+    for id in ["b","a"] {
+        let row = field("kind","TROUBLE_TICKET")
+        row.set("visibility","PUBLIC_REQUESTER")
+        row.set("requester_pseudonym_id",t.who.actor)
+        row.set("lifecycle_state","OPEN")
+        row.number("priority",1)
+        let _ = t.save("work_item",id,row)
+    }
+    t.who.role = .Requester
+    if op == .BootstrapSyncSnapshot { return field<Vec<str>>("subscribed_collections",["WORK_ITEMS"]) }
+    q.set("queue","open")
+    q
+}
+
+priv fn add_unrelated_rows(mut t: Tx,op: Operation,count: u64,width: u64) {
+    let evidence: Vec<Doc> = []
+    for i in 0..width { evidence.push(field("sample","unrelated observation $i")) }
+    let (collection,row) = match op {
+        .GetInventoryReconciliation => ("inventory_review",field("source_id","other"))
+        .ListSharedOutages => ("shared_outage",field("status","ENDED"))
+        _ => ("work_item",field("visibility","MSP_INTERNAL"))
+    }
+    row.put("evidence",evidence)
+    for i in 0..count { t.data.rows.insert("$collection/unrelated-$i",row.clone()) }
+}
+
+priv fn projection_costs(op: Operation) needs { std.sys.Stdio,std.test.Asserts } fails { Fault } {
+    let t = signal_host()
+    let q = projection_fixture(mut t,op)?
+    let (reference,base) = measure_projection(mut t,op,q,0,0)?
+    if op == .GetInventoryReconciliation { assert reference.num("open_reviews") == 1 }
+    else if op == .BootstrapSyncSnapshot { assert reference.items("work_items").len() == 2 }
+    else {
+        let page = reference.child("page")
+        assert page.num("total_count") == 2 && page.text("next_page_token") == "1"
+        if op == .ListWorkItems { assert reference.items("work_items")[0].text("id") == "a" }
+        else { assert reference.items("outages")[0].text("resource_name") == "Service two" }
+    }
+    add_unrelated_rows(mut t,op,32,0)
+    let (thin,small) = measure_projection(mut t,op,q,32,0)?
+    add_unrelated_rows(mut t,op,32,32)
+    let (wide,large) = measure_projection(mut t,op,q,32,32)?
+    assert thin.ordered() == reference.ordered() && wide.ordered() == reference.ordered()
+    if op != .ListWorkItems { assert base == small && small == large }
+}
+
+test "a work queue page counts only visible tickets as hidden evidence grows" {
+    provide { std.sys.Host } { projection_costs(.ListWorkItems)? }
+}
+
+test "a work snapshot does not copy hidden ticket evidence" {
+    provide { std.sys.Host } { projection_costs(.BootstrapSyncSnapshot)? }
+}
+
+test "a snapshot projects clocks only after checking ticket visibility" {
+    let t = signal_host()
+    let q = projection_fixture(mut t,.BootstrapSyncSnapshot)?
+    let row = t.get("work_item","b")?
+    row.set("sla_timers","unreadable")
+    row.set("visibility","MSP_INTERNAL")
+    let _ = t.save("work_item","b",row)
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let items = commit_test(mut t,.BootstrapSyncSnapshot,q)?.items("work_items")
+    assert items.len() == 1 && items[0].text("id") == "a"
+    assert before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+    t.who.role = .Admin
+    assert refused_command(mut t,.BootstrapSyncSnapshot,q,400)
+}
+
+test "inventory reconciliation does not copy evidence from other sources" {
+    provide { std.sys.Host } { projection_costs(.GetInventoryReconciliation)? }
+}
+
+test "a filtered outage page does not copy evidence from ended outages" {
+    provide { std.sys.Host } { projection_costs(.ListSharedOutages)? }
+}
+
+test "inventory checks malformed statuses only on the requested source" {
+    let t = trial_tx()
+    let query = projection_fixture(mut t,.GetInventoryReconciliation)?
+    let row = field("source_id",query.text("source_id"))
+    let _ = t.save("inventory_review","bad",row)
+    assert refused_command(mut t,.GetInventoryReconciliation,query,400)
+    row.set("status","UNKNOWN")
+    let _ = t.save("inventory_review","bad",row)
+    assert refused_command(mut t,.GetInventoryReconciliation,query,400)
+    row.put("status",InventoryReviewState.Resolved)
+    let _ = t.save("inventory_review","bad",row)
+    add_unrelated_rows(mut t,.GetInventoryReconciliation,1,0)
+    assert commit_test(mut t,.GetInventoryReconciliation,query)?.num("open_reviews") == 1
+}
+
+test "outage filtering preserves first failure, newest-first continuation and company state" {
+    for missing_first in [true,false] {
+        let t = signal_host()
+        let q = projection_fixture(mut t,.ListSharedOutages)?
+        for missing in [missing_first,!missing_first] {
+            let row = field("status","ENDED")
+            if !missing { row.set("resource_id","gone") }
+            let _ = t.add("shared_outage",row)
+        }
+        t.data = std.json.decode<Partition>(std.json.encode(t.data))?
+        let before = std.json.encode(t.data)
+        let directory = std.json.encode(t.directory)
+        q.set("status","ENDED")
+        assert refused_command(mut t,.ListSharedOutages,q,if missing_first { 400 } else { 404 })
+        q.set("status","OPEN")
+        let first = commit_test(mut t,.ListSharedOutages,q)?
+        let page = q.child("page")
+        page.set("page_token",first.child("page").require("next_page_token")?)
+        q.put("page",page)
+        let second = commit_test(mut t,.ListSharedOutages,q)?
+        assert first.items("outages")[0].text("resource_name") == "Service two"
+        assert second.items("outages")[0].text("resource_name") == "Service one"
+        assert !second.child("page").has("next_page_token")
+        assert before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+    }
+}
