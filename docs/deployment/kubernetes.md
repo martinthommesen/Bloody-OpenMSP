@@ -103,7 +103,9 @@ Stop if the lab needs Secrets, Services, claims, Pod overhead beyond the budget 
 
 Confirm [server-side validation](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/) is active. Verify the [deny policy](../../deploy/kubernetes/network-policy.json) is enforced and the account remains isolated. Inspect the admitted Job for mutations. A [server dry run](https://kubernetes.io/docs/reference/using-api/api-concepts/) does not start or admit the future Pod. Require independent evidence that Pod admission will reject changes to the profile. Stop on a discrepancy.
 
-Save the [UID](https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#uids) from creation. A later Job with the same name has a different UID. Wait for completion and check **all** Pods in this dedicated namespace, including any without the Job label.
+Save the [UID](https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#uids) from creation. A later Job with the same name has a different UID. If the create response is lost or the UID is missing, the Job might still be running. Stop and have the administrator match the original submission to the API audit and admission records. Do not resubmit or delete by name. Without a confirmed UID, leave the trial unresolved.
+
+Wait for completion and check **all** Pods in this dedicated namespace, including any without the Job label.
 
 ```sh
 set -euo pipefail
@@ -144,6 +146,7 @@ observe_check() {
             .status.phase == "Succeeded" and (.status.containerStatuses | length) == 1) |
         select($c | .name == "check" and .restartCount == 0 and (.lastState | length) == 0 and
             .state.terminated.exitCode == 0 and (.state.terminated.signal // 0) == 0 and
+            (.state.terminated.containerID == null or .state.terminated.containerID == .containerID) and
             (.imageID | present) and (.containerID | present)) |
         {job: $uid, pod: $p.metadata.name, uid: $p.metadata.uid, node: $p.spec.nodeName,
             image: $expected.image, imageID: $c.imageID, containerID: $c.containerID}'
