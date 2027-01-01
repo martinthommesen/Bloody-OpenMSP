@@ -71,6 +71,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Identity, integrations and external APIs](verification/provisioning.md) | Exercise SCIM, TM Forum resources, connectors and subscription delivery. |
 | [Worker delivery outcomes and callback roots](verification/worker-outcomes.md) | Check offline receiver outcomes, retirement cleanup and root callback normalization. |
 | [Requests, incidents and response times](verification/service-desk.md) | Exercise ticket changes, prioritization, duty clocks, paging and technician schedules. |
+| [Enterprise journeys](verification/enterprise-journeys.md) | Compare private requests, shared interruptions and recovery across services. Check inventory paging and decision handoffs separately from participant acceptance. |
 | [Service agreements, cases and notices](verification/agreements.md) | Follow a service promise through entitlement, impact, outreach and recovery. |
 | [Automation, suppliers and approvals](verification/actions.md) | Trace a proposal through review, dispatch and reconciliation. |
 | [Knowledge, catalog and fulfillment](verification/orders.md) | Review publication, reservation, dependency and supplier outcomes. |
