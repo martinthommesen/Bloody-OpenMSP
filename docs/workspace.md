@@ -72,7 +72,7 @@ Choose a suggested assignee or confirm the exact ID if it falls outside the list
 
 In **New request**, choose **Affected service** if you know which service failed. **Next services** and **Previous services** keep your title, description and priority without saving or sending the ticket. Choose the service on the page you submit. If a service is withdrawn, you can browse for a replacement or submit without one. Leaving the form discards the draft.
 
-When reopening an incident, give a visible reason. The form identifies who can read it. A rejected edit retains your draft, but you must confirm any new assignee outside the suggestions again.
+When reopening an incident, give a visible reason. The form identifies who can read it. A rejected edit retains your draft, but you must confirm any new assignee outside the suggestions again. If someone changed the ticket while your edit was being checked, compare their changes with your draft before correcting the reason and saving.
 
 You can still open **New request**, **Service catalog** or **Knowledge** directly. To look for guidance first, select **Get help**. With the demo running, sign in as Casey Liu and try both paths.
 
