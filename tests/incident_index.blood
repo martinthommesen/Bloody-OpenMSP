@@ -1,0 +1,196 @@
+namespace openmsp
+
+priv fn incident_page_request(token: str = "") -> Doc {
+    let q = field("tenant_id","acme")
+    q.set("queue","open")
+    q.set("sort","priority")
+    q.number("priority",0)
+    q.set("search_query","")
+    q.put<Vec<str>>("kinds",["TROUBLE_TICKET"])
+    let page = field("page_size",25u64)
+    if !token.is_empty() { page.set("page_token",token) }
+    q.put("page",page)
+    q
+}
+
+priv fn incident_reference(t: Tx,q: Doc,mut cost: QueueCost) -> Doc fails { Fault } {
+    let rows: Vec<Doc> = []
+    cost.scanned = t.data.rows.len()
+    for w in t.all("work_item") {
+        cost.work += 1
+        if !t.visible(w) || w.text("kind") != "TROUBLE_TICKET" { continue }
+        rows.push(project_work(t,w,mut cost)?)
+    }
+    let counts = Totals {}
+    let ranked: Vec<RankedWork> = []
+    for w in rows {
+        if terminal(w.text("lifecycle_state")) { counts.closed += 1; continue }
+        counts.open += 1
+        if w.text("assignee_pseudonym_id") == t.who.actor { counts.mine += 1 }
+        if w.text("assignee_pseudonym_id").is_empty() { counts.unassigned += 1 }
+        ranked.push(RankedWork { item:w.clone(), due:queue_target(w)?.due, rank:w.num("priority") })
+    }
+    ranked.sort_by { a,b => ranked_before(a,b,.Priority) }
+    let sorted: Vec<Doc> = []
+    for entry in ranked { sorted.push(entry.item.clone()) }
+    let out = page("work_items",sorted,q)?
+    out.put("totals",counts)
+    out
+}
+
+priv fn incident_page_fixture() -> Tx fails { Fault } {
+    let t = trial_tx()
+    let policy = service_target(mut t,"One minute",60,"")?
+    let q = audit_incident(1)
+    q.set("requester_pseudonym_id","client")
+    let plain = work_record(t,q)?
+    q.set("sla_policy_id",policy.require("id")?)
+    let timed = work_record(t,q)?
+    for n in 0..52 {
+        let i = 151-n
+        let row = if i == 124 || i == 125 { timed.clone() } else { plain.clone() }
+        row.set("display_key","INC-$i")
+        row.number("priority",if i < 124 { 1 } else { 2 })
+        if i == 150 { row.set("visibility","MSP_INTERNAL") }
+        if i == 151 { row.set("requester_pseudonym_id","other") }
+        if i % 3 == 0 { row.set("assignee_pseudonym_id","rowan") }
+        if i % 3 == 1 { row.set("assignee_pseudonym_id","client") }
+        let _ = t.save("work_item","t$i",row)
+    }
+    plain.set("display_key","INC-99")
+    plain.set("lifecycle_state","CLOSED")
+    let _ = t.save("work_item","closed",plain)
+    t
+}
+
+priv fn compare_incident_page(mut t: Tx,q: Doc) -> Vec<Doc> fails { Fault } {
+    let reference = QueueCost {}
+    let expected = incident_reference(t,q,mut reference)?
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let indexed = QueueCost {}
+    let result = select_work(t,q,mut indexed)?
+    if indexed.scanned != 0 || indexed.work > 25+indexed.clocks || indexed.clocks != reference.clocks ||
+        result.ordered() != expected.ordered() { fail conflict("wrong page or cost") }
+    let actual = commit_test(mut t,.ListWorkItems,q)?
+    actual.remove("consistency")
+    if actual.ordered() != expected.ordered() || before != std.json.encode(t.data) || directory != std.json.encode(t.directory) {
+        fail conflict("page, directory or records changed")
+    }
+    actual.read<Vec<Doc>>("work_items")?
+}
+
+test "incident priority pages keep both sides of a deadline tie and live clocks for each audience" {
+    let t = incident_page_fixture()?
+    let input = assignment_terms(t.now)
+    let grant = assign_operator(mut t,input)?
+    let client = Principal { role:.Requester,tenant:"acme",actor:"client" }
+    for now in [1800000059u64,1800000061] {
+        t.now = now
+        for reader in [incident_storage_owner(),assigned_responder(),client.clone()] {
+            t.who = reader.clone()
+            let first = compare_incident_page(mut t,incident_page_request())?
+            let second = compare_incident_page(mut t,incident_page_request("25"))?
+            let rest = compare_incident_page(mut t,incident_page_request("50"))?
+            assert first.len() == 25 && second.len() == 25
+            assert rest.len() == (if reader.role == .Requester { 0 } else { 2 })
+            assert first[24].text("id") == "t124" && second[0].text("id") == "t125"
+            assert first[24].num("priority") == second[0].num("priority")
+            assert first[24].flag("sla_breached") == (now > 1800000060)
+            assert second[0].flag("sla_breached") == first[24].flag("sla_breached")
+            assert queue_target(second[1])?.due == 0
+            let detail = commit_test(mut t,.GetWorkItem,incident_storage_read_request("acme","t124"))?
+            assert detail.child("work_item").ordered() == first[24].ordered()
+        }
+    }
+    let _ = end_assignment(mut t,grant)?
+    t.who = assigned_responder()
+    assert refused_command(mut t,.ListWorkItems,incident_page_request("25"),403)
+}
+
+test "the indexed queue rejects invalid selectors and falls back for linked, filtered and large clock sets" {
+    let t = incident_page_fixture()?
+    let q = incident_page_request()
+    let broken = q.clone()
+    broken.number("priority",6)
+    broken.toggle("search_query",false)
+    assert refused_command(mut t,.ListWorkItems,broken,400)
+    for key in ["assigned_team_id","assignee_pseudonym_id","requester_pseudonym_id","search_query",
+        "impacted_cfs_uri","only_sla_breached","priority","kinds","lifecycle_states","sort","queue"] {
+        broken = q.clone()
+        broken.fields.insert(key.clone(),.Null)
+        assert refused_command(mut t,.ListWorkItems,broken,400)
+    }
+    assert refused_command(mut t,.ListWorkItems,incident_page_request("not-a-number"),400)
+    let row = t.get("work_item","t124")?
+    row.set("sla_policy_id","missing")
+    let _ = t.save("work_item","t124",row)
+    assert refused_command(mut t,.ListWorkItems,incident_page_request("50"),404)
+    let filtered = q.clone()
+    filtered.number("priority",1)
+    assert commit_test(mut t,.ListWorkItems,filtered)?.child("totals").num("open") == 24
+    t = incident_page_fixture()?
+    let linked = t.get("work_item","t100")?
+    linked.set("service_case_id","absent")
+    let _ = t.save("work_item","t100",linked)
+    assert refused_command(mut t,.ListWorkItems,q,400)
+    t = incident_page_fixture()?
+    let timed = t.get("work_item","t124")?
+    for i in 0..63 {
+        timed.set("display_key","INC-extra-$i")
+        let _ = t.save("work_item","extra-$i",timed)
+        if i == 61 { let _ = compare_incident_page(mut t,q)? }
+    }
+    let cost = QueueCost {}
+    let result = select_work(t,q,mut cost)?
+    let legacy = QueueCost {}
+    assert cost.scanned == t.data.rows.len() && cost.clocks == 65
+    assert result.ordered() == incident_reference(t,q,mut legacy)?.ordered()
+}
+
+test "a work save builds a missing incident index and store inspection rejects inconsistent counts" {
+    let t = incident_page_fixture()?
+    t.data.incidents = Map.new()
+    let unindexed = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(unindexed)?
+    let q = incident_page_request()
+    q.remove("kinds")
+    let cost = QueueCost {}
+    let old = select_work(t,q,mut cost)?
+    assert cost.scanned == t.data.rows.len() && std.json.encode(t.data) == unindexed
+    let edit = field("work_item_id","t149")
+    edit.number("expected_version",1)
+    edit.set("title","Waiting for a callback")
+    let _ = commit_test(mut t,.UpdateWorkItem,edit)?
+    assert !t.data.incidents.is_empty() && t.data.incidents == rebuilt_incidents(t.data)
+    let indexed = QueueCost {}
+    assert select_work(t,q,mut indexed)?.ordered() == old.ordered() && indexed.scanned == 0
+    let _ = verify_live_rows(t)?
+    let lane = t.data.incidents.remove("") ?? fail missing("internal incident index")
+    lane.closed += 1
+    t.data.incidents.insert("",lane)
+    assert (try verify_live_rows(t)) is .Err(e) && e.status == 409
+}
+
+test "timers without a running deadline merge by ID with ordinary tickets at every offset" {
+    let t = incident_page_fixture()?
+    for id in ["t101","t142","t149"] {
+        let row = t.get("work_item",id)?
+        row.put<Vec<ServiceTimer>>("sla_timers",[])
+        let _ = t.save("work_item",id,row)
+    }
+    let earlier = t.get("work_item","t125")?
+    earlier.number("priority",1)
+    let _ = t.save("work_item","t125",earlier)
+    for i in 0..54 {
+        let q = incident_page_request("$i")
+        let page = q.child("page")
+        page.number("page_size",3)
+        q.put("page",page)
+        let cost = QueueCost {}
+        let expected = incident_reference(t,q,mut cost)?
+        let selected = QueueCost {}
+        assert select_work(t,q,mut selected)?.ordered() == expected.ordered()
+        assert selected.scanned == 0 && selected.clocks == 5 && selected.work <= 8
+    }
+}
