@@ -1,0 +1,184 @@
+namespace openmsp
+
+priv fn desk_trial_command(key: str,version: u64) -> Doc {
+    let q = field("idempotency_key",key)
+    q.number("expected_version",version)
+    q
+}
+
+priv fn desk_trial_qualify(target: DeskTarget) -> Doc {
+    let q = field("target",target)
+    q.set("idempotency_key",target.connector_version)
+    q
+}
+
+priv fn desk_trial_install(target: DeskTarget,id: str,version: u64) -> Doc {
+    let q = desk_trial_command("install-${target.connector_version}",version)
+    q.put("target",target)
+    q.set("evidence_id",id)
+    q
+}
+
+priv fn desk_trial_queue(target: DeskTarget,version: u64) -> Doc {
+    let q = desk_trial_command("queue-$version",version)
+    q.put("target",target)
+    q.put("update",DeskUpdate { request_id:"notice-7",case_id:"case-12",note:"Carrier link restored" })
+    q
+}
+
+priv fn desk_trial_send(target: DeskTarget,version: u64,simulation: DeskSimulation) -> Doc {
+    let q = desk_trial_command("send-$version",version)
+    q.put("target",target)
+    q.set("request_id","notice-7")
+    q.put("simulation",simulation)
+    q
+}
+
+priv fn desk_trial_reconcile(version: u64) -> Doc {
+    let q = desk_trial_command("lookup-$version",version)
+    q.set("request_id","notice-7")
+    q
+}
+
+test "catalog: qualify, withdraw a queued version and recover at a separately tested destination on v25" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("connector-catalog")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("sandbox.db")?)?
+        let listing = test_owner(s,.ListConnectorCatalog,field("search","FIXTURE-desk"))?
+        let entries = listing.items("entries")
+        assert entries.len() == 2 && !listing.has("binding")
+        let a = entries[0].read<DeskTarget>("target")?
+        let b = entries[1].read<DeskTarget>("target")?
+        assert a.connector_version == "1.0.0" && b.connector_version == "2.0.0" && a.destination != b.destination
+        assert a.peer == "fixture-desk/1.0.0" && a.peer == b.peer && a.openmsp == b.openmsp
+        assert std.sys.Fs.read_text("package.blood")?.contains("version: \"${a.openmsp}\"")
+        assert test_owner(s,.ListConnectorCatalog,field("search",b.destination))?.items("entries").len() == 1
+        assert test_owner(s,.ListConnectorCatalog,field("search","unknown"))?.items("entries").is_empty()
+        let first = test_owner(s,.QualifySandboxConnector,desk_trial_qualify(a))?.child("qualification")
+        assert first.child("manifest").ordered() == entries[0].ordered() && first.strings("checks").len() == 6
+        let evidence = first.require("evidence_id")?
+        let install = desk_trial_install(a,evidence,0)
+        let initial = test_owner(s,.InstallSandboxConnector,install)?.child("binding")
+        assert initial.num("version") == 1 && initial.flag("enabled") && initial.text("tenant_id") == "acme"
+        let queue = desk_trial_queue(a,1)
+        let queued = test_owner(s,.QueueSandboxUpdate,queue)?
+        let before = std.json.encode(order_storage(s)?)
+        assert test_owner(s,.QueueSandboxUpdate,queue)?.ordered() == queued.ordered()
+        let untested = try test_owner(s,.InstallSandboxConnector,desk_trial_install(b,evidence,2))
+        assert untested is .Err(e) && e.status == 409
+        assert std.json.encode(order_storage(s)?) == before
+        let withdrawn = test_owner(s,.WithdrawSandboxConnector,desk_trial_command("withdraw",2))?.child("binding")
+        assert !withdrawn.flag("enabled") && withdrawn.text("status") == "queued"
+        let second = test_owner(s,.QualifySandboxConnector,desk_trial_qualify(b))?.child("qualification")
+        let next = second.require("evidence_id")?
+        assert evidence != next && second.child("manifest").ordered() == entries[1].ordered()
+        let pending = std.json.encode(order_storage(s)?)
+        let premature = try test_owner(s,.InstallSandboxConnector,desk_trial_install(b,next,3))
+        assert premature is .Err(e) && e.status == 409
+        let old = try test_owner(s,.DispatchSandboxUpdate,desk_trial_send(a,3,.Success))
+        assert old is .Err(e) && e.status == 409
+        assert std.json.encode(order_storage(s)?) == pending
+        let resolved = test_owner(s,.ReconcileSandboxUpdate,desk_trial_reconcile(3))?.child("binding")
+        assert resolved.text("status") == "not_applied" && resolved.read<DeskTarget>("attempt_target")? == a
+        let ready = std.json.encode(order_storage(s)?)
+        for target in [a.clone(),b.clone()] {
+            let rejected = try test_owner(s,.InstallSandboxConnector,desk_trial_install(target,evidence,4))
+            assert rejected is .Err(e) && e.status == 409
+        }
+        assert std.json.encode(order_storage(s)?) == ready
+        let _ = test_owner(s,.InstallSandboxConnector,desk_trial_install(b,next,4))?
+        let _ = test_owner(s,.QueueSandboxUpdate,desk_trial_queue(b,5))?
+        let send = desk_trial_send(b,6,.LostAck)
+        let lost = test_owner(s,.DispatchSandboxUpdate,send)?
+        assert lost.child("binding").text("status") == "uncertain"
+        let sent = std.json.encode(order_storage(s)?)
+        assert test_owner(s,.DispatchSandboxUpdate,send)?.ordered() == lost.ordered()
+        let repeated = try test_owner(s,.DispatchSandboxUpdate,desk_trial_send(b,7,.Success))
+        assert repeated is .Err(e) && e.status == 409 && std.json.encode(order_storage(s)?) == sent
+        let result = test_owner(s,.ReconcileSandboxUpdate,desk_trial_reconcile(7))?.child("binding")
+        assert result.text("status") == "applied" && result.num("version") == 8
+        let stored = order_storage(s)?
+        assert stored.all("desk_receipt").len() == 1 && stored.get("desk_receipt","notice-7")?.num("version") == 1
+        assert stored.get("desk_receipt","notice-7")?.read<DeskReceipt>("receipt")?.target == b
+        assert stored.all("binding").is_empty() && stored.all("delivery").is_empty()
+        assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}
+
+test "catalog: certification is scoped to the company that ran the suite" {
+    let t = trial_tx()
+    let a = desk_targets()[0]
+    let q = desk_trial_qualify(a)
+    let cert = commit_test(mut t,.QualifySandboxConnector,q)?.child("qualification")
+    let install = desk_trial_install(a,cert.text("evidence_id"),0)
+    let west = Tx {
+        tenant:"west",who:Principal { actor:"ada",role:.Admin,tenant:"west" },
+        op:.QualifySandboxConnector,now:t.now,secret:STORE_TEST_KEY
+    }
+    put_row(mut west.directory,"tenant","west",field("status","ACTIVE"))
+    let qualified = commit_test(mut west,.QualifySandboxConnector,q)?.child("qualification")
+    assert cert.require("evidence_id")? != qualified.require("evidence_id")?
+    assert refused_command(mut west,.InstallSandboxConnector,install,409)
+}
+
+test "catalog: reject other companies, staff, incompatible peers, weaker transport and executable fields" {
+    let t = trial_tx()
+    let a = desk_targets()[0]
+    let q = desk_trial_qualify(a)
+    let bad = q.clone()
+    bad.set("tenant_id","west")
+    assert refused_command(mut t,.QualifySandboxConnector,bad,403)
+    t.who.role = .Operator
+    assert refused_command(mut t,.ListConnectorCatalog,Doc {},403)
+    assert refused_command(mut t,.QualifySandboxConnector,q,403)
+    t.who.role = .Admin
+    for key in ["destination","transport","connector_version","peer","openmsp","connector","script"] {
+        let changed = q.clone()
+        let target = q.child("target")
+        target.set(key,"https://wrong.invalid")
+        changed.put("target",target)
+        assert refused_command(mut t,.QualifySandboxConnector,changed,if key == "script" { 400 } else { 409 })
+    }
+    assert t.all("desk_qualification").is_empty()
+}
+
+test "catalog: validate update limits and recheck the binding, destination and evidence before use" {
+    let t = trial_tx()
+    let a = desk_targets()[0]
+    let q = desk_trial_qualify(a)
+    let cert = commit_test(mut t,.QualifySandboxConnector,q)?.child("qualification")
+    let install = desk_trial_install(a,cert.text("evidence_id"),0)
+    let installed = commit_test(mut t,.InstallSandboxConnector,install)?.child("binding")
+    assert installed.num("version") == 1
+    let queue = desk_trial_queue(a,1)
+    for key in ["case_id","request_id","note","executable"] {
+        let changed = queue.clone()
+        let update = queue.child("update")
+        update.set(key,if key == "note" { std.text.repeat("é",129) } else { "../invalid" })
+        changed.put("update",update)
+        assert refused_command(mut t,.QueueSandboxUpdate,changed,400)
+    }
+    let update = queue.child("update")
+    update.set("note",std.text.repeat("é",128))
+    queue.put("update",update)
+    let queued = commit_test(mut t,.QueueSandboxUpdate,queue)?.child("binding")
+    assert queued.num("version") == 2
+    let send = desk_trial_send(a,2,.Success)
+    let wrong = a.clone()
+    wrong.destination = "offline://desk-v2/updates"
+    assert refused_command(mut t,.DispatchSandboxUpdate,desk_trial_send(wrong,2,.Success),409)
+    assert refused_command(mut t,.DispatchSandboxUpdate,desk_trial_send(a,1,.Success),409)
+    for key in ["target","attempt_target","evidence_id"] {
+        let drift = t.clone()
+        let row = drift.get("desk_binding",DESK_CONNECTOR)?
+        if key == "evidence_id" { row.set(key,"unreviewed") } else { row.put(key,wrong) }
+        put_row(mut drift.data,"desk_binding",DESK_CONNECTOR,row)
+        assert refused_command(mut drift,.DispatchSandboxUpdate,send,409)
+    }
+    let altered = cert.clone()
+    altered.remove("checks")
+    put_row(mut t.data,"desk_qualification",a.connector_version,altered)
+    assert refused_command(mut t,.DispatchSandboxUpdate,send,409)
+    assert !t.data.has("desk_receipt","notice-7")
+}
