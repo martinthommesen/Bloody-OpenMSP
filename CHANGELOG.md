@@ -101,6 +101,8 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 - **CI.** [The workflow](docs/development.md#what-ci-verifies) checks PR metadata first, verifies native results in one application run and reuses recent full checks for identical merges. Ordinary guide edits run the contributor checks.
 - **Contributor checks.** CI now rejects unexpected effects in policy and page code, missing proof calls and unexpected test skips. The [instruction study](evidence/agent-text/results.md) covers the removal of the repository's 40 Markdown skills. The Blood tools keep their existing paths.
 - **Pull requests.** The Linux job checks the title and non-merge commit subjects on pull requests to `main`. A subject such as `fix(queue): keep filters on retry` passes the format check.
+- **Sponsorship.** Outside contributors can [find the proposal route](CONTRIBUTING.md#propose-a-change-without-repository-access) from the PR instructions, and sponsors can record attribution and adaptations in the template. ([#635](https://github.com/martinthommesen/Bloody-OpenMSP/issues/635))
+- **Release review.** Reviewers can [check which revision the evidence covers](CONTRIBUTING.md#review-a-release-candidate) and rehearse a change after approval. No branch rules changed. ([#631](https://github.com/martinthommesen/Bloody-OpenMSP/issues/631))
 
 - **Record decoding.** Check duplicate JSON members while inserting fields, avoiding a separate traversal of the whole document. (2026-12-31: [#617](https://github.com/martinthommesen/Bloody-OpenMSP/pull/617))
 - **Alarms.** Selection and acknowledgement now use shared rules so readers agree on the affected alarm and responder. (2026-12-30: [#526](https://github.com/martinthommesen/Bloody-OpenMSP/pull/526))
