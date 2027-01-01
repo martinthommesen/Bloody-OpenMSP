@@ -1,0 +1,119 @@
+namespace openmsp
+
+priv fn save_command_customers(s: Server,t: Tx) needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    save_office_company(s,t)?
+    let west = incident_company(t,t.all("swarm")[1])?
+    save_office_company(s,west)?
+}
+
+priv fn command_worker(s: Server,tenant: str,route: Doc = Doc {}) -> Worker fails { Fault } {
+    let p = WorkerProfile { tenant_id:tenant.clone(),actor:NOTICE_WORKER,timers:true,orders:false,actions:false,peers:[] }
+    if route.has("id") {
+        p.peers.push(WorkerPeer {
+            kind:.Event,id:route.require("id")?,path:"/$tenant",client:worker_endpoint(),
+            version:route.read<u64>("version")?,secret_ref_uri:route.require("hmac_secret_ref_uri")?,
+            credential_env:"OPENMSP_WORKER_KEY_EVENTS"
+        })
+    }
+    Worker { path:s.path.clone(),secret:s.secret.clone(),profile:worker_profile(std.json.encode(p))? }
+}
+
+priv fn saved_command(s: Server,actor: str,q: Doc) -> Doc needs { std.sys.Clock,std.sys.Fs,std.sys.Random }
+    fails { Fault,bsqlite.Error } {
+    let input = q.clone()
+    input.set("tenant_id","acme")
+    let op = if q.has("action") { Operation.UpdateIncidentCommand } else { Operation.GetIncidentCommand }
+    run_command(s.path,s.secret,command_lead(actor),op,input)?
+}
+
+test "09:59 transfer, restarted timer workers and 10:02 acceptance keep a single 10:00 alert with the outgoing lead" {
+    provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,
+        std.sim.SimTapeStore,std.sim.SimRandom,NoReceiverCall,TestWorkerKeys } {
+        std.sim.TapeCtrl.seed(567)
+        let due = HANDOVER_DUE.to_i64()
+        std.sim.ClockCtrl.set_wall_base((due-120)*1000000000)
+        let s = office_server()?
+        let t = command_swarm()?
+        save_command_customers(s,t)?
+        let _ = saved_command(s,"jules",start_command(t))?
+        std.sim.ClockCtrl.set_wall_base((due-60)*1000000000)
+        let _ = saved_command(s,"jules",command_step("REQUEST",1))?
+        let _ = run_cycle(command_worker(s,"acme")?)?
+        let first = saved_command(s,"jules",command_query())?
+        let team = first.child("command")
+        assert team.text("incident_lead") == "jules" && team.text("incoming_lead") == "dara"
+        assert team.text("requested_at") == "2027-01-01T09:59:00Z"
+        std.sim.ClockCtrl.set_wall_base(due*1000000000)
+        let _ = run_cycle(command_worker(s,"acme")?)?
+        let at = saved_command(s,"dara",command_query())?.items("audiences")[0]
+        assert at.text("deadline") == "DUE" && at.items("escalations").is_empty()
+        std.sim.ClockCtrl.set_wall_base((due+1)*1000000000)
+        let _ = run_cycle(command_worker(s,"acme")?)?
+        let missed = saved_command(s,"dara",command_query())?.items("audiences")[0]
+        assert missed.text("deadline") == "OVERDUE" && missed.items("escalations").len() == 1
+        std.sim.ClockCtrl.set_wall_base((due+120)*1000000000)
+        let _ = saved_command(s,"dara",command_step("ACKNOWLEDGE",2))?
+        let _ = run_cycle(command_worker(s,"acme")?)?
+        let _ = run_cycle(command_worker(s,"west")?)?
+        let final = saved_command(s,"dara",command_query())?
+        assert final.child("command").text("incident_lead") == "dara"
+        assert final.items("decisions")[0].text("created_at") == "2027-01-01T10:02:00Z"
+        let members = final.items("audiences")
+        let alerts = members[0].items("escalations")
+        assert alerts.len() == 1 && alerts[0].text("assigned_to") == "jules" && alerts[0].text("due_at") == "2027-01-01T10:00:00Z"
+        assert members[1].text("due_at") == "2027-01-01T10:15:00Z" && members[1].text("deadline") == "SCHEDULED"
+        assert members[1].text("assigned_to") == "dara" && members[1].items("escalations").is_empty()
+        for key in ["membership_id","tenant_id","site_id","service_id","due_at","duty","interval_minutes","opted_in"] {
+            assert members[1].value(key).encode() == first.items("audiences")[1].value(key).encode()
+        }
+    }
+}
+
+priv layer CommandReceiver(move expected: str,move status: u16,seen: std.sync.Atomic<u64>): WorkerChannel {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        let envelope = parse(body)?
+        let message = envelope.read<Doc>("data")?
+        if method != .Post || peer.path != "/acme" || !headers.contains("X-OpenMSP-Signature-256: sha256=") ||
+            envelope.fields.len() != 7 || envelope.text("source") != "urn:openmsp:tenant:acme" ||
+            message.fields.len() != 6 || message.only("site_id service_id service_name kind").ordered() != expected ||
+            body.contains("west") || body.contains("Private bridge") || body.contains("incident_lead") ||
+            body.contains("repair") || body.contains("RESTORED") { fail denied() }
+        let _ = seen.fetch_add(1,.Relaxed)
+        http.Reply { status,headers:"",body:[] }
+    }
+}
+
+priv fn command_attempt(w: Worker,expected: str,status: u16,seen: std.sync.Atomic<u64>) -> Cycle
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerCredentials } fails { Fault } {
+    provide { CommandReceiver(expected.clone(),status,seen) } { run_cycle(w)? }
+}
+
+test "an offline receiver sees just the preview, a failed attempt is visible and only delivery advances the next deadline" {
+    provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,
+        std.sim.SimTapeStore,std.sim.SimRandom,TestWorkerKeys } {
+        std.sim.TapeCtrl.seed(568)
+        let t = command_swarm()?
+        std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+        let s = office_server()?
+        save_command_customers(s,t)?
+        let _ = saved_command(s,"jules",start_command(t))?
+        let report = saved_command(s,"lee-comms",command_query())?
+        let send = command_send(report,0)?
+        let expected = report.items("audiences")[0].items("previews")[0].child("message").ordered()
+        let _ = saved_command(s,"lee-comms",send)?
+        let worker = command_worker(s,"acme",t.get("subscription",send.text("route_id"))?)?
+        let seen = std.sync.Atomic.new(0u64)
+        let attempt = command_attempt(worker,expected,503,seen)?
+        assert seen.load(.Relaxed) == 1 && attempt.deferred == 1
+        let failed = saved_command(s,"jules",command_query())?.items("audiences")[0]
+        assert failed.child("delivery").num("last_http_status") == 503 && failed.time("due_at")? == HANDOVER_DUE
+        std.sim.ClockCtrl.set_wall_base((t.now.to_i64()+5)*1000000000)
+        let receipt = command_attempt(worker,expected,202,seen)?
+        assert seen.load(.Relaxed) == 2 && receipt.delivered == 1
+        let sent = saved_command(s,"jules",command_query())?.items("audiences")[0]
+        assert sent.child("last_delivery").text("status") == "delivered"
+        assert sent.time("due_at")? == t.now+905 && sent.num("round") == 2
+        let _ = provide { NoReceiverCall } { run_cycle(worker)? }
+        assert saved_command(s,"jules",command_query())?.items("audiences")[0].time("due_at")? == t.now+905
+    }
+}
