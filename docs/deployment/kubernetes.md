@@ -103,24 +103,74 @@ Stop if the lab needs Secrets, Services, claims, Pod overhead beyond the budget 
 
 Confirm [server-side validation](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/) is active. Verify the [deny policy](../../deploy/kubernetes/network-policy.json) is enforced and the account remains isolated. Inspect the admitted Job for mutations. A [server dry run](https://kubernetes.io/docs/reference/using-api/api-concepts/) does not start or admit the future Pod. Require independent evidence that Pod admission will reject changes to the profile. Stop on a discrepancy.
 
+Save the [UID](https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#uids) from creation. A later Job with the same name has a different UID. Wait for completion and check **all** Pods in this dedicated namespace, including any without the Job label.
+
 ```sh
 set -euo pipefail
 require_empty_quota
-kubectl --context "$LAB_CONTEXT" create --validate=strict -f job.json
-kubectl --context "$LAB_CONTEXT" -n openmsp-qualification wait --for=condition=complete --timeout=220s job/openmsp-check
-kubectl --context "$LAB_CONTEXT" -n openmsp-qualification get job openmsp-check -o json
-kubectl --context "$LAB_CONTEXT" -n openmsp-qualification get pods -l batch.kubernetes.io/job-name=openmsp-check -o json
+job_uid=$(kubectl --context "$LAB_CONTEXT" create --validate=strict -f job.json -o jsonpath='{.metadata.uid}')
+printf 'Submitted Job UID %s\n' "${job_uid:?missing Job UID}"
+lab=(kubectl --context "$LAB_CONTEXT" -n openmsp-qualification)
+"${lab[@]}" wait --for=condition=complete --timeout=220s job/openmsp-check
+
+observe_check() {
+    local job pods
+    job=$("${lab[@]}" --request-timeout=10s get job openmsp-check -o json) || return 1
+    pods=$("${lab[@]}" --request-timeout=10s get pods -o json) || return 1
+    printf '%s\n' "$job" "$pods" | jq -sce --arg uid "$job_uid" --slurpfile reviewed job.json '
+        def present: type == "string" and length > 0;
+        def live: .metadata.namespace == "openmsp-qualification" and .metadata.deletionTimestamp == null;
+        def runtime($expected):
+            .restartPolicy == "Never" and (.initContainers | length) == 0 and
+            (.ephemeralContainers | length) == 0 and (.containers | length) == 1 and
+            (.containers[0] | .name == "check" and .image == $expected.image and
+                .imagePullPolicy == "Never" and .command == null and .args == ["verify-runtime"] and
+                .resources.limits == $expected.resources.limits);
+        select(length == 2 and ($reviewed | length) == 1) |
+        .[0] as $j | .[1] as $list | $list.items[0] as $p |
+        $reviewed[0].spec.template.spec.containers[0] as $expected |
+        $p.status.containerStatuses[0] as $c |
+        select($j | live and .metadata.uid == $uid and .metadata.name == "openmsp-check" and
+            (.spec.template.spec | runtime($expected)) and .status.succeeded == 1 and
+            (.status.active // 0) == 0 and (.status.failed // 0) == 0 and (.status.terminating // 0) == 0 and
+            any(.status.conditions[]; .type == "Complete" and .status == "True") and
+            all(.status.conditions[]; (.type != "Failed" and .type != "FailureTarget") or .status != "True")) |
+        select(($list.metadata.continue // "") == "" and ($list.items | length) == 1) |
+        select($p | live and (.metadata.name | startswith("openmsp-check-")) and (.metadata.uid | present) and
+            (.metadata.ownerReferences | length) == 1 and (.metadata.ownerReferences[0] |
+                .apiVersion == "batch/v1" and .kind == "Job" and .name == $j.metadata.name and
+                .uid == $uid and .controller == true) and
+            (.spec.nodeName | present) and (.spec | runtime($expected)) and
+            .status.phase == "Succeeded" and (.status.containerStatuses | length) == 1) |
+        select($c | .name == "check" and .restartCount == 0 and (.lastState | length) == 0 and
+            .state.terminated.exitCode == 0 and (.state.terminated.signal // 0) == 0 and
+            (.imageID | present) and (.containerID | present)) |
+        {job: $uid, pod: $p.metadata.name, uid: $p.metadata.uid, node: $p.spec.nodeName,
+            image: $expected.image, imageID: $c.imageID, containerID: $c.containerID}'
+}
+observed=$(observe_check) || { echo 'Check Job and Pod identity, settings and completion.' >&2; exit 1; }
+printf '%s\n' "$observed"
 ```
 
-Verify the Job UID owns exactly one observed Pod. Check the admission record, node, image reference and runtime identity, resource limits and actual mounts. Require one completed container named `check`, zero restarts and exit code zero. Using the verified Pod name, require one output line containing exactly `{"ready":true}`.
+Stop on any error or missing identity record. Match both UIDs against the admission and runtime records. Independently verify the actual Job and Pod settings, node, image reference and CRI identity, resource limits and mounts. Check the full start history for replacements, retries or earlier containers. An API snapshot can miss deleted Pods and a [restart count](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/) can reset after node failure.
+
+After those checks, compare the [container log](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_logs/) byte for byte with `{"ready":true}` and one newline. Request up to 16 bytes so a sixteenth byte also fails. Read the identities again to detect a replacement during collection.
 
 ```sh
-kubectl --context "$LAB_CONTEXT" -n openmsp-qualification logs "${CHECK_POD:?select the verified Pod}" -c check
+set -euo pipefail
+pod=$(jq -er '.pod' <<<"$observed")
+"${lab[@]}" --request-timeout=10s logs "$pod" -c check --limit-bytes=16 |
+    cmp -s - <(printf '%s\n' '{"ready":true}') || { echo 'Missing or unexpected runtime output.' >&2; exit 1; }
+confirmed=$(observe_check) && [[ "$confirmed" == "$observed" ]] ||
+    { echo 'Job or Pod changed or could not be confirmed.' >&2; exit 1; }
+printf 'Runtime output matched for Job %s, Pod %s\n' "$job_uid" "$pod"
 ```
 
 The [Job controller](https://kubernetes.io/docs/concepts/workloads/controllers/job/) can start a program twice even with one completion, parallelism one and restart policy `Never`. Scratch belongs to the individual Pod. Reject multiple starts or incomplete observations. The Job disables failure retries and sets a 180-second deadline. A timeout leaves the result uncertain. Inspect the existing Job, Pod conditions, exit status and events before considering another attempt. Check scheduling and image preload for pending Pods, memory and scratch pressure for termination, and release dependencies for nonzero exits. Never switch to an online pull or add a persistent store.
 
-Retain a redacted record of revision, digest, node and runtime versions, policy evidence, timing, resource peaks, outcomes and interventions. Mark each check passed, failed, blocked or untested. After capturing evidence, confirm the same Job UID and remove that trial with `kubectl --context "$LAB_CONTEXT" delete --cascade=foreground --wait=true -f job.json`. Verify no Pods remain. Have the administrator retire the dedicated namespace only after confirming its identity and contents. Start a fresh trial after any image or sandbox change.
+Retain a redacted record of revision, digest, observed identities, runtime versions, policy evidence, timing, resource peaks, outcomes and interventions. Mark each check passed, failed, blocked or untested. On a failed read, changed identity or unexpected output, preserve the evidence and investigate before cleanup.
+
+Have the administrator remove only the submitted Job with foreground propagation and the saved Job UID as a [delete precondition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#preconditions-v1-meta). Stop on a mismatch or if the client cannot enforce the precondition. Deleting by name after a separate read can remove a replacement. Verify the Job and Pods are gone. Before retiring the dedicated namespace, confirm its identity and contents. Start a fresh trial after any image or sandbox change.
 
 ## Verify the layout offline
 
