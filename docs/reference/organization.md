@@ -26,7 +26,7 @@ Supply a unique `slug` and `display_name`. A slug has 1–64 lowercase ASCII let
 
 Read · Access `any` · Scope `directory` · Retry `read_only`
 
-Read a page of `tenants` ordered by slug. Set `active_only` to true to exclude suspended and offboarding companies. `search` matches the company name or slug without case sensitivity. Filters precede pagination. Owners can see all organizations. Provider operators see companies with active assignments and their own `assignment_starts_at` and `assignment_ends_at` in UTC. They cannot filter by company group. Other eligible roles see at most their own company. Settings depend on the caller and tenant status. Owners can filter direct members by `company_group_id` or pass an empty string for independent companies.
+Read a page of `tenants` ordered by slug. `as_of` is the directory snapshot time in Unix seconds. Set `active_only` to true to exclude suspended and offboarding companies. `search` matches the company name or slug without case sensitivity. Filters precede pagination. Owners can see all organizations. Provider operators see companies with active assignments and their own `assignment_starts_at` and `assignment_ends_at` in UTC. They cannot filter by company group. Other eligible roles see at most their own company. Settings depend on the caller and tenant status. Owners can filter direct members by `company_group_id` or pass an empty string for independent companies.
 
 ## GetTenant
 
@@ -231,6 +231,12 @@ Read current service health, open cases, replies, unread notices and pending rev
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
 Select one active company by `tenant_id`. Supply optional `window_seconds` from 1 to 604800 for upcoming customer and supplier deadlines. Defaults to 3600. The [service operations report](../provider-operations.md) returns `operations` with totals and an `as_of` time. Access requires the current company’s elevation if configured. The `operations.fulfillment` counts `eligible`, `needs_peer`, `expired` and `retained` match [ListOrderReviews](fulfillment.md#listorderreviews) for the same actor and snapshot. Sum the first three for the unresolved total. `operations.backlog` reports ready, delayed, leased, expired and dead-letter events, oldest due age, unresolved pages and recorded journal boundaries. See [gauge definitions](../operations-metrics.md#interpret-the-gauges).
+
+## GetCompanyOperationsSummary
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+As the provider owner or a provider operator with a current assignment, supply one active `tenant_id` and optional `window_seconds` (1–604800, default 3600). Returns the [service operations](../provider-operations.md) counts for that caller and `operations.as_of` in Unix seconds. Unlike [GetCompanyOperations](#getcompanyoperations), this read omits `operations.backlog`. A company-bound administrator or operator cannot read the summary. Suspension, an expired or revoked assignment and missing required ticket access also return 403. The counts confer no access to the underlying records.
 
 ## ListProviderStructure
 
