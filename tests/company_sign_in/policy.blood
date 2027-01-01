@@ -1,0 +1,175 @@
+namespace openmsp
+
+priv fn identity_directory() -> Tx {
+    let t = fixture()
+    t.now = 1800000000
+    t.tenant = "_provider"
+    t.who = Principal { actor:"coordinator",tenant:"acme",role:.Admin }
+    for company in ["acme","west"] {
+        let row = field("id",company)
+        row.set("status","ACTIVE")
+        t.data.rows.insert("tenant/$company",row)
+    }
+    t
+}
+
+priv fn identity_policy(version: u64 = 0,requirement: str = "MFA") -> Doc {
+    let q = field("tenant_id","acme")
+    q.number("expected_version",version)
+    q.set("issuer","desk-id")
+    q.set("subject","id-73")
+    q.set("operator_actor","responder")
+    q.set("required_mfa",requirement)
+    q.number("review_days",7)
+    q.set("idempotency_key","setup-$version")
+    q
+}
+
+priv fn identity_review(version: u64,decision: str) -> Doc {
+    let q = field("tenant_id","acme")
+    q.number("expected_version",version)
+    q.set("decision",decision)
+    q.set("reason","Roster checked")
+    q.set("idempotency_key","review-$version")
+    q
+}
+
+priv fn identity_facts(now: u64) -> CompanyEvidence {
+    CompanyEvidence {
+        tenant_id:"acme",issuer:"desk-id",subject:"id-73",audience:"openmsp:acme",factor:.SecurityKey,
+        issued_at:now,expires_at:now+600
+    }
+}
+
+test "only an administrator can enroll an explicit company responder and schedule mandatory MFA reviews" {
+    let t = identity_directory()
+    let q = identity_policy()
+    for name in ["issuer","subject","operator_actor","required_mfa","expected_version","review_days","idempotency_key"] {
+        let bad = q.clone()
+        bad.remove(name)
+        assert refused_command(mut t,.ConfigureCompanySignIn,bad,400)
+    }
+    for name in ["subject","issuer","operator_actor"] {
+        let bad = q.clone()
+        bad.set(name,"shared@example.invalid")
+        assert refused_command(mut t,.ConfigureCompanySignIn,bad,400)
+    }
+    for days in [0u64,366,std.u64.MAX] {
+        let bad = q.clone()
+        bad.number("review_days",days)
+        assert refused_command(mut t,.ConfigureCompanySignIn,bad,400)
+    }
+    let invalid_policy = q.clone()
+    invalid_policy.set("required_mfa","NONE")
+    assert refused_command(mut t,.ConfigureCompanySignIn,invalid_policy,400)
+    let reserved = q.clone()
+    reserved.set("operator_actor","local")
+    assert refused_command(mut t,.ConfigureCompanySignIn,reserved,400)
+    let admin = t.who.clone()
+    for role in [Role.Operator,.Client,.Scim,.Requester,.Auditor] {
+        t.who.role = role
+        assert refused_command(mut t,.ConfigureCompanySignIn,q,403)
+    }
+    t.who = admin.clone()
+    t.who.tenant = "west"
+    assert refused_command(mut t,.ConfigureCompanySignIn,q,403)
+    t.who = admin.clone()
+    t.who.actor = "responder"
+    assert refused_command(mut t,.ConfigureCompanySignIn,q,403)
+    t.who = admin.clone()
+    let configured = commit_test(mut t,.ConfigureCompanySignIn,q)?
+    assert configured.child("policy").time("next_review_at")? == t.now + 7*86400
+    let snapshot = std.json.encode(t.data)
+    assert commit_test(mut t,.ConfigureCompanySignIn,q)?.ordered() == configured.ordered()
+    assert std.json.encode(t.data) == snapshot
+    assert refused_command(mut t,.ConfigureCompanySignIn,identity_policy(1),409)
+    t.who.actor = "responder"
+    assert refused_command(mut t,.ReviewCompanyAccess,identity_review(1,"REVOKE"),403)
+    t.who = admin.clone()
+    let invalid_vote = identity_review(1,"RETAIN")
+    invalid_vote.set("reviewer","someone-else")
+    assert refused_command(mut t,.ReviewCompanyAccess,invalid_vote,400)
+    for key in ["reason","decision","expected_version","idempotency_key"] {
+        let incomplete = identity_review(1,"RETAIN")
+        incomplete.remove(key)
+        assert refused_command(mut t,.ReviewCompanyAccess,incomplete,400)
+    }
+    assert refused_command(mut t,.ReviewCompanyAccess,identity_review(2,"REVOKE"),409)
+    assert refused_command(mut t,.ReviewCompanyAccess,identity_review(1,"ALLOW"),400)
+    t.now += 86400
+    let keep = commit_test(mut t,.ReviewCompanyAccess,identity_review(1,"RETAIN"))?
+    assert keep.child("review").text("reviewer") == "coordinator"
+    assert keep.child("policy").time("next_review_at")? == t.now + 7*86400
+    assert refused_command(mut t,.ReviewCompanyAccess,identity_review(1,"REVOKE"),409)
+    t.who = Principal { actor:"local",role:.Owner,tenant:"*" }
+    let revoke = identity_review(2,"REVOKE")
+    let saved = commit_test(mut t,.ReviewCompanyAccess,revoke)?
+    let revoked = std.json.encode(t.data)
+    assert commit_test(mut t,.ReviewCompanyAccess,revoke)?.ordered() == saved.ordered()
+    assert std.json.encode(t.data) == revoked
+    let visible = commit_test(mut t,.GetCompanySignIn,field("tenant_id","acme"))?
+    assert visible.child("policy").text("status") == "REVOKED"
+    assert visible.items("reviews").len() == 2
+    assert visible.items("reviews")[0].text("reviewer") == "local"
+    assert visible.items("reviews")[1].text("decision") == "RETAIN"
+    let west = commit_test(mut t,.GetCompanySignIn,field("tenant_id","west"))?
+    assert west.items("reviews").is_empty() && !west.has("policy")
+    assert refused_command(mut t,.ReviewCompanyAccess,identity_review(3,"RETAIN"),409)
+    let change = identity_policy(3)
+    change.set("operator_actor","replacement")
+    assert refused_command(mut t,.ConfigureCompanySignIn,change,409)
+    assert std.json.encode(t.data) == revoked
+}
+
+test "a replacement grant cannot disclose or repeat an earlier operator write under the same key" {
+    let admin = identity_directory()
+    let _ = commit_test(mut admin,.ConfigureCompanySignIn,identity_policy())?
+    let first = company_identity(admin.data,"acme",identity_facts(admin.now),admin.now)?
+    let work = trial_tx()
+    work.directory = admin.data.clone()
+    work.who = first.who.clone()
+    work.now = admin.now
+    work.company_session = .Some(first.clone())
+    let input = field("kind","TROUBLE_TICKET")
+    input.set("title","One case")
+    input.set("idempotency_key","create-once")
+    let created = commit_test(mut work,.CreateWorkItem,input)?
+    let saved = std.json.encode(work.data)
+    let _ = commit_test(mut admin,.ReviewCompanyAccess,identity_review(1,"RETAIN"))?
+    work.directory = admin.data.clone()
+    assert commit_test(mut work,.CreateWorkItem,input)?.ordered() == created.ordered()
+    let _ = commit_test(mut admin,.ReviewCompanyAccess,identity_review(2,"REVOKE"))?
+    let _ = commit_test(mut admin,.ConfigureCompanySignIn,identity_policy(3))?
+    work.directory = admin.data.clone()
+    work.now += 1
+    assert refused_command(mut work,.CreateWorkItem,input,403)
+    let replacement = company_identity(work.directory,"acme",identity_facts(work.now),work.now)?
+    assert first.who == replacement.who && first.grant_id != replacement.grant_id
+    work.company_session = .Some(replacement)
+    assert refused_command(mut work,.CreateWorkItem,input,409)
+    assert std.json.encode(work.data) == saved
+}
+
+test "an overdue review stops access; a late retain or replacement needs fresh evidence and a new grant" {
+    let t = identity_directory()
+    let policy = commit_test(mut t,.ConfigureCompanySignIn,identity_policy())?.child("policy")
+    t.now = policy.time("next_review_at")? - 1
+    let evidence = identity_facts(t.now)
+    let before = company_identity(t.data,"acme",evidence,t.now)?
+    t.now += 1
+    assert (try company_identity(t.data,"acme",evidence,t.now)).is_err()
+    assert commit_test(mut t,.GetCompanySignIn,field("tenant_id","acme"))?.child("policy").text("status") == "DUE"
+    let _ = commit_test(mut t,.ReviewCompanyAccess,identity_review(1,"RETAIN"))?
+    assert (try check_company_session(t.data,before.who,.Some(before.clone()),t.now)).is_err()
+    t.now += 1
+    let fresh = identity_facts(t.now)
+    let after = company_identity(t.data,"acme",fresh,t.now)?
+    assert before.grant_id != after.grant_id
+    let _ = commit_test(mut t,.ReviewCompanyAccess,identity_review(2,"REVOKE"))?
+    let _ = commit_test(mut t,.ConfigureCompanySignIn,identity_policy(3))?
+    assert (try company_identity(t.data,"acme",fresh,t.now)).is_err()
+    t.now += 1
+    let next = company_identity(t.data,"acme",identity_facts(t.now),t.now)?
+    assert next.grant_id != after.grant_id
+    assert (try check_company_session(t.data,after.who,.Some(after.clone()),t.now)).is_err()
+}
