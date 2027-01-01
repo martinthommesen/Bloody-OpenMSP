@@ -1,0 +1,175 @@
+namespace openmsp
+
+priv const INCIDENT_TARGET_NS: u64 = 200000000
+priv const INCIDENT_TIMEOUT_NS: u64 = 2000000000
+
+@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
+priv enum IncidentRequest { Queue, Detail, Reply, Neighbor }
+
+@derive(Copy,Eq,Show,std.Json)
+priv enum IncidentOutcome { Completed, Timeout, Failed, Unresolved }
+
+@derive(std.Json)
+priv struct IncidentSample {
+    priv kind: IncidentRequest
+    priv index: u64
+    priv due: u64
+    priv sent: u64 = 0
+    priv ended: u64 = 0
+    priv status: u16 = 0
+    priv expected: bool = false
+    priv body_bytes: u64 = 0
+    priv entry_id: str = ""
+    priv cost: IncidentCost = IncidentCost {}
+}
+
+priv fn incident_write(kind: IncidentRequest) -> bool { kind is .Reply | .Neighbor }
+
+priv fn incident_store_windows(kind: IncidentRequest) -> u64 {
+    let directory_read = 1u64
+    let commands = if kind == .Detail { 6u64 } else { 2u64 }
+    directory_read + commands
+}
+
+priv fn incident_metered(sample: IncidentSample) -> bool {
+    let cost = sample.cost
+    cost.started >= sample.sent && cost.finished <= sample.ended && cost.finished > cost.started &&
+        cost.command_ns > 0 && cost.command_ns <= cost.finished-cost.started && cost.commands == incident_store_windows(sample.kind)
+}
+
+priv fn incident_outcome(sample: IncidentSample) -> IncidentOutcome {
+    if sample.ended < sample.due || sample.sent < sample.due || sample.ended <= sample.sent { return .Unresolved }
+    if sample.ended-sample.due > INCIDENT_TIMEOUT_NS { return .Timeout }
+    if sample.status == 0 { return .Unresolved }
+    let writing = incident_write(sample.kind)
+    if sample.status != (if writing { 303u16 } else { 200u16 }) { return .Failed }
+    if !sample.expected || (writing && sample.entry_id.is_empty()) || !incident_metered(sample) { return .Unresolved }
+    .Completed
+}
+
+@derive(Copy,std.Json)
+priv struct IncidentRanks {
+    priv p50: Option<u64>
+    priv p95: Option<u64>
+    priv p99: Option<u64>
+}
+
+priv fn incident_rank(sorted: Vec<u64>,offers: u64,percent: u64) -> Option<u64> {
+    if offers == 0 { return .None }
+    let rank = (offers*percent+99)/100
+    if rank > sorted.len() { return .None }
+    .Some(sorted[rank-1])
+}
+
+priv fn incident_ranks(move times: Vec<u64>,offers: u64) -> IncidentRanks {
+    times.sort()
+    IncidentRanks { p50:incident_rank(times,offers,50),p95:incident_rank(times,offers,95),p99:incident_rank(times,offers,99) }
+}
+
+@derive(std.Json)
+priv struct IncidentTotals {
+    priv offered: u64 = 0
+    priv completed: u64 = 0
+    priv timeout: u64 = 0
+    priv failed: u64 = 0
+    priv unresolved: u64 = 0
+    priv redirects: u64 = 0
+    priv committed: u64 = 0
+    priv in_target: u64 = 0
+    priv metered: u64 = 0
+    priv commands: u64 = 0
+    priv handler_ns: u64 = 0
+    priv sync_ns: u64 = 0
+    priv heap_bytes: u64 = 0
+    priv body_bytes: u64 = 0
+}
+
+@derive(std.Json)
+priv struct IncidentSummary {
+    priv kind: IncidentRequest
+    priv totals: IncidentTotals
+    priv scheduled_ns: IncidentRanks
+    priv client_ns: IncidentRanks
+    priv command_ns: IncidentRanks
+    priv dispatch_ns: IncidentRanks
+    priv to_handler_ns: IncidentRanks
+    priv rate_milli_per_s: u64
+    priv p95_within_target: bool
+}
+
+priv fn incident_summary(samples: Vec<IncidentSample>,kind: IncidentRequest,duration_ns: u64) -> IncidentSummary
+    fails { Fault } {
+    let t = IncidentTotals {}
+    let scheduled: Vec<u64> = []
+    let client: Vec<u64> = []
+    let commands: Vec<u64> = []
+    let dispatch: Vec<u64> = []
+    let to_handler: Vec<u64> = []
+    for sample in samples {
+        if sample.kind != kind { continue }
+        t.offered += 1
+        if sample.status == 303 { t.redirects += 1 }
+        if !sample.entry_id.is_empty() { t.committed += 1 }
+        if sample.sent >= sample.due { dispatch.push(sample.sent-sample.due) }
+        if incident_metered(sample) {
+            t.metered += 1
+            t.commands += sample.cost.commands
+            t.handler_ns += sample.cost.finished-sample.cost.started
+            t.sync_ns += sample.cost.sync_ns
+            t.heap_bytes += sample.cost.heap_bytes
+            t.body_bytes += sample.body_bytes
+            to_handler.push(sample.cost.started-sample.sent)
+        }
+        match incident_outcome(sample) {
+            .Completed => {
+                t.completed += 1
+                let elapsed = sample.ended-sample.due
+                if elapsed <= INCIDENT_TARGET_NS { t.in_target += 1 }
+                scheduled.push(elapsed)
+                client.push(sample.ended-sample.sent)
+                commands.push(sample.cost.command_ns)
+            }
+            .Timeout => t.timeout += 1
+            .Failed => t.failed += 1
+            .Unresolved => t.unresolved += 1
+        }
+    }
+    if t.offered == 0 || duration_ns == 0 { fail invalid("empty incident interval") }
+    let ranks = incident_ranks(move scheduled,t.offered)
+    let within = ranks.p95 is .Some(p95) && p95 <= INCIDENT_TARGET_NS
+    IncidentSummary { kind,totals:t,scheduled_ns:ranks,client_ns:incident_ranks(move client,t.offered),
+        command_ns:incident_ranks(move commands,t.offered),dispatch_ns:incident_ranks(move dispatch,t.offered),
+        to_handler_ns:incident_ranks(move to_handler,t.offered),rate_milli_per_s:t.completed*1000000000000/duration_ns,
+        p95_within_target:within }
+}
+
+test "incident ranks use every offer, including timeouts, missing receipts and unmeasured requests" {
+    let samples: Vec<IncidentSample> = []
+    assert (try incident_summary(samples,.Reply,1)).is_err()
+    for n in 1..=100 {
+        let answer = IncidentSample { kind:.Reply,index:n,due:10,sent:20,ended:100+n,status:303,expected:true,
+            entry_id:"entry-$n",cost:IncidentCost { started:21,finished:90,commands:incident_store_windows(.Reply),command_ns:50 } }
+        samples.insert(0,answer) ?? fail invalid("incident sample")
+    }
+    assert (try incident_summary(samples,.Reply,0)).is_err()
+    let full = incident_summary(samples,.Reply,1000000000)?
+    assert full.scheduled_ns.p50 == .Some(140) && full.scheduled_ns.p95 == .Some(185) && full.scheduled_ns.p99 == .Some(189)
+    samples[0].entry_id = ""
+    let one = incident_summary(samples,.Reply,1000000000)?
+    assert one.scheduled_ns.p99 == .Some(189) && one.totals.committed == 99 && one.totals.redirects == 100
+    samples[1].ended = INCIDENT_TIMEOUT_NS+11
+    samples[2].cost.command_ns = 0
+    samples[3].status = 0
+    samples[4].expected = false
+    let five = incident_summary(samples,.Reply,1000000000)?
+    assert five.scheduled_ns.p99.is_none() && five.scheduled_ns.p95 == .Some(185) && five.p95_within_target
+    assert five.totals.timeout == 1 && five.totals.unresolved == 4 && five.rate_milli_per_s == 95000
+    samples[5].status = 503
+    let six = incident_summary(samples,.Reply,1000000000)?
+    assert six.scheduled_ns.p95.is_none() && !six.p95_within_target && six.totals.failed == 1
+    let nineteen: Vec<u64> = []
+    for i in 1..=19 { nineteen.push(i) }
+    assert incident_rank(nineteen,19,95) == .Some(19)
+    assert incident_rank(nineteen,20,95) == .Some(19)
+    assert incident_rank(nineteen,21,95).is_none()
+}
