@@ -1,0 +1,113 @@
+namespace openmsp
+
+priv const SOURCE_EDIT: str = "Source identified the circuit"
+priv const TRIAL_EDIT: str = "Destination confirmed the circuit is stable"
+
+priv fn trial_command(path: str,op: Operation,input: Doc) -> Doc
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let q = input.clone()
+    q.set("tenant_id","acme")
+    run_command(path,STORE_TEST_KEY,decision_financier(),op,q,StoreBudget { nanos:0 })?
+}
+
+priv fn trial_incident(path: str,reserve: bool = true) -> TrialCase
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts }
+    fails { Fault,bsqlite.Error } {
+    let _ = transport_fixture(path)?
+    let t = period_base()
+    let d = period_fixture(mut t)?
+    let decision = april_credit(mut t,d)?
+    let bill = april_statement(mut t,d)?
+    let _ = scoped_call(mut t,"RegisterHubSubscription",incident_storage_hub_request("acme"))?
+    let work = period_incident(mut t,d)?
+    let upload = log_declaration()
+    upload.set("work_item_id",work)
+    upload.set("visibility","MSP_INTERNAL")
+    upload.set("data","YWJj")
+    let file = scoped_call(mut t,"UploadAttachment",upload)?.require("attachment_id")?
+    t.who = decision_financier()
+    let authorization = credit_export(mut t,d,decision,bill)?
+    flush_segment_fixture(path,t.data)?
+    let unreserved = inspect_store(path,STORE_TEST_KEY,"")?
+    let amount = trial_command(path,.GetSiteBillLine,correction_query(bill,1))?
+    assert amount.read<u64>("remaining_minor")? == 200000
+    assert (try trial_balance(amount)) is .Err(e) && e.message == "trial reservation or balance differs"
+    assert inspect_store(path,STORE_TEST_KEY,unreserved.snapshot_id)? == unreserved
+    let saved = trial_command(path,.UpdateWorkItem,trial_edit(work,false))?
+    assert saved.child("work_item").num("version") == 2 && saved.child("work_item").text("title") == SOURCE_EDIT
+    let reply = if reserve { trial_command(path,.AuthorizeDecisionExport,authorization)? } else { Doc {} }
+    TrialCase {
+        site:d.site.clone(),service:d.service.clone(),work,file,decision,
+        bill:bill.require("id")?,authorization,reply
+    }
+}
+
+priv fn trial_balance(line: Doc) fails { Fault } {
+    let original = 100u64*2000
+    let credit = original*5/100
+    if line.text("currency") != "GBP" || line.num("line_number") != 1 ||
+        line.child("line").num("amount_minor") != original ||
+        line.read<u64>("decision_reserved_minor")? != credit || line.read<u64>("reversed_minor")? != 0 ||
+        line.read<u64>("remaining_minor")? != original-credit {
+        fail conflict("trial reservation or balance differs")
+    }
+}
+
+priv fn check_trial_case(path: str,c: TrialCase,edited: bool)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let q = field("site_id",c.site)
+    q.set("bill_id",c.bill)
+    q.number("line_number",1)
+    trial_balance(trial_command(path,.GetSiteBillLine,q)?)?
+    let request = field("site_id",c.site)
+    request.set("decision_id",c.decision)
+    let decision = trial_command(path,.GetServiceDecision,request)?.child("decision")
+    let finance = decision.items("finance")
+    if decision.text("service_id") != c.service || decision.num("version") != c.reply.child("decision").num("version") ||
+        finance.len() != 1 || finance[0].text("status") != "AUTHORIZED" || finance[0].num("amount_minor") != 10000 {
+        fail conflict("trial decision or authorization differs")
+    }
+    let ticket = trial_command(path,.GetWorkItem,incident_storage_read_request("acme",c.work))?.child("work_item")
+    let expected: u64 = if edited { 3 } else { 2 }
+    if ticket.text("id") != c.work || ticket.text("tenant_id") != "acme" || ticket.num("version") != expected ||
+        ticket.text("title") != (if edited { TRIAL_EDIT } else { SOURCE_EDIT }) {
+        fail conflict("trial incident identity or edit differs")
+    }
+    let work = field("work_item_id",c.work)
+    let binding = trial_command(path,.GetWorkAgreement,work)?.child("binding").child("subject")
+    if binding.text("site_id") != c.site || binding.text("service_id") != c.service {
+        fail conflict("trial service link differs")
+    }
+    work.set("site_id",c.site)
+    let clocks = trial_command(path,.GetWorkDeadlines,work)?.items("deadlines")
+    if clocks.len() != 1 || clocks[0].num("target_duration_secs") != 3600 ||
+        clocks[0].text("projected_breach_at") != stamp(period_april()?+30*86400+3600) {
+        fail conflict("trial incident deadline differs")
+    }
+    let grant = trial_command(path,.CreateAttachmentDownloadUrl,field("attachment_id",c.file))?
+    let get = file_request(grant.require("presigned_get_url")?)?
+    if trial_command(path,.ReadAttachment,get)?.text("data") != "YWJj" { fail conflict("trial file differs") }
+    let data = incident_storage_partition(path,STORE_TEST_KEY,"acme")?
+    if data.get("attachment",c.file)?.text("work_item_id") != c.work ||
+        data.all("service_decision_event").len() != decision.num("version") ||
+        !data.all("decision_accounting_event").is_empty() || !data.all("bill_credit_event").is_empty() {
+        fail conflict("trial file link, history or accounting differs")
+    }
+    let deliveries = data.all("delivery")
+    if deliveries.len() != expected { fail conflict("trial pending notice count differs") }
+    for i in 0..deliveries.len() {
+        let delivery = incident_storage_delivery(deliveries[i])?
+        if delivery.event_incident_id != c.work || delivery.event_incident_version != i+1 ||
+            delivery.attempt_count != 0 || delivery.status != "pending" {
+            fail conflict("trial notice changed or attempted")
+        }
+    }
+}
+
+priv fn trial_edit(work: str,destination: bool) -> Doc {
+    let q = field("work_item_id",work)
+    q.set("idempotency_key",if destination { "confirmed-on-destination" } else { "identified-on-source" })
+    q.set("title",if destination { TRIAL_EDIT } else { SOURCE_EDIT })
+    q.number("expected_version",if destination { 2u64 } else { 1u64 })
+    q
+}

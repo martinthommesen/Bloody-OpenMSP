@@ -1,0 +1,125 @@
+namespace openmsp
+
+test "an unpriced request is not a free notice and changes to the selected inputs invalidate review" {
+    let t = agreement_tx()
+    let clinic = response_setup(mut t,"clinic")?
+    let q = policy_comparison_query(t,[clinic.service.clone()],t.now)
+    t.now += 2
+    q.put("proposal",field("unknown_site","REQUEST_CASE_AND_NOTICE"))
+    let rates = q.child("rates")
+    rates.remove("notice_minor")
+    q.put("rates",rates)
+    let report = comparison_report(mut t,q)?
+    let row = report.items("assessments")[0]
+    assert row.child("known").items("nodes")[1].child("evidence").text("gap") == "NO_SAMPLE"
+    assert row.child("proposed").strings("missing_rates") == ["notice_minor"]
+    assert row.child("proposed").num("priced_minor") == 1550 && !row.child("proposed").has("estimated_minor")
+    assert !row.has("cost_change_minor")
+    q.set("expected_comparison",report.require("comparison_id")?)
+    for key in ["rates","proposal","ends_at"] {
+        let altered = q.clone()
+        if key == "proposal" { altered.put(key,field("unknown_site","REQUEST_CASE")) }
+        else if key == "rates" { altered.put(key,field("currency","NOK")) }
+        else { altered.number(key,t.now) }
+        assert refused_command(mut t,.CompareServiceActionPolicies,altered,409)
+    }
+    t.who = supply_owner()
+    assert refused_command(mut t,.CompareServiceActionPolicies,q,409)
+    t.who = agreement_owner()
+    map_suspend(mut t,clinic.site,true)?
+    assert refused_command(mut t,.CompareServiceActionPolicies,q,403)
+}
+
+test "response comparisons reject malformed windows, unsafe proposals, duplicate deliveries and cost overflow" {
+    let t = agreement_tx()
+    let site = response_setup(mut t)?
+    let q = policy_comparison_query(t,[site.service.clone()],t.now)
+    t.now += 1
+    for change in [
+        r#"{"started_at":0}"#,r#"{"started_at":1800000001}"#,r#"{"started_at":1799300000}"#,
+        r#"{"interval_secs":0}"#,r#"{"interval_secs":2}"#,r#"{"started_at":1799999936}"#,
+        r#"{"deliveries":[]}"#,r#"{"deliveries":[{"tenant_id":"other"}]}"#,r#"{"proposal":null}"#,
+        r#"{"proposal":{"unknown_site":false}}"#,r#"{"proposal":{"unknown_site":"AUTO"}}"#,
+        r#"{"proposal":{"publish_notices":false,"unknown_site":"REQUEST_CASE"}}"#,
+        r#"{"proposal":{"remote_inference":true}}"#,r#"{"rates":{"currency":"GBP","case_minor":null}}"#,
+        r#"{"rates":{"currency":"gbp"}}"#,r#"{"expected_comparison":null}"#,r#"{"activate":true}"#
+    ] {
+        let malformed = q.clone()
+        let patch = parse(change)?
+        for key in patch.fields.keys_view() { malformed.merge(patch,key) }
+        assert refused_command(mut t,.CompareServiceActionPolicies,malformed,400)
+    }
+    let future = q.clone()
+    future.number("ends_at",t.now+1)
+    assert refused_command(mut t,.CompareServiceActionPolicies,future,409)
+    let duplicate = policy_comparison_query(t,[site.service.clone(),site.service.clone()],t.now-1)
+    assert refused_command(mut t,.CompareServiceActionPolicies,duplicate,400)
+    let overflow = q.clone()
+    overflow.put("proposal",field("unknown_site","REQUEST_CASE_AND_NOTICE"))
+    let rates = q.child("rates")
+    rates.number("approval_minor",9223372036854775807)
+    overflow.put("rates",rates)
+    assert refused_command(mut t,.CompareServiceActionPolicies,overflow,400)
+    let disabled = q.clone()
+    disabled.put("proposal",field("publish_notices",true))
+    assert refused_command(mut t,.CompareServiceActionPolicies,disabled,409)
+}
+
+test "review and export recheck company and supplier consent without disclosing another tenant" {
+    let s = connected_supply()?
+    let service = map_branch(mut s.customer,s.site,"access",s.inlet)?
+    service_feed(mut s,false)?
+    let q = policy_comparison_query(s.customer,[service],s.customer.now)
+    service_feed(mut s,true)?
+    let admin = s.customer.who.clone()
+    s.customer.who = supply_owner()
+    let initial = comparison_report(mut s.customer,q)?
+    let recheck = q.clone()
+    recheck.set("expected_comparison",initial.require("comparison_id")?)
+    let exported = comparison_report(mut s.customer,recheck)?
+    assert initial.ordered() == exported.ordered()
+    assert exported.items("assessments")[0].text("status") == "FAILED"
+    for hidden in ["acme","east","private-utility","private-grid","transformer",s.monitor.clone(),s.resource.text("id")] {
+        assert !exported.ordered().contains(hidden)
+    }
+    let foreign = recheck.clone()
+    foreign.set("tenant_id","east")
+    assert refused_command(mut s.customer,.CompareServiceActionPolicies,foreign,403)
+    s.customer.who = admin
+    assert refused_command(mut s.customer,.CompareServiceActionPolicies,recheck,403)
+    let _ = scoped_call(mut s.customer,"RevokeSharedOffer",connection_revoke(s.offer))?
+    s.customer.who = supply_owner()
+    assert refused_command(mut s.customer,.CompareServiceActionPolicies,recheck,409)
+    let withdrawn = comparison_report(mut s.customer,q)?
+    assert withdrawn.items("assessments")[0].text("status") == "UNKNOWN"
+    assert withdrawn.ordered().contains("SHARED_UNAVAILABLE") && !withdrawn.ordered().contains("evidence_id")
+}
+
+test "a complete-history policy RPC reopens an archived journal without touching the encrypted store" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("policy-replay")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("review.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()-10
+        let item = response_setup(mut t)?
+        let q = policy_comparison_query(t,[item.service.clone()],t.now)
+        q.put("proposal",field("unknown_site","REQUEST_CASE"))
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE+1)
+        flush_segment_fixture(s.path,t.data)?
+        assert reopen_segment_fixture(s.path,.Current)?.archived.count > 0
+        let original = std.sys.Fs.read(s.path)?
+        provide { Web(s) } {
+            let path = "/rpc/CompareServiceActionPolicies"
+            let first = exchange(http.TestReq.post(path).json(q),200).json<Doc>()?.child("report")
+            assert first.items("differences").len() == 1
+            q.set("expected_comparison",first.require("comparison_id")?)
+            let replay = exchange(http.TestReq.post(path).json(q),200).json<Doc>()?.child("report")
+            assert replay.ordered() == first.ordered()
+            let _ = exchange(http.TestReq.post(path).json(q),403,TEST_CLIENT)
+            q.put("proposal",Doc {})
+            let _ = exchange(http.TestReq.post(path).json(q),409)
+        }
+        assert std.sys.Fs.read(s.path)? == original
+    }
+}
