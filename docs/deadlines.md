@@ -27,6 +27,8 @@ Creation starts a 15-minute response target and an hour for resolution. Both clo
 
 ## Count working time
 
+Use an exact, single-line ID and the current numeric revision to edit a calendar, SLA policy, rotation or escalation policy. Reordering holiday dates, windows or weekdays, repeating the same weekday or reformatting the JSON does not change ticket revisions. Changing the time zone or a clock interval still requires a handoff.
+
 Omit a calendar for continuous coverage. To restrict coverage, create a calendar with `UpsertBusinessCalendar` and use the returned `calendar.id` as the policy's `calendar_id`. This example uses local weekdays in Oslo.
 
 ```json

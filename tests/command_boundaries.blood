@@ -1,0 +1,95 @@
+namespace openmsp
+
+test "a malformed shredding option cannot start offboarding or consume the reviewed key" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("offboarding-choice")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("store")?)?
+        let ticket = test_owner(s,.CreateWorkItem,audit_incident(1))?.child("work_item")
+        let company = stored_text(s.path,"acme")?
+        let directory = stored_text(s.path,"_provider")?
+        let q = field("expected_version",1u64)
+        q.set("idempotency_key","reviewed-offboarding")
+        let key = "shred_openbao_transit_kek"
+        for value in [std.json.Value.Str("true"),.Null,.Str("false")] {
+            q.fields.insert(key.clone(),value.clone())
+            let attempt = try test_owner(s,.InitiateTenantOffboarding,q)
+            assert attempt is .Err(e) && e.status == 400 && e.message.contains(key)
+        }
+        q.toggle(key,true)
+        assert (try test_owner(s,.InitiateTenantOffboarding,q)) is .Err(e) && e.status == 409
+        assert directory == stored_text(s.path,"_provider")? && company == stored_text(s.path,"acme")?
+        let read = field("id_or_display_key",ticket.require("id")?)
+        assert test_owner(s,.GetWorkItem,read)?.child("work_item").text("id") == ticket.text("id")
+        q.toggle(key,false)
+        let result = test_owner(s,.InitiateTenantOffboarding,q)?
+        assert result.text("status") == "OFFBOARDING"
+        assert test_owner(s,.InitiateTenantOffboarding,q)?.ordered() == result.ordered()
+        assert (try test_owner(s,.GetWorkItem,read)) is .Err(e) && e.status == 403
+        assert company == stored_text(s.path,"acme")?
+    }
+}
+
+test "broadcast validation precedes membership and a rejected choice can be corrected" {
+    let t = trial_tx()
+    let master = swarm_ticket(mut t,"Partial outage")?
+    let q = field("master_work_item_id",master.require("id")?)
+    q.set("idempotency_key","notify")
+    for text in ["", "\u{200b}", "contact@example.org"] {
+        q.set("sanitized_public_message_md",text)
+        assert refused_command(mut t,.BroadcastSwarmUpdate,q,400)
+    }
+    q.set("sanitized_public_message_md","Service restored")
+    q.set("resolve_all_children","false")
+    assert refused_command(mut t,.BroadcastSwarmUpdate,q,400)
+    let child = swarm_ticket(mut t,"Offline")?
+    let link = field("master_work_item_id",master.require("id")?)
+    link.set("child_work_item_id",child.require("id")?)
+    link.toggle("propagate_sanitized_updates",true)
+    let _ = commit_test(mut t,.AttachToMajorIncidentSwarm,link)?
+    assert refused_command(mut t,.BroadcastSwarmUpdate,q,400)
+    q.toggle("resolve_all_children",true)
+    let result = commit_test(mut t,.BroadcastSwarmUpdate,q)?
+    assert result.num("updated_child_ticket_count") == 1
+    assert result.items("outcomes")[0].text("lifecycle_state") == "RESOLVED"
+    let saved = std.json.encode(t.data)
+    assert commit_test(mut t,.BroadcastSwarmUpdate,q)?.ordered() == result.ordered()
+    assert saved == std.json.encode(t.data)
+}
+
+test "a calendar edit with equivalent hours leaves active tickets and their revisions alone" {
+    let t = trial_tx()
+    let hours = field("name","Desk")
+    hours.set("iana_timezone","UTC")
+    hours.set("weekly_windows_json",r#"[{"days":[2,1,1],"start":"08:00","end":"13:00"},{"days":[1],"start":"10:00","end":"17:00"}]"#)
+    let id = commit_test(mut t,.UpsertBusinessCalendar,hours)?.child("calendar").require("id")?
+    let policy = service_target(mut t,"Resolution",7200,id)?
+    let ticket = service_ticket(mut t,policy.require("id")?)?
+    let work = ticket.require("id")?
+    let before = t.get("work_item",work)?.ordered()
+    let revision = t.seq()
+    hours.set("name","Support hours")
+    hours.set("calendar_id",id)
+    hours.number("expected_version",1)
+    hours.set("weekly_windows_json",r#"[{ "start":"08:00", "end":"13:00", "days":[1,2] },{"start":"10:00","end":"17:00","days":[1]}]"#)
+    t.now += 60
+    let _ = commit_test(mut t,.UpsertBusinessCalendar,hours)?
+    assert t.seq() == revision+1 && t.get("work_item",work)?.ordered() == before
+    assert refused_command(mut t,.UpsertBusinessCalendar,hours,409)
+    hours.number("expected_version",2)
+    hours.set("weekly_windows_json","[]")
+    let _ = commit_test(mut t,.UpsertBusinessCalendar,hours)?
+    assert t.get("work_item",work)?.num("version") == ticket.num("version")+1
+}
+
+test "an edit with a line break in a schedule identity is not a lookup or a creation" {
+    let t = trial_tx()
+    for (op,key) in [(Operation.UpsertBusinessCalendar,"calendar_id"),(.UpsertSlaPolicy,"sla_policy_id"),
+        (.UpsertOnCallSchedule,"schedule_id"),(.UpsertEscalationPolicy,"policy_id")] {
+        let q = field(key,"wrong\u{2028}record")
+        q.number("expected_version",1)
+        assert refused_command(mut t,op,q,400)
+        q.remove(key)
+        assert refused_command(mut t,op,q,400)
+    }
+}

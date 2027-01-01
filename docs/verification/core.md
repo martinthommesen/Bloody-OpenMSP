@@ -12,6 +12,8 @@ blood test tests/state/receipt_modes.blood --engine native
 
 ## Decide who can run a command
 
+[Selector tests](../../tests/selector_types.blood) submit non-text values, wrapped enum names and multiline IDs to empty lists. Matching remains exact after correction. [Command tests](../../tests/command_boundaries.blood) exercise the unsupported offboarding option, broadcast input with and without children, stale calendar revisions, unchanged clocks and four scheduling IDs. They use disposable companies, not an external key manager or notification receiver.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Command reference](../../tests/state/reference.blood) | Every operation has one [entry](../reference.md) with current mode, access, scope and retry policy. The [role matrix](../../tests/state/reference_roles.blood) compares all published capabilities with every role before record and assignment checks. The [model](../../tests/state/reference_examples.blood) checks read and write examples and malformed variants. | Meaning of the contract text, external links and runtime examples |
