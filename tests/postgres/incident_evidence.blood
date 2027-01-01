@@ -1,0 +1,145 @@
+namespace openmsp
+
+priv struct PostgresIncidentTrial {
+    priv config: openmsp.postgres.Config
+    priv reopen: bool
+    priv teams: u64
+}
+
+priv fn incident_trial_selection() -> Option<PostgresIncidentTrial> needs { std.sys.Env } fails { Fault } {
+    let name = "OPENMSP_TEST_INCIDENT"
+    let flag = alarm_setting_text(read_alarm_setting(name),name)? ?? return .None
+    let teams = match flag {
+        "0" => 0u64
+        "16" => 16u64
+        "64" => 64u64
+        _ => fail invalid("select a supported incident fixture")
+    }
+    let trial = alarm_test_profile()? ?? fail invalid("select a private incident cluster")
+    if trial.measure || !openmsp.postgres.control_profile(trial.config) ||
+        !(read_alarm_setting("OPENMSP_TEST_DIRECTORY") is .Absent) ||
+        !incident_trial_directory(trial.config.directory) {
+        fail invalid("use the dedicated incident runner")
+    }
+    .Some(PostgresIncidentTrial { config:trial.config.clone(),reopen:trial.reopen,teams })
+}
+
+priv fn incident_trial_directory(path: str) -> bool {
+    let suffix = path.strip_prefix("/tmp/.openmsp-pg.blood-tmp-") ?? return false
+    let parts = suffix.split("-")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        let number = std.num.parse_u64(part) ?? return false
+        if number == 0 || "$number" != part { return false }
+    }
+    true
+}
+
+priv fn incident_records(mut db: openmsp.postgres.Session,secret: str,tenant: str)
+    -> Vec<Vec<str>> needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT family,row_id,revision::text,octet_length(sealed)::text,encode(sha256(convert_to(sealed,'UTF8')),'hex') FROM work.records WHERE tenant=$1 ORDER BY family,row_id LIMIT 501",
+        [record_scope(secret,tenant)],5,501)?
+    if rows.is_empty() || rows.len() > 500 { fail conflict("incident census outside fixture bounds") }
+    rows
+}
+
+priv fn incident_census(config: openmsp.postgres.Config,secret: str,tenant: str)
+    -> Vec<Vec<str>> needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Poll }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    selected_company(mut db,secret,tenant)?
+    let rows = incident_records(mut db,secret,tenant)?
+    openmsp.postgres.commit(mut db)?
+    rows
+}
+
+priv fn postgres_incident_snapshot(config: openmsp.postgres.Config,secret: str) -> str
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Poll } fails { Fault,openmsp.postgres.Error } {
+    let parts: Vec<str> = []
+    for tenant in ["acme","west","_provider"] {
+        parts.push(digest(std.json.encode(incident_census(config,secret,tenant)?)))
+    }
+    digest(encode_parts(parts))
+}
+
+priv fn incident_changed_bytes(before: Vec<Vec<str>>,after: Vec<Vec<str>>,note: bool)
+    -> u64 fails { Fault } {
+    let prior = Map.new<str,u64>()
+    for i in 0..before.len() { prior.insert("${before[i][0]}/${before[i][1]}",i) }
+    let inserted: Vec<str> = []
+    let updated: Vec<str> = []
+    let bytes = 0u64
+    for row in after {
+        if prior.remove("${row[0]}/${row[1]}") is .Some(i) {
+            if row == before[i] { continue }
+            if before[i][2] != "1" || row[2] != "2" || row[4] == before[i][4] { fail conflict("unexpected update") }
+            updated.push(row[0].clone())
+        } else { inserted.push(row[0].clone()) }
+        bytes += std.num.parse_u64(row[3]) ?? fail conflict("invalid sealed record size")
+    }
+    let additions: Vec<str> = if note { ["audit","receipt_order","reply","row_order","timeline"] }
+        else { ["audit","audit","audit","delivery","receipt_order","reply","row_order","row_order","timeline"] }
+    let revisions: Vec<str> = if note { ["position"] } else { ["position","work_item"] }
+    if !prior.is_empty() || inserted != additions || updated != revisions || bytes == 0 {
+        fail conflict("unexpected incident write set")
+    }
+    bytes
+}
+
+priv fn measured_incident(mut db: openmsp.postgres.Session,f: IncidentStorageFixture,note: bool,
+    request: Doc,expected: Doc,before: Vec<Vec<str>>) -> str
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let op = if note { Operation.AppendTimelineEntry } else { Operation.TransitionWorkItem }
+    let actor = if note { f.west_staff.clone() } else { f.acme_staff.clone() }
+    let initial = openmsp.postgres.session_work(db)
+    let reply = process_record_incident(mut db,f.secret,actor,op,request,.Submit)?
+    let queries = openmsp.postgres.session_work(db).queries-initial.queries
+    assert reply.ordered() == expected.ordered()
+    let writes = openmsp.postgres.query(mut db,
+        c"SELECT sum(n_tup_ins)::text,sum(n_tup_upd)::text,sum(n_tup_del)::text FROM pg_catalog.pg_stat_xact_user_tables WHERE schemaname='work'",
+        [],3,1)?
+    assert writes.len() == 1
+    let counts = writes[0]
+    if note { assert counts == ["5","1","0"] && queries == 20 }
+    else { assert counts == ["9","2","0"] && queries == 25 }
+    let after = incident_records(mut db,f.secret,actor.tenant)?
+    let bytes = incident_changed_bytes(before,after,note)?
+    let kind = if note { "REPLY" } else { "RESOLVE" }
+    "INCIDENT_$kind inserts=${counts[0]} updates=${counts[1]} deletes=${counts[2]} queries=$queries sealed_bytes=$bytes"
+}
+
+priv fn compare_incident_store(config: openmsp.postgres.Config,f: IncidentStorageFixture,initial: bool)
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Poll,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let snapshot = inspect_store(f.path,f.secret,"")?
+    let source = open_verified_source(f.path,f.secret,snapshot.snapshot_id)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    check_incident_layout(mut db)?
+    let header = read_transfer(mut db,f.secret)? ?? fail missing("incident header")
+    assert header.schema == INCIDENT_SCHEMA && header.owners == source.owners
+    assert header.source.format == FORMAT && header.source.partitions == 3 && digest_text(header.source.snapshot_id)
+    if initial { assert header.source == source.report }
+    let owners = 0u64
+    loop {
+        let .Some(item) = next_source_partition(mut source)? else { break }
+        let restored = restore_record_partition(mut db,f.secret,item.owner)?
+        assert same_alarm_partition(item.data,restored,true)
+        if item.owner != "_provider" {
+            let p = record_position(mut db,f.secret,item.owner,false)?
+            assert p.incident.is_some() && p.generation == (if initial { 1u64 } else { 2u64 })
+            assert p.jobs.len() == (if initial || item.owner == "west" { 1u64 } else { 2u64 })
+        }
+        owners += 1
+    }
+    assert owners == 3
+    openmsp.postgres.commit(mut db)?
+}
