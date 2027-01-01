@@ -1,0 +1,92 @@
+namespace openmsp
+
+priv fn incident_identity(s: Server,tenant: str,index: u64,key: str) -> RequestIdentity fails { Fault } {
+    let t = Tx { tenant:tenant.clone(),who:incident_person(tenant),secret:s.secret.clone(),op:.AppendTimelineEntry,now:0 }
+    let input = note_request(incident_marker(tenant,index))
+    input.set("tenant_id",tenant)
+    input.set("idempotency_key",key)
+    request_identity(t,input,"")? ?? fail missing("incident write identity")
+}
+
+priv fn incident_requester_history(s: Server,who: Principal,entries: Vec<Doc>)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let web = s.clone()
+    web.keys.insert(TEST_CLIENT.clone(),who.clone())
+    let path = incident_detail(who.tenant)
+    provide { Web(web) } {
+        let cookie = desk_login(TEST_CLIENT)?
+        let offset = 0u64
+        loop {
+            let response = visit("$path&offset=$offset",cookie)
+            let body = response.body_text() ?? fail invalid("requester page")
+            let rows = body.split("<article>")
+            let stop = std.num.min(offset+ACTIVITY_PAGE_SIZE,entries.len())
+            if response.status != 200 || !body.contains("<h1>Incident $INCIDENT_SEED ${who.tenant}</h1>") ||
+                rows.len() != stop-offset+1 { fail conflict("requester activity page mismatch") }
+            for i in offset..stop {
+                let marker = entries[i].require("body_tokenized_md")?
+                if !rows[i-offset+1].contains("<p class=\"body-text\">$marker</p>") {
+                    fail conflict("requester cannot see the committed incident reply")
+                }
+            }
+            if stop == entries.len() { break }
+            offset = stop
+        }
+    }
+}
+
+priv fn incident_receipts(s: Server,tenant: str,data: Partition,client: IncidentClient,mut samples: Vec<IncidentSample>)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let who = Principal { tenant:tenant.clone(),actor:"client-$tenant",role:.Requester }
+    let work = run_command(s.path,s.secret,who,.GetWorkItem,field("id_or_display_key","INC-1"))?.child("work_item")
+    let id = work.require("id")?
+    if work.text("title") != "Incident $INCIDENT_SEED $tenant" || work.text("tenant_id") != tenant { fail denied() }
+    let q = field("work_item_id",id)
+    q.put("page",field("page_size",500u64))
+    let page = run_command(s.path,s.secret,who,.ListTimelineEntries,q)?
+    let entries = page.items("entries")
+    incident_requester_history(s,who,entries)?
+    let visible = Map.new<str,str>()
+    for entry in entries {
+        let ref = entry.require("id")?
+        let stored = data.lookup("timeline",ref) ?? fail missing("stored incident reply")
+        if visible.contains(ref) || stored.ordered() != entry.ordered() { fail conflict("inconsistent visible reply") }
+        visible.insert(ref,entry.ordered())
+    }
+    if page.child("page").num("total_count") != visible.len() || data.all("timeline").len() != visible.len() ||
+        data.receipts.len() != visible.len() { fail conflict("missing, hidden or surplus incident replies") }
+    let kind = if tenant == INCIDENT_A { IncidentRequest.Reply } else { IncidentRequest.Neighbor }
+    for i in 0..samples.len() {
+        if samples[i].kind != kind { continue }
+        let index = samples[i].index
+        let identity = incident_identity(s,tenant,index,client.forms[index].key)?
+        let receipt = data.receipts.get_view(identity.key) ?? continue
+        check_retry_input(receipt,identity)?
+        let entry = receipt.result.child("entry")
+        let ref = entry.require("id")?
+        if entry.text("work_item_id") != id || entry.text("tenant_id") != tenant ||
+            entry.text("author_pseudonym_id") != incident_person(tenant).actor ||
+            entry.text("visibility") != "PUBLIC_REQUESTER" || entry.text("entry_type") != "comment" ||
+            entry.text("body_tokenized_md") != incident_marker(tenant,index) ||
+            (visible.remove(ref) ?? "") != entry.ordered() { fail conflict("incident reply mismatch") }
+        samples[i].entry_id = ref
+    }
+    if !visible.is_empty() { fail conflict("unmatched incident reply") }
+}
+
+priv fn incident_reconcile(s: Server,mut trial: IncidentTrial) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let saved = inspect_store(s.path,s.secret,"")?
+    let source = open_verified_source(s.path,s.secret,saved.snapshot_id)?
+    defer close_verified_source(move source)
+    let companies = Set.new<str>()
+    while next_source_partition(mut source)? is .Some(part) {
+        if part.owner == "_provider" { continue }
+        if !companies.insert(part.owner.clone()) { fail conflict("repeated incident tenant") }
+        if part.owner == INCIDENT_A {
+            incident_receipts(s,part.owner,part.data,trial.acme,mut trial.samples)?
+        } else if part.owner == INCIDENT_B {
+            incident_receipts(s,part.owner,part.data,trial.west,mut trial.samples)?
+        } else { fail denied() }
+    }
+    if companies.len() != 2 || inspect_store(s.path,s.secret,"")? != saved { fail conflict("incident store changed") }
+}
