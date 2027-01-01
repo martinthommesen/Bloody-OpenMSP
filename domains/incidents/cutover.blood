@@ -1,0 +1,185 @@
+namespace openmsp
+
+priv fn queue_source(row: Doc,content: Doc) -> Doc {
+    let source = row.clone()
+    source.remove("preview_id")
+    source.put("history",content.items("history"))
+    let files = content.items("files")
+    for file in mut files { file.remove("data") }
+    source.put("files",files)
+    source
+}
+
+priv fn queue_delta(before: Doc,after: Doc) -> bool fails { Fault } {
+    if before.ordered() == after.ordered() { return false }
+    if before.text("source_number") != after.text("source_number") ||
+        before.text("source_opened_at") != after.text("source_opened_at") ||
+        before.num("revision") >= after.num("revision") ||
+        exact_second(before.text("source_updated_at"))? > exact_second(after.text("source_updated_at"))? {
+        fail conflict("The source identity changed or its revision did not advance.")
+    }
+    for key in ["history","files"] {
+        let old = before.items(key)
+        let current = after.items(key)
+        if current.len() < old.len() { fail conflict("Source evidence is missing.") }
+        for i in 0..old.len() {
+            if current[i].ordered() != old[i].ordered() { fail conflict("Keep prior evidence in its original order.") }
+        }
+    }
+    true
+}
+
+priv fn queue_work(mut t: Tx,source: Doc,prior: Doc) -> Doc fails { Fault } {
+    let created = !prior.has("work_item_id")
+    let work = if created {
+        let ticket = field("kind","TROUBLE_TICKET")
+        ticket.set("title",source.require("source_number")?)
+        ticket.set("visibility","MSP_INTERNAL")
+        ticket.set("sla_policy_id","")
+        ticket.number("priority",source.num("priority"))
+        work_record(t,ticket)?
+    } else { t.get("work_item",prior.require("work_item_id")?)? }
+    work.number("priority",source.num("priority"))
+    work.set("assigned_team_id",source.require("team_id")?)
+    if work.text("lifecycle_state") != source.text("lifecycle_state") {
+        work.set("lifecycle_state",source.require("lifecycle_state")?)
+        work.set("status_changed_at",stamp(t.now))
+    }
+    check_work(t,work)?
+    if created { t.add("work_item",work) } else { t.save("work_item",work.require("id")?,work) }
+}
+
+priv fn bind_incident(mut t: Tx,source: Doc,content: Doc,prior: Doc) -> Doc fails { Fault } {
+    let work = queue_work(mut t,source,prior)?
+    let ids = prior.strings("attachment_ids")
+    let files = content.items("files")
+    if files.len() > ids.len() && !attachment_usage(t,"")?.expired.is_empty() {
+        fail conflict("Run upload cleanup before this import.")
+    }
+    for i in ids.len()..files.len() {
+        let upload = files[i].only("filename content_type byte_size sha256_digest data")
+        upload.set("visibility","MSP_INTERNAL")
+        upload.set("work_item_id",work.text("id"))
+        ids.push(create_attachment(mut t,upload)?.require("attachment_id")?)
+    }
+    let binding = field("source",source)
+    binding.set("work_item_id",work.text("id"))
+    binding.set("display_key",work.text("display_key"))
+    binding.number("work_version",work.num("version"))
+    binding.put("attachment_ids",ids)
+    binding
+}
+
+priv fn check_queue_membership(t: Tx,queue: Doc,rows: Vec<Doc>) fails { Fault } {
+    let ids = Set.new<str>()
+    let numbers = Set.new<str>()
+    for row in rows {
+        let _ = ids.insert(row.text("source_id"))
+        let _ = numbers.insert(queue_number_key(row.text("source_number")))
+    }
+    let primary = queue.text("id").split("/")
+    if primary.len() != 3 { fail conflict("Invalid queue identity.") }
+    t.data.visit("incident_queue") { other =>
+        let parts = other.text("id").split("/")
+        if parts.len() != 3 { fail conflict("Invalid stored queue identity.") }
+        if other.has("active") && parts[0] == primary[0] && parts[1] == primary[1] {
+            for binding in other.items("bindings") {
+                let source = binding.child("source")
+                let present = ids.contains(source.text("source_id"))
+                if other.text("id") == queue.text("id") {
+                    if !present { fail conflict("A previously imported incident is missing.") }
+                } else if present || numbers.contains(queue_number_key(source.text("source_number"))) {
+                    fail conflict("An incident already belongs to another queue.")
+                }
+            }
+        }
+    }?
+}
+
+priv fn transferred_queue(t: Tx,bindings: Vec<Doc>,stage: Doc) -> QueueTotals fails { Fault } {
+    let totals = QueueTotals { incidents:bindings.len(),history:0,attachments:0 }
+    let bytes = 0u64
+    for binding in bindings {
+        let source = binding.read<Doc>("source")?
+        let work = binding.require("work_item_id")?
+        if t.get("work_item",work)?.num("version") != binding.num("work_version") {
+            fail conflict("Local work changed after import.")
+        }
+        totals.history += source.read<Vec<Doc>>("history")?.len()
+        let files = source.read<Vec<Doc>>("files")?
+        let ids = binding.read<Vec<str>>("attachment_ids")?
+        if files.len() != ids.len() || ids != (t.data.lookups.files.get(work) ?? []) {
+            fail conflict("The local file inventory changed.")
+        }
+        for i in 0..ids.len() {
+            let file = indexed_attachment(t,work,ids[i])?
+            if file.read<AttachmentStatus>("upload_status")? != .Verified ||
+                file.text("filename") != files[i].text("filename") ||
+                file.text("sha256_digest") != files[i].text("sha256_digest") ||
+                file.num("byte_size") != files[i].num("byte_size") {
+                fail conflict("The local file does not match the source.")
+            }
+            verify_attachment_row(t,ids[i],file)?
+            bytes += file.num("byte_size")
+            totals.attachments += 1
+        }
+    }
+    let expected = stage.child("reconciliation").read<QueueTotals>("control")?
+    if totals.incidents != expected.incidents || totals.history != expected.history ||
+        totals.attachments != expected.attachments || bytes != stage.num("verified_bytes") {
+        fail conflict("The transfer is incomplete.")
+    }
+    totals
+}
+
+priv fn activate_queue(mut t: Tx,mut queue: Doc,selection: QueueSelection) -> Doc fails { Fault } {
+    let rows = selection.report.items("accepted")
+    check_queue_membership(t,queue,rows)?
+    let previous = Map.new<str,Doc>()
+    if queue.has("active") {
+        for binding in queue.items("bindings") { previous.insert(binding.child("source").text("source_id"),binding.clone()) }
+    }
+    let bindings: Vec<Doc> = []
+    let repeated = 0u64
+    let pending = queue.read<Vec<Doc>>("pending")?
+    for i in 0..rows.len() {
+        let source = queue_source(rows[i],pending[i])
+        let prior = previous.get(source.text("source_id")) ?? Doc {}
+        if prior.has("source") && !queue_delta(prior.child("source"),source)? {
+            repeated += 1
+            bindings.push(move prior)
+        } else { bindings.push(bind_incident(mut t,source,pending[i],prior)?) }
+    }
+    let active = queue.child("stage")
+    active.put("transferred",transferred_queue(t,bindings,active)?)
+    active.number("repeated",repeated)
+    active.number("applied",rows.len()-repeated)
+    active.number("cutover_seq",t.seq()+1)
+    active.set("confirmed_by",t.who.actor)
+    active.set("confirmed_at",stamp(t.now))
+    queue.set("writer","openmsp")
+    queue.put("bindings",bindings)
+    queue.put("active",active)
+    for key in ["stage","pending","returned_by","returned_at","returned"] { queue.remove(key) }
+    queue_checkpoint(mut t,queue)
+}
+
+priv fn rollback_queue(mut t: Tx,q: Doc,mut queue: Doc) -> Doc fails { Fault } {
+    let active = queue.child("active")
+    if !q.read<bool>("source_ready")? || active.text("selection_digest") != service_id_field(q,"selection_digest")? {
+        fail conflict("Check the original service and the active selection before returning the queue.")
+    }
+    let bindings = queue.read<Vec<Doc>>("bindings")?
+    let _ = transferred_queue(t,bindings,active)?
+    for binding in bindings {
+        let work = binding.require("work_item_id")?
+        for id in binding.read<Vec<str>>("attachment_ids")? { remove_attachment(mut t,id)? }
+        t.delete("work_item",work)?
+    }
+    queue.set("writer","source")
+    queue.set("returned_by",t.who.actor)
+    queue.set("returned_at",stamp(t.now))
+    queue.put("returned",active)
+    for key in ["stage","pending","active"] { queue.remove(key) }
+    queue_checkpoint(mut t,queue)
+}
