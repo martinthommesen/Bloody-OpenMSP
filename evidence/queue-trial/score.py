@@ -20,8 +20,7 @@ RESULTS = ("correct", "incorrect", "timeout", "unavailable")
 
 def plan(provider):
     for index, name in enumerate(CASES):
-        # Setup is timed separately. Reverse the first tool for each subsequent pair.
-        reverse = (provider == "B") != (index > 0 and index % 2 == 0)
+        reverse = (provider == "B") != (index % 2 == 0)
         for tool in TOOLS[::-1] if reverse else TOOLS:
             yield name, tool
 
@@ -56,22 +55,24 @@ def check(ok, message):
 
 
 def observation(row, line):
-    def number(key):
-        s = row[key]
+    def number(key, s):
         check(s.isascii() and s.isdecimal() and len(s) <= 9, f"row {line}: check {key}")
         return int(s)
 
     check(row["stop"] == "none" and row["result"] in RESULTS,
           f"row {line}: incomplete result or stop check")
-    for key in ("elapsed_s", "wait_s", *ROLES, *COUNTS):
-        row[key] = number(key)
+    for key in ("elapsed_s", "wait_s", *COUNTS):
+        row[key] = number(key, row[key])
+    for role in ROLES:
+        staff = [number(role, part) for part in row[role].split("|")]
+        check(max(staff) + row["wait_s"] <= row["elapsed_s"], f"row {line}: check {role} and waits")
+        row[role] = sum(staff)
     row["staff_s"] = sum(row[k] for k in ROLES)
-    check(row["staff_s"] > 0 and max(row[k] for k in ROLES) + row["wait_s"] <= row["elapsed_s"],
-          f"row {line}: check staff and elapsed times")
+    check(row["staff_s"] > 0, f"row {line}: missing active time")
     harm = row["false_notices"] or row["missed_impacts"] or row["premature_closures"]
     check(not harm or row["result"] != "correct", f"row {line}: check the customer outcome")
     if row["first_correct_update_s"]:
-        seconds = number("first_correct_update_s")
+        seconds = number("first_correct_update_s", row["first_correct_update_s"])
         check(row["case"] == "escalate" and seconds <= row["elapsed_s"],
               f"row {line}: check update timing")
         row["first_correct_update_s"] = seconds
@@ -79,7 +80,6 @@ def observation(row, line):
         check(row["case"] != "escalate" or row["result"] != "correct",
               f"row {line}: missing update timing")
         row["first_correct_update_s"] = None
-    return row
 
 
 def read_packet(source):
@@ -89,19 +89,24 @@ def read_packet(source):
     for line, fields in enumerate(reader, 2):
         check(len(fields) == len(HEADER), f"row {line}: check column count")
         row = dict(zip(HEADER, fields))
-        check(row["provider"] in ("A", "B") and row["evidence"] in ("example", "exercise"),
-              f"row {line}: invalid provider or evidence type")
-        if row["stop"] in STOPS:
-            # An incident ends scoring immediately, even with incomplete observations.
-            return dict(status="stopped", stop=row["stop"], provider=row["provider"],
-                        evidence=row["evidence"])
         rows.append(row)
-    check(len(rows) == 2 * len(CASES), "incomplete or extra pairs")
+        if row["stop"] in STOPS:
+            break
+    check(rows, "empty packet")
+    stop = rows[-1]["stop"] in STOPS
+    # Check the identity and order of the entire prefix before attributing a stop.
     provider = rows[0]["provider"]
     evidence = rows[0]["evidence"]
+    issue = "safety stop, cannot attribute this packet" if stop else "check identity and order"
+    check(provider in ("A", "B") and evidence in ("example", "exercise"), issue)
+    check(len(rows) <= 2 * len(CASES), issue)
     for line, (row, expected) in enumerate(zip(rows, plan(provider)), 2):
         check(row["provider"] == provider and row["evidence"] == evidence and
-              (row["case"], row["tool"]) == expected, f"row {line}: check identity and order")
+              (row["case"], row["tool"]) == expected, f"row {line}: {issue}")
+    if stop:
+        return dict(status="stopped", stop=rows[-1]["stop"], provider=provider, evidence=evidence)
+    check(len(rows) == 2 * len(CASES), "incomplete pairs")
+    for line, row in enumerate(rows, 2):
         observation(row, line)
     return compare(provider, evidence, rows)
 

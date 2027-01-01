@@ -44,6 +44,7 @@ class Trial(unittest.TestCase):
         self.assertEqual(len(a), 22)
         self.assertEqual([r["case"] for r in a], [r["case"] for r in b])
         self.assertTrue(all(x["tool"] != y["tool"] for x, y in zip(a, b)))
+        self.assertNotEqual(a[0]["tool"], a[2]["tool"])
         self.assertEqual([r["tool"] for r in a[2:6]], ["incumbent", "openmsp", "openmsp", "incumbent"])
         self.assertIn("incomplete", send(a, expected=2).stderr)
 
@@ -111,6 +112,17 @@ class Trial(unittest.TestCase):
             self.assertEqual(scored["stop"], reason)
             self.assertNotIn("gain_percent", scored)
 
+    def test_stops_cannot_be_credited_to_a_different_provider_or_run(self):
+        for index, key, value in [(2, "provider", "B"), (2, "evidence", "exercise"),
+                                  (2, "case", "poll"), (2, "tool", "openmsp"),
+                                  (1, "provider", "B")]:
+            data = rows()[:3]
+            data[index][key] = value
+            data[-1]["stop"] = "lost_work"
+            run = send(data, expected=2)
+            self.assertIn("safety stop", run.stderr)
+            self.assertFalse(run.stdout)
+
     def test_a_second_above_target_time_cannot_round_up_to_a_pass(self):
         data = rows()
         case(data, "poll")["operator_s"] = str(int(case(data, "poll")["operator_s"]) + 1)
@@ -126,6 +138,17 @@ class Trial(unittest.TestCase):
         self.assertEqual(candidate["wait_s"], 600)
         setup["wait_s"] = "21"
         send(data, expected=2)
+
+    def test_two_operators_can_help_simultaneously_without_hiding_effort(self):
+        data = rows()
+        row = case(data, "poll")
+        row.update(operator_s="480|480", elapsed_s="540", wait_s="60", interventions="1")
+        result = report(data)["openmsp"]
+        self.assertEqual(result["staff_s"], 7680)
+        self.assertEqual(result["by_role_s"]["operator_s"], 5280)
+        for invalid in ("480|481", "480|", "|480", "480||60", "480|-10"):
+            row["operator_s"] = invalid
+            send(data, expected=2)
 
     def test_cannot_claim_a_correct_case_after_a_harmful_decision(self):
         for key in ("false_notices", "missed_impacts", "premature_closures"):
