@@ -15,6 +15,8 @@ The [greenfield policy](adr/0002-greenfield.md) permits breaking changes. OpenMS
 
 The [work item file index](attachments.md#store-compatibility) is required in the current v25 partition. Earlier builds can carry the same format label without that index. Keep the matching executable for those stores and use a new private path for this build.
 
+The [incident and service credit rehearsal](verification/store-format.md) uses two pinned builds and disposable data. It tests an explicit logical handoff, not a way to open an incompatible database. A return to the older copy would lose a later edit.
+
 Early v24 builds predate `status`. If your matching build lacks this command, follow its own recovery instructions.
 
 `status` checks the provider directory. A newly initialized store and a populated one can both report `initialized: true` and `ready: true`. In Bash, use the original `OPENMSP_DB` and `OPENMSP_SECRET` for this read-only check as the local owner. Replace `acme` with the expected company ID and keep the company settings private.
