@@ -1,5 +1,33 @@
 namespace openmsp
 
+priv fn return_occupied_stage(path: str,owners: Vec<TrialLedger>,suffix: str)
+    needs { std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error,std.sys.IoError } {
+    let existing = "$path$suffix"
+    let saved = std.sys.Fs.read(existing)?
+    let expected = if suffix.is_empty() { "store already exists, check status with the original key" }
+        else { "database sidecar exists, check the selected volume" }
+    let refused = try { return_write_held(path,owners,false)?; false } catch {
+        Fault { status,message,.. } => status == 409 && message == expected
+        _ => ?
+    }
+    assert refused && std.sys.Fs.read(existing)? == saved
+    if !suffix.is_empty() { assert !store_exists(path)? }
+}
+
+priv fn return_lost_stage(leg: ReturnLeg,wire: str,skip: u64)
+    needs { std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error } {
+    provide { CommitFaultCtrl.Memory } {
+        provide { CommitFaultFs } {
+            CommitFaultCtrl.arm(.SyncDir,skip)
+            let unknown = try { return_stage(leg,wire,false)?; false } catch {
+                Fault { status,code,.. } => status == 503 && code == "commit_unknown"
+                _ => ?
+            }
+            assert unknown
+        }
+    }
+}
+
 test "the first published return copy already contains every owner behind the waiting fence" {
     provide { std.sys.Host } {
         let root = std.r#test.TempDir.with_prefix("v25-first")?
@@ -9,29 +37,52 @@ test "the first published return copy already contains every owner behind the wa
             let path = root.join("retired.db")?
             let c = return_fixture(path)?
             let before = inspect_store(path,STORE_TEST_KEY,"")?
-            return_freeze(path,before)?
-            let source = std.sys.Fs.read(path)?
             let packet = return_export(path,c,before,false)?
             let leg = ReturnLeg { source:path.clone(),target:root.join("waiting.db")?,from:"a",to:"b",
                 generation:1,snapshot:before.snapshot_id.clone() }
             let wire = return_seal(leg,"inventory",packet)?
-            // Fail the directory sync after the very first publication.
-            provide { CommitFaultCtrl.Memory } {
-                provide { CommitFaultFs } {
-                    CommitFaultCtrl.arm(.SyncDir,1)
-                    let unknown = try { return_stage(leg,wire,false)?; false } catch {
-                        Fault { status,code,.. } => status == 503 && code == "commit_unknown"
-                        _ => ?
-                    }
-                    assert unknown
-                }
+            let active = std.sys.Fs.read(path)?
+            let unfenced = try { return_stage(leg,wire,false)?; false } catch {
+                Fault { message,.. } => message == "missing rehearsal gate"
+                _ => ?
             }
+            assert unfenced && std.sys.Fs.read(path)? == active
+            require_unused_store(leg.target)?
+            return_freeze(path,before)?
+            let source = std.sys.Fs.read(path)?
+            for suffix in ["","-journal","-wal","-shm"] {
+                let target = root.join("occupied$suffix.db")?
+                require_unused_store(target)?
+                {
+                    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$target$suffix"),.CreateNew,384)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    std.sys.Fs.write_all(fd,"keep this file")?
+                }
+                return_occupied_stage(target,packet.owners,suffix)?
+            }
+            // An earlier sync can leave an occupied but unusable name.
+            // Do not clear it or publish a second copy there.
+            let blocked = leg.clone()
+            blocked.target = root.join("unconfirmed.db")?
+            let other = return_seal(blocked,"inventory",packet)?
+            return_lost_stage(blocked,other,0)?
+            let pending = std.sys.Fs.read(blocked.target)?
+            assert (try probe_store(blocked.target,STORE_TEST_KEY)).is_err()
+            assert (try return_reconcile(blocked,other)).is_err()
+            return_occupied_stage(blocked.target,packet.owners,"")?
+            assert std.sys.Fs.read(blocked.target)? == pending && std.sys.Fs.read(path)? == source
+            return_require_fence(path,"retired")?
+
+            // Fail the directory sync after the very first publication.
+            return_lost_stage(leg,wire,1)?
             let saved = std.sys.Fs.read(leg.target)?
             let actual = inspect_store(leg.target,STORE_TEST_KEY,"")?
             assert actual.partitions == before.partitions && actual.rows == before.rows
             return_require_fence(leg.target,"waiting")?
             let permit = return_reconcile(leg,wire)?
             assert permit.staged == actual.snapshot_id && permit.staged != before.snapshot_id
+            assert return_reconcile(leg,wire)? == permit
+            return_occupied_stage(leg.target,packet.owners,"")?
             return_held(leg.target,c,false,"waiting")?
             return_require_fence(path,"retired")?
             assert std.sys.Fs.read(leg.target)? == saved && std.sys.Fs.read(path)? == source

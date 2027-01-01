@@ -13,7 +13,7 @@ For this fixture require **zero lost accepted edits, zero repeated customer upda
 | Boundary | Required observation | Rows / journal entries / receipts |
 | --- | --- | --- |
 | Source only | Acme version 2, one reserved credit, one pending local lookup. West's enrolled responder creates a ticket and one pending TMF621 update. North exists only in the directory. Save the checkpoint and a closed copy separately. | 142 / 169 / 50 |
-| Drained | No workers in flight. Fence the original, interrupt staging after Acme and reopen the partial path: no business rows. Leave it closed. Start from the same sealed inventory at an unused name. Both guards refuse writes, including after an interrupted release. | 142 / 169 / 50 on the verified stage |
+| Drained | No workers in flight. Fence the original. Interrupt staging at the target path after creating the schema and again after copying Acme. Require the path and sidecars to remain absent each time. Stage the same sealed inventory behind the waiting fence. Both guards refuse writes, including after an interrupted release. | 142 / 169 / 50 on the verified stage |
 | Destination only | Accept “Destination confirmed the circuit is stable” once, despite a lost reply. Recheck West's original keyed reply, revoke the grant and require 403 on the same request. A synthetic peer accepts the update but drops its reply. Stop the worker; do not resend. | Version 3; one new edit receipt |
 | Return requested | Require the peer's matching ID, payload digest and original 204, then record completion under the original unexpired lease. Seal an audit anchor and save a receipt without advancing the journal. Reject the earlier checkpoint. Freeze the destination. | 145 / 176 / 53 |
 | Both stopped | Restore the old backup privately. It verifies against its own ID but not the latest one. Verify a current closed copy too. Reverse the logical transfer to a **fresh** path. Both retired copies must remain fenced. | 145 / 176 / 53 on the new copy |
@@ -50,9 +50,16 @@ The [inventory](../../tests/v25_return/inventory.blood) reads the complete [veri
 
 The packet carries ordered current documents, all journal entries including deletions, and keyed receipts for each stored owner. It does not copy SQLite pages, index addresses or closed segment references. The local writer rebuilds lookup keys, trace indexes, token balances, segments and receipt pages. Compare every key, fingerprint, result and private receipt evidence, not enumeration order: v25 walks pages, not a global receipt append log. Compare row and journal order separately. Require the original journal as a prefix and every old receipt intact on return. A receipt-only change invalidates an approval even when both journal heads match.
 
-The [test fence](../../tests/v25_return/fence.blood) uses `BEGIN IMMEDIATE` to drain the SQLite writer and a persistent trigger to refuse the final partition publication. Staging happens privately, before exposing the new path. The source's business seals stay unchanged; the trigger and phase table **do** change the working file's bytes. Preserve a separate byte-identical closed original. The harness leaves that backup out of service. Never put a writable backup on a service path.
+The [test fence](../../tests/v25_return/fence.blood) uses `BEGIN IMMEDIATE` to drain the SQLite writer and a persistent trigger to refuse the final partition publication. The source's business seals stay unchanged. The trigger and phase table change the working file's bytes. Preserve a separate byte-identical closed original. The harness leaves that backup out of service. Never put a writable backup on a service path.
 
-An owner records one decision per direction in a separate disposable witness database. Under locks, authenticate the latest decision and the exact encrypted inventory, verify both heads and require the retired and waiting triggers. Check the [peer's delivery evidence](../../tests/v25_return/destination.blood) again at release. Hold if the peer is unavailable, the pending notice already has a response or the completed notice has a different response.
+## Check the first staging commit
+
+Use an unused private path for each direction. If the database or a `-journal`, `-wal` or `-shm` sidecar exists, preserve it and stop. The first commit creates the schema, copies every ledger and installs the waiting fence together. The [staging controls](../../tests/v25_return/staging.blood) inject a directory sync failure on either side of publication. Both calls must report 503 `commit_unknown`.
+
+- Before publication the path can be occupied even though the store cannot open. Require readiness and reconciliation to fail. Preserve the file and refuse another creation there.
+- After publication require the waiting trigger and a complete inventory on the first reopen. Reconcile twice and compare the permits and file bytes. A second creation must fail. Keep the source retired and byte-identical throughout.
+
+A complete waiting copy still requires a release decision. An owner records one decision per direction in a separate disposable witness database. Under locks, authenticate the latest decision and the exact encrypted inventory, verify both heads and require the retired and waiting triggers. Check the [peer's delivery evidence](../../tests/v25_return/destination.blood) again at release. Hold if the peer is unavailable, the pending notice already has a response or the completed notice has a different response.
 
 ## Recover a lost release reply
 
@@ -79,7 +86,10 @@ Run the [native exercise](../../tests/v25_return/rehearsal.blood) with both ends
 BLOOD_NO_VERDICT_CACHE=1 blood test tests/v25_return tests/state/v25_return.blood --engine native --show-output
 ```
 
-Require four passes, no skips or refusals. [ReturnGate](../../tests/state/v25_return.blood) requires **Proved, 128 states / 896 generated edges**. Seven binary choices vary consumption, decision generation, each head, each required phase and the presence of a matching receipt. The model distinguishes permission to publish from confirmation of a completed publication. It does not model SQL, receipt authentication, the extra original-file lock on return, crash ordering or arbitrary concurrency.
+Require six passes, no skips or refusals. Both [finite checks](../../tests/state/v25_return.blood) must report **Proved**.
+
+- `ReturnStage` requires 6 states and 18 generated edges. On a simulated disk, interrupt after the schema or Acme, or complete the stage. Try each action against an unused name, a waiting copy, an existing file and each of the three sidecars. The fixture includes a receipt-only company and another company's ticket. The model does not simulate sync failures or concurrent writers.
+- `ReturnGate` requires 128 states and 896 generated edges. Seven binary choices vary consumption, decision generation, each head, each required phase and the presence of a matching receipt. The model distinguishes permission to publish from confirmation of a completed publication. It does not model SQL, receipt authentication, the extra original-file lock on return, crash ordering or arbitrary concurrency.
 
 For the separate Linux two-build run use Blood 0.0.23, fresh private directories and only trusted local Git objects. The [boundary driver](../../tests/v25_return/pair.blood.in) is deliberately outside normal test discovery. It uses fixed names one directory above the checkout. Do not install it in a working checkout.
 
