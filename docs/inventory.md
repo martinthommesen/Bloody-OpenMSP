@@ -86,6 +86,8 @@ Only staff and company administrators can inspect source reports. A client with 
 
 ## Compare fields across sources
 
+Staff can [compare discovery fields from the installed asset](inventory-workspace.md#compare-discovery-fields) after an administrator sets the field policy.
+
 Use the command API to investigate two feeds that describe the same installed unit. The administrator matches exact source positions to the purchase record at an active site, not to a similar name or an unverified serial. The manifest keeps exclusive authority over expected positions. An additional, unmapped feed can contribute observations here, but still counts as unverified during [site handover](readiness.md). A field winner cannot clear that blocker, authorize a replacement or edit the accepted equipment.
 
 1. Enroll sources A and B at the same site. Suppose A covers `chassis` in the manifest, B calls that position `shelf`, and their freshness windows are 300 and 30 seconds. Confirm the physical mapping. Submit [SetInventoryFieldPolicy](reference/inventory.md#setinventoryfieldpolicy) with the site, installed unit, current versions, a reason and these `sources` (replace the sample source IDs and versions):
