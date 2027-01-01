@@ -8,34 +8,7 @@ priv const RETURN_BACK: str = "../run/return.db"
 priv const RETURN_WITNESS: str = "../run/witness.db"
 
 priv fn pair_record(name: str,text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("../run/$name"),.CreateNew,384)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd,text)?
-}
-
-@derive(std.Json)
-@std.Json(deny_unknown_fields:true)
-priv struct PairPeer {
-    priv id: str
-    priv payload: str
-    priv outcome: str
-    priv response: Option<u64> = .None
-}
-
-priv fn pair_peer(leg: ReturnLeg,packet: ReturnInventory) -> RecoveryDestinationLedger
-    needs { std.sys.Fs } fails { Fault } {
-    let name = if leg.generation == 1 { "pending" } else { "peer" }
-    let raw = std.sys.Fs.read_text("../run/$name") ?? fail conflict("missing peer record")
-    let proof = std.json.decode<PairPeer>(raw) ?? fail conflict("invalid peer record")
-    let outcome = match proof.outcome {
-        "pending" => DestinationOutcome.Pending
-        "completed" => DestinationOutcome.Completed
-        _ => fail conflict("unknown peer outcome")
-    }
-    let ledger = RecoveryDestinationLedger { available:true }
-    ledger.records.insert(proof.id.clone(),DestinationRecord { outcome,payload:proof.payload.clone(),response:proof.response })
-    return_check_peer(leg,packet,ledger)?
-    move ledger
+    pair_new_file("../run/$name",text)?
 }
 
 priv fn pair_leg(back: bool,head: str) -> ReturnLeg {
@@ -45,34 +18,9 @@ priv fn pair_leg(back: bool,head: str) -> ReturnLeg {
     ReturnLeg { from:RETURN_FROM,to:RETURN_TO,source:RETURN_SRC,target:RETURN_DST,generation:1,snapshot:head.clone() }
 }
 
-// A completed phase or an admission record is stronger evidence than a
-// restored database path. Never probe or send to learn whether work started.
-priv fn pair_boundary(phase: str) needs { std.sys.Fs } fails { Fault,std.sys.IoError } {
-    let reached = false
-    for step in ["source","drain","stage","activate","edit","restore","reactivate","finish"] {
-        if step == phase { reached = true }
-        let marker = "../run/$step.ready"
-        if reached {
-            if std.sys.Fs.exists(marker)? { fail conflict("phase already completed") }
-        } else {
-            let earlier = std.sys.Fs.read_text(marker) ?? fail conflict("missing earlier phase")
-            if earlier != step { fail conflict("missing earlier phase") }
-        }
-    }
-    if !reached { fail invalid("unknown rehearsal phase") }
-    if std.sys.Fs.exists("../run/resumed")? || std.sys.Fs.exists("../run/before-tick")? || std.sys.Fs.exists("../run/final")? {
-        fail conflict("return already admitted")
-    }
-    if among(phase,"source drain stage activate edit") {
-        for name in ["admitted","peer","current","inbound","reverse"] {
-            if std.sys.Fs.exists("../run/$name")? { fail conflict("reconcile later destination evidence") }
-        }
-    }
-}
-
-priv fn pair_step(phase: str)
+priv fn pair_step(attempt: PairAttempt)
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error,std.sys.IoError,std.Malformed } {
-    pair_boundary(phase)?
+    let phase = attempt.phase
     if phase == "source" {
         let c = return_fixture(RETURN_SRC)?
         // Record the synthetic receiver's state separately before export.
@@ -90,7 +38,7 @@ priv fn pair_step(phase: str)
     let packet = return_open(out,wire)?
     let c = packet.control
     let forward = phase == "drain" || phase == "stage" || phase == "activate" || phase == "edit"
-    let pending = if forward { pair_peer(out,packet)? } else { RecoveryDestinationLedger { available:false } }
+    let pending = if forward { pair_peer("../run",out,packet)? } else { RecoveryDestinationLedger { available:false } }
     assert inspect_store("../run/closed.db",STORE_TEST_KEY,start.snapshot_id)? == start
     assert inspect_store(RETURN_SRC,STORE_TEST_KEY,start.snapshot_id)? == start
     if phase == "drain" {
@@ -98,7 +46,8 @@ priv fn pair_step(phase: str)
         return_held(RETURN_SRC,c,false)?
         return
     }
-    return_held(RETURN_SRC,c,false)?
+    if !attempt.stopped.is_empty() { return_require_fence(RETURN_SRC,"retired")? }
+    else { return_held(RETURN_SRC,c,false)? }
     if phase == "stage" {
         let permit = return_prepare(out,wire,RETURN_WITNESS,pending)?
         let checkpoint = inspect_store(RETURN_DST,STORE_TEST_KEY,permit.staged)?
@@ -109,7 +58,7 @@ priv fn pair_step(phase: str)
     let permit = std.json.decode<ReturnPermit>(std.sys.Fs.read_text("../run/forward")?) ?? fail invalid("forward decision")
     if phase == "activate" {
         assert return_reconcile(out,wire)? == permit
-        return_lost_release(RETURN_WITNESS,permit,wire,pending)?
+        pair_release(attempt,permit,wire,pending)?
         return
     }
     if phase == "edit" {
@@ -129,9 +78,10 @@ priv fn pair_step(phase: str)
     let current = std.json.decode<StoreInspection>(std.sys.Fs.read_text("../run/current")?) ?? fail invalid("latest control")
     let back = pair_leg(true,current.snapshot_id)
     let reverse = std.sys.Fs.read_text("../run/inbound")?
-    let ledger = pair_peer(back,return_open(back,reverse)?)?
+    let ledger = pair_peer("../run",back,return_open(back,reverse)?)?
     assert inspect_store(RETURN_DST,STORE_TEST_KEY,current.snapshot_id)? == current
-    return_held(RETURN_DST,c,true)?
+    if !attempt.stopped.is_empty() { return_require_fence(RETURN_DST,"retired")? }
+    else { return_held(RETURN_DST,c,true)? }
     if phase == "restore" {
         let checkpoint = inspect_store("../run/backup.db",STORE_TEST_KEY,permit.staged)?
         return_restore("../run/backup.db","../run/stale.db",checkpoint)?
@@ -146,7 +96,7 @@ priv fn pair_step(phase: str)
     let cleared = std.json.decode<ReturnPermit>(std.sys.Fs.read_text("../run/reverse")?) ?? fail invalid("return decision")
     if phase == "reactivate" {
         assert return_reconcile(back,reverse)? == cleared
-        return_lost_release(RETURN_WITNESS,cleared,reverse,ledger)?
+        pair_release(attempt,cleared,reverse,ledger)?
         return
     }
     if phase != "finish" { fail invalid("unknown rehearsal phase") }
@@ -164,15 +114,22 @@ priv fn pair_step(phase: str)
 test "v25 two build boundary" {
     provide { std.sys.Host } {
         let phase = std.sys.Fs.read_text("../run/phase")?
+        let attempt = pair_attempt("..",phase)?
         provide { std.sim.SimClockStore,std.sim.SimClock } {
             std.sim.ClockCtrl.set_wall_base((period_april()?+30*86400).to_i64()*1000000000)
-            pair_step(phase) catch {
+            pair_step(attempt) catch {
                 Fault { status,code,message } => {
                     std.sys.Stdio.eprintln("Hold $phase: $status $code $message")
                     fail Fault { status,code,message }
                 }
                 _ => ?
             }
+        }
+        if !attempt.ticket.is_empty() && attempt.stopped.is_empty() {
+            // Host time only. A supervisor must stop this process before
+            // it reaches the ordinary phase marker or admits any work.
+            std.sys.Clock.sleep(std.time.nanos(60000000000))
+            fail conflict("expected interruption before the release marker")
         }
         pair_record("$phase.ready",phase)?
         if std.sys.Fs.exists("../run/interrupt")? {

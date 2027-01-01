@@ -86,10 +86,10 @@ Run the [native exercise](../../tests/v25_return/rehearsal.blood) with both ends
 BLOOD_NO_VERDICT_CACHE=1 blood test tests/v25_return tests/state/v25_return.blood --engine native --show-output
 ```
 
-Require six passes, no skips or refusals. Both [finite checks](../../tests/state/v25_return.blood) must report **Proved**.
+On Linux require seven passes, including [supervised release recovery](../../tests/v25_return/release_retry.blood). The supervisor exercise uses Linux file checks and returns early on other platforms. Both [finite checks](../../tests/state/v25_return.blood) must report **Proved**.
 
 - `ReturnStage` requires 6 states and 18 generated edges. On a simulated disk, interrupt after the schema or Acme, or complete the stage. Try each action against an unused name, a waiting copy, an existing file and each of the three sidecars. The fixture includes a receipt-only company and another company's ticket. The model does not simulate sync failures or concurrent writers.
-- `ReturnGate` requires 128 states and 896 generated edges. Seven binary choices vary consumption, decision generation, each head, each required phase and the presence of a matching receipt. The model distinguishes permission to publish from confirmation of a completed publication. It does not model SQL, receipt authentication, the extra original-file lock on return, crash ordering or arbitrary concurrency.
+- `ReturnGate` requires 128 states and 896 generated edges. Seven binary choices vary consumption, decision generation, each head, each required phase and the presence of a matching receipt. At each state the model checks all 16 combinations of the pending, started, published and confirmation files. Only a completed publication can qualify for supervised confirmation. The model checks file presence. The [native controls](../../tests/v25_return/release_controls.blood) also check contents. It does not model SQL, receipt authentication, the extra original-file lock on return, crash ordering or arbitrary concurrency.
 
 For the separate Linux two-build run use Blood 0.0.23, fresh private directories and only trusted local Git objects. The [boundary driver](../../tests/v25_return/pair.blood.in) is deliberately outside normal test discovery. It uses fixed names one directory above the checkout. Do not install it in a working checkout.
 
@@ -125,6 +125,20 @@ For a negative run, keep separate copies of the evidence and all closed database
 Both `activate` and `reactivate` deliberately lose the release reply after commit. The next process (`edit` or `finish`) reopens the witness and copies, confirms the receipt twice and refuses a second release before accepting work. Compare `start`, `current`, `before-tick` and `final` in the run directory with the table. Save fresh snapshot IDs for each run.
 
 For process interruption use a **separate** fresh run under a supervisor. Create an empty `interrupt` file beside `phase`, launch each test in its own process group and wait for the exact phase name in its newly created `.ready` file. Stop only that owned group with `SIGKILL`, confirm termination, then start the next phase. Require seven interruption markers. Remove the interrupt flag before `finish`. No marker, unexpected exit, timeout or hash change on a closed copy means stop. The markers follow completed database work. They do not simulate a power loss during a disk write.
+
+## Stop before the release marker
+
+Run a separate, fresh two-build exercise on Linux. Leave `run/interrupt` absent. Keep the same eight phases and revisions. Give one trusted supervisor exclusive control of admission and a separate private `$base/supervisor` directory beside `$base/run`. The [test driver](../../tests/v25_return/boundary.blood) only reads the supervisor’s files. Everything runs on one trusted test host. This exercise assumes the supervisor keeps its evidence independently of the database copies and starts no other process during the stop.
+
+At **activate** on the destination build and **reactivate** on the source build, replace the ordinary test invocation with this sequence. Write every control file once, without a trailing newline. Keep all the files for inspection.
+
+1. Leave the phase name in `run/phase`. Choose a fresh token of 64 lowercase hexadecimal characters and save `<phase> <token>` in `supervisor/<phase>.pending`. Verify no started, published, confirmation or ready file exists for that phase.
+2. Launch the same native test in its own process group. Before spending the decision it creates `run/<phase>.started` with the same phase and token. After both commits and the lost reply, it creates `run/<phase>.published` and pauses for 60 seconds. Capture the complete line in the supervisor. Require the exact phase and token followed by a space and a 64-character lowercase hexadecimal digest. The digest covers the ticket, closed database and witness bytes, permits, peer evidence, sealed inventories and phase inputs. The test limits each observed file to 8 MiB.
+3. Require the ready marker to be absent. Stop only that owned process group with `SIGKILL` during the pause. Verify termination and compare the closed files with the supervisor’s observations. Keep admission closed. Check that the next phase never started. For the first release there must be no `admitted` file or completed peer evidence. For the return there must be no `resumed` file or subsequent checkpoint.
+4. Only if the supervisor can attest to all of this, create `supervisor/<phase>.confirm` containing `no-admission <phase> <token> <digest>` from its captured line. Leave the pending ticket untouched. Repeat the exact phase on the same build. Require one native pass, byte-identical databases and witness, and the new `run/<phase>.ready` marker. The retry rechecks the sealed publication receipt under the usual locks. It performs no write probes and never spends a decision or admits work.
+5. Continue with the ordinary `edit` or `finish` phase. It must still confirm the release and create its own one-use admission record. Across the whole run require two supervised stops and eight completed phases.
+
+**Hold** on an unexpected exit, timeout, missing evidence, changed token or peer, unexpected database sidecar, changed copy or any uncertainty about admission. A spent decision with a waiting target always holds, even if the supervisor observed those exact bytes. Never create a confirmation from the run directory after the fact or erase evidence to retry. The ordinary driver still refuses a repeated release. This exercise covers a process stop after publication and before the phase marker. It cannot recover lost supervisor state or determine whether another process already admitted work.
 
 ## Evidence and exclusions
 
