@@ -74,6 +74,8 @@ Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Requires a live `VIEW` right on `site_id`. Supply `duty` (the same 1-to-64-character lowercase slug contract as publication and support submission) and optionally a delivered `service_id` at that site. Historical out-of-contract labels are rejected here. Returns current `coverage` with support status, customer targets and review indication. Supplier duties, party IDs, business calendar data and automation gates stay private.
 
+Before composing a private report, a requester or client with `VIEW` and `SUPPORT` can also send `check_intake: true`, `service_id` and the current numeric `service_version`. Only this check returns `coverage.report_available`. A stale version requires another review. A false result can mean a change to readiness, activation, coverage or the availability of a required clock. It never identifies a supplier. The check neither reserves access nor creates a report. `RequestServiceSupport` checks eligibility again when submitted.
+
 ## BindWorkAgreement
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
