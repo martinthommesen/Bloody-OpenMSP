@@ -122,7 +122,7 @@ class Release:
         need(report["snapshot_id"] == checkpoint and report["format"] == FORMAT, STORE)
 
 
-def loopback(pid, address):
+def loopback(pid, address=ADDRESS):
     proc = Path("/proc") / str(pid)
     sockets = set()
     for entry in (proc / "fd").iterdir():
