@@ -1,0 +1,142 @@
+namespace openmsp
+
+priv fn trace_binding(kind: str,key: str,revision: u64) -> RecordBinding {
+    RecordBinding { schema:FORMAT,collection:kind.clone(),key:key.clone(),revision }
+}
+
+priv fn trace_record_rows(mut db: bsqlite.Database,location: i64) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query_params("SELECT state FROM trace_records WHERE id=?",[bsqlite.OwnedVal.Int(location)])?
+}
+
+priv fn read_trace_record<T: std.Json>(mut db: bsqlite.Database,secret: str,tenant: str,move binding: RecordBinding,slot: TraceSlot)
+    -> T needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let rows = trace_record_rows(mut db,slot.location)?
+    let .Some(.Text(bytes)) = rows.cell(0,0) else { fail conflict("missing stored trace record") }
+    let text = std.text.from_utf8_slice(bytes) ?? fail conflict("invalid trace record")
+    if digest(text) != slot.hash { fail conflict("trace record does not match its revision") }
+    let box = std.json.decode<Envelope>(text) ?? fail conflict("invalid trace record envelope")
+    decrypt<T>(secret,tenant,.Record(binding),box)?
+}
+
+priv fn write_trace_record<T: std.Json>(mut db: bsqlite.Database,secret: str,tenant: str,move binding: RecordBinding,
+    record: T,prior: Option<TraceSlot> = .None) -> TraceSlot
+    needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let random = std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable")
+    let revision = binding.revision
+    let box = encrypt(secret,tenant,.Record(binding),record,random)?
+    let text = std.json.encode(box)
+    let location = if prior is .Some(pin) {
+        let args = [bsqlite.OwnedVal.text(text),bsqlite.OwnedVal.Int(pin.location)]
+        if db.exec_params("UPDATE trace_records SET state=? WHERE id=?",args)? != 1 { fail conflict("trace index update failed") }
+        pin.location
+    } else {
+        let inserted = db.exec_params("INSERT INTO trace_records(state) VALUES(?)",[bsqlite.OwnedVal.text(text)])?
+        if inserted != 1 { fail conflict("trace record insert failed") }
+        db.last_insert_rowid()
+    }
+    TraceSlot { location,hash:digest(text),revision }
+}
+
+priv fn trace_catalog(mut db: bsqlite.Database,secret: str,tenant: str,id: str,slot: TraceSlot)
+    -> Map<str,TraceSlot> needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let binding = trace_binding("trace_index",id,slot.revision)
+    let catalog = read_trace_record<Map<str,TraceSlot>>(mut db,secret,tenant,move binding,slot)?
+    if catalog.is_empty() || catalog.len() != slot.revision { fail conflict("invalid trace catalog length") }
+    catalog
+}
+
+priv fn open_trace(mut db: bsqlite.Database,secret: str,tenant: str,mut data: Partition,id: str)
+    -> Map<str,TraceSlot> needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let index = data.traces.remove(id) ?? return Map.new<str,TraceSlot>()
+    let slot = index.closed.clone() ?? fail conflict("missing trace catalog")
+    check_trace_capacity(index.balance,TraceLimits {})?
+    if !index.keys.is_empty() || slot.revision != trace_count(index.balance) { fail conflict("invalid trace head") }
+    let catalog = trace_catalog(mut db,secret,tenant,id,slot)?
+    index.keys = catalog.keys()
+    data.traces.insert(id.clone(),index)
+    catalog
+}
+
+priv fn load_trace_frame(mut db: bsqlite.Database,secret: str,tenant: str,mut data: Partition,key: str,slot: TraceSlot)
+    needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let row = read_trace_record<Doc>(mut db,secret,tenant,trace_binding("trace",key,1),slot)?
+    if slot.revision != 1 || row.text("id") != key || row.text("tenant_id") != tenant || row.num("version") != 1 ||
+        data.has("trace",key) { fail conflict("misplaced trace record") }
+    data.rows.insert("trace/$key",move row)
+}
+
+priv fn prepare_trace_read(mut db: bsqlite.Database,mut t: Tx,q: Doc)
+    needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let id = trace_execution_id(t,q)?
+    let catalog = open_trace(mut db,t.secret,t.tenant,mut t.data,id)?
+    let keys = trace_page(t,id,q)?.keys
+    for key in keys {
+        let slot = catalog.get_view(key) ?? fail conflict("missing trace slot")
+        load_trace_frame(mut db,t.secret,t.tenant,mut t.data,key,slot)?
+    }
+}
+
+priv fn prepare_trace_append(mut db: bsqlite.Database,mut t: Tx,q: Doc)
+    needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let id = trace_execution_id(t,q)?
+    let catalog = open_trace(mut db,t.secret,t.tenant,mut t.data,id)?
+    for frame in submitted_frames(q,TraceLimits {})? {
+        let key = trace_key(id,frame.require("frame_id")?)
+        if catalog.get_view(key) is .Some(slot) && !t.data.has("trace",key) {
+            load_trace_frame(mut db,t.secret,t.tenant,mut t.data,key,slot)?
+        }
+    }
+}
+
+priv fn restore_traces(mut db: bsqlite.Database,secret: str,tenant: str,mut data: Partition)
+    needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    if data.traces.is_empty() { return }
+    for id in data.traces.keys() {
+        let catalog = open_trace(mut db,secret,tenant,mut data,id)?
+        for key in catalog.keys_view() {
+            let slot = catalog.get_view(key) ?? fail conflict("missing trace slot")
+            load_trace_frame(mut db,secret,tenant,mut data,key,slot)?
+        }
+    }
+    let order = Map.new<str,bool>()
+    for entry in data.journal {
+        let path = "${entry.change.collection}/${entry.change.entity_id}"
+        if entry.change.deleted { let _ = order.shift_remove(path) }
+        else { order.insert(path,true) }
+    }
+    let ordered = Map.new<str,Doc>()
+    for path in order.keys_view() {
+        let row = data.rows.remove(path) ?? fail conflict("missing current record")
+        ordered.insert(path.clone(),move row)
+    }
+    if !data.rows.is_empty() { fail conflict("unrecorded current row") }
+    data.rows = move ordered
+}
+
+priv fn close_traces(mut db: bsqlite.Database,secret: str,tenant: str,mut data: Partition)
+    needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    for id in data.traces.keys() {
+        if data.traces.get_view(id) is .Some(saved) && saved.keys.is_empty() { continue }
+        let index = data.traces.remove(id) ?? fail conflict("missing trace index")
+        check_trace_capacity(index.balance,TraceLimits {})?
+        let count = trace_count(index.balance)
+        let prior = if index.closed is .Some(slot) { slot.revision } else { 0u64 }
+        if count < prior { fail conflict("trace index moved backwards") }
+        if count > prior {
+            let catalog = if index.closed is .Some(slot) { trace_catalog(mut db,secret,tenant,id,slot)? }
+                else { Map.new<str,TraceSlot>() }
+            for key in index.keys {
+                if catalog.contains(key) { continue }
+                let row = data.lookup("trace",key) ?? fail conflict("missing new trace frame")
+                let slot = write_trace_record(mut db,secret,tenant,trace_binding("trace",key,1),row)?
+                catalog.insert(key.clone(),slot)
+            }
+            if catalog.len() != count { fail conflict("trace count does not match new records") }
+            let binding = trace_binding("trace_index",id,count)
+            index.closed = .Some(write_trace_record(mut db,secret,tenant,move binding,catalog,index.closed)?)
+        }
+        for key in index.keys { let _ = data.rows.shift_remove("trace/$key") }
+        index.keys = []
+        data.traces.insert(id.clone(),index)
+    }
+}

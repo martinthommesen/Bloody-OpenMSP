@@ -1,0 +1,178 @@
+namespace openmsp
+
+priv fn grouping_labels(q: Doc,start: u64,end: u64) -> Vec<openmsp.shadow.ExpectedImpact> fails { Fault } {
+    let raw = q.fields.get_view("impacts") ?? fail invalid("supply the independent impact labels")
+    if !raw.is_array() || raw.len() == 0 || raw.len() > 16 { fail invalid("supply 1-16 impact labels") }
+    let labels: Vec<openmsp.shadow.ExpectedImpact> = []
+    let keys = Set.new<str>()
+    let ids = Set.new<str>()
+    for i in 0..raw.len() {
+        let value = raw.at_view(i) ?? fail invalid("invalid impact")
+        let evidence = value.get_view("evidence_class") ?? fail invalid("supply an evidence class")
+        let members = value.get_view("alarm_ids") ?? fail invalid("supply the alarm IDs for each label")
+        if evidence.as_str_view().is_none() || !members.is_array() || members.len() > 32 {
+            fail invalid("use a named evidence class and at most 32 alarms")
+        }
+        let label = std.json.decode<openmsp.shadow.ExpectedImpact>(value.encode()) ?? fail invalid("invalid impact")
+        if !openmsp.input.exact_line(label.key,128) || !keys.insert(label.key.clone()) ||
+            label.started_at < start || label.started_at >= end { fail invalid("use unique impact keys and in-window start times") }
+        for id in label.alarm_ids {
+            if !openmsp.input.exact_line(id,128) || !ids.insert(id.clone()) || ids.len() > 32 {
+                fail invalid("label at most 32 distinct alarms, each exactly once")
+            }
+        }
+        label.alarm_ids.sort()
+        labels.push(move label)
+    }
+    labels.sort_by { a,b =>
+        if a.started_at != b.started_at { a.started_at.cmp(b.started_at) } else { a.key.cmp(b.key) }
+    }
+    labels
+}
+
+priv fn grouping_maintenance(t: Tx,alarm: Doc,raised: u64) -> Option<openmsp.shadow.MaintenanceEvidence> fails { Fault } {
+    let pin = alarm.optional<str>("suppressed_by_maint_id")? ?? ""
+    let found = pin.is_empty()
+    let choice: Option<openmsp.shadow.MaintenanceEvidence> = .None
+    t.data.visit("window") { row =>
+        if row.read<WindowKind>("window_kind")? != .SuppressAlarms { return }
+        let id = row.require("id")?
+        let phase = window_phase(row,t.now)?
+        if phase is .Scheduled | .Cancelled { return }
+        let start = row.time("starts_at")?
+        let end = row.time("ends_at")?
+        if id != pin && (raised < start || raised >= end) { return }
+        if !window_targets(row)?.contains(alarm.text("affected_resource_uri")) { return }
+        if id == pin { found = true }
+        let expired = phase == .Expired
+        if choice is .Some(best) {
+            if !best.expired && expired { return }
+            if best.expired == expired && best.window_id.cmp(id) != .Greater { return }
+        }
+        choice = .Some(openmsp.shadow.MaintenanceEvidence {
+            window_id:id,version:row.read<u64>("version")?,starts_at:start,ends_at:end,expired
+        })
+    }?
+    if !found { fail conflict("check the alarm's pinned maintenance window before comparing pages") }
+    choice
+}
+
+priv fn stale_grouping_node(graph: Graph,uri: str) -> bool {
+    let node = graph.nodes.get_view(uri) ?? return true
+    node.flag("is_stale")
+}
+
+priv fn grouping_paths(graph: Graph,origin: str,max_depth: u64) -> Map<str,openmsp.shadow.DependencyPath> fails { Fault } {
+    let paths = Map.new<str,openmsp.shadow.DependencyPath>()
+    let frontier: Vec<str> = [origin.clone()]
+    for _ in 0..max_depth {
+        let next: Vec<str> = []
+        for edge in graph.edges {
+            if edge.text("predicate") != "DEPENDS_ON" { continue }
+            let source = edge.text("source_uri")
+            if !frontier.contains(source) { continue }
+            let target = service_id_field(edge,"target_uri")?
+            if target == origin { continue }
+            let stale = edge.flag("is_stale") || stale_grouping_node(graph,target)
+            if paths.get_view(target) is .Some(prior) && (!prior.stale || stale) { continue }
+            if target.len() > 512 { fail conflict("check the upstream resource identity") }
+            let via: Vec<str> = []
+            if source != origin {
+                let parent = paths.get_view(source) ?? fail conflict("check the dependency path")
+                via = parent.via.clone()
+                via.push(source)
+            }
+            if !stale { next.push(target.clone()) }
+            paths.insert(target,openmsp.shadow.DependencyPath { via,stale })
+            if paths.len() > 32 { fail conflict("narrow the grouping depth: more than 32 upstream resources") }
+        }
+        if next.is_empty() { break }
+        frontier = next
+    }
+    paths
+}
+
+priv fn grouping_signal(t: Tx,graph: Graph,id: str,from: u64,end: u64,depth: u64) -> openmsp.shadow.GroupingSignal fails { Fault } {
+    let row = t.get("alarm",id)?
+    let raised = row.time("raised_at")?
+    if raised < from || raised >= end { fail invalid("label only alarms raised during the impact and exercise") }
+    let uri = row.optional<str>("affected_resource_uri")? ?? ""
+    if uri.len() > 512 || row.text("id") != id || alarm_state_bit(row.text("alarm_state")) == 0 ||
+        !openmsp.input.exact_line(row.text("dedup_fingerprint")) { fail conflict("check the stored alarm identity") }
+    for key in ["source_connector_binding_id","connector_binding_id"] {
+        if row.has(key) && !openmsp.input.exact_line(row.text(key)) { fail conflict("check the stored alarm binding") }
+    }
+    let alarm = openmsp.shadow.GroupMember {
+        alarm_id:id.clone(),version:row.read<u64>("version")?,raised_at:raised,resource_uri:uri.clone(),
+        work_item_id:row.text("work_item_id"),maintenance:grouping_maintenance(t,row,raised)?
+    }
+    if row.text("alarm_state") == "CLEARED" { alarm.reason = .Cleared }
+    else if alarm.maintenance is .Some(window) {
+        alarm.reason = if window.expired { .MaintenanceExpired } else { .MaintenanceActive }
+    } else if stale_grouping_node(graph,uri) { alarm.reason = .StaleSource }
+    let signal = openmsp.shadow.GroupingSignal { alarm }
+    if signal.alarm.reason == .NoSharedAlarmedDependency { signal.upstream = grouping_paths(graph,uri,depth)? }
+    signal
+}
+
+priv fn grouping_pages(t: Tx,start: u64,end: u64,mut signals: Vec<openmsp.shadow.GroupingSignal>) -> u64 fails { Fault } {
+    let selected = Map.new<str,u64>()
+    for i in 0..signals.len() { selected.insert(signals[i].alarm.alarm_id.clone(),i) }
+    let active = Set.new<str>()
+    t.data.visit("alarm") { row =>
+        let raised = row.time("raised_at")?
+        if raised == 0 { fail conflict("check the recorded alarm time") }
+        if raised < start || raised >= end { return }
+        if !selected.contains(row.text("id")) {
+            fail conflict("label every alarm raised in this window before comparing pages")
+        }
+        if row.text("alarm_state") != "CLEARED" &&
+            !active.insert(encode_parts([row.text("source_connector_binding_id"),row.text("dedup_fingerprint")])) {
+            fail conflict("check duplicate active alarm identities before comparing pages")
+        }
+    }?
+    let other = 0u64
+    let pages = Set.new<str>()
+    t.data.visit("page") { row =>
+        let at = row.time("triggered_at")?
+        if at == 0 { fail conflict("check the recorded page time") }
+        if at < start || at >= end { return }
+        if !row.has("alarm_id") { other += 1; return }
+        let id = service_id_field(row,"id")?
+        let index = selected.get(row.text("alarm_id")) ?? fail conflict("include the alarm that triggered each in-window page")
+        if at < signals[index].alarm.raised_at || !pages.insert(id.clone()) { fail conflict("check page identity and trigger times") }
+        if pages.len() > 512 { fail conflict("narrow the comparison to at most 512 alarm pages") }
+        signals[index].alarm.pages.push(openmsp.shadow.AlarmPage {
+            page_id:id,version:row.read<u64>("version")?,triggered_at:at,trigger_reason:service_id_field(row,"trigger_reason")?
+        })
+    }?
+    other
+}
+
+priv fn compare_alarm_grouping(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"started_at ends_at policy impacts")?
+    let start = q.read<u64>("started_at")?
+    let end = q.read<u64>("ends_at")?
+    if start == 0 || end <= start || end-start > 86400 { fail invalid("use an ordered window of at most one day") }
+    if end > t.now { fail conflict("wait for the comparison window to end") }
+    let policy = q.read<openmsp.shadow.GroupingPolicy>("policy")?
+    if policy.grouping_window_secs == 0 || policy.grouping_window_secs > 3600 || policy.max_depth == 0 || policy.max_depth > 3 {
+        fail invalid("use 1-3600 seconds and 1-3 dependency hops")
+    }
+    let labels = grouping_labels(q,start,end)?
+    let graph = project(t)?
+    graph.edges.sort_by { a,b => a.text("source_uri").cmp(b.text("source_uri")) }
+    let signals: Vec<openmsp.shadow.GroupingSignal> = []
+    for label in labels {
+        for id in label.alarm_ids {
+            signals.push(grouping_signal(t,graph,id,label.started_at,end,policy.max_depth)?)
+        }
+    }
+    let other = grouping_pages(t,start,end,mut signals)?
+    let report = openmsp.shadow.GroupingReport {
+        started_at:start,ends_at:end,as_of:t.now,policy,non_alarm_pages:other,
+        groups:openmsp.shadow.group_alarms(move signals,policy)
+    }
+    openmsp.shadow.score_grouping(mut report,labels)
+    field("report",report)
+}

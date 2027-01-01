@@ -13,7 +13,7 @@ The [greenfield policy](adr/0002-greenfield.md) permits breaking changes. OpenMS
 
 ## Check an existing installation
 
-The [work item file index](attachments.md#store-compatibility) is required in the current v25 partition. Earlier builds can carry the same format label without that index. Keep the matching executable for those stores and use a new private path for this build.
+Current v25 partitions require the [work item file index](attachments.md#store-compatibility), trace heads and monthly token balances. The [indexed trace layout](architecture.md#execution-trace-records) also uses a distinct authenticated provider directory and a `trace_records` table. Earlier builds can report the same v25 label without these structures. The new and earlier directory readers reject one another's seals. Keep the matching executable and key with each existing store. Choose a new private path and key for this build; do not mix readers or copy individual tables.
 
 Early v24 builds predate `status`. If your matching build lacks this command, follow its own recovery instructions.
 

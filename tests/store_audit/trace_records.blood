@@ -1,0 +1,183 @@
+namespace openmsp
+
+priv fn stored_trace_slot(s: Server,id: str,frame: str = "") -> TraceSlot
+    needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let db = bsqlite.Database.open(s.path)?
+    defer bsqlite.Database.close(move db)
+    begin_partition_access(mut db,false)?
+    let data = read_partition(mut db,s.secret,"acme",.Current)?
+    let index = data.traces.get_view(id) ?? fail missing("trace")
+    let slot = index.closed.clone() ?? fail missing("trace catalog")
+    if frame.is_empty() { return slot }
+    let catalog = trace_catalog(mut db,s.secret,"acme",id,slot)?
+    catalog.get(trace_key(id,frame)) ?? fail missing("trace frame")
+}
+
+test "an incomplete trace stops only the affected page and full-history operations" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(JAN_15.to_i64()*1000000000)
+        let s = transport_fixture("/trace/storage.db")?
+        let a = worker_execution(s)?
+        traced_steps(s,a,"a",0,16)?
+        let b = test_owner(s,.CreateAgentExecution,field("work_item_id","INC-1"))?.child("execution").require("id")?
+        traced_steps(s,b,"b",0,30)?
+        traced_steps(s,a,"a",16,4)?
+        let read = field("agent_execution_id",a)
+        let first = test_owner(s,.StreamAgentTrace,read)?
+        let saved = std.sys.Fs.read(s.path)?
+        let verified = inspect_store(s.path,s.secret,"")?
+        let later = stored_trace_slot(s,a,"a-20")?
+        let unrelated = stored_trace_slot(s,b)?
+        assert verified.trace_frames == 50 && verified.trace_indexes == 2
+        {
+            let source = open_verified_source(s.path,s.secret,verified.snapshot_id)?
+            defer close_verified_source(move source)
+            let _ = next_source_partition(mut source)?
+            let company = next_source_partition(mut source)? ?? fail missing("source")
+            assert company.owner == "acme" && company.data.all("trace").len() == 50
+            let paths = company.data.rows.keys()
+            assert paths.len() == company.data.journal.len()
+            for i in 0..paths.len() {
+                let change = company.data.journal[i].change
+                assert paths[i] == "${change.collection}/${change.entity_id}"
+            }
+            assert next_source_partition(mut source)?.is_none()
+        }
+        for fault in ["catalog","late","stale","surplus"] {
+            let copy = s.clone()
+            copy.path = "/trace/$fault.db"
+            std.sys.Fs.write(copy.path,saved)?
+            {
+                let db = bsqlite.Database.open_rw(copy.path)?
+                defer bsqlite.Database.close(move db)
+                let key = bsqlite.OwnedVal.Int(later.location)
+                match fault {
+                    "catalog" => {
+                        let _ = db.exec_params("DELETE FROM trace_records WHERE id=?",[bsqlite.OwnedVal.Int(unrelated.location)])?
+                    }
+                    "late" => { let _ = db.exec_params("UPDATE trace_records SET state='{}' WHERE id=?",[key])? }
+                    "stale" => {
+                        let other = trace_record_rows(mut db,unrelated.location)?
+                        let .Some(.Text(raw)) = other.cell(0,0) else { fail missing("trace catalog") }
+                        let _ = db.exec_params("UPDATE trace_records SET state=? WHERE id=?",[bsqlite.OwnedVal.Text(raw.clone()),key])?
+                    }
+                    _ => { let _ = db.exec("INSERT INTO trace_records(state) VALUES('{}')")? }
+                }
+            }
+            let broken = std.sys.Fs.read(copy.path)?
+            assert test_owner(copy,.StreamAgentTrace,read)?.ordered() == first.ordered()
+            let next = read.clone()
+            next.number("since_step_index",16)
+            let tail = try test_owner(copy,.StreamAgentTrace,next)
+            if fault is "late" | "stale" { assert tail is .Err(e) && e.status == 409 }
+            else { assert tail is .Ok(reply) && reply.items("frames").len() == 4 }
+            if fault == "catalog" {
+                let other = try test_owner(copy,.StreamAgentTrace,field("agent_execution_id",b))
+                assert other is .Err(e) && e.status == 409
+            }
+            if fault != "surplus" {
+                assert (try test_owner(copy,.GenerateTenantUsageStatement,field("billing_period","2026-01"))) is .Err(e) && e.status == 409
+            }
+            assert (try inspect_store(copy.path,copy.secret,"")) is .Err(e) && e.status == 409
+            assert std.sys.Fs.read(copy.path)? == broken
+        }
+        assert inspect_store(s.path,s.secret,verified.snapshot_id)? == verified && std.sys.Fs.read(s.path)? == saved
+    }
+}
+
+test "trace insert, index replacement, quota and receipt roll back if the final company write fails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("trace-rollback")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("sample.db")?)?
+        let id = worker_execution(s)?
+        traced_steps(s,id,"a",0,20)?
+        let before = inspect_store(s.path,s.secret,"")?
+        let read = field("agent_execution_id",id)
+        read.number("since_step_index",20)
+        let q = trace_append(id,trace_chunk("a",20,128))
+        q.set("idempotency_key","bulk")
+        reject_shift_write(s.path,true)?
+        assert (try order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,q)) is .Err(e) && e.status == 500
+        reject_shift_write(s.path,false)?
+        assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+        assert test_owner(s,.StreamAgentTrace,read)?.items("frames").is_empty()
+        let saved = order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,q)?
+        assert saved.num("latest_step_index") == 148
+        assert order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,q)?.ordered() == saved.ordered()
+        let after = inspect_store(s.path,s.secret,"")?
+        assert after.trace_frames == 148 && after.trace_indexes == 1 && after.receipts == before.receipts+1
+        assert after.journal_segments == before.journal_segments+1
+    }
+}
+
+test "older directory seals and missing trace balances cannot silently reopen as a new execution budget" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(JAN_15.to_i64()*1000000000)
+        let s = transport_fixture("/trace/layout.db")?
+        let id = worker_execution(s)?
+        traced_steps(s,id,"a",0,1)?
+        let directory = std.json.decode<Envelope>(stored_text(s.path,"_provider")?)?
+        assert (try decrypt<Partition>(s.secret,"_provider",.Partition,directory)) is .Err(e) && e.status == 409
+        let data = reopen_segment_fixture(s.path,.Current)?
+        for key in ["traces","trace_months"] {
+            let old = parse(std.json.encode(data))?
+            old.remove(key)
+            let sealed = encrypt(s.secret,"acme",.Partition,old,[3u8;44])?
+            assert (try decrypt<Partition>(s.secret,"acme",.Partition,sealed)) is .Err(e) && e.status == 409
+        }
+        let wrong = data.clone()
+        wrong.trace_months = Map.new()
+        seal_inconsistent_tail(s,wrong)?
+        assert (try inspect_store(s.path,s.secret,"")) is .Err(e) && e.message.contains("trace counters")
+        let damaged = data.traces.remove(id) ?? fail missing("trace head")
+        damaged.balance.submitted.bytes += 1
+        data.traces.insert(id.clone(),damaged)
+        seal_inconsistent_tail(s,data)?
+        assert (try inspect_store(s.path,s.secret,"")) is .Err(e) && e.message.contains("trace index")
+        {
+            let db = bsqlite.Database.open_rw(s.path)?
+            defer bsqlite.Database.close(move db)
+            let old = encrypt(s.secret,"_provider",.Partition,empty_partition(),[1u8;44])?
+            let _ = db.exec_params("UPDATE tenants SET state=? WHERE id='_provider'",[bsqlite.OwnedVal.text(std.json.encode(old))])?
+        }
+        let before = std.sys.Fs.read(s.path)?
+        assert (try test_owner(s,.AppendAgentTraceFrames,trace_append(id,trace_chunk("a",1,1)))) is .Err(e) && e.status == 409
+        assert std.sys.Fs.read(s.path)? == before
+    }
+}
+
+test "a retained excess blocks only the affected month and remains visible to inspection after restart" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(JAN_15.to_i64()*1000000000)
+        let s = transport_fixture("/trace/excess.db")?
+        let id = worker_execution(s)?
+        let first = counted_frame("limit","prompt_tokens",std.u64.MAX)
+        let _ = order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,trace_append(id,[first]))?
+        let period = field("billing_period","2026-01")
+        let statement = test_owner(s,.GenerateTenantUsageStatement,period)?.child("statement")
+        let t = trial_tx()
+        t.now = JAN_15
+        t.data = reopen_segment_fixture(s.path,.Complete)?
+        let prior = counted_frame("excess","prompt_tokens",1)
+        prior.set("agent_execution_id",id)
+        prior.number("step_index",2)
+        let _ = t.save("trace",trace_key(id,"excess"),prior)
+        flush_segment_fixture(s.path,t.data)?
+        let saved = std.sys.Fs.read(s.path)?
+        assert test_owner(s,.GenerateTenantUsageStatement,period)?.child("statement").ordered() == statement.ordered()
+        let proof = test_owner(s,.VerifyUsageStatementSignature,field("statement_id",statement.require("id")?))?
+        assert proof.flag("signature_valid")
+        period.toggle("allow_new_revision",true)
+        let rejected = try test_owner(s,.GenerateTenantUsageStatement,period)
+        assert rejected is .Err(e) && e.status == 409 && e.message.contains("2026-01 prompt_tokens")
+        assert (try inspect_store(s.path,s.secret,"")) is .Err(e) && e.message.contains("2026-01 prompt_tokens")
+        assert test_owner(s,.StreamAgentTrace,field("agent_execution_id",id))?.items("frames").len() == 2
+        assert std.sys.Fs.read(s.path)? == saved
+        std.sim.ClockCtrl.set_wall_base(FEB_1.to_i64()*1000000000)
+        let next = counted_frame("new-month","prompt_tokens",1)
+        let _ = order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,trace_append(id,[next]))?
+        period.set("billing_period","2026-02")
+        assert test_owner(s,.GenerateTenantUsageStatement,period)?.child("statement").num("llm_prompt_tokens_total") == 1
+    }
+}
