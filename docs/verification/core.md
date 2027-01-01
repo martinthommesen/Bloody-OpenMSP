@@ -1,6 +1,6 @@
 # Commands, access and encrypted storage
 
-Follow a change from role checks to the restored journal.
+Follow a change from role checks to the restored journal. [Trace three commands](command-effects.md) on the same revision of the executable, route and guide. Reopen the store after a read, a delivery lease without a receipt and a keyed incident transition.
 
 [Run the checks](../verification.md) · [Browse all areas](../verification.md#what-the-proofs-cover) · [Add a state check](../verification.md#adding-a-state-check)
 
@@ -11,8 +11,6 @@ blood test tests/state/receipt_modes.blood --engine native
 ```
 
 ## Decide who can run a command
-
-[Trace discovery to commit](command-effects.md) for a read, a lease without a receipt and a keyed transition. Compare the actual executable, route, guide and reopened store on the same revision.
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
