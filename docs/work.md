@@ -64,7 +64,7 @@ Check for recurrence separately from incident recovery and change completion. If
 ./openmsp call ListTimelineEntries '{"tenant_id":"acme","work_item_id":"INC-1","page":{"page_size":25,"offset":0}}'
 ```
 
-For a linked article, `UpsertKnowledgeEntry` preserves `source_work_item_id` and `related_cfs_uris` when omitted on an edit. Supply a visible source to replace the link, or a string array to replace the service list. An explicit empty array clears that list. Send the current `expected_version` and check the next revision with `GetKnowledgeEntry`.
+When [editing a linked article](knowledge.md#write-and-edit-an-article), omitting `source_work_item_id` keeps the link. To detach it, send `"source_work_item_id": null`, not an empty string. Both operations require read access to the linked ticket. Omit `related_cfs_uris` to keep the service list or send `[]` to clear it. Supply the current `expected_version` to `UpsertKnowledgeEntry` and check the next revision with `GetKnowledgeEntry`.
 
 ## Coordinate a major incident
 
