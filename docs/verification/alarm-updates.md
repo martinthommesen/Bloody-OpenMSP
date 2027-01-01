@@ -2,6 +2,8 @@
 
 **Keep v25.** PostgreSQL took longer in 21 of 36 matched writes with normal WAL initialization and 16 of 36 with sparse initialization. The median difference changed sign with call order in **both** runs. Reducing WAL initialization cost removed a large tail spike on this host, not enough evidence to select a production backend.
 
+[Four later local trials](alarm-repeats.md) retain all 168 pairs and reverse the profile order in a second session. Their build, host and timings are reported separately.
+
 ## Results on 1 January 2027
 
 Each profile ran six warm-up pairs then 36 measured pairs. All 42 new acknowledgements per store and profile matched through restart and restore: **0 refusals, 0 timeouts, 0 failed attempts** in both batches. Deliberate out-of-scope and conflicting retries ran separately. The [84 pairs](../../evidence/alarm-updates/pairs.csv) include warm-ups, seeds, order and both call times in µs. Positive differences mean PostgreSQL was slower.
