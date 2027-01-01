@@ -1,0 +1,153 @@
+namespace job_inputs
+
+priv const MANIFEST: str = "application/vnd.oci.image.manifest.v1+json"
+priv const MAX_METADATA: u64 = 1048576
+
+@derive(std.Json)
+priv struct Platform { priv os: str, priv architecture: str }
+
+@derive(std.Json)
+priv struct Child {
+    @std.Json(rename:"mediaType") priv kind: str
+    priv digest: str
+    priv size: u64
+    priv platform: Platform
+}
+
+@derive(std.Json)
+priv struct Index {
+    @std.Json(rename:"schemaVersion") priv version: u64
+    @std.Json(rename:"mediaType") priv kind: str
+    priv manifests: Vec<Child>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Descriptor {
+    @std.Json(rename:"mediaType") priv kind: str
+    priv digest: str
+    priv size: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Image {
+    @std.Json(rename:"schemaVersion") priv version: u64
+    @std.Json(rename:"mediaType") priv kind: str
+    priv config: Descriptor
+    priv layers: Vec<Descriptor>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Process {
+    @std.Json(rename:"User") priv user: str
+    @std.Json(rename:"Env") priv env: Vec<str>
+    @std.Json(rename:"Entrypoint") priv entrypoint: Vec<str>
+    @std.Json(rename:"Cmd") priv cmd: Vec<str>
+    @std.Json(rename:"WorkingDir") priv working_dir: str
+    @std.Json(rename:"Labels") priv labels: Option<std.json.Value>
+    @std.Json(rename:"ArgsEscaped") priv escaped: Option<bool>
+}
+
+@derive(std.Json)
+priv struct Config { priv os: str, priv architecture: str, priv config: Process }
+
+priv fn valid_digest(pin: str) -> bool {
+    let hex = pin.strip_prefix("sha256:") ?? return false
+    hex.len() == 64 && std.enc.is_lower_hex(hex) && hex != std.enc.hex_32([0u8; 32])
+}
+
+priv fn selected(index: Index,pin: str) -> Option<u64> {
+    if index.version != 2 || index.kind != "application/vnd.oci.image.index.v1+json" { return .None }
+    let bytes = 0u64
+    for child in index.manifests {
+        if child.platform.os != "linux" || child.platform.architecture != "amd64" { continue }
+        if bytes != 0 || child.digest != pin || child.kind != MANIFEST ||
+            child.size == 0 || child.size > MAX_METADATA { return .None }
+        bytes = child.size
+    }
+    if bytes == 0 { return .None }
+    .Some(bytes)
+}
+
+priv fn runtime(image: Config) -> bool {
+    let p = image.config
+    image.os == "linux" && image.architecture == "amd64" && p.user == "10001:10001" &&
+        p.entrypoint == ["/opt/openmsp/openmsp"] && p.cmd == ["verify-runtime"] && p.working_dir == "/opt/openmsp" &&
+        p.env == ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+}
+
+priv fn read_file(path: str,limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return .None
+    if info.kind != .File || info.nlink != 1 || info.len == 0 || info.len > limit { return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,limit) ?? return .None
+    if data.len() != info.len || (std.sys.Fs.stat(path) ?? return .None) != info { return .None }
+    .Some(move data)
+}
+
+priv fn blob(dir: str,pin: str,size: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if !valid_digest(pin) { return .None }
+    let hex = pin[7..]
+    let data = read_file("$dir/$hex",if size == 0 { MAX_METADATA } else { size }) ?? return .None
+    if size != 0 && data.len() != size { return .None }
+    if std.enc.hex_32(std.crypto.sha256(data.view_of())) != hex { return .None }
+    .Some(move data)
+}
+
+priv fn image_matches(dir: str,id: str,pin: str) -> bool needs { std.sys.Fs } {
+    let raw = blob(dir,id,0) ?? return false
+    let index = std.json.decode<Index>(raw.to_str() ?? return false) ?? return false
+    let size = selected(index,pin) ?? return false
+    let manifest = blob(dir,pin,size) ?? return false
+    let image = std.json.decode<Image>(manifest.to_str() ?? return false) ?? return false
+    if image.version != 2 || image.kind != MANIFEST || image.config.kind != "application/vnd.oci.image.config.v1+json" ||
+        image.config.size == 0 || image.config.size > MAX_METADATA || image.layers.is_empty() || image.layers.len() > 32 { return false }
+    let config = blob(dir,image.config.digest,image.config.size) ?? return false
+    if !runtime(std.json.decode<Config>(config.to_str() ?? return false) ?? return false) { return false }
+    let remaining = 536870912u64
+    for layer in image.layers {
+        if layer.kind != "application/vnd.oci.image.layer.v1.tar+gzip" || layer.size == 0 || layer.size > 268435456 ||
+            layer.size > remaining || blob(dir,layer.digest,layer.size).is_none() { return false }
+        remaining -= layer.size
+    }
+    true
+}
+
+priv fn bundle_matches(root: str,dir: str,pin: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return false
+    if entries.len() != 5 { return false }
+    for name in ["namespace.json","network-policy.json","resource-quota.json","service-account.json"] {
+        let reviewed = read_file("$root/$name",16384) ?? return false
+        let copy = read_file("$dir/$name",16384) ?? return false
+        if (copy.to_str() ?? return false) != (reviewed.to_str() ?? return false) { return false }
+    }
+    let template = read_file("$root/job.json.in",16384) ?? return false
+    let job = read_file("$dir/job.json",16384) ?? return false
+    let expected = (std.json.Value.parse(template.to_str() ?? return false) ?? return false).encode().replace("MANIFEST_DIGEST",pin)
+    (job.to_str() ?? return false) == "$expected\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if std.os.target() != .Linux || args.len() != 4 || !valid_digest(args[0]) || !valid_digest(args[1]) {
+        std.sys.Stdio.eprintln("On Linux supply the OCI index digest, platform manifest digest, absolute blobs/sha256 path and absolute bundle path.")
+        return 2
+    }
+    for dir in [args[2].clone(),args[3].clone()] {
+        if dir.is_empty() || (std.sys.Fs.resolve(dir) ?? "") != dir {
+            std.sys.Stdio.eprintln("Use existing absolute directories without aliases.")
+            return 2
+        }
+    }
+    if !image_matches(args[2],args[0],args[1]) {
+        std.sys.Stdio.eprintln("Check the tested image index, Linux amd64 manifest, runtime configuration and all layer blobs. Do not preload.")
+        return 1
+    }
+    if !bundle_matches("deploy/kubernetes",args[3],args[1]) {
+        std.sys.Stdio.eprintln("Rebuild the five-file Job bundle from the trusted checkout and selected platform manifest.")
+        return 1
+    }
+    std.sys.Stdio.write_out("${args[1]}\n") ?? return 1
+    0
+}

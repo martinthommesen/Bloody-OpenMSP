@@ -24,7 +24,7 @@ Review `qualification.manifest` and `checks`. The service records the testing ac
 
 ## Change destination with work pending
 
-Use `./openmsp call METHOD 'JSON'`. Each write needs `tenant_id`, a new `idempotency_key` and the fields below. Except for qualification, send the latest `binding.version` as `expected_version`. To recover a lost command reply, repeat the identical command and key. Read the catalog again for **current** state. For the same desk update, keep `request_id` and content fixed across attempts.
+Pass the action name and a JSON object to `./openmsp call`, as in the [examples above](#inspect-and-install). Each write needs `tenant_id`, a new `idempotency_key` and the fields below. Except for qualification, send the latest `binding.version` as `expected_version`. To recover a lost command reply, repeat the identical command and key. Read the catalog again for **current** state. For the same desk update, keep `request_id` and content fixed across attempts.
 
 | Action | Additional input and result |
 | --- | --- |
