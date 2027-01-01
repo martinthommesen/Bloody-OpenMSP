@@ -90,6 +90,7 @@ priv struct ProcessCursor {
     priv response_until: u64 = 0
     priv response_continuous: bool = false
     priv resolution: bool = false
+    priv resolution_until: Option<u64> = .None
 }
 
 priv fn process_start(t: Tx,history: ProcessHistory,created: u64,mut gaps: Vec<str>) -> ProcessCursor {
@@ -116,8 +117,15 @@ priv fn process_start(t: Tx,history: ProcessHistory,created: u64,mut gaps: Vec<s
                 at.is_none() || (at ?? 0) < created {
                 process_gap(mut gaps,"missing_service_clock")
             }
-            if timer.metric_kind == .Resolution { cursor.resolution = true }
-            else {
+            if timer.metric_kind == .Resolution {
+                cursor.resolution = true
+                let completed = !timer.completed_at.is_empty()
+                if completed { cursor.resolution_until = process_time(field("at",timer.completed_at),"at") }
+                if completed != terminal(work.text("lifecycle_state")) || (completed &&
+                    (cursor.resolution_until.is_none() || cursor.resolution_until != at)) {
+                    process_gap(mut gaps,"missing_service_clock")
+                }
+            } else {
                 cursor.response_until = if timer.completed_at.is_empty() { std.u64.MAX }
                     else { process_time(field("at",timer.completed_at),"at") ?? 0 }
                 if cursor.response_until < created || (!timer.completed_at.is_empty() && at != .Some(cursor.response_until)) {
@@ -278,6 +286,43 @@ priv fn process_move(mut cursor: ProcessCursor,event: Doc) -> bool {
     true
 }
 
+priv fn process_marker(event: Doc) -> Option<u64> {
+    if event.has("service_clock_at") { (try exact_second(event.text("service_clock_at"))).ok() }
+    else { .Some(event.num("at_epoch")) }
+}
+
+/// Applying the first pending change stops at the period boundary. Check
+/// every observed change before applying any, even if its clock is ahead.
+priv fn valid_process_markers(cursor: ProcessCursor,history: ProcessHistory) -> bool {
+    let previous = cursor.at
+    let timed = cursor.timed
+    let ended = false
+    let completion: Option<u64> = .None
+    for event in history.events {
+        if event.text("entry_type") == "sla_threshold" { continue }
+        let observed = event.num("at_epoch")
+        let effective = process_marker(event) ?? return false
+        let assigned = event.flag("clock_assigned") || !event.text("to_sla_policy_id").is_empty()
+        if effective < observed || effective < previous || (effective > observed && effective > cursor.last_clock_at) ||
+            (timed && event.text("to") == "IN_PROGRESS" && effective < cursor.response_until) ||
+            (!event.has("service_clock_at") && (timed || assigned)) { return false }
+        previous = effective
+        // A later close preserves the resolution instant. Reopening resumes
+        // resolution. A first obligation can also start on an ended ticket.
+        if event.text("entry_type") == "status_change" {
+            let next = event.read<WorkStatus>("to") ?? return false
+            if timed && !ended && next.terminal() { completion = .Some(effective) }
+            ended = next.terminal()
+            if !ended { completion = .None }
+        } else if !timed && assigned {
+            timed = true
+            if ended { completion = .Some(effective) }
+        }
+    }
+    !cursor.assignment_known || !cursor.resolution || !timed || history.next_status.is_some() ||
+        completion == cursor.resolution_until
+}
+
 /// Walk the same posting order twice. Team and work state follow the wall
 /// time. Pauses and calendars change only when the service clock catches up.
 priv fn process_clock_events(t: Tx,mut path: ProcessPath,mut cursor: ProcessCursor,events: Vec<Doc>,limit: u64,start: u64,end: u64) {
@@ -286,13 +331,7 @@ priv fn process_clock_events(t: Tx,mut path: ProcessPath,mut cursor: ProcessCurs
         let event = events[cursor.clock_index]
         if event.text("entry_type") == "sla_threshold" { cursor.clock_index += 1; continue }
         let observed = event.num("at_epoch")
-        let effective = if event.has("service_clock_at") { exact_second(event.text("service_clock_at")) ?? 0 } else { observed }
-        if effective < observed || effective < cursor.at || (effective > observed && effective > cursor.last_clock_at) ||
-            (cursor.timed && event.text("to") == "IN_PROGRESS" && effective < cursor.response_until) ||
-            (!event.has("service_clock_at") && (cursor.timed || event.flag("clock_assigned"))) {
-            process_gap(mut path.incomplete_reasons,"missing_service_clock")
-            return
-        }
+        let effective = process_marker(event) ?? return
         if effective > observed { cursor.pending_since = observed }
         if effective > end { return }
         process_elapsed(mut path,cursor,start,effective)
@@ -321,16 +360,20 @@ priv fn process_replay(t: Tx,mut path: ProcessPath,history: ProcessHistory,start
     if created.is_none() { process_gap(mut path.incomplete_reasons,"missing_work_clock") }
     if changed.is_none() { process_gap(mut path.incomplete_reasons,"missing_status_clock") }
     let cursor = process_start(t,history,created ?? start,mut path.incomplete_reasons)
+    let valid = valid_process_markers(cursor,history)
+    if !valid { process_gap(mut path.incomplete_reasons,"missing_service_clock") }
     for i in 0..history.events.len() {
         let event = history.events[i]
         let at = event.num("at_epoch")
         if at >= start { path.events.push(event.clone()) }
         if event.text("entry_type") == "sla_threshold" { continue }
-        process_clock_events(t,mut path,mut cursor,history.events,i,start,at)
-        process_elapsed(mut path,cursor,start,at)
+        if valid {
+            process_clock_events(t,mut path,mut cursor,history.events,i,start,at)
+            process_elapsed(mut path,cursor,start,at)
+        }
         if !process_move(mut cursor,event) { process_gap(mut path.incomplete_reasons,"broken_event_chain") }
     }
-    process_clock_events(t,mut path,mut cursor,history.events,history.events.len(),start,end)
+    if valid { process_clock_events(t,mut path,mut cursor,history.events,history.events.len(),start,end) }
     let status_at_end = if changed is .Some(at) && at < end {
         if at != cursor.changed_at { process_gap(mut path.incomplete_reasons,"missing_status_events") }
         history.work.text("lifecycle_state")
