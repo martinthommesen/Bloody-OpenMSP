@@ -1,0 +1,171 @@
+namespace openmsp
+
+priv const IO_MATRIX_18: str = "7a03f3af67fa02c60faee509e42479c78355b66b27f6b7d31802a9f189936e1d"
+priv const UPDATE_SQL: str = "4f85b3ccaa1ec4e6c1ad2547d480180091c8a371e4aa77cded5814967b0b80b9"
+
+priv struct UpdateSample {
+    priv database: Vec<str>
+    priv io: Vec<str>
+    priv statements: Vec<Vec<str>>
+    priv polls: u64
+}
+
+priv fn update_quiescence(mut db: openmsp.postgres.Session) -> u64
+    needs { openmsp.postgres.Pg } fails { openmsp.postgres.Error } {
+    for i in 0..100 {
+        let _ = openmsp.postgres.query(mut db,c"SELECT pg_stat_clear_snapshot()::text",[],1,1)?
+        let other = openmsp.postgres.query(mut db,
+            c"SELECT count(*)::text FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()",[],1,1)?
+        if other == [["0"]] {
+            let _ = openmsp.postgres.query(mut db,c"SELECT pg_stat_clear_snapshot()::text",[],1,1)?
+            return i+1
+        }
+        let _ = openmsp.postgres.query(mut db,c"SELECT pg_sleep(0.01)::text",[],1,1)?
+    }
+    fail openmsp.postgres.Error.Failed
+}
+
+priv fn update_sample(mut db: openmsp.postgres.Session) -> UpdateSample
+    needs { openmsp.postgres.Pg,std.test.Asserts } fails { openmsp.postgres.Error } {
+    let start = openmsp.postgres.session_work(db)
+    let polls = update_quiescence(mut db)?
+    let database = openmsp.postgres.query(mut db,
+        c"SELECT sessions::text,xact_commit::text,xact_rollback::text,pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'0/0')::text,deadlocks::text,conflicts::text,temp_files::text,current_setting('wal_init_zero') FROM pg_stat_database WHERE datname=current_database() AND current_setting('server_version_num')='180007' AND current_setting('data_checksums')='on' AND current_setting('shared_buffers')='32MB' AND current_setting('max_connections')='20' AND current_setting('log_statement')='none' AND current_setting('jit')='off' AND current_setting('track_wal_io_timing')='on' AND current_setting('wal_segment_size')='16MB' AND (SELECT extversion FROM pg_extension WHERE extname='pg_stat_statements')='1.12'",[],8,1)?
+    let io = openmsp.postgres.query(mut db,
+        c"SELECT encode(sha256(convert_to(string_agg(backend_type||':'||object||':'||context||':'||(reads IS NOT NULL)::int||(writes IS NOT NULL)::int||(writebacks IS NOT NULL)::int||(extends IS NOT NULL)::int||(hits IS NOT NULL)::int||(evictions IS NOT NULL)::int||(reuses IS NOT NULL)::int||(fsyncs IS NOT NULL)::int,'|' ORDER BY backend_type,object,context),'UTF8')),'hex'),sum(read_bytes) FILTER (WHERE object='relation')::text,sum(write_bytes) FILTER (WHERE object='relation')::text,sum(write_bytes) FILTER (WHERE object='wal')::text,sum(fsyncs) FILTER (WHERE object='wal')::text,sum(write_bytes) FILTER (WHERE object='wal' AND context='init')::text,round(sum(write_time+fsync_time) FILTER (WHERE object='wal' AND context='init')*1000)::bigint::text FROM pg_stat_io HAVING count(*)=79",[],7,1)?
+    let statements = openmsp.postgres.query(mut db,
+        c"SELECT encode(sha256(convert_to(query,'UTF8')),'hex'),sum(calls)::text,sum(wal_bytes)::text,round(sum(total_exec_time)*1000)::text FROM public.pg_stat_statements WHERE userid=current_user::regrole AND dbid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND strpos(query,'pg_stat_')=0 AND strpos(query,'pg_sleep')=0 GROUP BY 1 ORDER BY 1 LIMIT 101",[],4,101)?
+    let end = openmsp.postgres.session_work(db)
+    assert end.queries-start.queries == 3*polls+3 && end.statements-start.statements == 3*polls+3
+    assert database.len() == 1 && io.len() == 1 && io[0][0] == IO_MATRIX_18
+    assert !statements.is_empty() && statements.len() <= 100
+    UpdateSample { database:database[0].clone(),io:io[0].clone(),statements,polls }
+}
+
+priv fn update_number(text: str) -> u64 fails { Fault } {
+    std.num.parse_u64(text) ?? fail invalid("missing measurement counter")
+}
+
+priv fn update_delta(a: Vec<str>,b: Vec<str>,i: u64) -> u64 fails { Fault } {
+    let before = update_number(a[i])?
+    let after = update_number(b[i])?
+    if after < before { fail conflict("measurement counter reset") }
+    after-before
+}
+
+priv fn update_kernel_counter(path: str,label: str) -> u64 needs { std.sys.Fs } fails { Fault } {
+    let text = std.sys.Fs.read_text(path) ?? fail missing("Linux counters")
+    for line in text.split("\n") {
+        let fields = line.split_whitespace()
+        if fields.len() >= 2 && fields[0] == label { return update_number(fields[1])? }
+    }
+    fail missing("Linux counter")
+}
+
+@derive(Copy)
+priv struct UpdateHost {
+    priv busy: u64
+    priv idle: u64
+    priv in_kib: u64
+    priv out_kib: u64
+    priv written: u64
+    priv rss_kb: u64
+    priv load: u64
+    priv client_ns: u64
+    priv wait_ns: u64
+}
+
+priv fn update_host() -> UpdateHost needs { std.sys.Fs } fails { Fault } {
+    let cpu = std.sys.Fs.read_text("/proc/stat") ?? fail missing("Linux CPU")
+    let fields = cpu.split("\n")[0].split_whitespace()
+    if fields.len() < 9 || fields[0] != "cpu" { fail invalid("CPU sample") }
+    let busy = 0u64
+    for i in [1u64,2,3,6,7,8] { busy += update_number(fields[i])? }
+    let idle = update_number(fields[4])?+update_number(fields[5])?
+    let in_kib = update_kernel_counter("/proc/vmstat","pgpgin")?
+    let out_kib = update_kernel_counter("/proc/vmstat","pgpgout")?
+    let written = update_kernel_counter("/proc/self/io","write_bytes:")?
+    let rss_kb = update_kernel_counter("/proc/self/status","VmHWM:")?
+    let sample = std.sys.Fs.read_text("/proc/loadavg") ?? fail missing("load average")
+    let load = update_number(sample.split_whitespace()[0].replace(".",""))?
+    if load > 200 || update_kernel_counter("/proc/meminfo","MemAvailable:")? < 1048576 { fail conflict("busy host") }
+    let stats = std.sys.Fs.read_text("/proc/thread-self/schedstat") ?? fail missing("task counters")
+    let usage = stats.split_whitespace()
+    if usage.len() != 3 { fail invalid("task counters") }
+    UpdateHost { busy,idle,in_kib,out_kib,written,rss_kb,load,client_ns:update_number(usage[0])?,wait_ns:update_number(usage[1])? }
+}
+
+@derive(Copy,std.Json)
+priv struct UpdateCosts {
+    priv sessions: u64 = 0
+    priv commits: u64 = 0
+    priv rollbacks: u64 = 0
+    priv wal: u64 = 0
+    priv calls: u64 = 0
+    priv sql_wal: u64 = 0
+    priv exec_us: u64 = 0
+    priv relation_read: u64 = 0
+    priv relation_write: u64 = 0
+    priv wal_write: u64 = 0
+    priv wal_syncs: u64 = 0
+    priv wal_init_zero: bool = false
+    priv wal_init_bytes: u64 = 0
+    priv wal_init_us: u64 = 0
+    priv busy: u64 = 0
+    priv idle: u64 = 0
+    priv in_kib: u64 = 0
+    priv out_kib: u64 = 0
+    priv client_writes: u64 = 0
+    priv peak_kib: u64 = 0
+    priv polls_before: u64 = 0
+    priv polls_after: u64 = 0
+    priv load_before: u64 = 0
+    priv load_after: u64 = 0
+    priv client_ns: u64 = 0
+    priv wait_ns: u64 = 0
+}
+
+priv fn update_totals(a: UpdateSample,b: UpdateSample,start: UpdateHost,end: UpdateHost)
+    -> (UpdateCosts,str) needs { std.test.Asserts } fails { Fault } {
+    let sessions = update_delta(a.database,b.database,0)?
+    let commits = update_delta(a.database,b.database,1)?
+    let rollbacks = update_delta(a.database,b.database,2)?
+    let wal = update_delta(a.database,b.database,3)?
+    assert sessions == 36 && commits == 108 && rollbacks == 0 && wal > 0
+    for i in 4..7 { assert update_delta(a.database,b.database,i)? == 0 }
+    assert a.database[7] == b.database[7] && (a.database[7] == "on" || a.database[7] == "off")
+    assert a.statements.len() == b.statements.len()
+    let shape: Vec<str> = []
+    let calls = 0u64
+    let logged = 0u64
+    let execution = 0u64
+    for i in 0..a.statements.len() {
+        let x = a.statements[i]
+        let y = b.statements[i]
+        assert x[0] == y[0] && digest_text(x[0])
+        let n = update_delta(x,y,1)?
+        if n == 0 { continue }
+        assert n%36 == 0
+        shape.push("${x[0]}:${n/36}")
+        calls += n
+        logged += update_delta(x,y,2)?
+        execution += update_delta(x,y,3)?
+    }
+    let statements = digest(std.text.join(shape,"|"))
+    assert calls == 792 && statements == UPDATE_SQL && logged > 0 && execution > 0
+    assert end.busy >= start.busy && end.idle >= start.idle && end.written >= start.written
+    assert end.in_kib >= start.in_kib && end.out_kib >= start.out_kib
+    let busy = end.busy-start.busy
+    let idle = end.idle-start.idle
+    assert busy <= idle && idle > 0 && end.client_ns > start.client_ns && end.wait_ns >= start.wait_ns
+    let counters = UpdateCosts {
+        sessions,commits,rollbacks,wal,calls,sql_wal:logged,exec_us:execution,
+        relation_read:update_delta(a.io,b.io,1)?,relation_write:update_delta(a.io,b.io,2)?,
+        wal_write:update_delta(a.io,b.io,3)?,wal_syncs:update_delta(a.io,b.io,4)?,
+        wal_init_zero:a.database[7] == "on",wal_init_bytes:update_delta(a.io,b.io,5)?,wal_init_us:update_delta(a.io,b.io,6)?,
+        busy,idle,in_kib:end.in_kib-start.in_kib,out_kib:end.out_kib-start.out_kib,
+        client_writes:end.written-start.written,peak_kib:end.rss_kb,polls_before:a.polls,polls_after:b.polls,
+        load_before:start.load,load_after:end.load,client_ns:end.client_ns-start.client_ns,wait_ns:end.wait_ns-start.wait_ns
+    }
+    (counters,statements)
+}

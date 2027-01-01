@@ -1,0 +1,229 @@
+namespace pgcheck
+
+@derive(Copy,Eq)
+priv enum UpdateMode { Off, Standard, Sparse }
+
+priv const UPDATE_LIVE: str = "tests/postgres/update_live.blood"
+priv const UPDATE_CASE: str = "matched alarm updates retain receipts journal and pending work"
+priv const UPDATE_SQL: str = "4f85b3ccaa1ec4e6c1ad2547d480180091c8a371e4aa77cded5814967b0b80b9"
+
+priv fn update_failure(raw: str) -> Option<str> {
+    if raw.len() > 16384 { return .None }
+    let counts: Option<str> = .None
+    for line in raw.split("\n") {
+        let text = line.strip_prefix("OPENMSP_REJECTED=") ?? continue
+        let parts = text.split(":")
+        if counts.is_some() || parts.len() != 4 { return .None }
+        let values: Vec<u64> = []
+        for part in parts {
+            let n = std.num.parse_u64(part) ?? return .None
+            if n > 84 || "$n" != part { return .None }
+            values.push(n)
+        }
+        let rejected = values[1]+values[2]+values[3]
+        if (values[0] != 6 && values[0] != 42) || rejected == 0 || rejected > values[0]*2 { return .None }
+        counts = .Some("Attempted pairs=${values[0]} refusals=${values[1]} timeouts=${values[2]} failures=${values[3]}")
+    }
+    counts
+}
+
+priv fn update_load(text: str) -> Option<u64> {
+    let fields = text.split_whitespace()
+    if fields.is_empty() { return .None }
+    let parts = fields[0].split(".")
+    if parts.len() != 2 || parts[0].is_empty() || parts[0].len() > 6 || parts[1].len() != 2 { return .None }
+    let whole = std.num.parse_u64(parts[0]) ?? return .None
+    let fraction = std.num.parse_u64(parts[1]) ?? return .None
+    .Some(whole*100+fraction)
+}
+
+priv fn update_host_ready() -> bool needs { std.sys.Fs } {
+    let load = update_load(std.sys.Fs.read_text("/proc/loadavg") ?? return false) ?? return false
+    let memory = std.sys.Fs.read_text("/proc/meminfo") ?? return false
+    for line in memory.split("\n") {
+        let words = line.split_whitespace()
+        if words.len() == 3 && words[0] == "MemAvailable:" && words[2] == "kB" {
+            return load <= 200 && (std.num.parse_u64(words[1]) ?? 0) >= 1048576
+        }
+    }
+    false
+}
+
+priv fn update_space(deadline: u64,stop: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> bool
+    needs { std.sys.Process,std.sys.Clock,std.sys.Signals } {
+    let cmd = std.sys.command("/usr/bin/df")
+    cmd.env = .Some(["PATH=/usr/bin:/bin","LC_ALL=C"])
+    cmd.args = ["-B1","--output=avail",".","/tmp"]
+    cmd.timeout_ns = 5_000_000_000
+    let text = output(cmd,deadline,stop,watch) ?? return false
+    let rows = text.split_whitespace()
+    rows.len() == 3 && rows[0] == "Avail" &&
+        (std.num.parse_u64(rows[1]) ?? 0) >= 1073741824 && (std.num.parse_u64(rows[2]) ?? 0) >= 1073741824
+}
+
+priv fn update_ready(deadline: u64,stop: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> bool
+    needs { std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Signals } {
+    let cutoff = deadline-TRIAL_BUDGET_NS+450_000_000_000
+    loop {
+        if trial_stopped(deadline,stop,watch) || std.sys.Clock.now() > cutoff { return false }
+        let text = std.sys.Fs.read_text("/proc/loadavg") ?? return false
+        let load = update_load(text) ?? return false
+        if load <= 200 { return update_space(deadline,stop,watch) && update_host_ready() && std.sys.Clock.now() <= cutoff }
+        let left = remaining_ns(cutoff)
+        if left == 0 { return false }
+        std.sys.Clock.sleep(std.time.nanos(bounded_timeout(1_000_000_000,left)))
+    }
+}
+
+priv fn update_inventory_sql() -> str {
+    r#"SELECT current_setting('data_directory'),system_user,current_user,current_database(),
+      (SELECT encode(sha256(convert_to(sealed,'UTF8')),'hex') FROM work.source_snapshot),
+      count(*),count(*) FILTER (WHERE family='reply'),(SELECT count(*) FROM work.members)
+      FROM work.records HAVING count(*) FILTER (WHERE family='alarm')=42
+      AND count(*) FILTER (WHERE family='alarm' AND revision=2)=42
+      AND count(*) FILTER (WHERE family='delivery')=42
+      AND count(DISTINCT tenant) FILTER (WHERE family='delivery' AND revision=1)=42
+      AND count(DISTINCT tenant) FILTER (WHERE family='reply')=42
+      AND (SELECT count(*) FROM work.source_snapshot)=1"#
+}
+
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct UpdatePair {
+    priv seed: u64
+    priv record_first: bool
+    priv v25_us: u64
+    priv record_us: u64
+    priv delta_us: i64
+}
+
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct UpdateCosts {
+    priv sessions: u64
+    priv commits: u64
+    priv rollbacks: u64
+    priv wal: u64
+    priv calls: u64
+    priv sql_wal: u64
+    priv exec_us: u64
+    priv relation_read: u64
+    priv relation_write: u64
+    priv wal_write: u64
+    priv wal_syncs: u64
+    priv wal_init_zero: bool
+    priv wal_init_bytes: u64
+    priv wal_init_us: u64
+    priv busy: u64
+    priv idle: u64
+    priv in_kib: u64
+    priv out_kib: u64
+    priv client_writes: u64
+    priv peak_kib: u64
+    priv polls_before: u64
+    priv polls_after: u64
+    priv load_before: u64
+    priv load_after: u64
+    priv client_ns: u64
+    priv wait_ns: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct UpdateRun {
+    priv setup_us: u64
+    priv pairs: Vec<UpdatePair>
+    priv warmups: u64
+    priv measured: u64
+    priv refusals: u64
+    priv timeouts: u64
+    priv failures: u64
+    priv verified: u64
+    priv counters: UpdateCosts
+    priv statements: str
+}
+
+priv fn update_report(raw: str,phase: Phase,mode: UpdateMode) -> Option<str> {
+    if mode == .Off { return .None }
+    if phase != .Fresh {
+        if !marked_pass(raw,UPDATE_CASE,"Recovered 42 alarm updates.") { return .None }
+        return .Some("")
+    }
+    if raw.len() > 16384 { return .None }
+    let lines = raw.trim().split("\n")
+    if lines.len() != 6 || !marked_pass(raw,UPDATE_CASE,lines[3]) { return .None }
+    let json = lines[3].strip_prefix("OPENMSP_UPDATES=") ?? return .None
+    let m = std.json.decode<UpdateRun>(json) ?? return .None
+    if std.json.encode(m) != json || m.setup_us == 0 || m.pairs.len() != 42 || m.warmups != 6 ||
+        m.measured != 36 || m.refusals != 0 || m.timeouts != 0 || m.failures != 0 || m.verified != 42 ||
+        m.statements != UPDATE_SQL { return .None }
+    let c = m.counters
+    if c.sessions != 36 || c.commits != 108 || c.rollbacks != 0 || c.wal == 0 || c.calls != 792 ||
+        c.sql_wal == 0 || c.exec_us == 0 || c.busy > c.idle || c.idle == 0 || c.peak_kib == 0 ||
+        c.polls_before == 0 || c.polls_before > 100 || c.polls_after == 0 || c.polls_after > 100 ||
+        c.load_before > 200 || c.load_after > 200 || c.client_ns == 0 || c.wal_write == 0 ||
+        c.wal_init_zero != (mode == .Standard) || c.wal_init_bytes > c.wal_write ||
+        (c.wal_init_zero && c.wal_init_bytes%16777216 != 0) { return .None }
+    for i in 0..42 {
+        let p = m.pairs[i]
+        if p.seed != 64500+i || p.record_first != (i%2 == 1) ||
+            p.record_us == 0 || p.record_us >= 30000000 || p.v25_us == 0 || p.v25_us >= 30000000 ||
+            p.delta_us != p.record_us.to_i64()-p.v25_us.to_i64() { return .None }
+    }
+    .Some(lines[3].clone())
+}
+
+test "update admission rejects mixed profiles and validates complete ordered receipts" {
+    assert update_failure("diagnostic\nOPENMSP_REJECTED=42:1:2:3\n") == .Some("Attempted pairs=42 refusals=1 timeouts=2 failures=3")
+    for bad in ["6:0:0:0","6:13:0:0","42:1:private:0","42:0:1:0\nOPENMSP_REJECTED=42:1:0:0"] {
+        assert update_failure("OPENMSP_REJECTED=$bad").is_none()
+    }
+    assert update_load("2.00 0.50 0.75 1/2 3") == .Some(200u64)
+    assert update_load("2.01") == .Some(201u64)
+    for bad in ["","x.01","1..0","-1.01","0.010","1000000.00"] {
+        assert update_load(bad).is_none()
+    }
+    provide { std.sys.Env.Test } {
+        let t = trial()
+        t.updates = .Standard
+        for phase in Phase.values() {
+            let cmd = stage_command(t,phase,.Live)
+            let env = cmd.env ?? []
+            assert cmd.args == ["test",UPDATE_LIVE,"--engine","native","--show-output"]
+            assert env.contains("OPENMSP_TEST_UPDATES=1") && !env.contains("OPENMSP_TEST_MEASURE=1")
+            assert env.contains("OPENMSP_TEST_RECOVERY=reopen") == (phase != .Fresh)
+            assert stage_command(t,phase,.Records).args.contains(update_inventory_sql())
+        }
+        t.updates = .Sparse
+        assert stage_command(t,.Fresh,.Live).args == ["test",UPDATE_LIVE,"--engine","native","--show-output"]
+    }
+    let pairs: Vec<UpdatePair> = []
+    for i in 0..42 {
+        pairs.push(UpdatePair { seed:64500+i,record_first:i%2 == 1,v25_us:40,record_us:25,delta_us:-15 })
+    }
+    let counters = UpdateCosts { sessions:36,commits:108,rollbacks:0,wal:100,calls:792,sql_wal:99,exec_us:15,
+        relation_read:0,relation_write:0,wal_write:17777216,wal_syncs:38,wal_init_zero:true,wal_init_bytes:16777216,wal_init_us:123,
+        busy:4,idle:15,in_kib:0,out_kib:80,
+        client_writes:65536,peak_kib:1024,polls_before:1,polls_after:1,load_before:140,load_after:141,client_ns:120000,wait_ns:0 }
+    let m = UpdateRun { setup_us:1,pairs,warmups:6,measured:36,refusals:0,timeouts:0,failures:0,verified:42,
+        counters,statements:UPDATE_SQL }
+    let header = "query-v2 test scope=reaching\nopenmsp.$UPDATE_CASE (depth 0, Direct) native\n  pass cases=1\n"
+    let summary = "\n\nok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0"
+    let body = "OPENMSP_UPDATES=${std.json.encode(m)}"
+    let raw = "$header$body$summary"
+    assert update_report(raw,.Fresh,.Standard) == .Some(body.clone())
+    assert update_report(raw,.Fresh,.Sparse).is_none()
+    assert update_report(raw,.Fresh,.Off).is_none()
+    let sparse = raw.replace("zero\":true","zero\":false").replace(":16777216,",":1,")
+    assert update_report(sparse,.Fresh,.Sparse).is_some() && update_report(sparse,.Fresh,.Standard).is_none()
+    assert update_report(raw,.Reopen,.Standard).is_none()
+    assert update_report("${header}Recovered 42 alarm updates.$summary",.Restored,.Sparse).is_some()
+    for bad in ["$raw cached=1",raw.replace("64541","64540"),raw.replace(":-15",":15"),
+        raw.replace(":false",":true"),raw.replace("sessions\":36","sessions\":37"),raw.replace("verified\":42","verified\":41"),
+        raw.replace("commits\":108","commits\":72"),raw.replace(UPDATE_SQL,SOURCE_DIGEST),raw.replace(":141,",":201,"),
+        raw.replace("in_kib\":0,",""),raw.replace("busy\":4","busy\":16"),raw.replace("calls\":792","calls\":791"),
+        raw.replace("failures\":0","failures\":1"),raw.replace("timeouts\":0","timeouts\":1"),
+        raw.replace("refusals\":0","refusals\":1"),raw.replace("setup_us\":1","setup_us\":1,\"other\":0")] {
+        assert update_report(bad,.Fresh,.Standard).is_none()
+    }
+}
