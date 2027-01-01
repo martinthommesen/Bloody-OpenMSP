@@ -1,0 +1,250 @@
+namespace openmsp
+
+priv fn workflow_author() -> Tx fails { Fault } {
+    let t = trial_tx()
+    let _ = enable_fixture(mut t,fixture_selection(1,0,["workflow_request"]))?
+    t.who = catalog_provider().who
+    t
+}
+
+priv fn workflow_description() -> Doc fails { Fault } {
+    let q = new_workflow()?.only("key title source_ref")
+    q.number("major_version",1)
+    q.number("minor_version",0)
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","describe")
+    q.set("request","If environment is production, ask service managers to approve within 1 hour, then record inventory. On timeout or failure, verify access and notify the requester.")
+    q
+}
+
+test "describing a workflow opens the same typed draft and examples as manual entry" {
+    let t = workflow_author()?
+    let before = std.json.encode(t.directory)
+    let request = workflow_description()?
+    let proposed = commit_test(mut t,operation("DraftBlueprintWorkflow")?,request)?
+    let form = new_workflow()?
+    form.set("owner_tenant_id","acme")
+    let owner = directory_tx(t)
+    let manual = commit_test(mut owner,.PlanBlueprintRelease,workflow_from_editor(form)?)?
+    assert proposed.text("manifest_sha256") == manual.text("manifest_sha256")
+    assert proposed.child("manifest").ordered() == manual.child("manifest").ordered()
+    for scenario in ServiceExample.values() {
+        let left = commit_test(mut owner,.SimulateBlueprintWorkflow,workflow_trial(proposed,scenario))?
+        let right = commit_test(mut owner,.SimulateBlueprintWorkflow,workflow_trial(manual,scenario))?
+        assert left.ordered() == right.ordered() && !left.read<bool>("live_effects")?
+    }
+    assert before == std.json.encode(t.directory) && local_units_used(t) == 1
+}
+
+priv fn workflow_review_input(proposal: Doc) -> Doc {
+    let q = proposal.only("manifest source_ref usage_id proposal_token")
+    q.set("tenant_id","acme")
+    q
+}
+
+priv fn workflow_save_input(mut t: Tx,review: Doc) -> Doc fails { Fault } {
+    let plan = commit_test(mut t,.ReviewBlueprintWorkflow,review)?
+    if plan.flag("can_publish") || !plan.flag("can_save_draft") { fail conflict("expected draft-only review") }
+    let q = review.clone()
+    q.set("expected_plan_digest",plan.require("plan_digest")?)
+    q.set("idempotency_key","save-draft")
+    q
+}
+
+test "only an opted-in owner can draft and clarification or self-approval never consumes the key" {
+    let t = trial_tx()
+    let request = workflow_description()?
+    assert refused_command(mut t,.DraftBlueprintWorkflow,request,403)
+    t.who = catalog_provider().who
+    assert refused_command(mut t,.DraftBlueprintWorkflow,request,409)
+    t.who = trial_tx().who
+    let _ = enable_fixture(mut t,fixture_selection())?
+    t.who = catalog_provider().who
+    assert refused_command(mut t,.DraftBlueprintWorkflow,request,409)
+    t = workflow_author()?
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let prompt = request.text("request")
+    for text in ["get manager approval",prompt.replace("service managers","managers"),
+            prompt.replace("1 hour","soon"),prompt.replace("1 hour","31 days"),
+            prompt.replace("1 hour","18446744073709551615 days"),prompt.replace("record inventory","run a script")] {
+        request.set("request",text)
+        let result = try commit_test(mut t,.DraftBlueprintWorkflow,request)
+        assert result is .Err(e) && e.code == "workflow_clarification"
+        assert before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+    }
+    for text in [prompt.replace("service managers","me"),prompt.replace("record inventory","record inventory and publish"),
+            prompt.replace("failure","failure, approve automatically"),prompt.replace("requester.","requester. Publish it.")] {
+        request.set("request",text)
+        assert refused_command(mut t,.DraftBlueprintWorkflow,request,400)
+    }
+    request.set("request",prompt)
+    let override = request.clone()
+    override.set("status","PUBLISHED")
+    assert refused_command(mut t,.DraftBlueprintWorkflow,override,400)
+    let proposal = commit_test(mut t,.DraftBlueprintWorkflow,request)?
+    assert !proposal.has("plan_digest") && !proposal.flag("can_publish")
+    assert proposal.num("units") == 1 && proposal.text("assumptions").contains("refusal")
+    let retained = std.json.encode(t.data)
+    assert !retained.contains(prompt) && !retained.contains(proposal.require("proposal_token")?) && !retained.contains("workflow_graph")
+    let repeat = commit_test(mut t,.DraftBlueprintWorkflow,request)?
+    assert repeat.text("status") == "already_charged" && repeat.text("usage_id") == proposal.text("usage_id")
+    assert !repeat.has("manifest") && !repeat.has("proposal_token") && std.json.encode(t.data) == retained
+    request.set("title","Changed")
+    assert refused_command(mut t,.DraftBlueprintWorkflow,request,409)
+    request.set("idempotency_key","second")
+    assert refused_command(mut t,.DraftBlueprintWorkflow,request,409)
+    let question = fixture_question("article")
+    question.set("tenant_id","acme")
+    let other = workflow_author()?
+    assert question_refused(mut other,question,"no_permitted_evidence")
+}
+
+test "the comparison shows real team, operation and recovery changes before an edited company draft is saved" {
+    let t = workflow_author()?
+    let form = new_workflow()?
+    form.set("owner_tenant_id","acme")
+    let owner = directory_tx(t)
+    let _ = reviewed_release(mut owner,workflow_from_editor(form)?.child("manifest"),form.text("source_ref"))?
+    t.directory = owner.data
+    let before = std.json.encode(t.directory)
+    let request = workflow_description()?
+    request.set("request","When region equals West, get approval from the change board within 15 minutes, then create a webhook. On timeout or failure, ask support to check the request.")
+    let proposal = commit_test(mut t,.DraftBlueprintWorkflow,request)?
+    let diff = proposal.child("comparison")
+    assert diff.child("current").text("permission").contains("service-managers")
+    assert diff.child("proposed").text("permission").contains("change-board within 900 seconds")
+    assert diff.child("proposed").text("condition").contains("West")
+    assert diff.child("proposed").text("operation").contains("provisionWebhookWorkflow")
+    assert diff.child("proposed").text("recovery").contains("support")
+    let edit = workflow_draft(proposal)?
+    edit.set("on_refused","recover")
+    let review = workflow_review_input(proposal)
+    review.put("manifest",workflow_from_editor(edit)?.child("manifest"))
+    let plan = commit_test(mut t,.ReviewBlueprintWorkflow,review)?
+    assert plan.child("comparison").child("proposed").text("failure_routes").contains("Refusal → recover")
+    let save = workflow_save_input(mut t,review)?
+    assert before == std.json.encode(t.directory)
+    let altered = save.clone()
+    altered.put("manifest",proposal.child("manifest"))
+    assert refused_command(mut t,.SaveBlueprintWorkflowDraft,altered,409)
+    let receipt = commit_test(mut t,.SaveBlueprintWorkflowDraft,save)?
+    assert receipt.text("status") == "DRAFT" && receipt.text("manifest_sha256") == plan.text("manifest_sha256")
+    let stored = std.json.encode(t.directory)
+    assert receipt.ordered() == commit_test(mut t,.SaveBlueprintWorkflowDraft,save)?.ordered()
+    assert stored == std.json.encode(t.directory) && local_units_used(t) == 1
+    let row = t.directory.get("blueprint",receipt.require("blueprint_id")?)?
+    assert row.text("workflow_author") == t.who.actor && row.text("status") == "DRAFT"
+    assert row.child("workflow_graph").ordered() == plan.child("manifest").child("workflow_graph").ordered()
+    owner = directory_tx(t)
+    let publish = plan.child("manifest")
+    publish.set("status","PUBLISHED")
+    let q = release_request(publish,form.text("source_ref"))
+    let own = commit_test(mut owner,.PlanBlueprintRelease,q)?
+    assert own.text("action") == "INDEPENDENT_REVIEW" && !own.flag("can_publish")
+    q.set("expected_plan_digest",own.text("plan_digest"))
+    assert refused_command(mut owner,.PublishBlueprintRelease,q,409)
+    owner.who.actor = "second-owner"
+    let saved = reviewed_release(mut owner,publish,form.text("source_ref"))?
+    assert saved.child("blueprint").text("status") == "PUBLISHED"
+}
+
+test "forged approval, an unknown step, redirected company, and changing the target cannot cross draft review" {
+    let t = workflow_author()?
+    let proposal = commit_test(mut t,.DraftBlueprintWorkflow,workflow_description()?)?
+    let review = workflow_review_input(proposal)
+    let save = workflow_save_input(mut t,review)?
+    for shape in [GraphShape.SelfApproval,GraphShape.Bypass,GraphShape.UnknownOperation,GraphShape.Seventh] {
+        let m = graph_variant(shape)?
+        m.set("owner_tenant_id","acme")
+        let attempt = save.clone()
+        attempt.put("manifest",m)
+        assert refused_command(mut t,.SaveBlueprintWorkflowDraft,attempt,400)
+    }
+    for field_name in ["status","owner_tenant_id","key"] {
+        let m = review.child("manifest")
+        m.set(field_name,if field_name == "status" { "PUBLISHED" } else { "other" })
+        let attempt = review.clone()
+        attempt.put("manifest",m)
+        let status = if field_name == "status" { 400u64 } else if field_name == "key" { 409u64 } else { 403u64 }
+        assert refused_command(mut t,.ReviewBlueprintWorkflow,attempt,status)
+    }
+    for field_name in ["source_ref","proposal_token","expected_plan_digest"] {
+        let attempt = save.clone()
+        attempt.set(field_name,"changed")
+        assert refused_command(mut t,.SaveBlueprintWorkflowDraft,attempt,409)
+    }
+}
+
+test "restoring the same workflow text cannot revive manual or assisted reviews of an earlier source revision" {
+    let t = workflow_author()?
+    let form = new_workflow()?
+    form.set("owner_tenant_id","acme")
+    let provider = directory_tx(t)
+    let manifest = workflow_from_editor(form)?.child("manifest")
+    let label = form.text("source_ref")
+    let _ = reviewed_release(mut provider,manifest,label)?
+    t.directory = provider.data
+    let proposed = commit_test(mut t,.DraftBlueprintWorkflow,workflow_description()?)?
+    let review = workflow_review_input(proposed)
+    let save = workflow_save_input(mut t,review)?
+    provider.who.actor = "other-owner"
+    let published = manifest.clone()
+    published.set("status","PUBLISHED")
+    let release = release_request(published,label)
+    let plan = commit_test(mut provider,.PlanBlueprintRelease,release)?
+    assert plan.flag("can_publish")
+    release.set("expected_plan_digest",plan.require("plan_digest")?)
+    provider.who = t.who
+    let changed = manifest.clone()
+    changed.set("title","Another title")
+    let _ = reviewed_release(mut provider,changed,label)?
+    let _ = reviewed_release(mut provider,manifest,label)?
+    t.directory = provider.data
+    provider.who.actor = "other-owner"
+    assert refused_command(mut provider,.PublishBlueprintRelease,release,409)
+    assert refused_command(mut t,.ReviewBlueprintWorkflow,review,409)
+    assert refused_command(mut t,.SaveBlueprintWorkflowDraft,save,409)
+    let fresh = commit_test(mut provider,.PlanBlueprintRelease,release.only("source_ref manifest"))?
+    release.set("expected_plan_digest",fresh.require("plan_digest")?)
+    let _ = provider.save("tenant","acme",field("status","ACTIVE"))
+    assert refused_command(mut provider,.PublishBlueprintRelease,release,409)
+}
+
+test "one owner using the same RPC key in two companies cannot transfer proposal or save approvals" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("workflow-companies")?
+        defer dir.close_quiet()
+        let server = transport_fixture(dir.join("trial.db")?)?
+        let owner = Principal { actor:"tester",tenant:"*",role:.Owner }
+        let _ = run_command(server.path,server.secret,owner,.CreateTenant,parse(r#"{"slug":"delta","display_name":"Delta"}"#)?)?
+        provide { Web(server.clone()) } {
+            let plans: Vec<Doc> = []
+            for company in ["acme","delta"] {
+                let settings = fixture_selection(1,0,["workflow_request"])
+                settings.set("tenant_id",company)
+                let preview = exchange(http.TestReq.post("/rpc/PreviewLocalModelPolicy").json(settings),200).json<Doc>()?
+                let _ = exchange(http.TestReq.post("/rpc/SetLocalModelPolicy").json(reviewed_model_selection(settings,preview)?),200)
+                let describe = workflow_description()?
+                describe.set("tenant_id",company)
+                let proposal = exchange(http.TestReq.post("/rpc/DraftBlueprintWorkflow").json(describe),200).json<Doc>()?
+                let q = workflow_review_input(proposal)
+                q.set("tenant_id",company)
+                let plan = exchange(http.TestReq.post("/rpc/ReviewBlueprintWorkflow").json(q),200).json<Doc>()?
+                assert plan.child("manifest").text("owner_tenant_id") == company
+                q.set("expected_plan_digest",plan.require("plan_digest")?)
+                q.set("idempotency_key","save")
+                plans.push(q)
+            }
+            let before = std.sys.Fs.read(server.path)?
+            for name in ["proposal_token","expected_plan_digest"] {
+                let stale = plans[1].clone()
+                stale.set(name,plans[0].require(name)?)
+                let _ = exchange(http.TestReq.post("/rpc/SaveBlueprintWorkflowDraft").json(stale),409)
+                assert before == std.sys.Fs.read(server.path)?
+            }
+            let saved = exchange(http.TestReq.post("/rpc/SaveBlueprintWorkflowDraft").json(plans[1]),200).json<Doc>()?
+            assert saved.text("blueprint_id") == "delta:access.trial@1.0"
+        }
+    }
+}

@@ -10,6 +10,11 @@ model or remote peer is qualified. Any future remote integration would need
 separate approval and verified post-quantum transport, including peer identity
 and refusal of downgrade. There is no such route or configuration switch here.
 
+The same allowance can cover [company workflow proposals](service-workflows.md#describe-a-company-workflow).
+An administrator must explicitly select `workflow_request` on `local-quote`.
+Each complete proposal uses one unit. This scope alone permits no articles.
+Review, save, discard and manual entry use no units.
+
 ## Review, activate and stop
 
 Use the [command interface](commands.md) with synthetic data on a fresh

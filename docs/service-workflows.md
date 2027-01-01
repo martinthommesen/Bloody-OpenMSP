@@ -2,6 +2,31 @@
 
 An owner can rehearse one request before deciding whether to save its blueprint. A second owner can publish that definition. **No workflow runs live.** A published definition does not create an orderable offering, grant access, call a supplier, start a clock or enable assistance. Use synthetic details on a [disposable store](../README.md#try-a-private-local-database).
 
+## Describe a company workflow
+
+The optional local fixture builds an editable company draft from a short English request. It uses a fixed grammar and makes no network calls. The manual editor remains available with assistance off.
+
+1. In the [company model policy](model-policy.md#review-activate-and-stop), preview and enable `local-quote` version `1` or `2` with `workflow_request` in `evidence_types`. Use an allowance of two units for this exercise. An article-only policy leaves the manual editor unchanged.
+2. As the owner, open **Service catalog → Design workflow → Describe a company workflow**. Use the starter title, company key, source and version. Enter **get manager approval**. The editor asks for an independent team and a deadline. A clarification charges nothing.
+3. Use the example below and choose **Open proposal**. Check the assumptions and the comparison of approval authority, simulated operation and recovery routes. The company draft starts in the diagram. In another tab, choose the same company under **Owner** and use the manual starter. Compare the four outcomes and manifest digests after **Review and test all paths**.
+4. Select **Discard proposal**. No blueprint exists yet. A generated proposal consumes one unit even if discarded. The service retains an accounting receipt without the request, proposal or token. A retry of that key cannot reopen the proposal.
+5. Generate a second proposal. Edit the deadline, team or paths. Review and save as described below. Alternatively, save a change to the same key in the manual tab first. The previous proposal now conflicts, even before its first review. Changing the company, owner, model policy or source also invalidates a proposal. Start afresh from the latest revision.
+6. Reopen a saved draft for ordinary independent release review. After saving, the workflow uses the same release rules as any manual draft. Assistance can be turned off.
+
+> If environment is production, ask service managers to approve within 1 hour, then record inventory. On timeout or failure, verify access and notify the requester.
+
+Keep the commas and sentence breaks as shown, on one line. Use one lowercase field name and one text value made of letters, digits or internal hyphens. Matching preserves case. These are the supported choices.
+
+| Clause | Choices |
+| --- | --- |
+| Condition | `If` or `When`, then a field, `is` or `equals`, then a value |
+| Independent approval | `ask service managers to approve` or `ask the change board to approve`. You can also use `get approval from` followed by the same team. These are synthetic team labels. |
+| Deadline | `within` followed by a positive whole number of seconds, minutes, hours or days, up to 30 days |
+| Operation after `then` | `record inventory`, `update inventory`, `create a webhook`, `grant a temporary role`, `create a namespace` or `provision an application`. Every operation is simulated. |
+| Recovery after `On timeout or failure,` | `verify access and notify the requester` or `ask support to check the request` |
+
+The [three proposal commands](reference/model-policy.md#draftblueprintworkflow) also work through the CLI and authenticated RPC. The first returns the ordinary typed manifest. Carry the proposal token and usage ID only through review and draft save. Keep them out of shared logs. No model or prompt can select a live binding, supply an approval or publish.
+
 ## Try both views
 
 1. As a provider owner, open a company, then **Service catalog → Design workflow**. Choose **Provider** or the current company. Use a fresh key for a new definition. The starting example matches [access.trial.json](../catalog/access.trial.json).
@@ -36,12 +61,12 @@ Use visible, single-line labels, instructions and comparison strings without con
 
 To compare revisions, use `ExportBlueprintManifest` with exact owner, key, major and minor, then compare `manifest.workflow_graph`, `manifest_sha256` and the returned source lock. `PlanBlueprintRelease` reports the ordered `steps` array as a single change. An absent graph differs from a graph-bearing revision. Do not infer an order migration or supplier authorization from this metadata.
 
-For any future proposed draft, pass its ordinary manifest to `ValidateBlueprintManifest`. Use the returned manifest and `manifest_sha256` for [SimulateBlueprintWorkflow](reference/fulfillment.md#simulateblueprintworkflow). This binds the offline example to content, not to current ownership. Only a fresh release plan checks the live source and revision set. The editor signs the reviewed form for its session; publication rechecks the owner, actor, exact saved draft except status, source and plan in the command transaction. The local CLI always acts as `local`, so two CLI invocations cannot substitute for two identities. Do not use `ApplyBlueprint` to publish workflow metadata.
+For any proposed draft, pass its ordinary manifest to `ValidateBlueprintManifest`. Use the returned manifest and `manifest_sha256` for [SimulateBlueprintWorkflow](reference/fulfillment.md#simulateblueprintworkflow). This binds the offline example to content, not to current ownership. Only a fresh release plan checks the live source and revision set. The editor signs the reviewed form for its session; publication rechecks the owner, actor, exact saved draft except status, source and plan in the command transaction. The local CLI always acts as `local`, so two CLI invocations cannot substitute for two identities. Do not use `ApplyBlueprint` to publish workflow metadata.
 
 ## Verify
 
 ```sh
-blood test tests/blueprints/workflow.blood tests/state/blueprints/workflow.blood tests/workspace/workflows.blood tests/state/workspace_commands.blood tests/state/review_protocol.blood --engine native
+blood test tests/model_policy/workflow.blood tests/state/workflow_proposals.blood tests/workspace/workflow_proposals.blood tests/blueprints/workflow.blood tests/state/blueprints/workflow.blood tests/workspace/workflows.blood tests/state/workspace_commands.blood tests/state/review_protocol.blood --engine native
 ```
 
-The [finite model](verification/orders.md#review-releases-and-handle-delayed-replies) requires `Proved` with 120 states and 2,400 edges. The [command scenarios](../tests/blueprints/workflow.blood) also compare the shipped JSON to both views, reject ordering the workflow itself, and run the same permitted input through a separate inventory-only offering on a synthetic tenant. That independent [order](orders.md) checks existing fulfillment, not execution of the graph. The tests do not establish real-world approval, delivery or recovery.
+The [proposal model](../tests/state/workflow_proposals.blood) requires `Proved` over 16 cases and 144 edges across content, owner, company, policy and source changes before and after review. The [finite model](verification/orders.md#review-releases-and-handle-delayed-replies) requires `Proved` with 120 states and 2,400 edges. The [command scenarios](../tests/blueprints/workflow.blood) also compare the shipped JSON to both views, reject ordering the workflow itself, and run the same permitted input through a separate inventory-only offering on a synthetic tenant. That independent [order](orders.md) checks existing fulfillment, not execution of the graph. The tests do not establish real-world approval, delivery or recovery.
