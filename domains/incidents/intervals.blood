@@ -53,6 +53,17 @@ priv fn process_schedule(t: Tx,id: str) -> ProcessSchedule fails { Fault } {
     ProcessSchedule { clock,known_from:known,evidence }
 }
 
+/// A status event can precede the monotonic timer cursor after wall-clock
+/// rollback. Keep the earlier pause evidence separate from the work state.
+priv struct ResponseTransition {
+    priv at: u64
+    priv state: WorkStatus
+    priv policy: str
+    priv entry_id: str
+    priv policy_entry_id: str
+    priv reason_recorded: bool
+}
+
 priv struct ProcessCursor {
     priv at: u64
     priv changed_at: u64
@@ -66,6 +77,8 @@ priv struct ProcessCursor {
     priv schedule: Option<ProcessSchedule>
     priv timed: bool
     priv response_until: u64 = 0
+    priv response_continuous: bool = false
+    priv response_transition: Option<ResponseTransition> = .None
     priv resolution: bool = false
 }
 
@@ -98,6 +111,8 @@ priv fn process_start(t: Tx,history: ProcessHistory,created: u64,mut gaps: Vec<s
                     else { process_time(field("at",timer.completed_at),"at") ?? 0 }
                 if cursor.response_until < created || (!timer.completed_at.is_empty() && at != .Some(cursor.response_until)) {
                     process_gap(mut gaps,"missing_service_clock")
+                } else if !timer.completed_at.is_empty() {
+                    cursor.response_continuous = timer.accumulated_active_secs == cursor.response_until-created
                 }
             }
         }
@@ -170,6 +185,17 @@ priv fn process_known_interval(mut path: ProcessPath,cursor: ProcessCursor,sched
     let response = cursor.timed && start < cursor.response_until
     let resolution = cursor.timed && cursor.resolution
     let held = (response || resolution) && schedule.clock.pauses.contains(cursor.state)
+    if response && cursor.response_transition is .Some(prior) {
+        // A newer pause list cannot prove the old rule. A timer charged
+        // for every second since creation independently proves no pause.
+        let paused = schedule.known_from <= prior.at && schedule.clock.pauses.contains(prior.state)
+        if prior.policy != cursor.policy || (schedule.known_from > prior.at && !cursor.response_continuous) ||
+            (cursor.response_continuous && (paused || business != seconds)) {
+            unknown_schedule(mut path,cursor,start,end,"clock_transition")
+            return
+        }
+        held = paused
+    }
     let category = process_wait(cursor.state,held)
     let interval = process_interval(cursor,start,end,category)
     interval.put("schedule",schedule.evidence)
@@ -185,8 +211,14 @@ priv fn process_known_interval(mut path: ProcessPath,cursor: ProcessCursor,sched
     interval.toggle("clock_paused",held)
     if held {
         path.clocks.paused_seconds += seconds
-        interval.toggle("reason_recorded",cursor.reason_recorded)
-        if !cursor.policy_entry_id.is_empty() { interval.set("policy_entry_id",cursor.policy_entry_id) }
+        if response && cursor.response_transition is .Some(prior) {
+            interval.set("pause_entry_id",prior.entry_id)
+            interval.toggle("reason_recorded",prior.reason_recorded)
+            if !prior.policy_entry_id.is_empty() { interval.set("policy_entry_id",prior.policy_entry_id) }
+        } else {
+            interval.toggle("reason_recorded",cursor.reason_recorded)
+            if !cursor.policy_entry_id.is_empty() { interval.set("policy_entry_id",cursor.policy_entry_id) }
+        }
     } else {
         if response { path.clocks.first_response_seconds += business }
         if resolution { path.clocks.resolution_seconds += business }
@@ -209,6 +241,13 @@ priv fn process_move(t: Tx,mut cursor: ProcessCursor,event: Doc) -> bool {
         let next = event.read<WorkStatus>("to") ?? return false
         let before = Lifecycle { kind:.TroubleTicket,state:cursor.state }
         if cursor.state.code() != event.text("from") || !before.permits(next,.Staff) { return false }
+        if next == .InProgress && cursor.timed && cursor.response_transition.is_none() &&
+            cursor.at < cursor.response_until && cursor.response_until != std.u64.MAX {
+            cursor.response_transition = .Some(ResponseTransition {
+                at:cursor.at,state:cursor.state,policy:cursor.policy.clone(),entry_id:cursor.entry_id.clone(),
+                policy_entry_id:cursor.policy_entry_id.clone(),reason_recorded:cursor.reason_recorded
+            })
+        }
         cursor.state = next
         cursor.entry_id = event.text("entry_id")
         cursor.policy_entry_id = ""
@@ -259,7 +298,8 @@ priv fn process_replay(t: Tx,mut path: ProcessPath,history: ProcessHistory,start
     }
     if cursor.assignment_known && (cursor.policy != policy || cursor.team != team) { process_gap(mut path.incomplete_reasons,"handoff_chain_gap") }
     for reason in path.incomplete_reasons {
-        if reason is "assignment_history_unavailable" | "calendar_transition" | "schedule_unavailable" | "missing_approval_clock" | "approval_history_truncated" { continue }
+        if reason is "assignment_history_unavailable" | "calendar_transition" | "clock_transition" |
+            "schedule_unavailable" | "missing_approval_clock" | "approval_history_truncated" { continue }
         path.intervals.clear()
         path.durations = ProcessDurations { observed_seconds:end-start,unclassified_seconds:end-start }
         path.clocks = ProcessClocks {}
