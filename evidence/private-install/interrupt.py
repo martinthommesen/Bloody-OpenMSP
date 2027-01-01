@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rehearse as lab
 
 TITLE = "Reception desk still offline"
-LATER = "Keep all copies. Reconcile the accepted edit, audit entries and receipt before choosing a writer."
+LATER = "Check whether the edit committed. Compare the ticket, audit entries and receipts before choosing a writer."
 
 
 def save(path, ticket, checkpoint):
