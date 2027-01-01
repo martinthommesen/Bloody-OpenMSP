@@ -2,6 +2,8 @@
 
 Two collectors agreed that a carrier failed. Did the backup keep the warehouse online? Did the cold store get an outage case and a recovery notice? Check those decisions separately from the [sensor comparison](shadow.md). A service exercise compares an independent, caller-supplied expectation with recorded outcomes. It uses synthetic data in a disposable installation.
 
+To compare recorded responder pages with a proposed rule instead, [replay alarm grouping in shadow mode](alarm-grouping-shadow.md). Check each fault's detection time before counting duplicate pages.
+
 ## Run a controlled exercise
 
 1. Prepare the expected timeline before injecting faults. Use the service design, agreed responsibilities, customer permissions and an independent observation of the scenario. Keep the original file with the run record. The application cannot establish who wrote it or whether the observation was independent.
