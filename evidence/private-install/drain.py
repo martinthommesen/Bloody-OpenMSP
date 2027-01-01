@@ -48,11 +48,13 @@ def exercise(build, db, keys, event, finish):
             if finish:
                 active.sendall(b"\r\n")
                 read(active, b"ready\n", True)
-            lab.need(active.recv(1) == b"" and child.wait(timeout=10) == 0, STOP)
+            lab.need(active.recv(1) == b"", STOP)
             elapsed = monotonic() - start
-            lab.need(elapsed < 10 and (finish or elapsed >= 4.9), STOP)
+            if not finish:
+                lab.need(4.9 <= elapsed <= 5.5, STOP)
+            lab.need(child.wait(timeout=10) == 0, STOP)
             outcome = "answered and closed" if finish else "unfinished request closed"
-            print(f"{event.name} {outcome} in {elapsed:.3f} seconds")
+            print(f"{event.name} {outcome} in {elapsed:.3f} seconds, process exited zero")
     finally:
         if child.poll() is None:
             child.kill()

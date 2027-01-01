@@ -134,10 +134,12 @@ python3 -I -B evidence/private-install/drain.py "$lab" \
 The exercise signals only its own child. It starts a readiness request
 and waits for a response on another connection before each signal. Require
 the idle connection to close and the pending request to return 200 and
-close for both signals. In the final trial the unfinished request must
-end at the drain deadline. Require exit zero, three matching checkpoints
-and unchanged database bytes. On failure retain the lab and keys privately
-and investigate before returning to service.
+close for both signals. The final trial times the unfinished connection
+from signal to end of stream. It allows 4.9 to 5.5 seconds for the
+five-second drain, including local scheduling delay. After each connection
+closes, the exercise waits up to ten more seconds for exit zero. Require
+three matching checkpoints and unchanged database bytes. On failure
+retain the lab and keys privately and investigate before returning to service.
 
 ## Read the result
 
