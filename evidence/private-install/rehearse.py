@@ -151,7 +151,7 @@ def request(route, body=None, token=None, *, address=ADDRESS, expected=200):
         need(response.status == expected, STORE)
         data = response.read()
         if body is not None:
-            return json.loads(data)["work_item"]
+            return json.loads(data)
     finally:
         conn.close()
 
@@ -192,7 +192,7 @@ def serving(build, db, keys, address=ADDRESS, *, lose=False):
 
 
 def read_incident(keys, ticket):
-    item = request("GetWorkItem", {"id_or_display_key": "INC-1"}, key(keys, "river"))
+    item = request("GetWorkItem", {"id_or_display_key": "INC-1"}, key(keys, "river"))["work_item"]
     need(item["id"] == ticket and item["display_key"] == "INC-1" and item["tenant_id"] == "acme"
          and item["version"] == 2 and item["title"] == TITLE, STORE)
     return monotonic()
@@ -265,7 +265,7 @@ def install(parent, old):
     need(company["tenant"]["id"] == "acme", STORE)
     with serving(old, live, keys):
         item = request("CreateWorkItem", {"title": "Lost access", "kind": "TROUBLE_TICKET",
-                                         "idempotency_key": "first"}, key(keys, "river"))
+                                         "idempotency_key": "first"}, key(keys, "river"))["work_item"]
         ticket = str(UUID(item["id"]))
         need(item["display_key"] == "INC-1" and item["version"] == 1, STORE)
         request("UpdateWorkItem", {"work_item_id": ticket, "expected_version": 1, "title": TITLE}, key(keys, "ada"))
@@ -280,12 +280,16 @@ def exercise_application(build, db, keys, ticket):
     with serving(build, db, keys, STANDBY):
         with serving(build, db, keys, lose=True):
             accepted = request("UpdateWorkItem", edit, key(keys, "ada"))
-            need((accepted["id"], accepted["version"], accepted["title"]) == (ticket, 3, title), STORE)
+            item = accepted["work_item"]
+            need((item["id"], item["version"], item["title"]) == (ticket, 3, title), STORE)
+            position, seal = accepted["consistency"], accepted["audit_seal"]
+            need(position["store_epoch_id"] and position["jetstream_seq"] == seal["tenant_seq"] > 0
+                 and hex64(seal["entry_hash_sha256"]), STORE)
             last = monotonic()
         replay = request("UpdateWorkItem", edit, key(keys, "ada"), address=STANDBY)
         need(replay == accepted, STORE)
         matched = monotonic()
-        latest = request("GetWorkItem", {"id_or_display_key": "INC-1"}, key(keys, "river"), address=STANDBY)
+        latest = request("GetWorkItem", {"id_or_display_key": "INC-1"}, key(keys, "river"), address=STANDBY)["work_item"]
         need((latest["id"], latest["version"], latest["title"]) == (ticket, 3, title), STORE)
     after = build.store(db, keys, "verify-store")
     need(after["receipts"] == before["receipts"] + 1 and after["snapshot_id"] != before["snapshot_id"], STORE)
@@ -294,11 +298,12 @@ def exercise_application(build, db, keys, ticket):
     build.verify(restored, keys, after["snapshot_id"])
     with serving(build, restored, keys):
         replayed = request("UpdateWorkItem", edit, key(keys, "ada"))
-        recovered = request("GetWorkItem", {"id_or_display_key": "INC-1"}, key(keys, "river"))
+        recovered = request("GetWorkItem", {"id_or_display_key": "INC-1"}, key(keys, "river"))["work_item"]
         need(replayed == accepted and (recovered["id"], recovered["version"], recovered["title"]) == (ticket, 3, title),
              STORE)
     need(closed(restored) == changed and closed(db) == changed, STORE)
-    return {"accepted_revision": accepted["version"], "restored_revision": recovered["version"],
+    return {"accepted_revision": item["version"], "restored_revision": recovered["version"],
+            "edit_sequence": seal["tenant_seq"], "edit_hash": seal["entry_hash_sha256"],
             "additional_receipts": after["receipts"] - before["receipts"], "snapshot_id": after["snapshot_id"],
             "accepted_to_matching_replay_seconds": round(matched - last, 3)}
 
@@ -381,7 +386,8 @@ def exercise_workers(build, db, keys):
                 step = journal["steps"][0]
                 receipt = step["receipt"]
                 need(step["work_item_id"] == identity and step["direction"] == "apply" and step["phase"] == "published"
-                     and receipt["outcome"] == "applied" and receipt["operation_id"] == step["operation_id"], WORKER)
+                     and receipt["outcome"] == "applied" and receipt["operation_id"] == step["operation_id"]
+                     and receipt["reference"] == step["target_cfs_uri"], WORKER)
                 results[display] = (item["version"], step["actor"], step["operation_id"], step["version"])
             else:
                 need(item["version"] == 1 and not journal["steps"], WORKER)
