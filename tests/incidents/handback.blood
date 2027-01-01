@@ -1,0 +1,157 @@
+namespace openmsp
+
+priv fn reviewed_handback(mut t: Tx,queue: Doc,site: str,data: Doc) -> Doc fails { Fault } {
+    let q = run_resume(queue,site,data)
+    q.set("handback_digest",queue.child("active").text("selection_digest"))
+    q.merge(commit_test(mut t,.ReviewIncidentQueueImport,data)?.child("review"),"selection_digest")
+    q.number("site_version",t.get("site",site)?.num("version"))
+    q.set("reason","Same export and service desk after the staffing change")
+    q
+}
+
+priv fn rename_reviewed_team(mut t: Tx,data: Doc) fails { Fault } {
+    let review = commit_test(mut t,.ReviewIncidentQueueImport,data)?.child("review")
+    let team = review.items("teams")[0]
+    let change = queue_team()
+    change.set("team_id",team.text("team_id"))
+    change.number("expected_version",team.num("team_version"))
+    change.set("display_name","Evening desk")
+    let _ = commit_test(mut t,.UpsertTeam,change)?
+}
+
+test "return the exact import after a team review without substituting a ticket or standby team" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = import_export()?
+        let standby = queue_team()
+        standby.set("slug","backup")
+        let saved = commit_test(mut t,.UpsertTeam,standby)?.child("team")
+        include_standby(mut data,"backup")
+        let site = run_setup(mut t,data)?
+        let queue = run_read(mut t)?
+        let stale = run_resume(queue,site,data)
+        rename_reviewed_team(mut t,data)?
+        assert refused_command(mut t,.ResumeIncidentQueueSource,stale,409)
+        let exact = reviewed_handback(mut t,queue,site,data)?
+        assert exact.text("handback_digest") != exact.text("selection_digest")
+        let wrong = exact.clone()
+        wrong.set("handback_digest",exact.text("selection_digest"))
+        let missing = exact.clone()
+        missing.remove("reason")
+        let changed = reviewed_handback(mut t,queue,site,run_edit(data,2))?
+        let same_revision = data.clone()
+        same_revision.set("csv",data.text("csv").replace(",1,front",",4,front"))
+        let altered = reviewed_handback(mut t,queue,site,same_revision)?
+        let mixed = exact.clone()
+        mixed.number("position",0)
+        mixed.set("prior_digest",exact.text("handback_digest"))
+        let unready = exact.clone()
+        unready.toggle("source_ready",false)
+        assert refused_command(mut t,.ResumeIncidentQueueSource,altered,409)
+        assert refused_command(mut t,.ResumeIncidentQueueSource,mixed,400)
+        assert refused_command(mut t,.ResumeIncidentQueueSource,unready,409)
+        assert refused_command(mut t,.ResumeIncidentQueueSource,wrong,409)
+        assert refused_command(mut t,.ResumeIncidentQueueSource,missing,400)
+        assert refused_command(mut t,.ResumeIncidentQueueSource,changed,409)
+        let replaced = t.clone()
+        let release = field("team_id",saved.text("id"))
+        release.number("expected_version",saved.num("version"))
+        let _ = commit_test(mut replaced,.DeleteTeam,release)?
+        let other = commit_test(mut replaced,.UpsertTeam,standby)?.child("team")
+        assert other.text("id") != saved.text("id")
+        let substitution = reviewed_handback(mut replaced,queue,site,data)?
+        assert refused_command(mut replaced,.ResumeIncidentQueueSource,substitution,409)
+        let receipt = commit_test(mut t,.ResumeIncidentQueueSource,exact)?
+        assert visible_import_output(receipt)
+        let mark = receipt.child("progress").child("handback")
+        assert mark.text("actor") == t.who.actor && mark.text("handback_digest") == stale.text("selection_digest")
+        assert mark.text("reason") == exact.text("reason") && mark.num("cutover_seq") == exact.num("cutover_seq")
+        assert run_matches(mut t,queue,"source",0,0)?
+        let before = std.json.encode(t.data)
+        t.data = std.json.decode<Partition>(before) ?? fail conflict("reopen")
+        assert commit_test(mut t,.ResumeIncidentQueueSource,exact)?.ordered() == receipt.ordered()
+        assert std.json.encode(t.data) == before
+        let resumed = run_read(mut t)?
+        assert resumed.child("run").flag("teams_current")
+        assert resumed.only("bindings").ordered() == queue.only("bindings").ordered()
+        let stale_retry = exact.clone()
+        stale_retry.set("idempotency_key","another-return")
+        assert refused_command(mut t,.ResumeIncidentQueueSource,stale_retry,409)
+        let roundtrip = t.clone()
+        let freeze = run_position(resumed,site,0,"refreeze")
+        freeze.merge(exact,"selection_digest")
+        let _ = commit_test(mut roundtrip,.FreezeIncidentQueue,freeze)?
+        let frozen = run_read(mut roundtrip)?
+        let transfer = run_position(frozen,site,0,"retransfer")
+        transfer.merge(exact,"selection_digest $IMPORT_FIELDS")
+        let _ = commit_test(mut roundtrip,.TransferIncidentQueue,transfer)?
+        assert run_matches(mut roundtrip,queue,"openmsp",0,0)?
+        let local = run_read(mut roundtrip)?
+        assert local.child("active").text("selection_digest") == exact.text("selection_digest")
+        assert refused_command(mut roundtrip,.ResumeIncidentQueueSource,stale_retry,409)
+        let _ = commit_test(mut roundtrip,.ResumeIncidentQueueSource,run_resume(local,site,data))?
+        assert run_matches(mut roundtrip,queue,"source",0,0)?
+        let _ = inspect_partition(roundtrip)?
+        let edit = run_record(mut t,resumed,site,run_edit(data,2),1)?
+        let _ = commit_test(mut t,.RecordIncidentQueueUpdate,edit)?
+        let _ = inspect_partition(t)?
+    }
+}
+
+test "an active site revision permits only a reviewed return after cutover while local replies hold it" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = import_export()?
+        let site = run_setup(mut t,data)?
+        let original = run_read(mut t)?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(original,site,data))?
+        let source = run_read(mut t)?
+        let next = run_edit(data,2)
+        let update = run_record(mut t,source,site,next,1)?
+        let _ = commit_test(mut t,.RecordIncidentQueueUpdate,update)?
+        let pending = run_read(mut t)?
+        let _ = commit_test(mut t,.DeliverIncidentQueueUpdate,run_position(pending,site,1,"deliver"))?
+        let ready = run_read(mut t)?
+        let _ = commit_test(mut t,.FreezeIncidentQueue,run_position(ready,site,1,"freeze"))?
+        let frozen = run_read(mut t)?
+        let transfer = run_position(frozen,site,1,"transfer")
+        transfer.merge(next,IMPORT_FIELDS)
+        let _ = commit_test(mut t,.TransferIncidentQueue,transfer)?
+        let local = run_read(mut t)?
+        let premature = reviewed_handback(mut t,local,site,next)?
+        assert refused_command(mut t,.ResumeIncidentQueueSource,premature,409)
+        change_site_status(mut t,site,"SUSPENDED",1)?
+        assert refused_command(mut t,.ResumeIncidentQueueSource,premature,403)
+        change_site_status(mut t,site,"ACTIVE",2)?
+        let exact = reviewed_handback(mut t,local,site,next)?
+        let unchecked = run_resume(local,site,next)
+        unchecked.number("site_version",3)
+        let cancel = source_recheck_input(mut t,local,site,next)?
+        let older = reviewed_handback(mut t,local,site,data)?
+        let wrong = exact.clone()
+        wrong.number("cutover_seq",original.child("active").num("cutover_seq"))
+        for refused in [premature,unchecked,cancel,older,wrong] {
+            assert refused_command(mut t,.ResumeIncidentQueueSource,refused,409)
+        }
+        let operator = t.clone()
+        operator.who.role = .Operator
+        assert refused_command(mut operator,.ResumeIncidentQueueSource,exact,403)
+        let edited = t.clone()
+        let note = local.items("bindings")[0].only("work_item_id")
+        note.set("visibility","MSP_INTERNAL")
+        note.set("body_md","Local evidence after the review")
+        let _ = commit_test(mut edited,.AppendTimelineEntry,note)?
+        assert refused_command(mut edited,.ResumeIncidentQueueSource,exact,409)
+        assert run_old_link(mut edited)?.text("writer") == "openmsp"
+        assert run_read(mut edited)?.child("run").num("lag") == 1
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,exact)?
+        let returned = run_read(mut t)?
+        let run = returned.child("run")
+        assert run.flag("site_current") && run.num("site_version") == 3 && run.num("unresolved") == 0
+        assert run.child("handback").child("previous").num("site_version") == 1
+        assert run.child("last_reconciled").ordered() == local.child("run").child("last_reconciled").ordered()
+        assert run_matches(mut t,original,"source",1,0)?
+        let _ = inspect_partition(t)?
+    }
+}
+
