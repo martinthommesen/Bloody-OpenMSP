@@ -1,5 +1,12 @@
 namespace openmsp
 
+priv layer NoOutbound(calls: std.sync.Atomic<u64>): WorkerChannel {
+    fn submit(_peer: WorkerPeer,_method: http.Method,_headers: str,_body: str) -> http.Reply fails { Fault } {
+        let _ = calls.fetch_add(1,.Relaxed)
+        fail denied()
+    }
+}
+
 priv fn integration_connector(s: Server) needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
     provide { Web(s.clone()) } {
         let session = integration_session()?
@@ -59,5 +66,55 @@ test "connector forms bind revisions, validate worker destinations and preserve 
     provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
         std.sim.TapeCtrl.seed(821)
         integration_connector(integration_server()?)?
+    }
+}
+
+test "rejected connector edits preserve the saved binding revision and send no request" {
+    provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,
+        std.sim.SimTapeStore,std.sim.SimRandom,TestWorkerKeys } {
+        std.sim.TapeCtrl.seed(826)
+        let s = integration_server()?
+        let w = tool_fixture(s,worker_endpoint(),"")?
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        refused_binding_edits(s,calls)?
+        let wrong = w.clone()
+        wrong.profile.peers[0].path = "/unapproved"
+        assert measured_tool_cycle(wrong,ToolTransportCase {},calls)?.tool_calls == 0
+        assert calls.load(.Relaxed) == 0 && tool_status(s)?.text("status") == "READY"
+        let status = measured_tool_cycle(w,ToolTransportCase {},calls)?
+        assert status.tool_calls == 1 && calls.load(.Relaxed) == 1 && tool_status(s)?.text("status") == "SUCCEEDED"
+    }
+}
+
+priv fn refused_binding_edits(s: Server,calls: std.sync.Atomic<u64>)
+    needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    provide { Web(s.clone()),NoOutbound(calls) } {
+        let session = integration_session()?
+        let before = saved_binding(s)?
+        let id = before.require("id")?
+        let page = visit("$CONNECTIONS&id=$id",session).body_text()?
+        let settings = integration_form(page,"edit_binding")?
+        let original = std.json.encode(order_storage(s)?)
+        for bad_url in [true,false] {
+            let endpoint = if bad_url { "https://127.0.0.1/refused-marker" } else { "https://server.test:4533/tools" }
+            let secret = if bad_url { "openbao://tenants/acme/actions" } else { "refused-marker" }
+            let edit = field("connector_binding_id",id)
+            edit.number("expected_version",1)
+            edit.set("idempotency_key","refused-edit")
+            edit.set("secret_ref_uri",secret)
+            edit.set("config_payload_json",field("endpoint_url",endpoint).ordered())
+            let command = try test_owner(s,.UpdateConnectorBinding,edit)
+            assert command is .Err(e) && e.status == 400 && !e.message.contains("refused-marker")
+            let form = "$settings&catalog_keys=&inbound_hmac_ref=&endpoint_url="
+            std.url.encode_component(mut form,endpoint)
+            form.push("&secret_ref_uri=")
+            std.url.encode_component(mut form,secret)
+            let refused = integration_post(session,form)
+            assert refused.status == 400 && !refused.body_text()?.contains("refused-marker")
+            let unchanged = saved_binding(s)?
+            assert unchanged.ordered() == before.ordered() && unchanged.num("version") == 1
+            assert std.json.encode(order_storage(s)?) == original && calls.load(.Relaxed) == 0
+        }
     }
 }
