@@ -1,0 +1,111 @@
+namespace openmsp
+
+priv fn pending_selection(t: Tx,queue: Doc,run: Doc,input: Doc,update: Doc) -> QueueSelection fails { Fault } {
+    let selection = review_queue(t,input)?
+    if !selection.report.flag("reconciled") || selection.report.text("selection_digest") != update.text("selection_digest") {
+        fail conflict("The pending source copy or its resolved mapping changed.")
+    }
+    check_run_selection(queue,run,selection)?
+    selection
+}
+
+priv fn hold_queue_edit(t: Tx,q: Doc,mut run: Doc,incumbent: Doc,rows: Vec<Doc>) {
+    let hold = queue_boundary(t)
+    hold.merge(q,"position selection_digest")
+    hold.set("accepted_digest",incumbent.text("selection_digest"))
+    let proposed: Vec<Doc> = []
+    for row in rows { proposed.push(row.only("source_id revision source_state priority source_updated_at")) }
+    hold.put("proposed",proposed)
+    run.put("conflict",hold)
+}
+
+priv fn resolve_queue_conflict(t: Tx,q: Doc,mut run: Doc) fails { Fault } {
+    let hold = run.child("conflict")
+    if !run.has("conflict") || service_id_field(q,"selection_digest")? != hold.text("selection_digest") ||
+        q.read<u64>("position")? != hold.num("position") {
+        fail conflict("Select the exact conflicting edit to reject.")
+    }
+    let review = queue_boundary(t)
+    review.merge(hold,"position selection_digest accepted_digest")
+    review.set("reason",decision_reason(q)?)
+    run.put("rejected",review)
+    run.remove("conflict")
+}
+
+priv fn record_queue_update(t: Tx,q: Doc,mut queue: Doc,mut run: Doc) -> bool fails { Fault } {
+    if queue.text("writer") != "source" { fail conflict("The original desk cannot accept edits now.") }
+    let updates = run.read<Vec<Doc>>("updates")?
+    let position = q.read<u64>("position")?
+    if position == 0 || position > updates.len()+1 { fail conflict("Record the next source position without gaps.") }
+    let selection = queue_selection(q,t)?
+    check_run_selection(queue,run,selection)?
+    let rows = selection.report.items("accepted")
+    if position <= updates.len() {
+        let incumbent = updates[position-1]
+        if incumbent.text("selection_digest") == q.text("selection_digest") { return false }
+        hold_queue_edit(t,q,mut run,incumbent,rows)
+        return true
+    }
+    let pending = queue.items("pending")
+    if updates.len() >= 128 || pending.len() >= 8 { fail conflict("Drain the peer or finish this bounded run.") }
+    let previous: Vec<Doc> = []
+    let head = run.child("last_reconciled")
+    if pending.is_empty() {
+        for binding in queue.items("bindings") { previous.push(binding.child("source")) }
+    } else {
+        head = updates[updates.len()-1].clone()
+        let prior = pending_selection(t,queue,run,pending[pending.len()-1],head)?
+        let accepted = prior.report.items("accepted")
+        for i in 0..accepted.len() { previous.push(queue_source(accepted[i],prior.records[i])) }
+    }
+    let update = queue_boundary(t)
+    update.merge(q,"position selection_digest")
+    for i in 0..rows.len() {
+        let source = queue_source(rows[i],selection.records[i])
+        let before = previous[i]
+        if before.ordered() == source.ordered() { continue }
+        if source.num("revision") <= before.num("revision") {
+            hold_queue_edit(t,q,mut run,head,rows)
+            return true
+        }
+        if update.has("source_id") || source.num("revision")-before.num("revision") != 1 {
+            fail conflict("Supply exactly one next incident revision per source position.")
+        }
+        let _ = queue_delta(before,source)?
+        update.merge(source,"source_id revision source_updated_at")
+    }
+    if !update.has("source_id") { fail conflict("No new revision. Redeliver the original position instead.") }
+    pending.push(q.only(IMPORT_FIELDS))
+    if field("pending",pending).ordered().len() > 1048576 { fail conflict("Drain the pending exports before recording more.") }
+    updates.push(update)
+    queue.put("pending",pending)
+    run.put("updates",updates)
+    true
+}
+
+priv fn deliver_queue_update(mut t: Tx,q: Doc,mut queue: Doc,mut run: Doc) -> bool fails { Fault } {
+    let position = q.read<u64>("position")?
+    let updates = run.read<Vec<Doc>>("updates")?
+    if position == 0 || position > updates.len() { fail conflict("Unknown source position.") }
+    let update = updates[position-1]
+    if service_id_field(q,"selection_digest")? != update.text("selection_digest") {
+        fail conflict("The delivery does not match the original source edit.")
+    }
+    let confirmed = run.read<u64>("confirmed")?
+    if position <= confirmed { return false }
+    if position != confirmed+1 || !among(queue.text("writer"),"source frozen") {
+        fail conflict("Resume at the first unconfirmed source position.")
+    }
+    let pending = queue.read<Vec<Doc>>("pending")?
+    let input = pending.remove(0) ?? fail conflict("Missing source copy.")
+    let selection = pending_selection(t,queue,run,input,update)?
+    let summary = selection.report.only("selection_digest reconciliation archived verified_bytes")
+    apply_queue_export(mut t,mut queue,selection,mut summary)?
+    if summary.num("applied") != 1 { fail conflict("The incident revision no longer matches its predecessor.") }
+    summary.merge(update,"position source_id revision source_updated_at")
+    summary.put("reconciled",queue_boundary(t))
+    run.put("last_reconciled",summary)
+    run.number("confirmed",position)
+    queue.put("pending",pending)
+    true
+}

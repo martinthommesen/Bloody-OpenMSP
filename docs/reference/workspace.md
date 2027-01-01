@@ -36,11 +36,55 @@ Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
 Supply `tenant_id` and `queue_id` (`source/company/queue`). Read `queue.writer`, `version`, `checkpoint`, any pending `stage`, the `active` or `returned` transfer and `bindings`. Source history is read-only. Match `bindings[].source.files` to `attachment_ids` by position; use [ListAttachments](#listattachments) for authorized local files. Returned bindings are historical, not live file links. Pending bodies are never in the response.
 
+For an enrolled queue, `run` adds `site_id`, `site_version`, `site_current`, `source_ids`, the original cutover, `updates`, `source_position`, `confirmed`, `last_reconciled`, `lag`, `unresolved`, `local_edits`, any `conflict` and the last actor and boundary for each [parallel-run step](../incident-parallel.md). `active` is the last transfer to OpenMSP, not a claim that it still owns the queue. Read `writer` afresh.
+
 ## RollbackIncidentQueueImport
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
 Supply `tenant_id`, `queue_id`, `expected_version`, the **active** `selection_digest` and `source_ready: true`. Only an unchanged cutover can return to the original service. Removes this queue's local tickets and file bytes, retains the read-only source record and records `returned_by` and `returned_at`. No external writer is contacted or changed.
+
+## ResolveIncidentLink
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+Supply `source_link` as `source/company/queue/source-id`. For an active visible ticket, `incident` identifies the canonical work ID, display key, source number and ID, reconciled revision, current work version and `writer`. `write_at` is the source link or local work ID. It is absent while frozen.
+
+## ResumeIncidentQueueSource
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Start a [parallel run](../incident-parallel.md) or return an unchanged queue. Supply the complete reviewed source export, `source_ready: true`, `source_ids` in binding order and the active digest. All six parallel writes require `tenant_id`, `queue_id`, `expected_version`, `cutover_seq` from `active`, `site_id`, `site_version`, `selection_digest` and `idempotency_key`. Site membership, the active import and local work must match. The original desk now writes; existing OpenMSP tickets become read-only. Import staging, confirmation and rollback no longer apply to this queue.
+
+## RecordIncidentQueueUpdate
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+On the source side, supply the [parallel controls](#resumeincidentqueuesource), next one-based `position`, complete later export and its reviewed digest. Change exactly one incident by one revision. The encrypted offline peer keeps the export until delivery. A competing edit can return `progress.conflict` instead of advancing: stop and review. A repeated position with identical content returns `duplicate: true`.
+
+## DeliverIncidentQueueUpdate
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Use the [parallel controls](#resumeincidentqueuesource) with `position` and digest from `run.updates`. Only `confirmed + 1` can advance the read-only copy. A gap or wrong digest fails without advancing. Redelivery of an already applied position returns `duplicate: true` without reapplying it. A retry with the same key and body returns its original receipt.
+
+## ResolveIncidentQueueConflict
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+After inspection, reject a competing edit using the [parallel controls](#resumeincidentqueuesource), the `position` and `selection_digest` of `run.conflict`, and a one-line `reason`. This retains the accepted record. Read `run.rejected` for the review decision. Submit any correction as a new revision, not a rewritten update.
+
+## FreezeIncidentQueue
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Supply the [parallel controls](#resumeincidentqueuesource), latest source `position` and its digest (position zero uses the active digest). `writer: frozen` blocks ordinary edits on both sides while the remaining confirmed deliveries drain. A conflict blocks the freeze.
+
+## TransferIncidentQueue
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Submit the [parallel controls](#resumeincidentqueuesource), complete final export, frozen `position` and digest after all updates are confirmed. Rechecks totals, evidence, membership and local versions before changing `writer` to `openmsp` and recording a new `active.cutover_seq`. Use the new boundary for a possible return.
 
 ## PreviewProblemLink
 
