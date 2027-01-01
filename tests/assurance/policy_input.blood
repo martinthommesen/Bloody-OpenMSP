@@ -1,0 +1,200 @@
+namespace openmsp
+
+/// For a pair of commands that share review_token, use a known-good
+/// proposal to isolate input errors from a missing token or request key.
+/// On refusal the corrected write must succeed with that very key.
+priv fn reviewed_input_case(mut t: Tx,preview: Operation,submit: Operation,
+    proposed: Doc,corrected: Doc,status: u64,reload: bool) -> (Doc,Doc) fails { Fault } {
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let valid = if status == 200 { proposed.clone() } else { corrected.clone() }
+    let reviewed = commit_test(mut t,preview,valid)?
+    if before != std.json.encode(t.data) || directory != std.json.encode(t.directory) {
+        fail conflict("preview published a change")
+    }
+    let token = reviewed.require("review_token")?
+    if reload { t.data = std.json.decode<Partition>(before) ?? fail conflict("cannot reload proposal") }
+    let key = "review-input-${t.seq()}"
+    if status != 200 {
+        let bad = proposed.clone()
+        if !refused_command(mut t,preview,bad,status) { fail conflict("preview accepted invalid input") }
+        bad.set("review_token",token)
+        bad.set("idempotency_key",key)
+        if !refused_command(mut t,submit,bad,status) { fail conflict("confirmation differed from preview") }
+    }
+    valid.set("review_token",token)
+    valid.set("idempotency_key",key)
+    let saved = commit_test(mut t,submit,valid)?
+    let after = std.json.encode(t.data)
+    if after == before || commit_test(mut t,submit,valid)?.ordered() != saved.ordered() ||
+        after != std.json.encode(t.data) || directory != std.json.encode(t.directory) {
+        fail conflict("reviewed change did not commit once")
+    }
+    (reviewed.read<Doc>("review")?,saved)
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PolicyInput {
+    Omitted, Off, On, Null, Text, Unknown, MissingAction, MissingPolicy, MissingReason,
+    MissingEnable, TextEnable, MissingRevision, TextRevision, NullRevision, Stale,
+    MissingResponse, StaleResponse, MissingHandover, StaleHandover, Extra
+}
+
+priv fn action_policy_example(input: Doc,shape: PolicyInput) -> (Doc,u64) {
+    let q = input.clone()
+    let policy = q.child("policy")
+    match shape {
+        .Omitted => policy.remove("include_impairment")
+        .Off => policy.toggle("include_impairment",false)
+        .On => policy.toggle("include_impairment",true)
+        .Null => policy.put("include_impairment",std.json.Value.Null)
+        .Text => policy.set("include_impairment","false")
+        .Unknown => policy.toggle("include_impairments",false)
+        .MissingAction => policy.remove("create_cases")
+        .MissingPolicy => q.remove("policy")
+        .MissingReason => q.remove("reason")
+        .MissingEnable => q.remove("enabled")
+        .TextEnable => q.set("enabled","false")
+        .MissingRevision => q.remove("expected_version")
+        .TextRevision => q.set("expected_version","0")
+        .NullRevision => q.put("expected_version",std.json.Value.Null)
+        .Stale => q.number("expected_version",1)
+        .MissingResponse => q.remove("response_version")
+        .StaleResponse => q.number("response_version",0)
+        .MissingHandover => q.remove("handover_version")
+        .StaleHandover => q.number("handover_version",0)
+        .Extra => q.toggle("include_impairment",true)
+    }
+    if shape != .MissingPolicy { q.put("policy",policy) }
+    let status: u64 = match shape {
+        .Omitted | .Off | .On => 200
+        .Stale | .StaleResponse | .StaleHandover => 409
+        _ => 400
+    }
+    (q,status)
+}
+
+priv fn check_policy_example(shape: PolicyInput,reload: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let d = supported_delivery(mut t)?
+    let valid = action_configuration(d.item)
+    valid.set("tenant_id",t.tenant)
+    let (proposed,status) = action_policy_example(valid,shape)
+    let (review,saved) = reviewed_input_case(mut t,.PreviewServiceActionPolicy,.SetServiceActionPolicy,
+        proposed,valid,status,reload)?
+    let plan = review.read<Doc>("settings")?
+    let actual = saved.read<Doc>("settings")?
+    let stored = t.get("service_action_policy",d.item.service.require("id")?)?
+    let expected = valid.child("policy")
+    expected.toggle("include_impairment",shape == .On)
+    expected.toggle("require_subscription",false)
+    for row in [plan,actual,stored] {
+        if row.read<u64>("version")? != 1 || !row.read<bool>("enabled")? ||
+            row.read<Doc>("policy")?.ordered() != expected.ordered() { return false }
+    }
+    t.all("action_policy_revision").len() == 1
+}
+
+test "only an explicit true enables an impairment response and omission reviews like false" {
+    let t = trial_tx()
+    let d = performance_delivery(mut t)?
+    let valid = action_configuration(d.item)
+    let off = scoped_call(mut t,"PreviewServiceActionPolicy",valid)?
+    for shape in [PolicyInput.Omitted,.Off,.On] {
+        let trial = t.clone()
+        let (q,_) = action_policy_example(valid,shape)
+        let preview = scoped_call(mut trial,"PreviewServiceActionPolicy",q)?
+        assert (preview.ordered() == off.ordered()) == (shape != .On)
+        q.set("review_token",preview.require("review_token")?)
+        let _ = scoped_call(mut trial,"SetServiceActionPolicy",q)?
+        let _ = case_reading(mut trial,d.item,true,150)?
+        assert map_status(mut trial,d.item.service,0)?.text("status") == "IMPAIRED"
+        let expected: u64 = if shape == .On { 1 } else { 0 }
+        assert service_cases(mut trial,d.item)?.len() == expected && service_notices(mut trial,d.item)?.len() == expected
+    }
+}
+
+test "workspace policy controls and JSON produce the same review and disable excludes enable-only fields" {
+    let t = trial_tx()
+    let d = supported_delivery(mut t)?
+    let valid = action_configuration(d.item)
+    let form = valid.only("site_id service_id reason")
+    form.set("expected_version","0")
+    form.set("response_version","1")
+    form.set("handover_version","2")
+    form.set("duty","repair")
+    form.set("outage_priority","2")
+    form.set("impairment_priority","3")
+    form.set("create_cases","on")
+    form.set("publish_notices","on")
+    for shape in [PolicyInput.Omitted,.Off,.On] {
+        let (q,_) = action_policy_example(valid,shape)
+        if shape == .On { form.set("include_impairment","on") }
+        let mapped = setup_input(form,.ReviewPolicy,.Actions)?
+        let rpc = scoped_call(mut t,"PreviewServiceActionPolicy",q)?
+        assert scoped_call(mut t,"PreviewServiceActionPolicy",mapped)?.ordered() == rpc.ordered()
+    }
+    form.set("include_impairment","false")
+    assert (try setup_input(form,.ReviewPolicy,.Actions)) is .Err(e) && e.status == 400
+    let _ = apply_reviewed_policy(mut t,valid)?
+    let stop = valid.only("site_id service_id reason")
+    stop.toggle("enabled",false)
+    stop.number("expected_version",1)
+    stop.set("tenant_id",t.tenant)
+    for key in ["policy","response_version","handover_version"] {
+        let trial = t.clone()
+        let mixed = stop.clone()
+        mixed.put(key,std.json.Value.Null)
+        let (review,saved) = reviewed_input_case(mut trial,.PreviewServiceActionPolicy,.SetServiceActionPolicy,
+            mixed,stop,400,true)?
+        for row in [review.read<Doc>("settings")?,saved.read<Doc>("settings")?] {
+            assert !row.read<bool>("enabled")? && row.read<u64>("version")? == 2
+            assert !row.has("policy") && !row.has("handover_version") && !row.has("response_version")
+        }
+    }
+}
+
+test "policy RPC rejects malformed or stale edits without spending the key and reopens the confirmed version" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("policy-contract")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("company.db")?)?
+        let t = trial_tx()
+        t.secret = s.secret.clone()
+        let d = supported_delivery(mut t)?
+        save_office_company(s,t)?
+        let valid = action_configuration(d.item)
+        valid.set("tenant_id","acme")
+        let original = std.sys.Fs.read(s.path)?
+        let saved = provide { std.sim.SimClockStore,std.sim.SimClock,Web(s) } {
+            std.sim.ClockCtrl.set_wall_base((t.now * 1000000000u64).to_i64())
+            let (omit,_) = action_policy_example(valid,.Omitted)
+            let review = exchange(http.TestReq.post("/rpc/PreviewServiceActionPolicy").json(omit),200).json<Doc>()?
+            let token = review.require("review_token")?
+            for shape in [PolicyInput.Null,.Text,.MissingEnable,.MissingRevision,.Stale] {
+                let (q,status) = action_policy_example(valid,shape)
+                let code: u16 = if status == 409 { 409 } else { 400 }
+                let _ = exchange(http.TestReq.post("/rpc/PreviewServiceActionPolicy").json(q),code)
+                q.set("review_token",token)
+                q.set("idempotency_key","first-policy")
+                let _ = exchange(http.TestReq.post("/rpc/SetServiceActionPolicy").json(q),code)
+                assert std.sys.Fs.read(s.path)? == original
+            }
+            valid.set("review_token",token)
+            valid.set("idempotency_key","first-policy")
+            exchange(http.TestReq.post("/rpc/SetServiceActionPolicy").json(valid),200).json<Doc>()?
+        }
+        let published = std.sys.Fs.read(s.path)?
+        assert published != original
+        let settings = saved.read<Doc>("settings")?
+        assert settings.read<u64>("version")? == 1 && !settings.read<Doc>("policy")?.read<bool>("include_impairment")?
+        let store = reopen_segment_fixture(s.path,.Complete)?
+        assert store.get("service_action_policy",valid.require("service_id")?)?.ordered() == settings.ordered()
+        provide { std.sim.SimClockStore,std.sim.SimClock,Web(s) } {
+            std.sim.ClockCtrl.set_wall_base((t.now * 1000000000u64).to_i64())
+            let replay = exchange(http.TestReq.post("/rpc/SetServiceActionPolicy").json(valid),200).json<Doc>()?
+            assert replay.ordered() == saved.ordered()
+        }
+        assert std.sys.Fs.read(s.path)? == published
+    }
+}
