@@ -27,6 +27,17 @@ priv fn session_cookie(handle: str, ttl: u64) -> str fails { Fault } {
     http.Cookie.format(SESSION_NAME,handle,.{ same_site: .Strict, max_age: .Some(ttl) }) ?? fail conflict("session cookie unavailable")
 }
 
+priv fn end_company_session(sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,handle: str,version: str,problem: Fault)
+    -> http.Response fails { Fault } {
+    std.sync.Shared.with_mutex<SessionBook,()>(sessions, |mut book: SessionBook| { withdraw_session(mut book,handle) })
+    failure_page(problem,version).with_header("Set-Cookie",session_cookie("",0)?)
+}
+
+priv fn screen_parameters(endpoint: WebEndpoint,req: http.Request) -> Doc fails { Fault } {
+    if endpoint != .ShowScreen { return Doc {} }
+    query_params(std.text.from_utf8_slice(req.query()) ?? fail invalid("Invalid query."))?
+}
+
 priv fn workspace_request(s: Server, sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,
     logins: std.sync.Shared<std.sync.Mutex<LoginBook>>,endpoint: WebEndpoint,req: http.Request,version: str) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Fault } {
     let settings = s.workspace
@@ -41,13 +52,15 @@ priv fn workspace_request(s: Server, sessions: std.sync.Shared<std.sync.Mutex<Se
     let row = std.sync.Shared.with_mutex<SessionBook,Option<Session>>(sessions, |mut book: SessionBook| {
         find_session(book,handle,now)
     }) ?? return if file_form || endpoint == .Download { http.Response.status(401) } else { login_prompt(s,logins,req,version)? }
-    if row.who.role == .Operator && endpoint != .SignOut {
+    // Only defer the grant check when the request can reach the ticket
+    // snapshot. A revoked session still ends before a query or scope error.
+    let query = try screen_parameters(endpoint,req)
+    let ticket = endpoint == .ShowScreen && (req.param(0) ?? "") == destination(.Detail).path &&
+        query is .Ok(fields) && (try workspace_scope(row.who,fields,.Detail)).is_ok()
+    if row.who.role == .Operator && endpoint != .SignOut && !ticket {
         let directory = sign_in_directory(s.path,s.secret)?
         check_company_session(directory,row.who,row.company_session,wall_seconds()) catch {
-            problem => {
-                std.sync.Shared.with_mutex<SessionBook,()>(sessions, |mut book: SessionBook| { withdraw_session(mut book,handle) })
-                return failure_page(problem,version).with_header("Set-Cookie",session_cookie("",0)?)
-            }
+            problem => return end_company_session(sessions,handle,version,problem)?
         }
     }
     if endpoint == .Download { return object_request(s,row.who,req,row.company_session)? }
@@ -61,7 +74,7 @@ priv fn workspace_request(s: Server, sessions: std.sync.Shared<std.sync.Mutex<Se
             return redirect("/").with_header("Set-Cookie",session_cookie("",0)?)
         }
         form
-    } else { query_params(std.text.from_utf8_slice(req.query()) ?? fail invalid("Invalid query."))? }
+    } else { query? }
     let page = choose_screen(if file_form { destination(.Detail).path } else { req.param(0) ?? "" },row.who)?
     let tenant = workspace_scope(row.who,input,page)?
     let appearance = read_preferences(req.header("cookie") ?? "")
@@ -72,18 +85,24 @@ priv fn workspace_request(s: Server, sessions: std.sync.Shared<std.sync.Mutex<Se
         renderer:workspace_renderer(settings.demo,endpoint,row.who.role,page,input),
         csrf:row.csrf.clone(), action_key, query:input, page,style_version:version.clone()
     }
-    if row.company_session is .Some(active) {
+    let action = screen_action(endpoint,page,ctx.query.has("download"))?
+    let response = if row.company_session is .Some(active) {
         provide { CompanyQueries(s,active),SessionSeals(s.secret) } {
-            return session_screen(s,mut ctx,endpoint)?
+            try session_screen(s,mut ctx,action)
         }
+    } else {
+        provide { SessionQueries(s,row.who),SessionSeals(s.secret) } { try session_screen(s,mut ctx,action) }
     }
-    provide { SessionQueries(s,row.who),SessionSeals(s.secret) } { session_screen(s,mut ctx,endpoint)? }
+    if response is .Err(problem) && problem.code == "company_session_ended" {
+        return end_company_session(sessions,handle,version,problem)?
+    }
+    response?
 }
 
-priv fn session_screen(s: Server,mut ctx: ViewContext,endpoint: WebEndpoint) -> http.Response
+priv fn session_screen(s: Server,mut ctx: ViewContext,action: ScreenAction) -> http.Response
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random,WorkspaceQueries,ReviewSeals } fails { Fault } {
-    load_organization(mut ctx)?
-    screen_response(s,ctx,screen_action(endpoint,ctx.page,ctx.query.has("download"))?)?
+    if ctx.page != .Detail || action != .Render { load_organization(mut ctx)? }
+    screen_response(s,ctx,action)?
 }
 
 priv fn workspace_http(s: Server, sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,
