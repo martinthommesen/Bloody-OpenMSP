@@ -123,6 +123,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Changed
 
+- **Installed release checks.** The Linux trial now records the staged executable, native dependencies, store refusals and recovery after restarting the PostgreSQL peer. ([#652](https://github.com/martinthommesen/Bloody-OpenMSP/issues/652))
 - **Execution traces.** Operators can resume a trace in 16-step pages. Each execution now limits worker evidence to 1,024 frames and 1 MiB, with separate recovery space. Keep existing stores on their matching builds and use a fresh path and key for this indexed layout. ([#613](https://github.com/martinthommesen/Bloody-OpenMSP/issues/613))
 - **Work item files.** Uploads reserve space against work item and company limits. Follow the file links to browse eight at a time. The new [file index](docs/attachments.md#store-compatibility) requires a matching store. ([#612](https://github.com/martinthommesen/Bloody-OpenMSP/issues/612))
 - **Service decision queue.** Overdue actions appear first across all matching decisions. The review page explains who can act, the deadline and what is holding up the decision. ([#630](https://github.com/martinthommesen/Bloody-OpenMSP/issues/630))
