@@ -62,6 +62,10 @@ blood test tests/state/record_read_admission.blood --engine native
 
 Require exhaustive `Proved` with 1024 states and 20480 generated edges.
 
+## Recover an incident
+
+Use the [incident drill](record-incident.md) for a keyed resolution, independent public reply and receipt reconciliation after losing the commit response. The dedicated `incident`, `incident-16` and `incident-64` arguments select new disposable databases. They do not run an alarm import, paired timing or logical restore.
+
 ## Check provider directory reads
 
 Use the separate [directory trial](record-directory.md) to check populated query plans, the exact settings size boundary, concurrent edits and restart. The `directory` argument selects a fresh disposable database and excludes alarms, paired timing and logical restore.
