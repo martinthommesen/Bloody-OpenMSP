@@ -1,5 +1,90 @@
 namespace openmsp
 
+priv fn business_first_commit(config: openmsp.postgres.Config,c: BusinessCase)
+    needs { openmsp.postgres.Pg,openmsp.postgres.CommitResponsePg,std.sys.Env,std.sys.Fs,
+        std.sys.Clock,std.sys.Poll,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    business_rollback(config,c)?
+    let writer = openmsp.postgres.connect(config)?
+    let staged = try {
+        openmsp.postgres.start(mut writer)?
+        process_business(mut writer,STORE_TEST_KEY,c.who,c.op,c.q,.Submit)?
+    } catch {
+        e => { openmsp.postgres.close(move writer)?; fail e }
+    }
+    if staged.ordered() != c.reply.ordered() {
+        openmsp.postgres.close(move writer)?
+        fail conflict("first registration differs from v25")
+    }
+    let fault = record_problem(openmsp.postgres.lose_incident_commit(move writer)?)
+    assert fault.status == 503 && fault.code == "commit_unknown"
+}
+
+priv fn business_first_readback(config: openmsp.postgres.Config,expected: Doc,reopen: bool)
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    select_record_company(mut db,STORE_TEST_KEY,"west",true,BUSINESS_SCHEMA)?
+    let p = record_position(mut db,STORE_TEST_KEY,"west",false)?
+    let data = restore_record_partition(mut db,STORE_TEST_KEY,"west")?
+    let site = expected.child("site")
+    assert p.first == expected.child("audit_seal").require("entry_hash_sha256")?
+    assert data.get("site",site.require("id")?)?.ordered() == site.ordered()
+    if reopen {
+        assert p.generation == 7 && data.all("site").len() == 5
+    } else {
+        assert p.generation == 2 && p.sequence == 1 && p.rows == 1 && p.receipts == 1
+    }
+    openmsp.postgres.commit(mut db)?
+}
+
+priv fn business_first_registration(config: openmsp.postgres.Config,path: str,reopen: bool)
+    needs { openmsp.postgres.Pg,openmsp.postgres.CommitResponsePg,std.sys.Env,std.sys.Fs,
+        std.sys.Clock,std.sys.Poll,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let owner = business_owner()
+    let q = business_first_site()
+    let initial = inspect_store(path,STORE_TEST_KEY,"")?
+    assert initial.partitions == 2
+    let untouched = postgres_incident_snapshot(config,STORE_TEST_KEY)?
+    let absent = q.clone()
+    absent.set("tenant_id","absent")
+    assert (try run_command(path,STORE_TEST_KEY,owner,.RegisterSite,absent)) is .Err(e) && e.status == 404
+    assert (try run_business(config,STORE_TEST_KEY,owner,.RegisterSite,absent)) is .Err(e) && e.status == 404
+    if !reopen {
+        let rows = incident_census(config,STORE_TEST_KEY,"west")?
+        assert rows.len() == 2 && rows[0][0] == "position" && rows[0][2] == "1"
+        assert rows[1][0] == "selection" && rows[1][2] == "0"
+        for intent in [IncidentIntent.Observe,IncidentIntent.Replay] {
+            let held = try run_business(config,STORE_TEST_KEY,owner,.RegisterSite,q,intent)
+            assert held is .Err(e) && e.code == "commit_unknown"
+        }
+    }
+    assert inspect_store(path,STORE_TEST_KEY,"")? == initial && postgres_incident_snapshot(config,STORE_TEST_KEY)? == untouched
+    let expected = run_command(path,STORE_TEST_KEY,owner,.RegisterSite,q)?
+    assert expected.child("site").text("tenant_id") == "west" && expected.child("site").num("version") == 1
+    let saved = inspect_store(path,STORE_TEST_KEY,"")?
+    assert saved.partitions == 3 && saved.journal_entries == initial.journal_entries+1 && saved.receipts == initial.receipts+1
+    if !reopen {
+        let first = BusinessCase { who:owner.clone(),op:.RegisterSite,q:q.clone(),reply:expected.clone(),refusal:0 }
+        business_first_commit(config,first)?
+    }
+    let before = postgres_incident_snapshot(config,STORE_TEST_KEY)?
+    // Reconcile the unknown commit on fresh sessions before any ordinary retry.
+    for intent in [IncidentIntent.Observe,IncidentIntent.Replay,IncidentIntent.Submit] {
+        assert run_business(config,STORE_TEST_KEY,owner,.RegisterSite,q,intent)?.ordered() == expected.ordered()
+    }
+    business_first_readback(config,expected,reopen)?
+    assert run_command(path,STORE_TEST_KEY,owner,.RegisterSite,q)?.ordered() == expected.ordered()
+    let changed = q.clone()
+    changed.set("name","Other site")
+    assert (try run_command(path,STORE_TEST_KEY,owner,.RegisterSite,changed)) is .Err(e) && e.status == 409
+    assert (try run_business(config,STORE_TEST_KEY,owner,.RegisterSite,changed)) is .Err(e) && e.status == 409
+    assert inspect_store(path,STORE_TEST_KEY,"")? == saved && postgres_incident_snapshot(config,STORE_TEST_KEY)? == before
+}
+
 priv fn business_west(path: str,area: BusinessArea) -> BusinessCase
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
     let id = std.text.lower(business_name(area))
@@ -20,6 +105,25 @@ priv fn business_step(config: openmsp.postgres.Config,c: BusinessCase,mut m: Bus
     openmsp.postgres.start(mut db,!c.op.route().writes())?
     measure_business(mut db,c,mut m,before)?
     if c.refusal == 0 { openmsp.postgres.commit(mut db)? }
+}
+
+// Use two independent read-only transactions around the ordinary upload.
+// Both reads must match v25 and leave the physical census unchanged.
+priv fn business_order_probe(config: openmsp.postgres.Config,c: BusinessCase,p: BusinessOrderProbe,mut group: BusinessMeter) -> str
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Poll,std.sys.Random }
+    fails { Fault,openmsp.postgres.Error } {
+    if c.op != .UploadAttachment || c.refusal != 0 { fail conflict("missing order attachment") }
+    let read = BusinessCase { who:business_owner(),op:.GetSiteOrder,q:p.q.clone(),reply:p.before.clone(),refusal:0 }
+    let before = BusinessMeter {}
+    let after = BusinessMeter {}
+    business_step(config,read,mut before)?
+    business_step(config,c,mut group)?
+    read.reply = p.after.clone()
+    business_step(config,read,mut after)?
+    if before.queries != after.queries || before.rows != after.rows {
+        fail conflict("order read amplified by file upload")
+    }
+    "BUSINESS_ORDER_READ extra_queries=0 extra_rows=0 queries=${before.queries} rows=${before.rows} before_bytes=${before.bytes} after_bytes=${after.bytes}"
 }
 
 priv fn business_recovery(config: openmsp.postgres.Config,path: str,c: BusinessCase)
@@ -55,6 +159,7 @@ priv fn business_walk(trial: PostgresIncidentTrial,path: str,cases: Vec<Business
     let config = trial.config
     let order = [BusinessArea.Access,.Plant,.Orders,.Charges]
     let contested = [Operation.RevokeSiteAccess,.UpdateServiceDelivery,.DecideSiteOrder,.ConfirmSiteBillDelivery]
+    let comparison = ""
     for i in 0..order.len() {
         let west = business_west(path,order[i])?
         let meter = BusinessMeter {}
@@ -62,6 +167,9 @@ priv fn business_walk(trial: PostgresIncidentTrial,path: str,cases: Vec<Business
             if business_area(c.op)? != order[i] { continue }
             if trial.reopen {
                 business_recovery(config,path,c)?
+            } else if c.order_probe is .Some(probe) {
+                assert comparison.is_empty()
+                comparison = business_order_probe(config,c,probe,mut meter)?
             } else if c.refusal == 0 && c.op == contested[i] {
                 business_race(config,c,west,mut meter)?
             } else {
@@ -74,6 +182,7 @@ priv fn business_walk(trial: PostgresIncidentTrial,path: str,cases: Vec<Business
             assert output(business_metric(order[i],meter)) == 0
         }
     }
+    if !trial.reopen { assert !comparison.is_empty() && output(comparison) == 0 }
 }
 
 priv fn business_profile(config: openmsp.postgres.Config,path: str,reopen: bool) -> Doc
@@ -139,14 +248,15 @@ priv fn business_copy(config: openmsp.postgres.Config,path: str,profile: Doc)
     openmsp.postgres.check_qualification(mut db,true)?
     check_incident_layout(mut db,BUSINESS_SCHEMA)?
     let header = read_transfer(mut db,STORE_TEST_KEY)? ?? fail missing("business header")
-    assert header.schema == BUSINESS_SCHEMA && header.source.format == FORMAT && header.owners == source.owners
+    assert header.schema == BUSINESS_SCHEMA && header.source.format == FORMAT && header.source.partitions == 2
+    assert header.owners == ["_provider","acme"] && source.owners == ["_provider","acme","west"]
     let owners = 0u64
     loop {
         let .Some(item) = next_source_partition(mut source)? else { break }
         let restored = restore_record_partition(mut db,STORE_TEST_KEY,item.owner)?
         let position = record_position(mut db,STORE_TEST_KEY,item.owner,false)?
         if item.owner == "west" {
-            assert position.generation == 6 && restored.all("site").len() == 5
+            assert position.generation == 7 && restored.all("site").len() == 5
             business_west_copy(item.data,restored,profile)?
         } else {
             assert same_alarm_partition(item.data,restored,false)
@@ -154,8 +264,12 @@ priv fn business_copy(config: openmsp.postgres.Config,path: str,profile: Doc)
                 assert position.generation == 20 && restored.all("site_bill")[0].num("total_minor") == 2801
                 assert restored.all("site_order")[0].text("work_item_id") == restored.all("work_item")[0].text("id")
                 assert restored.all("attachment").len() == 1 && restored.all("blob")[0].text("data") == "YWJj"
+                business_file_controls(mut db,position)?
                 assert restored.all("bill_delivery_event").len() == 2 && restored.all("service_revision").len() == 1
-            } else { assert item.owner == "_provider" && position.generation == 1 && position.catalog.is_some() }
+            } else {
+                assert item.owner == "_provider" && position.generation == 1 && position.catalog.is_some()
+                assert directory_only_companies(restored,header.owners)? == ["west"]
+            }
         }
         owners += 1
     }
@@ -188,19 +302,22 @@ test "business commands recheck authority and recover the recorded outcomes afte
                     let f = business_source(path,trial.teams)?
                     if !trial.reopen {
                         business_import_limits(config,dir.join("graph.db")?,dir.join("mixed.db")?,dir.join("order.db")?)?
+                        business_missing_checkpoint(config,path)?
+                        business_directory_probe(config,dir.join("directory.db")?)?
                         install_business_trial(config,path,.Business)?
                     }
                     let before = postgres_incident_snapshot(config,STORE_TEST_KEY)?
                     std.sim.ClockCtrl.advance(7000000000)
+                    business_first_registration(config,path,trial.reopen)?
                     let cases = business_cases(path,f)?
                     business_walk(trial,path,cases)?
                     let profile = business_profile(config,path,trial.reopen)?
                     business_copy(config,path,profile)?
                     if trial.reopen {
                         assert postgres_incident_snapshot(config,STORE_TEST_KEY)? == before
-                        assert output("BUSINESS_REOPEN teams=${trial.teams} invoice=2801 grants=revoked unchanged=true") == 0
+                        assert output("BUSINESS_REOPEN teams=${trial.teams} invoice=2801 grants=revoked first_site=replayed unchanged=true") == 0
                     } else {
-                        assert output("BUSINESS_FRESH teams=${trial.teams} races=4 rollback=4 loser=40001 west=4 unread=4 graph=64/65 mixed=refused") == 0
+                        assert output("BUSINESS_FRESH teams=${trial.teams} races=4 rollback=5 loser=40001 west=4 unread=5 graph=64/65 mixed=refused first_site=recovered missing_checkpoint=refused stale_directory=refused") == 0
                     }
                 }
             } else { fail invalid("the private business trial requires Linux") }

@@ -17,13 +17,15 @@ for bin in /opt/pgsql17/bin /opt/pgsql18/bin; do
 done
 ```
 
+One native case covers the full phase, including rebuilding the v25 reference and its unrelated teams. Each case has 120 seconds inside the existing 480-second build and execution limit. Each database transaction still has a 30-second limit, each statement 15 seconds and each lock wait 5 seconds. The controller polls for the competing writer’s lock wait up to 200 times. It checks the two-second polling budget after each unsuccessful poll.
+
 Do not pass a socket, database, store or credentials. Each run creates a new disposable cluster and encrypted fixtures. Follow the [interruption procedure](postgres-runner.md#if-the-runner-is-interrupted). Require exit 0, removal of both announced private paths, four group counters, `BUSINESS_FRESH` and `BUSINESS_REOPEN` for the requested team count, and exactly one final line:
 
 ```text
 PostgreSQL business trial passed. Fresh and reopened native runs each executed=1 passed=1 failed=0 skipped=0 refused=0 cached=0
 ```
 
-The [runner](../../.agents/skills/guide-setup/postgres_business.blood) separately checks the physical inventory as database owner, the three generations and the digest of the sealed source and all stored rows across restart. The database owner is not an external witness.
+Look for `first_site=recovered missing_checkpoint=refused stale_directory=refused` on the fresh run and `first_site=replayed` on reopen. Require `rollback=5` and `unread=5` on the fresh run. Each count covers West’s first site and the four contested Acme commands. The [runner](../../.agents/skills/guide-setup/postgres_business.blood) separately checks the physical inventory as database owner, the three generations and the digest of the sealed source and all stored rows across restart. The database owner is not an external witness.
 
 ## What actually changes
 
@@ -31,7 +33,7 @@ The [credit trial](record-credit.md) assigns stock and reserves funds. Loading a
 
 | Domain | Change and evidence | Boundary |
 | --- | --- | --- |
-| Access and identity | Grant a requester site access, read the site, revoke the grant and check that access ends. West creates a sealed subject, resolves it and rejects a changed retry. | The caller supplies an authenticated principal. No sign-in, directory enrollment or provider edit. |
+| Access and identity | Grant a requester site access, read the site, revoke the grant and check that access ends. West registers its first site after transfer, creates a sealed subject, resolves it and rejects a changed retry. | The caller supplies an authenticated principal. No sign-in, directory enrollment or provider edit. |
 | Assets and inventory | Register an inventory source and create the initial expected inventory for an installed unit. Read the position and reject a stale manifest. | Purchase, receipt, installation and activation are v25 setup. Assignment from stock is in the credit trial. |
 | Configuration and service links | Register two resources, one bound to the unit. Register a service, add the second resource as an alternative and check two topology links and a saved revision. Store service and resource assertions and their `REALIZED_BY` edge. Read back the subgraph. | Small graph, not arbitrary traversal or a discovery feed. |
 | Orders and approval | A requester orders two cold-storage units. A manager sees NOK 23.00 per unit and approves. Reject the buyer's attempt and a stale decision. Check the resulting work item. | The offering, provider blueprint and plan already exist. Approval is not fulfillment. |
@@ -41,19 +43,37 @@ The [credit trial](record-credit.md) assigns stock and reserves funds. Loading a
 
 ## What a command may read or write
 
-The private `business-qualification/1` [selection](../../adapters/database/postgres/business_selection.blood) admits at most **64 current company records combined**, not 64 per group. Every command opens sites, grants and subjects. Plant adds assets, inventory, resources, services and assertions. Charges adds plans, subscriptions, usage, adjustments, bills and transfer history. Orders also needs those commercial rows, plus the offering, catalog keys, orders, work items, attachments, blobs and at most eight provider blueprints. A storefront row alone does not authorize an order. The provider catalog is read-only.
+The private `business-qualification/1` [selection](../../adapters/database/postgres/business_selection.blood) admits at most **64 current company records combined**. Every command opens sites, grants and subjects. Plant adds assets, inventory, resources, services and assertions. Charges adds plans, subscriptions, usage, adjustments, bills and transfer history. Orders also needs those commercial rows, plus the offering, catalog keys, orders, work items and at most eight read-only provider blueprints.
+
+The encrypted checkpoint binds file metadata and blobs in a separate ordered selection under the same 64-record limit. `GetSiteOrder` skips that selection. Other order commands still open it, including writes and file requests. Full transfer and recovery verify both selections. During fresh and reopened readback the [refusal controls](../../tests/postgres/business_limits.blood) change copies of the selections in memory. A stale order digest, stale file digest or missing blob address must each produce 409 before dispatch.
 
 The [adapter](../../adapters/database/postgres/business.blood) verifies the private layout and encrypted source header, selects company and provider scopes and checks current authority. Writes take the company checkpoint lock and repeat authorization before dispatch. Ordered keys and content digests in the encrypted checkpoint bind the selection. Each write checks its expected sequence of changes against the journal, then stores the records, order entries, journal, keyed reply and next checkpoint in one transaction. Oversized selections, missing dependencies and unsupported commands fail rather than returning a truncated graph.
 
+West starts in the provider directory. Its first local write creates a v25 partition, so the sealed transfer header lists only `_provider` and `acme`. The [transfer](../../adapters/database/postgres/transfer.blood) creates an empty, authenticated checkpoint for West. The business command checks the directory and opens that checkpoint before registration. An unknown company returns 404. A [rollback probe](../../tests/postgres/business_limits.blood) stages the verified directory alone and requires a 409 for West’s missing checkpoint. Incident and credit commands still require a physical source partition.
+
+The [business checkpoint](../../adapters/database/postgres/business_directory.blood) also binds the complete company settings, including their revision, to the source snapshot ID, provider journal position, provider row count and catalog selection. Transfer reads the current directory once more inside the verified v25 snapshot and retains one digest per company while streaming the owners. A numeric slug can precede `_provider` in that stream. The digest survives company writes. Use a fresh private trial for this checkpoint format.
+
+Each command compares the company digest with the existing indexed provider and settings lookup before authorization. A writer repeats the comparison after taking the company lock, with a fresh clock in the same transaction snapshot. Observation and replay must pass the check before opening a receipt. No command scans the roster for this check. Full readback checks the saved digest against the verified source during transfer and against the stored directory afterward.
+
+A [rollback probe](../../tests/postgres/business_directory.blood) suspends West and `3pl` in v25. West has no local partition, while `3pl` already has a site and a saved reply. Matching suspended settings return 403. The probe then stages both companies’ earlier authenticated active settings with the suspended copy’s checkpoints. The initial check, locked check and full readback must each return 409. The source stays unchanged and the target must be empty after each disconnect. This detects a mixed copy. Detecting rollback of a whole valid snapshot still requires an independent witness. The profile has no directory writer.
+
+The [first registration](../../tests/postgres/business_live.blood) starts at West’s empty generation 1 checkpoint. Stage `RegisterSite`, force a SQL failure and require unchanged records across all three owners. Observation and locked replay must still report `commit_unknown` without creating the site. On a new attempt, send [the real `COMMIT` without reading its response](../../tests/postgres/incident_interrupt.blood). Require 503 `commit_unknown` and reconcile on fresh connections before submitting the original key again.
+
+Observation, locked replay and an ordinary keyed retry must each return the v25 result. A changed request with that key returns 409. Verify generation 2 with one site, one journal entry and one receipt. Compare the stored site and first journal hash with v25 again after restart. Neither the successful retries nor the conflicting retry may change the stored records. The source header stays unchanged.
+
 For each of **revocation, service revision, order approval and transfer confirmation**, the [race](../../tests/postgres/business_race.blood) first stages the changes, triggers a SQL failure and verifies rollback. Neither observation nor locked replay may submit a missing command. A second attempt holds the lock while a distinct key competes. Check the wait before and after West commits a new site. The rival must lose with `40001`. Send the winner's `COMMIT` without consuming its response, then recover the exact result by observation and locked replay.
 
-[After restart](../../tests/postgres/business_live.blood), compare successful calls again under current authority. An ended grant cannot be reissued (409), the site is no longer visible (403), a closed month cannot be previewed (409), and the original preparation cannot supersede the confirmed receipt (409). These match v25. Verify Acme generation 20, West 6 and provider 1. Reconcile rows, journal and keyed replies. West's separately encrypted subject has fresh randomness: compare the resolved identity, original journal prefix, retry fingerprint and actual stored audit tail, not ciphertext equality between two independent writes.
+[After restart](../../tests/postgres/business_live.blood), compare successful calls again under current authority. An ended grant cannot be reissued (409), the site is no longer visible (403), a closed month cannot be previewed (409), and the original preparation cannot supersede the confirmed receipt (409). These match v25. Verify Acme generation 20, West 7 and provider 1. West advances from generation 1 through its first site, four concurrent registrations and one subject. Reconcile rows, journal and keyed replies. West's separately encrypted subject has fresh randomness: compare the resolved identity, original journal prefix, retry fingerprint and actual stored audit tail, not ciphertext equality between two independent writes.
 
 ## Measured work
 
+On a fresh run, require one `BUSINESS_ORDER_READ` line after the four group counters. The [comparison](../../tests/postgres/business_live.blood) opens the same approved order as the provider owner immediately before and after the existing three-byte upload. Each read runs in a separate read-only transaction, checks its complete v25 reply at the corresponding journal position and verifies an unchanged company inventory. The upload runs once. These two additional reads are outside the group totals.
+
+Require `extra_queries=0 extra_rows=0`. The line reports the shared query and result-row counts per read and the two returned byte counts (`before_bytes` and `after_bytes`). The checkpoint still contains the file addresses, so returned bytes can grow. Record both counts on each PostgreSQL release before drawing conclusions. The paired measurements are pending. This comparison covers one upload and leaves other order, inventory and authority dependencies in place.
+
 The counters cover 39 Acme calls: 19 committed changes, 10 successful reads and 10 expected refusals. They include in-transaction qualification, header, authority, checkpoint, selected rows and SQL results. They exclude connection setup, `BEGIN`, `COMMIT`, full import and readback, census queries, forced rollback attempts, rivals, West, subject checks and recovery calls. `rows` and `bytes` count returned rows and text field bytes. `scans` and `fetches` count transaction-local sequential and index tuples on the record leaves. `sealed` counts new encrypted values of changed rows, not wire, index, WAL or disk bytes.
 
-One Blood 0.0.23 Linux x86-64 sweep gave these results on **both** versions. Byte columns show **0 or 16 / 64** extra unrelated Acme teams. All other counts were unchanged. No sequential record tuples or deletes were observed.
+The following Blood 0.0.23 Linux x86-64 measurements on **both** versions used the earlier fixture that registered West’s first site before transfer. Repeat the sweep with the smaller source header, new company digest and separate file selection before comparing bytes or wait times. Byte columns show **0 or 16 / 64** extra unrelated Acme teams. All other counts were unchanged. No sequential record tuples or deletes were observed.
 
 | Group | Calls / writes / refused | Queries | Rows | Index tuples | Inserts / updates | Returned bytes | Changed sealed bytes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -85,8 +105,8 @@ For [stored workload selection](https://github.com/martinthommesen/Bloody-OpenMS
 ## Offline checks
 
 ```sh
-blood test tests/state/record_business.blood tests/postgres/business_fixture.blood tests/postgres/business_live.blood --engine native
+blood test tests/state/record_owners.blood tests/state/record_business.blood tests/postgres/business_fixture.blood tests/postgres/business_live.blood --engine native
 (cd .agents/skills && blood test guide-setup/postgres_model.blood --engine native)
 ```
 
-The [finite model](../../tests/state/record_business.blood) requires exhaustive `Proved` for three states and 12 generated edges over grant, withdrawal, view and foreign scope. It does not prove SQL isolation, cryptography or durability. Offline tests validate the model, bounds, reference commands and runner controls; they do not exercise a live server.
+The [ownership model](../../tests/state/record_owners.blood) requires exhaustive `Proved` over 20 states and 140 edges. It varies directory membership and partition presence independently, checks which profiles require a partition, and exercises first-site registration, replay and suspension. An additional offline check varies the setting revision, status, company, source, provider history, catalog, generation and presence of the business checkpoint before and after a generation advance. The [site authority model](../../tests/state/record_business.blood) requires exhaustive `Proved` for three states and 12 generated edges over grant, withdrawal, view and foreign scope. It does not prove SQL isolation, cryptography or durability. Offline tests validate the model, bounds, reference commands and runner controls; they do not exercise a live server.

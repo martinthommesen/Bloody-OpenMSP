@@ -16,12 +16,44 @@ priv struct RecordOwnerCase {
 @derive(Copy,Eq,Hash,Show)
 priv enum RecordOwnerAction { Directory, PartitionPresent, Address(GrantSpelling) }
 
+priv fn record_site_owner(s: RecordOwnerCase,directory: Partition,owners: Vec<str>) -> bool fails { Fault } {
+    let source = StoreInspection { format:FORMAT,partitions:owners.len(),snapshot_id:digest("company source") }
+    let header = TransferHeader { schema:BUSINESS_SCHEMA,source,owners:owners.clone() }
+    if !compatible_record_source(header,"north",BUSINESS_SCHEMA) { return false }
+    for profile in [INCIDENT_SCHEMA,CREDIT_SCHEMA] {
+        header.schema = profile.clone()
+        if compatible_record_source(header,"north",profile) != s.stored ||
+            compatible_record_source(header,"north",BUSINESS_SCHEMA) { return false }
+    }
+    let q = business_first_site()
+    q.set("tenant_id","north")
+    let t = Tx { tenant:"north",op:.RegisterSite,who:business_owner(),now:1800000000,secret:STORE_TEST_KEY,
+        directory:directory.clone() }
+    let index = business_selection(t.data)?
+    let first = try execute(mut t,q)
+    if !s.in_directory { return first is .Err(e) && e.status == 404 && t.seq() == 0 && t.data.receipts.is_empty() }
+    let .Ok(reply) = first else { return false }
+    if t.seq() != 1 || t.data.receipts.len() != 1 || next_business_selection(index,t)? != business_selection(t.data)? {
+        return false
+    }
+    let before = std.json.encode(t.data)
+    if execute(mut t,q)?.ordered() != reply.ordered() { return false }
+    put_row(mut t.directory,"tenant","north",field("status","SUSPENDED"))
+    (try execute(mut t,q)) is .Err(e) && e.status == 403 && std.json.encode(t.data) == before
+}
+
 priv fn record_owner_valid(s: RecordOwnerCase) -> bool fails { Fault } {
     let directory = empty_partition()
-    let owners: Vec<str> = ["_provider","west"]
+    let owners: Vec<str> = ["_provider"]
     put_row(mut directory,"tenant","west",field("id","west"))
-    if s.in_directory { put_row(mut directory,"tenant","north",field("id","north")) }
+    if s.in_directory {
+        let north = field("id","north")
+        north.set("status","ACTIVE")
+        put_row(mut directory,"tenant","north",north)
+    }
     if s.stored { owners.push("north") }
+    owners.push("west")
+    if !record_site_owner(s,directory,owners)? { return false }
     let missing = directory_only_companies(directory,owners)?
     if s.in_directory && !s.stored {
         if missing != ["north"] { return false }
@@ -70,4 +102,75 @@ test "model: verified directory entries determine empty companies and record ide
     let run = spec.try_explore(.{ name:"record owners",deadlock:true })
     run.verdict.assert_proved()
     assert run.space.states_len() == 20 && run.space.generated_edges() == 140
+}
+
+test "a first business site still requires a valid provider source" {
+    let source = StoreInspection { format:FORMAT,partitions:1,snapshot_id:digest("directory") }
+    let header = TransferHeader { schema:BUSINESS_SCHEMA,source,owners:["_provider"] }
+    assert compatible_record_source(header,"west",BUSINESS_SCHEMA)
+    assert !compatible_record_source(header,"_provider",BUSINESS_SCHEMA)
+    header.owners = ["west"]
+    assert !compatible_record_source(header,"west",BUSINESS_SCHEMA)
+    header.owners = ["_provider","west"]
+    assert !compatible_record_source(header,"west",BUSINESS_SCHEMA)
+    header.owners = ["_provider"]
+    header.source.format = "unknown"
+    assert !compatible_record_source(header,"west",BUSINESS_SCHEMA)
+    header.source.format = FORMAT
+    header.source.snapshot_id = ""
+    assert !compatible_record_source(header,"west",BUSINESS_SCHEMA)
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum BusinessDirectoryChange { Original, Revision, Status, Company, Source, History, Catalog, Generation, Missing }
+
+test "only the transferred directory authorizes a business checkpoint before and after advancement" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/business-directory.db"
+        let server = transport_fixture(path)?
+        let pause = field("status","SUSPENDED")
+        pause.number("expected_version",1)
+        let _ = test_owner(server,.UpdateTenant,pause)?
+        let snapshot = inspect_store(path,STORE_TEST_KEY,"")?.snapshot_id
+        let source = open_verified_source(path,STORE_TEST_KEY,snapshot)?
+        defer close_verified_source(move source)
+        let pins = business_directory_pins(mut source)?
+        let pin = pins.get("acme") ?? fail missing("directory pin")
+        let item = next_source_partition(mut source)? ?? fail missing("provider")
+        assert item.owner == "_provider" && pins.len() == 1
+        let row = item.data.get("tenant","acme")?
+        assert row.num("version") == 2 && row.text("status") == "SUSPENDED"
+        let directory = RecordPosition { sequence:item.data.sequence(),first:item.data.first_hash(),
+            head:item.data.journal[item.data.journal.len()-1].hash.clone(),rows:item.data.rows.len(),
+            generation:1,catalog:.Some(business_catalog(item.data)?) }
+        let index = business_selection(empty_partition())?
+        let first = RecordPosition { sequence:0,first:"",head:"",generation:1,
+            business:.Some(BusinessCheckpoint { directory:pin,index }) }
+        for checkpoint in [first.clone(),next_generation(first,1,1)?] {
+            for change in BusinessDirectoryChange.values() {
+                let company = checkpoint.clone()
+                let provider = directory.clone()
+                let settings = row.clone()
+                let id = snapshot.clone()
+                match change {
+                    .Original => {}
+                    .Revision => settings.number("version",1)
+                    .Status => settings.set("status","ACTIVE")
+                    .Company => settings.set("id","west")
+                    .Source => id = digest("different source")
+                    .History => provider.head = digest("different history")
+                    .Catalog => provider.catalog = .Some(QualifiedRows { content:digest("different catalog") })
+                    .Generation => provider.generation = 2
+                    .Missing => company.business = .None
+                }
+                let result = try {
+                    let actual = business_directory_pin(id,provider,settings)?
+                    check_business_directory(company,actual)?
+                }
+                if change == .Original { assert result.is_ok() }
+                else { assert result is .Err(e) && e.status == 409 }
+            }
+        }
+    }
 }
