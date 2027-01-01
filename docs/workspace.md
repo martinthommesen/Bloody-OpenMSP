@@ -34,6 +34,7 @@ Sign in as one person at a time. Choose **Sign out** from the account menu to sw
 
 1. Sign in as Casey, a Northstar requester. **Overview** shows reduced backup at Bergen terminal. Select **Services**, choose **View services** for Bergen terminal and open **Resilient internet**. Internet access still works. Casey sees **Reduced backup** and a description of what it means.
 2. Sign in as Alex, the Northstar administrator. From **Work queue**, follow the same path through **Services**. Under **Requirements**, one of the two circuits must work. North Coast fibre is **Unavailable**. The Metro Wireless backup radio is **Healthy**. The [monitoring guide](monitoring.md) explains how readings from different devices contribute to one service assessment.
+3. Choose [Map history](service-map.md#compare-an-incident-with-the-live-map) and compare the fibre observation time with the current delivery. The late reading changes the assessment without changing what was known then.
 
 ### Noor Park sees one Frostline site and its outage
 

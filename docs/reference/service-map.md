@@ -60,6 +60,22 @@ Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Read `as_of` and a page of `nodes` ordered by ID. Optionally restrict returned nodes by `site_id` or `node_id`. Each node has a [status, witnesses and reverse impact](../topology.md) plus an [evidence basis](../service-map.md#interpret-the-evidence). Add `recovery_after` in unsigned Unix seconds to include the advisory `recovery_ready` flag and effective `recovery_after` cutoff, which advances to the latest edit on this path. Evaluation always includes the company’s full graph.
 
+## ReconstructServiceMap
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Supply one `node_id`, a positive whole Unix second `at` no later than the server clock, and optionally `site_id`. For a client or requester, `site_id` is required and the node must be a delivery at that active site with a current `VIEW` grant. Invalid selectors and future times return `400`; unavailable targets and lost access return `403`. Example request after selecting a company:
+
+```json
+{"node_id":"delivery-id","site_id":"site-id","at":1800000000}
+```
+
+The [comparison](../service-map.md#compare-an-incident-with-the-live-map) returns `known` (receipts through `at`), `revised` (same instant, including later receipts) and `current` (server time). Each has `at`, `node_id`, `status`, `incomplete`, `late` and, where known, `name`, `code` and `version`. A root `gap` explains a missing definition. These summaries are the entire customer response.
+
+Staff also receive `nodes` in each view, root first, then each reachable input once in breadth-first declaration order. Match on `node_id`, not position. The returned definition includes `version`, `updated_at`, `dependency_versions` and applicable monitor and asset bindings. `requirements` include membership, minimums and [witnesses](../topology.md#interpret-the-result). Each node reports `status`, `best`, `worst`, `root_candidates`, `shared_dependencies` and either a definition `gap` or its `basis` and `evidence`. A measured source reports `observed_at`, `received_at`, `age_secs`, `valid_until`, `signal`, `evidence_id` and `late`. `evidence.gap` names a missing, ineligible or expired input. Follow member IDs for derived status. This read neither pins a future response nor grants recovery or approval authority.
+
+When metrics have different retention limits, `evidence.measure_gaps` identifies missing readings by metric key. `incomplete` can be true even for a confirmed outage: an evicted informational reading does not invalidate a retained availability failure.
+
 ## GetServiceTopology
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
