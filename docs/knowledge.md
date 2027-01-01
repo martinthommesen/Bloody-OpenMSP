@@ -73,7 +73,7 @@ Reading and searching are not success signals. Only a requester choosing **This 
 
 ### Retire guidance and follow an old citation
 
-Select **Retire article** on a local article and confirm the revision, or [withdraw the shared copy](#withdraw-a-shared-runbook) as its owner. Check a new incident and search again: the removed article is no longer offered. Its unversioned link no longer works. Follow **Cited guidance** on an earlier incident as an operator, administrator or owner. The exact cited revision opens its outcome evidence and last visible citation, even after the reporting window expires. It never restores the removed title or instructions. Check again after a role, assignment, site or incident access change: a saved URL grants no access.
+Select **Retire article** on a local article and confirm the revision, or [withdraw the shared copy](#withdraw-a-shared-runbook) as its owner. Check a new incident and search again: the removed article is no longer offered. Its unversioned link no longer works. Follow **Cited guidance** on an earlier incident as an operator, administrator or owner. The exact cited revision opens its outcome evidence and last visible citation, even after the reporting window expires. If the clock moves back, the link still works. Reports dated later than the current time stay out of the counts until the clock catches up. It never restores the removed title or instructions. Check again after a role, assignment, site or incident access change: a saved URL grants no access.
 
 ## Share a reviewed copy
 
