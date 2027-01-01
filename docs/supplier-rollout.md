@@ -10,7 +10,9 @@ Run `./openmsp rehearse-supplier` without arguments. Both sites have zero calls.
 - B also serves `warehouse-b` without a backup. It needs `APPROVE` by `REVIEWER`, not the owner. B cannot borrow A's authorization.
 - To vary the proposal, copy the complete `preview.scope` into the `scope` of an owner `PREVIEW` step. Add `{"resource_uri":"sid:device:a-radio","window":{"starts_at":150,"ends_at":170}}` to `reservations` to see a conflict. A reservation starting at 160 does not overlap. Missing or expired evidence, an unknown backup reading or a conflict holds the request even for a reviewer. A different target within the site, profile, revision, binding, window or delivery requires independent review.
 
-The drill starts at second 100. Pass an ordered JSON list of up to 32 steps, directly or on stdin with `-`. Each invocation starts fresh: keep the synthetic list and append decisions to replay a longer history. An optional `scope` on `APPLY` represents the current snapshot. Otherwise the drill uses the last plan. It compares the entire snapshot, including evidence and reservations, with the approval and rechecks time before each write. The first refused step exits nonzero with its number, reason and `unchanged` report as of the last accepted step.
+The drill starts at second 100. Pass an ordered JSON list of up to 32 steps, directly or on stdin with `-`. Each invocation starts fresh: keep the synthetic list and append decisions to replay a longer history. Only `OWNER` can replace the plan with `PREVIEW`. An optional `scope` on `APPLY` represents the current snapshot. Otherwise the drill uses the last plan. It compares the entire snapshot, including evidence and reservations, with the approval and rechecks time before each write.
+
+Each window accepts only `starts_at` and `ends_at`, including in reservations. Syntax errors, duplicate fields and document limits reject the whole input before replay. Otherwise the drill checks one step at a time. The first invalid or refused step exits nonzero with its number, reason and `unchanged` report as of the last accepted step.
 
 ## Compare a failure with a missing reply
 
