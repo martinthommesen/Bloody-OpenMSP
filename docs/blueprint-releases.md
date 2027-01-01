@@ -2,7 +2,7 @@
 
 A [blueprint](../GLOSSARY.md) defines a catalog offering or process. Identify a revision by its owner, key and version pair, such as 1.2. A source lock names the team or repository controlling every revision of that owner's key. The lock has its own version number.
 
-Review a structured JSON file, compare it with the current catalog and publish exactly the reviewed change. OpenMSP never fetches a repository or executes the file.
+Review a structured JSON file, compare it with the current catalog and publish exactly the reviewed change. [Check company overrides, protect in-flight orders and rehearse withdrawal](blueprint-upgrades.md) before changing an existing service. OpenMSP never fetches a repository or executes the file.
 
 This workflow uses five owner-only directory commands. The [local CLI](../README.md#try-a-private-local-database), authenticated loopback RPC and [post-quantum gateway](transport.md) all use the same command handlers. Use `./openmsp methods --json` to discover the deployed access and retry policies.
 

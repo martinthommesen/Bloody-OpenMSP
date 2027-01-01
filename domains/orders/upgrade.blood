@@ -1,0 +1,117 @@
+namespace openmsp
+
+priv fn upgrade_target(t: Tx,w: Doc,id: str) -> Doc fails { Fault } {
+    let current = lifecycle(w)?
+    if current.kind != .ServiceOrder || current.state != .InProgress || w.has("site_order_id") ||
+        w.has("active_operation_id") || w.flag("order_needs_review") {
+        fail conflict("only an ordinary order between completed and unstarted steps can move")
+    }
+    let original = w.read<Doc>("pinned_spec")?
+    let key = original.require("key")?
+    let target = effective_spec(t,key)?
+    if target.text("id") != id || original.text("id") != w.text("blueprint_id") ||
+        target.text("owner_tenant_id") != original.text("owner_tenant_id") ||
+        target.num("major_version") != original.num("major_version") ||
+        target.num("minor_version") <= original.num("minor_version") || reserved_for_site(t,key) {
+        fail conflict("choose the current newer minor of the same catalog offering")
+    }
+    let _ = effective_spec(t,original.require("id")?,.PinnedLimits)?
+    let policy = "kind fulfillment_workflow_name cel_rules cel_guard_extensions max_autonomy_tier"
+    if original.only(policy).ordered() != target.only(policy).ordered() {
+        fail conflict("moving an order cannot change its workflow, rules or authority")
+    }
+    check_fields(parse(target.require("json_schema")?)?,field_input(w)?)?
+    target
+}
+
+priv fn upgrade_lines(t: Tx,w: Doc,mut lines: Vec<OrderLine>,target: Doc) -> Doc fails { Fault } {
+    let id = w.require("id")?
+    let original = w.read<Doc>("pinned_spec")?
+    let old_digest = digest(original.ordered())
+    let plan = order_plan(t,target)?
+    let schema = parse(target.require("json_schema")?)?
+    let completed: Vec<Doc> = []
+    let pending: Vec<str> = []
+    let review = field("order_work_item_id",id)
+    for line in mut lines {
+        let operation = line.operation(.Apply)
+        if !owns_service_target(t,line.target_cfs_uri,id) || t.data.has("order_step",line.operation(.Reverse)) ||
+            connector_changed(t,line) { fail conflict("order reservation or provider changed") }
+        if line.item_state == .Completed {
+            let step = load_step(t,operation)?
+            let receipt = step.receipt ?? fail conflict("missing provider receipt")
+            if step.phase != .Published || receipt.outcome != .Applied || step.work_item_id != id ||
+                step.item_code != line.item_code || receipt.operation_id != operation {
+                fail conflict("unconfirmed operation")
+            }
+            let retained = field("operation_id",operation)
+            retained.set("item_code",line.item_code)
+            retained.set("blueprint_id",line.blueprint_id)
+            retained.set("receipt_sha256",digest(std.json.encode(receipt)))
+            completed.push(retained)
+            continue
+        }
+        if line.item_state != .Acknowledged || line.order_action != .Add || line.blueprint_id != original.text("id") ||
+            t.data.has("order_step",operation) || target_snapshot(t,line.target_cfs_uri) != line.target_digest ||
+            line.plan.spec_digest != old_digest || line.plan.provisioner != plan.provisioner ||
+            line.plan.connector_binding_id != plan.connector_binding_id || line.plan.connector_binding_version != plan.connector_binding_version {
+            fail conflict("only untouched additions with the reviewed provider may move")
+        }
+        check_fields(schema,parse(line.service_characteristics_json)?)?
+        pending.push(line.item_code.clone())
+        review.put("from_plan",line.plan)
+        line.blueprint_id = target.text("id")
+        line.plan = plan.clone()
+    }
+    if completed.is_empty() || pending.is_empty() { fail conflict("no compatible remaining work") }
+    review.number("order_version",w.num("version"))
+    review.set("from_blueprint_id",original.require("id")?)
+    review.set("target_blueprint_id",target.require("id")?)
+    review.put("to_plan",plan)
+    review.put("completed",completed)
+    review.put("move_items",pending)
+    review
+}
+
+priv fn upgrade_order(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let fields = "tenant_id order_work_item_id target_blueprint_id reason consistency"
+    let approve = t.op == .ApproveOrderUpgrade
+    if approve {
+        declared_members(q,"$fields approved expected_plan_digest idempotency_key")?
+        if !q.read<bool>("approved")? { fail invalid("explicit approval required") }
+    } else { declared_members(q,fields)? }
+    let w = work_by_ref(t,service_id_field(q,"order_work_item_id")?)?
+    let target = upgrade_target(t,w,service_id_field(q,"target_blueprint_id")?)?
+    let source = current_source(directory_tx(t),target.text("owner_tenant_id"),target.require("key")?)?
+    if !source.active { fail conflict("the target needs an active reviewed source") }
+    let lines = w.read<Vec<OrderLine>>("order_items")?
+    let review = upgrade_lines(t,w,mut lines,target)?
+    review.put("source",source)
+    review.set("reviewer",t.who.actor)
+    review.set("reason",decision_reason(q)?)
+    let previous = w.read<Doc>("pinned_spec")?
+    let changes: Vec<ManifestDifference> = []
+    let old = field("manifest",edition_manifest(previous)?).read<Doc>("manifest")?
+    let next = field("manifest",edition_manifest(target)?).read<Doc>("manifest")?
+    compare_manifest(mut changes,"",old,next)?
+    review.put("changes",changes)
+    let guard = t.sign("order-upgrade",encode_parts([t.epoch(),digest(w.ordered()),digest(t.settings()?.ordered()),review.ordered()]))
+    review.set("plan_digest",guard)
+    if !approve { return review }
+    if !std.crypto.ct_eq(guard,service_id_field(q,"expected_plan_digest")?) {
+        fail conflict("order upgrade changed, review it again")
+    }
+    review.put("previous_spec",previous)
+    let saved = t.add("order_upgrade",review)
+    w.set("blueprint_id",target.require("id")?)
+    w.put("pinned_spec",target)
+    w.remove("pinned_override_id")
+    w.remove("pinned_override_version")
+    w.merge(target,"pinned_override_id pinned_override_version")
+    let updated = save_order(mut t,w,lines)?
+    let result = field("upgrade_id",saved.require("id")?)
+    result.set("order_work_item_id",updated.require("id")?)
+    result.number("order_version",updated.num("version"))
+    result.set("blueprint_id",updated.require("blueprint_id")?)
+    result
+}
