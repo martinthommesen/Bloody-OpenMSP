@@ -51,7 +51,8 @@ priv fn require_commit(outcome: CommitFinish) fails { bsqlite.Error, Fault } {
 /// Authorization, version checks, domain writes and the retry receipt share
 /// that transaction. Closing without COMMIT rolls back every partition.
 priv fn transact(path: str, secret: str, who: Principal, op: Operation, q: Doc, budget: StoreBudget = StoreBudget {},
-    detail: Option<DetailLookup> = .None,life: RootLifetime = RootLifetime {},company_session: Option<CompanySession> = .None)
+    detail: Option<DetailLookup> = .None,life: RootLifetime = RootLifetime {},company_session: Option<CompanySession> = .None,
+    context: CommandContext = CommandContext {})
     -> Doc needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { bsqlite.Error, Fault } {
     let r = op.route()
     let tenant = resolve_scope(who, q, r)?
@@ -70,7 +71,7 @@ priv fn transact(path: str, secret: str, who: Principal, op: Operation, q: Doc, 
     let data = read_partition(mut db, secret, tenant,journal_read(op))?
     let entropy = std.enc.hex_str(std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable"))
     let tx = Tx { entropy, tenant: tenant.clone(), op, who: who.clone(), secret: secret.clone(), now, data, directory,
-        company_session:company_session.clone() }
+        company_session:company_session.clone(),context:context.clone() }
     acquired_root(life)
     defer release_root(life,mut tx.secret)
     if r.domain == .Swarm { read_peers(mut db, mut tx, q)? }
@@ -88,6 +89,23 @@ priv fn transact(path: str, secret: str, who: Principal, op: Operation, q: Doc, 
     if op != .StreamAgentTrace { load_zones(mut tx, q)? }
     if tx.op != .RequestServiceSupport && plan.retry is .Some(identity) {
         load_receipt_page(mut db,secret,tenant,mut tx.data,identity.key)?
+        if tx.context.tmf_patch is .Some(_) {
+            let alternate_op = tmf_patch_alternate_operation(tx.op) ?? fail invalid("TM Forum patch requires a work edit")
+            let alternate_identity = receipt_identity_for_op(tx,q,plan.assignment,alternate_op)?
+            let .Some(alternate) = alternate_identity else {
+                fail invalid("TM Forum patch requires a keyed receipt")
+            }
+            let actual_saved = loaded_receipt(tx,identity.key)
+            let alternate_saved = if receipt_slot(alternate.key)? == receipt_slot(identity.key)? {
+                loaded_receipt(tx,alternate.key)
+            } else {
+                lookup_closed_receipt(mut db,secret,tenant,tx,alternate.key)?
+            }
+            match check_tmf_patch_receipts(tx,q,identity,alternate,actual_saved,alternate_saved)? {
+                .Replay(result) => return result,
+                .Proceed => {}
+            }
+        }
     }
     if op == .PublishBlueprintRelease && !(plan.retry is .Some(retry) && tx.data.receipts.contains(retry.key)) {
         read_release_companies(mut db,mut tx,q)?
@@ -116,12 +134,73 @@ priv fn transact(path: str, secret: str, who: Principal, op: Operation, q: Doc, 
 }
 
 priv fn run_command(path: str, secret: str, who: Principal, op: Operation, q: Doc, budget: StoreBudget = StoreBudget {},
-    detail: Option<DetailLookup> = .None,company_session: Option<CompanySession> = .None)
+    detail: Option<DetailLookup> = .None,company_session: Option<CompanySession> = .None,
+    context: CommandContext = CommandContext {})
     -> Doc needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Fault } {
-    transact(path, secret, who, op, q, budget,detail,RootLifetime {},company_session) catch {
+    transact(path, secret, who, op, q, budget,detail,RootLifetime {},company_session,context) catch {
         bsqlite.Error.Busy => fail Fault { status:503,code:"store_busy",message:"database busy, retry the same command" }
         Fault { status, code, message } => fail Fault { status, code, message }
         _ => fail Fault { status: 500, code: "internal", message: "database transaction failed" }
+    }
+}
+
+priv enum ReceiptProbe { Missing, Replay(Doc) }
+
+priv fn loaded_receipt(t: Tx,key: str) -> Option<Receipt> {
+    let .Some(receipt) = t.data.receipts.get_view(key) else { return .None }
+    .Some(receipt.to_owned())
+}
+
+priv fn lookup_closed_receipt(mut db: bsqlite.Database,secret: str,tenant: str,t: Tx,key: str)
+    -> Option<Receipt> needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let slot = receipt_slot(key)?
+    let expected = t.data.receipt_pages.get_view(slot) ?? return .None
+    let pin = ReceiptPin { slot:slot.clone(),revision:expected.to_owned() }
+    let page = read_closed_page(mut db,secret,tenant,pin)?
+    let .Some(receipt) = page.get_view(key) else { return .None }
+    .Some(receipt.to_owned())
+}
+
+/// Inspect the two work-edit operation receipt keys in one read-only current
+/// snapshot before decoding a keyed PATCH body. Authorization, assignment,
+/// tenant status and visibility still run exactly as for a normal command.
+/// The probe performs no write and closes without committing.
+priv fn probe_tmf_patch_receipt(path: str, secret: str, who: Principal, q: Doc, context: CommandContext)
+    -> ReceiptProbe needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Fault } {
+    probe_tmf_patch_receipt_tx(path,secret,who,q,context) catch {
+        bsqlite.Error.Busy => fail Fault { status:503,code:"store_busy",message:"database busy, retry the same command" }
+        Fault { status, code, message } => fail Fault { status, code, message }
+        _ => fail Fault { status: 500, code: "internal", message: "database transaction failed" }
+    }
+}
+
+priv fn probe_tmf_patch_receipt_tx(path: str, secret: str, who: Principal, q: Doc, context: CommandContext)
+    -> ReceiptProbe needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { bsqlite.Error,Fault } {
+    let op = Operation.UpdateWorkItem
+    let r = op.route()
+    let tenant = resolve_scope(who, q, r)?
+    if !store_exists(path)? {
+        fail Fault { status:503,code:"store_missing",message:"database missing, check OPENMSP_DB and the selected volume" }
+    }
+    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+    let db = acquire_store(path,key,false,StoreBudget {})?
+    defer bsqlite.Database.close(move db)
+    let now = wall_seconds()
+    let directory = if tenant == "_provider" { empty_partition() } else { read_partition(mut db, secret, "_provider",.Current)? }
+    if who.role == .ProviderOperator && r.scope == .Tenant &&
+        assigned_period(directory,tenant,who.actor,now)?.is_none() { fail denied() }
+    let data = read_partition(mut db, secret, tenant,journal_read(op))?
+    let tx = Tx { tenant: tenant.clone(), op, who: who.clone(), secret: secret.clone(), now, data, directory, context:context.clone() }
+    defer std.text.zeroize(mut tx.secret)
+    let plan = authorize_command(tx,q)?
+    let .Some(update) = plan.retry else { return .Missing }
+    let transition_identity = receipt_identity_for_op(tx,q,plan.assignment,.TransitionWorkItem)?
+    let .Some(transition) = transition_identity else { return .Missing }
+    let update_saved = lookup_closed_receipt(mut db,secret,tenant,tx,update.key)?
+    let transition_saved = lookup_closed_receipt(mut db,secret,tenant,tx,transition.key)?
+    match check_tmf_patch_receipts(tx,q,update,transition,update_saved,transition_saved)? {
+        .Proceed => .Missing,
+        .Replay(result) => .Replay(result)
     }
 }
 

@@ -39,11 +39,14 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Attachment evidence](verification/attachment-evidence.md) | Check stored bytes, private uploader principal bindings, public projection and declarations on download, confirmation and recovery. |
 | [Restored delivery queue](verification/recovery-direction.md) | Compare the restored checkpoint, a later edit and receipts with an independent destination ledger before authorizing a restart. |
 | [Verified source](verification/source.md) | Read a frozen snapshot in order and reject an incomplete transfer. |
+| [Store format rehearsal](verification/store-format.md) | Reconcile an incident, its service credit and pending notices across two different v25 layouts. Hold a return after a destination edit. |
+| [Single-server rehearsal](verification/private-install.md) | Check a private installation and compare an actual incident across restart, compatible upgrade and recovery. |
 | [PostgreSQL client](verification/postgres.md) | Check the peer identity and the outcome of a database transaction. |
 | [PostgreSQL preflight](verification/postgres-preflight.md) | Verify the local peer, restricted login and read-only transaction before loading a fixture. |
 | [Local commit outcome](verification/command-commit.md) | Check confirmed rollback, uncertain commit guidance, store initialization uncertainty, keyed replay, no-receipt reconciliation, edge 503 classification and workspace failure guidance on local stores. |
 | [Directory epochs](verification/directory-epoch.md) | Compare provider and company guards before and after replacing only the directory. Check the first write and the limits of detecting identical initial states. |
 | [Sealed record envelope](verification/record-encryption.md) | Check record identity, revision binding and separation from v25 storage contexts. |
+| [Company recovery](verification/company-custody.md) | Restore a read-only company copy, reconcile a withdrawn assignment and test placement, hold and deletion decisions. |
 | [Sealed records](verification/records.md) | Check identity, revision and tenant binding for individual records. |
 | [Provider directory](verification/record-directory.md) | Check settings and operator assignments during a concurrent edit, through rollback and after restart. |
 | [Staged PostgreSQL runner](verification/record-linux.md) | Compare alarm commands with the local store and replay saved results after restart and logical restore on a disposable Linux cluster with sealed prefixes, private locked package cache, bounded stages and fail-closed cleanup. |
