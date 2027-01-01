@@ -16,7 +16,7 @@ An administrator can follow **Queue reconciliation** from a matching incident or
 
 The last reconciliation records the most recent source copy applied locally. A later cutover can change the writer without changing this time. During a parallel run, compare the delivered and recorded update numbers, local edits awaiting reconciliation and unresolved items. A competing export or a changed site or team can require review even with zero lag. These pages only read the local store.
 
-Operators can also check a reference from the command line.
+The local database owner can also check a reference with [the local owner command](runtime.md). Operators should use their own workspace sessions.
 
 ```sh
 ./openmsp call ResolveIncidentLink '{"tenant_id":"acme","source_link":"lab/north/desk/r1"}'
