@@ -18,7 +18,7 @@ Search by name or ID and choose **Open queue** or **Settings** on the matching r
 
 A [provider operator](#assign-a-provider-operator) starts at **Assigned companies** and can open any company with an active shift. Other interactive users have one assigned organization. Trying a different slug fails without selecting a substitute.
 
-Only owners can change the provider name or suspend and restore a tenant. Expand **Suspend**, enter the exact organization ID and confirm. The tenant stays in the list with its status and a restore control. Access to its work pages stops. **Restore access** reopens the same tenant. Suspension does not sign members out. A session still within its lifetime can use the portal after restoration. Offboarding is a separate administrative command and cannot be undone from this view.
+Only owners can change the provider name or suspend and restore a tenant. Expand **Suspend**, enter the exact organization ID and confirm. The tenant stays in the list with its status and a restore control. Access to its work pages stops. **Restore access** reopens the same tenant. Ordinary local sessions still within their lifetime can use the portal after restoration. [Company sign-in grants](#review-company-sign-in) and [provider shifts](#assign-a-provider-operator) need fresh approvals. Offboarding is a separate administrative command and cannot be undone from this view.
 
 ## Explore a reporting line
 
@@ -49,6 +49,10 @@ The [portal settings](../workspace/administration/branding.blood) and [automatio
 - Choose **Teal**, **Indigo**, **Plum** or **Forest**. The [stylesheet](../workspace/components/styles/token.blood) defines the palette. [Branding validation](../domains/directory/branding.blood) rejects additional properties such as styles and image URLs.
 - Set autonomy, approval, access and spending rules under **Directory → Automation policy**. Choose an [incident recovery](recovery.md) mode. Disabled blocks recovery plans, supervised requires human review and automatic applies the tenant’s approval rules and spending limits. Time values are seconds. Use the exact [tool identifiers](../domains/actions/tools.blood) and one protected resource URI per line. Read the [action policy](actions.md) before changing automatic dispatch or temporary access. Requiring just-in-time access means owners and operators need a current grant for tenant work.
 
+## Review company sign-in
+
+For a company-bound test responder, open **Directory → Company sign-in** on the [offline fixture](company-sign-in.md). Bind the issuer and subject to one operator, choose the MFA requirement and set the review interval. Record a reason to retain or revoke access. A review that reaches its deadline pauses access. This is distinct from provisioning a user or assigning a shared provider shift.
+
 ## Assign a provider operator
 
 Use a company-bound `operator` for a responder working for one company. For a shared service desk, give each person a [separate credential](runtime.md#bind-an-identity) with role `provider_operator`, tenant `_provider` and a stable, unique actor ID. The credential alone grants no customer access. Reserve the wildcard for the provider owner. Never share a credential across responders.
@@ -57,7 +61,7 @@ Open **Directory → Operator assignments** as the owner or a company administra
 
 1. The owner selects **Send for company review**. This calls [ProposeOperatorAssignment](reference/organization.md#proposeoperatorassignment) for one company. Enter the operator’s exact actor ID, start, end and reason. The interval includes the start and excludes the end.
 2. A company administrator opens the proposal, verifies the identity and duty period and selects **Record decision** to approve or reject those terms. The workspace binds the returned token to the reviewer’s session. The administrator must be independent of both the requester and the operator.
-3. During the shift, the operator opens **Assigned companies** or calls `ListAuthorizedTenants` to find companies and shift times. Select a queue or overview to work in one company. Use the company name in the sidebar to return to the list. Pass one explicit `tenant_id` per company command. Each approval covers operations and support across that company’s sites. It does not grant administration, raw ingestion, billing, provider ownership or access to another group member.
+3. During the shift, the operator opens **Assigned companies** or calls `ListAuthorizedTenants` to find companies and shift times. Choose [Service operations](provider-operations.md) to rank urgent work across current assignments. Select a queue or overview to work in one company. Use the company name in the sidebar to return to the list. Pass one explicit `tenant_id` per company command. Each approval covers operations and support across that company’s sites. It does not grant administration, raw ingestion, billing, provider ownership or access to another group member.
 4. If policy requires temporary access, choose **Check ticket access** and follow the [ticket access workflow](actions.md#temporary-support-access). The lease and any pending review end no later than the shift. Even adjacent shifts need separate requests. A retry key from the previous assignment cannot replay a reply or perform the same write again.
 5. Either the owner or the company administrator can expand **End assignment** to [revoke an assignment](reference/organization.md#revokeoperatorassignment). A suspension invalidates existing proposals and approvals. Reactivation requires a new proposal and company approval.
 

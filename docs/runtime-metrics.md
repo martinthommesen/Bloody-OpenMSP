@@ -59,3 +59,5 @@ sum by (surface) (rate(openmsp_http_requests_total{status="5xx"}[5m]))
 ```
 
 The [fixed labels](../observability/requests.blood) exclude request paths, business identifiers, principals and error messages. A collector that cannot establish the required cryptographic profile cannot scrape this endpoint. The [listener checks](verification/setup.md#connect-and-observe-the-service) cover port conflicts and restart.
+
+For an end-to-end comparison, [replay the incident workload](incident-latency.md). It measures client and command intervals separately and checks each company's visible replies after the run. The process histogram alone cannot answer that question.

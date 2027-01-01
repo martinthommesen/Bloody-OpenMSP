@@ -22,6 +22,8 @@ After a write reaches `COMMIT`, only a successful rollback on a usable connectio
 
 The [request handler](../workspace/http.blood) binds browser sessions to [WorkspaceQueries](../workspace/commands.blood) and [ReviewSeals](../workspace/form_review.blood) to the server key. Queries include a company and refuse writes before opening the store. Only the [screen handler](../workspace/http/screens.blood) for a submission or attachment change provides `FormActions`. The [command layer](../workspace/commands.blood) rechecks company, action key and current permissions, including across [companies](workspace.md#compare-two-companies). Shared-article withdrawal goes to the provider.
 
+[Company sign-in](adr/0008-company-sign-in.md) keeps provider evidence in the session, separate from the operator's identity and directory membership. Each command checks the current grant before looking up a saved reply.
+
 ## Module boundaries
 
 When an event exceeds the webhook size limit, the command must fail before the ticket commits. Both the [queue](../domains/deliveries/queue.blood) and [sender](../transport/socket.blood) need the limit. Keeping it in [transport policy](../transport/policy/payload.blood) lets the queue validate without depending on sockets.
@@ -69,6 +71,14 @@ Frequent measurements can create many changes to the same equipment. The [journa
 A retry can return the original result even after the record changes. Restore the whole database from one snapshot with its original key; keep the key separate. See the [recovery guide](store-recovery.md).
 
 Retained [receipts](../kernel/receipts.blood) use [receipt pages](../adapters/database/receipts.blood) that grow as needed with no eviction. The authenticated partition checks each required page against its stored [revision](../kernel/receipt_pages.blood); a missing, stale or misplaced page fails before domain work, while unrelated pages remain unchecked until accessed. Restoring an older snapshot rolls back both records and checks. Keep an independent trusted backup and compare the audit head before resuming external work.
+
+## Execution trace records
+
+The active company row holds [per-execution balances](../kernel/trace_index.blood), one reference per nonempty trace and token totals by UTC month. The [local adapter](../adapters/database/traces.blood) stores the ordered index for each execution and its immutable frames separately in `trace_records`. Each reference pins a SQLite integer key, sealed content digest and revision. Record envelopes authenticate the tenant, schema, collection, logical key and revision. The provider directory uses a distinct record context so a reader expecting inline traces cannot silently discard the index. Use a [fresh store](store-formats.md) for this layout.
+
+An append checks canonical frame identity, sequence, the [two allowances](reference/automation.md#appendagenttraceframes) and affected monthly counters before saving any frame. New rows, the replacement index, balances, journal and retry receipt commit together. A [page read](reference/automation.md#streamagenttrace) authorizes the caller and linked work in the same snapshot, opens only that execution's bounded index and seeks only the selected frame bodies. It still reads the active directory, tenant and journal tail. The amount of active state depends on the company, not just the page size.
+
+Complete-history operations open all referenced bodies and reconstruct insertion order from the journal. Billing recomputes the requested month from the recorded frames. `verify-store` checks every monthly balance, rebuilds the execution indexes and charges, checks the live rows against history and accounts for every physical trace record. A successful page read does not check unselected bodies. Restore the complete snapshot, never an index or frame in isolation.
 
 ## Trade-offs
 

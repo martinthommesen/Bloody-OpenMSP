@@ -18,8 +18,8 @@ priv const TRIAL_BUDGET_NS: u64 = 2_400_000_000_000
 priv const CLEANUP_MARGIN_NS: u64 = 120_000_000_000
 priv const SIGNAL_POLL_NS: u64 = 20_000_000
 
-priv fn fresh_deadline() -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now().saturating_add(TRIAL_BUDGET_NS)
+priv fn fresh_deadline(budget: u64 = TRIAL_BUDGET_NS) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_add(budget)
 }
 
 priv fn remaining_ns(deadline: u64) -> u64 needs { std.sys.Clock } {
@@ -233,6 +233,7 @@ priv struct Trial {
     priv schema: str
     priv measure: bool = false
     priv directory: bool = false
+    priv incident_teams: Option<u64> = .None
     priv updates: UpdateMode = .Off
 }
 
@@ -449,15 +450,15 @@ priv fn grant_query() -> str {
         SELECT 'database',datdba,datacl FROM pg_database WHERE datname=current_database()
         UNION ALL SELECT 'schema',nspowner,nspacl FROM pg_namespace WHERE nspname='work'
         UNION ALL SELECT relname::text,relowner,relacl FROM pg_class
-            WHERE relnamespace='work'::regnamespace AND relkind='r'
+            WHERE relnamespace='work'::regnamespace AND relkind IN ('r','p')
         UNION ALL SELECT relname||'.'||attname,relowner,attacl FROM pg_class JOIN pg_attribute ON attrelid=pg_class.oid
-            WHERE relnamespace='work'::regnamespace AND relkind='r' AND attnum>0 AND NOT attisdropped
+            WHERE relnamespace='work'::regnamespace AND relkind IN ('r','p') AND attnum>0 AND NOT attisdropped
     )
     SELECT string_agg(label||'.'||privilege_type,',' ORDER BY label,privilege_type)
     FROM objects CROSS JOIN LATERAL aclexplode(rights) WHERE grantee<>owner
     HAVING bool_and(owner=(SELECT oid FROM pg_roles WHERE rolname=current_user)
         AND grantor=owner AND grantee='openmsp'::regrole AND NOT is_grantable)
-        AND (SELECT count(*) FROM pg_class WHERE relnamespace='work'::regnamespace AND relkind='r'
+        AND (SELECT count(*) FROM pg_class WHERE relnamespace='work'::regnamespace AND relkind IN ('r','p')
              AND relname IN ('records','members') AND relrowsecurity)=2
         AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member='openmsp'::regrole)"#
 }
@@ -535,6 +536,10 @@ priv fn stage_command(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command nee
             // A native test can pass with the live adapter disabled. Count as
             // the owner so the app's transaction-local tenant is unnecessary.
             args.push("-c")
+            if t.incident_teams is .Some(teams) {
+                args.push(incident_inventory_sql(teams))
+                return pg_command(c,"psql",args)
+            }
             if t.directory {
                 args.push(directory_inventory_sql())
                 return pg_command(c,"psql",args)
@@ -570,6 +575,7 @@ priv fn native_check(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command need
     let selection = if stage == .Controls { TEMPORARY }
         else if stage == .Control { QUALIFICATION }
         else if stage == .Rollback { ROLLBACK }
+        else if t.incident_teams.is_some() { INCIDENT_LIVE }
         else if t.directory { DIRECTORY_LIVE }
         else if t.updates != .Off { UPDATE_LIVE }
         else { LIVE }
@@ -579,6 +585,7 @@ priv fn native_check(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command need
     let env: Vec<str> = ["BLOOD_NO_VERDICT_CACHE=1","BLOOD_TOOLCHAIN_AUTO=0",
         "OPENMSP_TEST_SOCKET=${c.root}","OPENMSP_TEST_USER=${t.user}"]
     if phase != .Fresh { env.push("OPENMSP_TEST_RECOVERY=reopen") }
+    if stage == .Live && t.incident_teams is .Some(teams) { env.push("OPENMSP_TEST_INCIDENT=$teams") }
     if t.directory && stage == .Live { env.push("OPENMSP_TEST_DIRECTORY=1") }
     if t.updates != .Off && stage == .Live { env.push("OPENMSP_TEST_UPDATES=1") }
     let measuring = stage == .Live && phase == .Fresh && t.measure
@@ -803,6 +810,7 @@ priv struct Inventory {
 
 priv struct Progress {
     priv baseline: Option<Inventory> = .None
+    priv incident_digest: str = ""
     priv report: str = ""
     priv control_failure: Option<ControlResultClass> = .None
     priv update_failure: Option<str> = .None
@@ -827,7 +835,6 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64
     let report = ""
     for stage in Stage.values() {
         if !selected_stage(t,phase,stage) { continue }
-        if t.updates != .Off && stage == .Rollback { continue }
         if trial_stopped(deadline,stop,watch) { fail stage }
         if stage == .Control {
             let result = control_output(stage_command(t,phase,stage),deadline,stop,watch)
@@ -867,7 +874,9 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64
             }
             .Empty | .EmptyAfter => "empty"
             .Live => {
-                if t.directory {
+                if t.incident_teams is .Some(teams) {
+                    report = incident_report(raw,phase,teams) ?? fail stage
+                } else if t.directory {
                     report = directory_report(raw,phase) ?? fail stage
                 } else if t.updates != .Off {
                     report = update_report(raw,phase,t.updates) ?? fail stage
@@ -886,6 +895,19 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64
             }
             .Records => {
                 let identity = "${c.root}/data|peer:${t.user}|${t.user}|qualification"
+                if t.incident_teams.is_some() {
+                    if count != 1 || report.is_empty() { fail stage }
+                    let hash = raw.strip_prefix("$identity|incident|") ?? fail stage
+                    if hash.len() != 64 || !std.enc.is_lower_hex(hash) { fail stage }
+                    if phase == .Fresh {
+                        progress.incident_digest = hash.clone()
+                        progress.report = report.clone()
+                    } else {
+                        if hash != progress.incident_digest { fail stage }
+                        progress.report.push("\n$report")
+                    }
+                    continue
+                }
                 if t.directory {
                     if count != 1 || raw != "$identity|directory" || report.is_empty() { fail stage }
                     if phase == .Fresh { progress.report = report.clone() }
@@ -957,7 +979,9 @@ priv fn run_phase(t: Trial,phase: Phase,mut progress: Progress,deadline: u64,
     let count = if outcome is .Ready {
         qualification(t,phase,mut progress,deadline,halt,watch) catch {
             stage => {
-                let task = if t.directory { "directory trial" } else if t.updates != .Off { "updates trial" } else { "alarm comparison" }
+                let task = if t.incident_teams.is_some() { "incident trial" }
+                    else if t.directory { "directory trial" }
+                    else if t.updates != .Off { "updates trial" } else { "alarm comparison" }
                 std.sys.Stdio.eprintln("PostgreSQL $task failed at ${std.text.show(phase)} ${std.text.show(stage)}.")
                 if progress.update_failure is .Some(counts) { std.sys.Stdio.eprintln(counts) }
                 if stage == .Control {
@@ -1020,7 +1044,7 @@ priv fn exercise(t: Trial,mut progress: Progress,deadline: u64,stop: std.sync.At
     }
     for phase in Phase.values() {
         if trial_stopped(deadline,stop,watch) { return .None }
-        if t.directory && phase == .Restored { return .Some(1u64) }
+        if (t.directory || t.incident_teams.is_some()) && phase == .Restored { return .Some(1u64) }
         let c = cluster(t,phase)
         if phase == .Restored && !((try std.sys.Fs.stat(archive(t))) is .Ok(current) && valid_archive(original,current)) {
             std.sys.Stdio.eprintln("Cannot verify the private archive.")
@@ -1097,8 +1121,9 @@ priv fn finish_pair(move source: std.r#test.TempDir,source_id: Option<std.sys.St
 pub fn main() -> u8 needs { std.sys.Host } {
     // std.os.args() excludes argv[0]; this executable takes its two or three
     // positional arguments directly. Never insert a "--" separator.
-    let deadline = fresh_deadline()
     let args = std.os.args()
+    let incident_teams = incident_selector(args)
+    let deadline = fresh_deadline(if incident_teams.is_some() { INCIDENT_BUDGET_NS } else { TRIAL_BUDGET_NS })
     let host = HostEvidence { os:std.os.target(), arch:std.os.host_arch_raw(), uid:std.os.current_euid() }
     if !valid_host(host.os,host.arch,host.uid) {
         std.sys.Stdio.eprintln("Run this qualification as an unprivileged Linux x86-64 user.")
@@ -1107,13 +1132,15 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let directory = args.len() == 3 && args[2] == "directory"
     let updates = if args.len() == 3 && args[2] == "updates-sparse" { UpdateMode.Sparse }
         else if args.len() == 3 && args[2] == "updates" { UpdateMode.Standard } else { UpdateMode.Off }
+    let dedicated = directory || incident_teams.is_some() || updates != .Off
     if (args.len() != 2 && args.len() != 3) || !std.path.is_abs(args[0]) || !valid_user(args[1]) ||
-        (args.len() == 3 && !directory && updates == .Off && !std.path.is_abs(args[2])) || !(std.sys.Fs.exists(LIVE) ?? false) ||
+        (args.len() == 3 && !dedicated && !std.path.is_abs(args[2])) || !(std.sys.Fs.exists(LIVE) ?? false) ||
+        (incident_teams.is_some() && !(std.sys.Fs.exists(INCIDENT_LIVE) ?? false)) ||
         (updates != .Off && !(std.sys.Fs.exists(UPDATE_LIVE) ?? false)) ||
         (directory && !(std.sys.Fs.exists(DIRECTORY_LIVE) ?? false)) ||
         !(std.sys.Fs.exists(TEMPORARY) ?? false) || !(std.sys.Fs.exists(ROLLBACK) ?? false) ||
         !(std.sys.Fs.exists(QUALIFICATION) ?? false) {
-        std.sys.Stdio.eprintln("Build in .agents/skills with blood pkg fetch and blood build pgcheck.main --dev -o bin/pgcheck, then from the checkout root run .agents/skills/bin/pgcheck ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN] under a clean environment.")
+        std.sys.Stdio.eprintln("Build in .agents/skills with blood pkg fetch and blood build pgcheck.main --dev -o bin/pgcheck, then from the checkout root run .agents/skills/bin/pgcheck ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN] under a clean environment. For a dedicated trial, replace the target with directory, incident, incident-16, incident-64, updates or updates-sparse.")
         return 2
     }
     let watch = open_watch()
@@ -1130,17 +1157,17 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln("Set OPENMSP_TEST_MEASURE to 1 or leave it unset.")
         return 2
     }
-    if directory && measure {
-        std.sys.Stdio.eprintln("Run the directory trial separately from alarm measurements.")
+    if dedicated && measure {
+        std.sys.Stdio.eprintln("Run dedicated trials separately from alarm measurements.")
         return 2
     }
-    if updates != .Off && (measure || !update_ready(deadline,halt,watch)) {
-        std.sys.Stdio.eprintln("Use a separate, quiet PostgreSQL 18.7 updates trial without measurement selectors.")
+    if updates != .Off && !update_ready(deadline,halt,watch) {
+        std.sys.Stdio.eprintln("The host did not meet the load, memory or free space limits for alarm timings.")
         return 2
     }
-    let target = if args.len() == 3 && !directory && updates == .Off { std.sys.Fs.resolve(args[2]) ?? return 2 } else { bin.clone() }
+    let target = if args.len() == 3 && !dedicated { std.sys.Fs.resolve(args[2]) ?? return 2 } else { bin.clone() }
     let compiler = std.sys.which("blood",.BinaryOnly) ?? return 2
-    let schema = std.sys.Fs.resolve(SCHEMA) ?? return 2
+    let schema = std.sys.Fs.resolve(if incident_teams.is_some() { INCIDENT_SQL } else { SCHEMA }) ?? return 2
     if trial_stopped(deadline,halt,watch) { return 1 }
     let source_dir = std.r#test.TempDir.new_in("/tmp","openmsp-pg") ?? {
         std.sys.Stdio.eprintln("Cannot create a private PostgreSQL directory.")
@@ -1157,7 +1184,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let t = Trial {
         source:Cluster {root:source_dir.path(),bin,lib:""}
         target:Cluster {root:target_dir.path(),bin:target,lib:""}
-        user:args[1].clone(),compiler,schema,measure,directory,updates
+        user:args[1].clone(),compiler,schema,measure,directory,incident_teams,updates
     }
     let progress = Progress {}
     let result = if source_id.is_some() && target_id.is_some() {
@@ -1185,7 +1212,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln("Post-run host or disk admission failed. Withholding alarm timings.")
         return 1
     }
-    if t.measure || t.directory || t.updates != .Off {
+    if t.measure || dedicated {
         if trial_stopped(deadline,halt,watch) { return 1 }
         if progress.report.is_empty() { return 1 }
         std.sys.Stdio.write_out("${progress.report}\n") ?? return 1
@@ -1195,6 +1222,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // point. An interruption observed before this check never succeeds; a signal
     // delivered after this last pre-write check is outside the no-marker
     // guarantee because the write is already committed and cannot be retracted.
+    if t.incident_teams.is_some() {
+        if trial_stopped(deadline,halt,watch) { return 1 }
+        std.sys.Stdio.eprintln("PostgreSQL incident trial passed. Fresh and reopened native runs each executed=1 passed=1 failed=0 skipped=0 refused=0 cached=0")
+        return 0
+    }
     if t.directory {
         if trial_stopped(deadline,halt,watch) { return 1 }
         std.sys.Stdio.eprintln("PostgreSQL directory trial passed. Fresh and reopened native runs each executed=1 passed=1 failed=0 skipped=0 refused=0 cached=0")

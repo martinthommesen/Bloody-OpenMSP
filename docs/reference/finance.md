@@ -22,6 +22,37 @@ Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Supply `site_id` with `BILLING` and the issued `bill_id`. Optionally compare signed `expected_total_minor` and `expected_line_count`. The `reconciliation` includes the original `digest`, `line_count`, `total_minor`, `currency`, `billing_period` and checks for the snapshot, lines, recomputed sources and any supplied expectations. A failed comparison returns `reconciled` false. It does not modify the bill. If the original data reconciles, the separate `credit` summary reports recorded applications and refunds without exposing provider receipts.
 
+## ImportDeliveryMargin
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Import one **replacement snapshot**, not a delta, for the active company's `service_id` (a delivery), `billing_period` (`YYYY-MM` UTC) and uppercase `currency`. The month must have ended and the site statement must reconcile. Use `source_version: 1` initially. For a correction, include the entire revised `facts` list, the next integer `source_version`, `supersedes` set to the last `import.id`, and a new retry key. The response contains `import` with its ID, source version, creation time, basis digest and any predecessor. A stale replacement or duplicate version conflicts. An exact same-key retry rechecks site access, statement and original basis without posting again.
+
+Every fact needs `kind`, the report `currency` and a stable `source_reference` identifying the **individual ledger line**, including its system and period where necessary. Use 1–160 ASCII letters, digits, `.`, `-`, `_` or `/`, starting with a letter or digit. Source and collection references are unique ignoring ASCII case across the company's active snapshots, even for different sites, currencies or months. Superseded snapshots are not active. Do not alias a line under different references: the importer cannot establish that two external identifiers describe the same event.
+
+| Kind | Other fields |
+| --- | --- |
+| `LABOR` | `hours_millis` (thousandths of an hour), positive full hourly `cost_rate_minor`. Each line rounds half up to the nearest minor unit. |
+| `INCLUDED` | Contract allowance in `hours_millis`. |
+| `SUPPLIER_CHARGE` | `amount_minor` from the supplier line. |
+| `SUPPLIER_CLAIM` | Positive `amount_minor` and `status`: `PROPOSED`, `DISPUTED`, `UNCOLLECTED` or `COLLECTED`. Only `COLLECTED` requires and permits a separate `receipt_reference`. |
+
+Use nonnegative integer quantities and amounts. A sourced zero is different from a missing line. Missing labor, allowance or supplier charge leaves the report incomplete. Do not import statement lines or customer credits as costs. Mixed fact currencies and out-of-range totals fail with 400; duplicate sources, inconsistent statements, incompatible purchase currency and unresolved purchase allocation prevent posting with 409. No bill is changed.
+
+## GetDeliveryMargin
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Supply `service_id`, `billing_period`, `currency` and optionally `import_id` for an earlier snapshot in the same scope. The `margin` includes company, site, UTC window, bill ID and digest, assigned purchases, original numbered statement lines, private `facts`, selected `basis`, revision `history`, totals, `complete` and `missing_inputs`. An incomplete result omits `realized_margin_minor`. The [calculation and worked example](../finance.md#reconcile-delivery-margin) distinguish gross supplier forecasts from realized margin. A skipped month is not a zero bill. A missing or inconsistent statement fails before any line or cost is returned.
+
+To stay within v25, the report uses scans, not new indexes. Limits per company: 500 imports including corrections, 1,000 rows each for activations and activation events, 10,000 site bills and 10,000 service decisions (on import). There are at most 500 lines per selected statement and 500 facts per snapshot. These limits do not bound the underlying statement reassessment or total company data scanned. An unrelated site can exhaust a company limit. Stop and reconcile rather than dropping evidence.
+
+## ExportDeliveryMargin
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Use the same selectors as [GetDeliveryMargin](#getdeliverymargin). Returns the same report as a JSON file with `filename`, `content_type`, `content` and `sha256` of the exact content. The export rechecks current finance access and evidence. Keep it private; customer statement downloads use a separate projection.
+
 ## GetSiteBillDelivery
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`

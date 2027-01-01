@@ -5,10 +5,37 @@ priv const TRACE_FIELDS: str = "agent_execution_id phase frame_id timestamp step
 @derive(Copy,Eq)
 priv enum TraceOrigin { Submission, Recovery }
 
+@derive(Copy)
+priv struct TraceLimits {
+    priv submitted: TraceSpend = TraceSpend { frames:1024,bytes:1048576 }
+    priv recovery: TraceSpend = TraceSpend { frames:2,bytes:2048 }
+    priv batch: u64 = 128
+    priv page: u64 = 16
+}
+
 priv struct TraceBatch {
-    priv latest: u64 = 0
+    priv balance: TraceBalance = TraceBalance {}
     priv staged: Map<str,Doc> = Map.new()
     priv months: Map<u64,TokenCounts> = Map.new()
+}
+
+priv fn check_trace_capacity(balance: TraceBalance,limits: TraceLimits) fails { Fault } {
+    if balance.submitted.frames > limits.submitted.frames || balance.recovery.frames > limits.recovery.frames {
+        fail conflict("execution trace frame limit reached")
+    }
+    if balance.submitted.bytes > limits.submitted.bytes || balance.recovery.bytes > limits.recovery.bytes {
+        fail conflict("execution trace byte limit reached")
+    }
+}
+
+priv fn trace_key(id: str,key: str) -> str { digest(encode_parts([id.clone(),key.clone()])) }
+
+priv fn submitted_frames(q: Doc,limits: TraceLimits) -> Vec<Doc> fails { Fault } {
+    let frames = q.fields.get_view("frames") ?? fail invalid("missing frames")
+    if !frames.is_array() || frames.len() == 0 || frames.len() > limits.batch {
+        fail invalid("submit 1 to ${limits.batch} frames")
+    }
+    q.read<Vec<Doc>>("frames")?
 }
 
 /// A duplicate must describe the entire original observation. Retry order
@@ -21,7 +48,7 @@ priv fn stage_frame(t: Tx,id: str,frame: Doc,origin: TraceOrigin,mut batch: Trac
     }
     let summary = frame.require("summary")?
     if key.len() > 160 || phase.len() > 80 || summary.len() > 4096 { fail invalid("oversized trace frame") }
-    let row_id = digest(encode_parts([id.clone(),key.clone()]))
+    let row_id = trace_key(id,key)
     let f = field("frame_id",key)
     f.set("agent_execution_id",id)
     f.set("phase",phase)
@@ -53,45 +80,46 @@ priv fn stage_frame(t: Tx,id: str,frame: Doc,origin: TraceOrigin,mut batch: Trac
         if f.ordered() != old.only(TRACE_FIELDS).ordered() { fail conflict("trace frame changed") }
         return
     }
-    if f.has("step_index") && f.num("step_index") != batch.latest + 1 { fail conflict("trace sequence gap") }
+    let next = trace_count(batch.balance)+1
+    if f.has("step_index") && f.num("step_index") != next { fail conflict("trace sequence gap") }
     if tokens.prompt != 0 || tokens.completion != 0 {
         let month = usage_month(if f.has("timestamp") { trace_time(f)? } else { t.now })
         if !supported_month(month) { fail invalid("trace is outside the supported billing months") }
-        let total = batch.months.get(month.start) ?? TokenCounts {}
+        let total = batch.months.get(month.start) ?? t.data.trace_months.get("${month.start}") ?? TokenCounts {}
         add_trace_tokens(mut total,month.start,tokens)?
         batch.months.insert(month.start,total)
     }
-    batch.latest += 1
-    f.number("step_index",batch.latest)
+    f.number("step_index",next)
+    charge_trace(mut batch.balance,prepared_record(t,row_id,f,Doc {}))
     batch.staged.insert(row_id,f)
 }
 
-priv fn trace(mut t: Tx, q: Doc,origin: TraceOrigin = .Submission) -> Doc fails { Fault } {
+priv fn trace_execution_id(t: Tx,q: Doc) -> str fails { Fault } {
     let ex = read_execution(t,q)?
-    let id = ex.text("id")
-    let rows: Vec<Doc> = []
-    let last: u64 = 0
-    let history = t.all("trace")
-    for f in history {
-        if f.text("agent_execution_id") != id { continue }
-        last = std.num.max(last,f.num("step_index"))
-        if t.op == .StreamAgentTrace && f.num("step_index") > q.num("since_step_index") { rows.push(f.clone()) }
-    }
+    if t.op != .StreamAgentTrace && ex.read<ExecutionStatus>("status")? != .Running { fail conflict("trace closed") }
+    ex.require("id")?
+}
+
+priv fn trace(mut t: Tx,q: Doc,origin: TraceOrigin = .Submission,limits: TraceLimits = TraceLimits {}) -> Doc fails { Fault } {
+    let id = trace_execution_id(t,q)?
     if t.op == .StreamAgentTrace {
-        rows.sort_by { a,b => a.num("step_index").cmp(b.num("step_index")) }
-        let out = field("frames",rows)
-        out.number("latest_step_index",last)
-        return out
+        let page = trace_page(t,id,q)?
+        return trace_reply(t,mut page)?
     }
-    if ex.read<ExecutionStatus>("status")? != .Running { fail conflict("trace closed") }
-    let frames = q.read<Vec<Doc>>("frames")?
-    if frames.is_empty() || frames.len() > 128 { fail invalid("submit 1 to 128 frames") }
-    let batch = TraceBatch { latest:last }
+    let frames = submitted_frames(q,limits)?
+    let batch = TraceBatch {}
+    if t.data.traces.get_view(id) is .Some(index) {
+        check_trace_capacity(index.balance,limits)?
+        batch.balance = index.balance
+    }
     for frame in frames { stage_frame(t,id,frame,origin,mut batch)? }
-    validate_months(mut batch.months,history)?
+    check_trace_capacity(batch.balance,limits)?
+    for start in batch.months.keys_view() {
+        t.data.trace_months.insert("$start",batch.months.get(start) ?? fail conflict("missing staged month"))
+    }
     for key in batch.staged.keys_view() {
         let row = batch.staged.get_view(key) ?? fail conflict("missing staged frame")
         let _ = t.save("trace",key,row)
     }
-    field("latest_step_index",batch.latest)
+    field("latest_step_index",trace_count(batch.balance))
 }

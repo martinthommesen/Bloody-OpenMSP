@@ -14,6 +14,7 @@ Run `./openmsp --help` for the forms the executable recognizes. In the table, om
 | `methods [--json]` | Print exact names, one per line. Add `--json` for [access, scope, domain and retry metadata](commands.md). |
 | `generate-key` | Print 32 random bytes as 64 lowercase hex digits. Capture the output privately. Use a different value for each purpose. |
 | `verify-runtime` | [Check the installed runtime](deployment/verify-runtime.md) with a disposable encrypted store and the Oslo time zone. This leaves your selected store unopened. |
+| `verify-release --expect SHA` | [Check the installed Linux executable and files](deployment/verify-release.md) against the separately recorded SHA-256 of `SHA256SUMS`, then check the disposable runtime. |
 | `demo [PORT]` | Start the [sample workspace](workspace.md) on loopback with no external accounts or database credentials. |
 | `init-store` | Create and check an encrypted provider directory at an unused filename. Run once for a [new installation](#select-a-database). |
 | `status` | [Check readiness](#check-readiness) and print the store format and a fingerprint of the resolved pathname. |
@@ -54,6 +55,7 @@ For an [offline blueprint preview](blueprint-releases.md), local `call ValidateB
 | `OPENMSP_SECRET` | All local database processes | Required key from `generate-key`. Losing the key makes the encrypted store unreadable. |
 | `OPENMSP_RUNTIME_PROFILE`, `OPENMSP_RUNTIME_TOKEN` | `serve`, `gateway` | Optional [HTTP process metrics](runtime-metrics.md). Configure both to turn on a separate, authenticated metrics listener. |
 | `OPENMSP_KEYS` | `serve`, `gateway` | Required nonempty JSON object mapping each access key to one principal. Restart to change bindings. |
+| `OPENMSP_FIXTURE_IDP` | `serve` only | Optional [offline identity evidence](company-sign-in.md). Use a disposable loopback installation and fresh synthetic codes for every start. `gateway` rejects this setting; `demo` ignores it. |
 | `OPENMSP_SESSION_SECONDS` | `serve`, `gateway` | Fixed browser lifetime of 60–86,400 seconds. Defaults to 28,800. |
 | `OPENMSP_LOGIN_POLICY` | `serve`, `gateway` | Optional JSON object. Set `failures` (1–50, default 5), `wait_seconds` (1–3,600, default 30), `idle_seconds` (1–86,400, default 300) and `capacity` (1–100,000 tracked browsers, default 4,096). See [retry behavior](workspace.md#retry-a-private-sign-in). |
 | `OPENMSP_MAX_SESSIONS` | `serve`, `gateway` | 1–100,000 live sessions per process. Defaults to 512. |

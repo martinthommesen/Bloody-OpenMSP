@@ -26,7 +26,7 @@ Supply a unique `slug` and `display_name`. A slug has 1–64 lowercase ASCII let
 
 Read · Access `any` · Scope `directory` · Retry `read_only`
 
-Read a page of `tenants` ordered by slug. Set `active_only` to true to exclude suspended and offboarding companies. `search` matches the company name or slug without case sensitivity. Filters precede pagination. Owners can see all organizations. Provider operators see companies with active assignments and their own `assignment_starts_at` and `assignment_ends_at` in UTC. They cannot filter by company group. Other eligible roles see at most their own company. Settings depend on the caller and tenant status. Owners can filter direct members by `company_group_id` or pass an empty string for independent companies.
+Read a page of `tenants` ordered by slug. `as_of` is the directory snapshot time in Unix seconds. Set `active_only` to true to exclude suspended and offboarding companies. `search` matches the company name or slug without case sensitivity. Filters precede pagination. Owners can see all organizations. Provider operators see companies with active assignments and their own `assignment_starts_at` and `assignment_ends_at` in UTC. They cannot filter by company group. Other eligible roles see at most their own company. Settings depend on the caller and tenant status. Owners can filter direct members by `company_group_id` or pass an empty string for independent companies.
 
 ## GetTenant
 
@@ -232,6 +232,12 @@ Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
 Select one active company by `tenant_id`. Supply optional `window_seconds` from 1 to 604800 for upcoming customer and supplier deadlines. Defaults to 3600. The [service operations report](../provider-operations.md) returns `operations` with totals and an `as_of` time. Access requires the current company’s elevation if configured. The `operations.fulfillment` counts `eligible`, `needs_peer`, `expired` and `retained` match [ListOrderReviews](fulfillment.md#listorderreviews) for the same actor and snapshot. Sum the first three for the unresolved total. `operations.backlog` reports ready, delayed, leased, expired and dead-letter events, oldest due age, unresolved pages and recorded journal boundaries. See [gauge definitions](../operations-metrics.md#interpret-the-gauges).
 
+## GetCompanyOperationsSummary
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+As the provider owner or a provider operator with a current assignment, supply one active `tenant_id` and optional `window_seconds` (1–604800, default 3600). Returns the [service operations](../provider-operations.md) counts for that caller and `operations.as_of` in Unix seconds. Unlike [GetCompanyOperations](#getcompanyoperations), this read omits `operations.backlog`. A company-bound administrator or operator cannot read the summary. Suspension, an expired or revoked assignment and missing required ticket access also return 403. The counts confer no access to the underlying records.
+
 ## ListProviderStructure
 
 Read · Access `owner` · Scope `directory` · Retry `read_only`
@@ -243,6 +249,24 @@ Browse company groups and companies in the provider directory. Omit `anchor_id` 
 Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
 Browse departments, teams and sites in one company. Use a department as `anchor_id` for reporting lines. Filter by `kind` of `DEPARTMENT`, `TEAM` or `SITE`. To see direct presence, choose `DEPARTMENTS_AT_SITE` with a site ID or `SITES_FOR_DEPARTMENT` with a department ID. See the [structure query](../administration.md#query-the-structure) for paging, search and exclusions.
+
+## ConfigureCompanySignIn
+
+Write · Access `admin` · Scope `directory` · Retry `require_key`
+
+Send `tenant_id`, `expected_version` (zero for the first grant), `issuer`, `subject`, `operator_actor`, `required_mfa` (`MFA` or `SECURITY_KEY`), `review_days` (1–365) and an `idempotency_key`. The [offline provider](../company-sign-in.md) uses exact slug IDs, not email. The company has one enrolled operator. Choose an actor distinct from the administrator or owner making the grant. `local` is reserved for owner recovery. The server chooses role `operator` and audience `openmsp:<tenant_id>`. The operator's static key cannot substitute for provider sign-in, even after revocation. Revoke before replacing a grant; the enrolled operator ID stays fixed. Returns `policy`.
+
+## GetCompanySignIn
+
+Read · Access `admin` · Scope `directory` · Retry `read_only`
+
+Supply `tenant_id` and optionally `page`. `policy` is absent until enrollment. Its computed `status` is `ACTIVE`, `DUE` (access paused), `REVOKED` or `CHANGED` (company suspended and restored). The `reviews` page lists the company's decisions in descending order by `reviewed_version`, including who decided, when and why. Read this command after a retry to see current authority rather than the original receipt.
+
+## ReviewCompanyAccess
+
+Write · Access `admin` · Scope `directory` · Retry `require_key`
+
+Supply `tenant_id`, the exact `expected_version` of the policy, `decision` (`RETAIN` or `REVOKE`), `reason` and an `idempotency_key`. The server records the signed-in reviewer, who cannot be the operator. `RETAIN` starts the next interval at the decision time. A late retain requires a fresh sign-in. `REVOKE` ends access on the next authorization check and cannot be undone by a retain. A suspension invalidates the grant; after restoration only revocation is allowed. Returns `review` and `policy`. All three commands require an active company.
 
 ## ProposeOperatorAssignment
 

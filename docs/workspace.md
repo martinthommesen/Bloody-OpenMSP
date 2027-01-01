@@ -10,7 +10,7 @@ If you return to the role list after choosing a role, open **Back here after cho
 
 Requesters and client staff start in [Overview](overview.md). Use **My requests** or **Work queue** to follow individual work. Provider staff can open **Overview** from the same navigation after choosing a company.
 
-[Provider operators](administration.md#assign-a-provider-operator) start at **Assigned companies**. Search for a company by name or ID. Each approved company shows the shift end in UTC. A separate read shows the number of active sites, services and open support cases when company policy permits it. An unavailable summary means the workspace could not read those records. Use the company name in the sidebar to switch companies.
+[Provider operators](administration.md#assign-a-provider-operator) start at **Assigned companies**. Search for a company by name or ID, or choose [Service operations](provider-operations.md) under **Shift** to see the most urgent work first. Each approved company in **Assigned companies** shows the shift end in UTC. A separate read shows the number of active sites, services and open support cases when company policy permits it. An unavailable summary means the workspace could not read those records. Use the company name in the sidebar to switch companies.
 
 When company policy requires a support ticket, select **Check ticket access**. Local operators opening a protected queue arrive at the same [ticket access screen](actions.md#temporary-support-access). Have the active ticket reference ready. Access can cover your usual role throughout this company. Choose **End access** as soon as the work is done.
 
@@ -34,6 +34,7 @@ Sign in as one person at a time. Choose **Sign out** from the account menu to sw
 
 1. Sign in as Casey, a Northstar requester. **Overview** shows reduced backup at Bergen terminal. Select **Services**, choose **View services** for Bergen terminal and open **Resilient internet**. Internet access still works. Casey sees **Reduced backup** and a description of what it means.
 2. Sign in as Alex, the Northstar administrator. From **Work queue**, follow the same path through **Services**. Under **Requirements**, one of the two circuits must work. North Coast fibre is **Unavailable**. The Metro Wireless backup radio is **Healthy**. The [monitoring guide](monitoring.md) explains how readings from different devices contribute to one service assessment.
+3. Choose [Map history](service-map.md#compare-an-incident-with-the-live-map) and compare the fibre observation time with the current delivery. The late reading changes the assessment without changing what was known then.
 
 ### Noor Park sees one Frostline site and its outage
 
@@ -184,6 +185,8 @@ Set up the database in [Bash](../README.md#try-a-private-local-database) or [Pow
 
 [Runtime settings](runtime.md#settings) cover the listener, database key, access bindings, session duration and capacity. The demo ignores private store settings.
 
+When the [offline company provider](company-sign-in.md) is configured, enter your organization ID and provider code. Open your account menu to check the verified identity and second factor. Other accounts can choose **Use an access key instead**.
+
 Each login gets a fresh handle, a separate submission token and a fixed expiry. Sign-out invalidates the handle. A restart ends all sessions. Browser writes require both a valid form token and the configured origin, except sign-in which verifies origin before a session exists. The browser never needs to read the session cookie. Command API callers still use bearer credentials.
 
 A private process admits up to 512 sessions by default, with up to eight for one tenant, actor and role across all devices. The same actor name at another company has a separate allowance. Set [both limits](runtime.md#settings) for your deployment. A process with one slot can serve just one signed-in user at a time.
@@ -205,7 +208,9 @@ Sign in again from the same active session to replace it without using another s
 
 If a local sign-in returns you to the form, open the exact `http://127.0.0.1` address and port the server prints. Keep that origin for the entire visit. The workspace uses a secure, HTTP-only session cookie. Your browser must accept it on loopback. For a script, use the [documented API](../README.md#try-a-private-local-database) with its own bearer key.
 
-If you see **Sign-in failed** (401), check your access key. Ask your administrator for help if it still fails. A 429 with `Retry-After` tells you how many seconds to wait, rounded up. Trying early never extends the wait. You can retry as soon as the wait ends. Your open sessions keep working.
+If you see **Sign-in failed** (401), check your access key or your organization and provider code. Ask your administrator for help if it still fails. A 429 with `Retry-After` tells you how many seconds to wait, rounded up. Trying early never extends the wait. You can retry as soon as the wait ends. Your open sessions keep working.
+
+If the company directory is unavailable (503), try again later. This does not count as a failed sign-in or use up a provider code. The code must still be valid when you retry.
 
 Each private server process counts failed sign-ins across all browsers. By default, five failures pause sign-ins for 30 seconds, even if you change browsers or clear cookies. The server also counts failures for each browser with a recognized retry cookie. Reaching either limit starts the same pause. Everyone using that process can experience the pause.
 
