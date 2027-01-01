@@ -1,0 +1,826 @@
+namespace openmsp
+
+priv const ELIGIBILITY_DUTY_ERROR: str = "Use a duty of 1 to 64 lowercase ASCII letters, digits or interior hyphens."
+
+priv struct EligibilitySite {
+    priv site: str
+    priv service: str
+    priv service_version: u64
+    priv grant: str
+    priv customer_agreement: str
+    priv supplier_agreement: str
+    priv customer_party: str
+    priv supplier_party: str
+    priv customer_calendar: str
+    priv supplier_calendar: str
+    priv customer_target: u64
+    priv supplier_target: u64
+}
+
+priv struct EligibilityFixture {
+    priv first: EligibilitySite
+    priv second: EligibilitySite
+}
+
+priv fn eligibility_duty(length: u64,unit: str = "d") -> str {
+    let value = ""
+    while value.len() < length { value.push(unit) }
+    value
+}
+
+priv fn eligibility_grant(mut t: Tx,site: str,actor: str,rights: Vec<str>) -> str fails { Fault } {
+    let q = site_permission(t,actor,"site_id",site,rights)
+    scoped_call(mut t,"GrantSiteAccess",q)?.child("grant").require("id")?
+}
+
+priv fn eligibility_calendar(mut t: Tx,name: str,zone: str,windows: str) -> str fails { Fault } {
+    let q = field("name",name)
+    q.set("iana_timezone",zone)
+    q.set("weekly_windows_json",windows)
+    scoped_call(mut t,"UpsertBusinessCalendar",q)?.child("calendar").require("id")?
+}
+
+priv fn eligibility_publish(mut t: Tx,site: str,party: str,inbound: bool,calendar_id: str,
+    target: u64,code: str) -> str fails { Fault } {
+    let term = repair_term(party,site)
+    term.set("duty","repair")
+    if inbound {
+        term.set("promise","SUPPLIER")
+        term.set("party_role","SUPPLIER")
+        term.remove("automatic_case")
+        term.remove("notification")
+        term.remove("support")
+    } else {
+        term.set("support","ALLOW")
+        term.set("automatic_case","DENY")
+        term.set("notification","DENY")
+    }
+    let clock = field("metric_kind","resolution")
+    clock.number("target_duration_secs",target)
+    clock.set("calendar_id",calendar_id)
+    clock.number("calendar_version",t.get("calendar",calendar_id)?.num("version"))
+    let pauses: Vec<str> = if inbound { ["WAITING_VENDOR"] } else { ["WAITING_CUSTOMER"] }
+    clock.put<Vec<str>>("pause_on_states",pauses)
+    term.put<Vec<Doc>>("clocks",[clock])
+    agreement_call(mut t,"PublishAgreement",repair_offer(term,code))?.child("agreement").require("id")?
+}
+
+priv fn eligibility_site(mut t: Tx,item: ResponseFixture,config: Doc,broken_supplier: bool) -> EligibilitySite
+    fails { Fault } {
+    let grant = eligibility_grant(mut t,item.site,"lee",["VIEW","SUPPORT","SIGN_OFF"])?
+    let _ = eligibility_grant(mut t,item.site,"pat",["VIEW"])?
+    let site_config = config.clone()
+    site_config.put<Vec<str>>("monitor_ids",[item.monitor.clone()])
+    let _ = submit_reviewed_handover(mut t,handover_form(item.site,site_config))?
+    t.who = site_principal("lee")
+    let _ = scoped_call(mut t,"DecideSiteReadiness",handover_consent(handover_status(mut t,item.site)?))?
+    t.who = agreement_owner()
+    let customer_calendar = eligibility_calendar(mut t,"customer-${item.site}","UTC",
+        r#"[{"days":[1,2,3,4,5],"start":"09:00","end":"17:00"}]"#)?
+    let supplier_zone = if broken_supplier { "Etc/Nowhere" } else { "UTC" }
+    if broken_supplier { t.zones.insert(supplier_zone.clone(),time.TimeZone.utc()) }
+    let supplier_calendar = eligibility_calendar(mut t,"supplier-${item.site}",supplier_zone,
+        r#"[{"days":[1,2,3,4,5],"start":"08:00","end":"12:00"}]"#)?
+    let customer_party = agreement_party_id(mut t,"provider-${item.site}","PROVIDER")?
+    let supplier_party = agreement_party_id(mut t,"supplier-${item.site}","SUPPLIER")?
+    let customer_target = 3600u64
+    let supplier_target = 900u64
+    let customer_agreement = eligibility_publish(mut t,item.site,customer_party,false,
+        customer_calendar,customer_target,"customer-${item.site}")?
+    let supplier_agreement = eligibility_publish(mut t,item.site,supplier_party,true,
+        supplier_calendar,supplier_target,"supplier-${item.site}")?
+    if broken_supplier {
+        let remove = field("calendar_id",supplier_calendar)
+        remove.number("expected_version",1)
+        let _ = scoped_call(mut t,"DeleteBusinessCalendar",remove)?
+        let _ = t.zones.remove(supplier_zone)
+    }
+    EligibilitySite {
+        site:item.site.clone(),service:item.service.require("id")?,service_version:item.service.num("version"),
+        grant,customer_agreement,supplier_agreement,
+        customer_party,supplier_party,customer_calendar,supplier_calendar,
+        customer_target,supplier_target
+    }
+}
+
+priv fn eligibility_fixture(mut t: Tx,broken_first_supplier: bool = false) -> EligibilityFixture fails { Fault } {
+    let first = response_setup(mut t,"north")?
+    let second = response_setup(mut t,"south")?
+    let _ = enroll_response(mut t,first,0)?
+    let _ = enroll_response(mut t,second,0)?
+    response_sample(mut t,first,true)?
+    response_sample(mut t,second,true)?
+    let config = handover_profile(mut t)?
+    let first_site = eligibility_site(mut t,first,config.clone(),broken_first_supplier)?
+    let second_site = eligibility_site(mut t,second,config,false)?
+    EligibilityFixture { first:first_site,second:second_site }
+}
+
+priv fn eligibility_request(site: EligibilitySite,key: str,duty: str = "repair") -> Doc {
+    let q = field("site_id",site.site)
+    q.set("service_id",site.service)
+    q.number("service_version",site.service_version)
+    q.set("duty",duty)
+    q.set("subject","Support request")
+    q.set("message","The service is unavailable.")
+    q.set("idempotency_key",key)
+    q
+}
+
+priv fn eligibility_persist(s: Server,t: Tx) needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let key = std.crypto.SipKey.random() ?? fail conflict("test entropy unavailable")
+    let db = bsqlite.Database.open_rw_with_key(s.path,key)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    write_partition(mut db,s.secret,t.tenant,t.data)?
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn eligibility_partition(s: Server) -> Partition needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    let key = std.crypto.SipKey.random() ?? fail conflict("test entropy unavailable")
+    let db = bsqlite.Database.open_with_key(s.path,key) ?? fail conflict("cannot reopen support fixture")
+    defer bsqlite.Database.close(move db)
+    let data = read_partition(mut db,s.secret,"acme") ?? fail conflict("cannot read support fixture")
+    // The sealed partition indexes receipt pages. Include the actual replies
+    // in comparisons, even when two request keys share a page.
+    for slot in data.receipt_pages.keys() {
+        let revision = data.receipt_pages.remove(slot) ?? fail conflict("missing receipt revision")
+        let pin = ReceiptPin { slot:slot.clone(),revision }
+        let page = read_closed_page(mut db,s.secret,"acme",pin) ?? fail conflict("cannot read support receipt")
+        merge_source_page(mut data,move page)?
+    }
+    data
+}
+
+priv fn eligibility_bad_calendar_zone(mut t: Tx,id: str,zone: str) fails { Fault } {
+    let row = t.get("calendar",id)?
+    row.set("iana_timezone",zone)
+    t.data.rows.insert("calendar/${id.clone()}",row)
+}
+
+priv fn eligibility_snapshot_zone(mut t: Tx,agreement: str,calendar: str,zone: str) fails { Fault } {
+    let key = publication_key(agreement,1)
+    let row = t.get("agreement_revision",key)?
+    let calendars = row.read<Map<str,Doc>>("calendars")?
+    let snapshot = calendars.get(calendar) ?? fail conflict("missing calendar snapshot")
+    snapshot.set("iana_timezone",zone)
+    calendars.insert(calendar.clone(),snapshot)
+    row.put("calendars",calendars)
+    t.data.rows.insert("agreement_revision/$key",row)
+}
+
+priv fn eligibility_error(result: Result<Doc,Fault>,status: u64,code: str,message: str) -> bool {
+    match result {
+        .Err(e) => e.status == status && e.code == code && e.message == message
+        .Ok(_) => false
+    }
+}
+
+priv fn eligibility_duty_offer(party: str,site: str,duty: str,code: str) -> Doc {
+    let term = repair_term(party,site)
+    term.set("duty",duty)
+    term.set("support","ALLOW")
+    term.set("automatic_case","DENY")
+    term.set("notification","DENY")
+    repair_offer(term,code)
+}
+
+priv fn eligibility_clock(row: Doc,index: u64) -> Doc fails { Fault } {
+    let clocks = row.read<Vec<Doc>>("clocks")?
+    if index >= clocks.len() { fail conflict("missing duty clock") }
+    clocks[index].clone()
+}
+
+priv fn eligibility_duty_row(partition: Partition,promise: str) -> Doc fails { Fault } {
+    let rows = partition.all("work_duty")
+    let found: Vec<Doc> = []
+    for row in rows { if row.text("promise") == promise { found.push(row.clone()) } }
+    if found.len() != 1 { fail conflict("expected one $promise duty") }
+    found[0].clone()
+}
+
+/// Seed one stored revision with an arbitrary duty string, matching the
+/// publication shape an older store may contain.
+priv fn eligibility_store_revision(mut t: Tx,id: str,code: str,site: str,party: str,duty: str) -> str fails { Fault } {
+    let clause = openmsp.terms.Clause {
+        id:"restore",
+        scope:openmsp.terms.Scope { kind:openmsp.terms.ScopeKind.Site,id:site.clone() },
+        duty:duty.clone(),party_id:party.clone(),party_role:openmsp.terms.PartyRole.Provider,
+        responsibility:openmsp.terms.Responsibility.Accountable,
+        promise:openmsp.terms.Promise.Customer,support:openmsp.terms.Permission.Allow,
+        automatic_case:openmsp.terms.Permission.Deny,notification:openmsp.terms.Permission.Deny
+    }
+    let revision = openmsp.terms.Revision {
+        company_id:t.tenant.clone(),agreement_id:id.clone(),version:1,
+        starts_at:t.now,ends_at:0,clauses:[clause]
+    }
+    let row = field("revision",revision)
+    row.set("name","Legacy operations")
+    row.set("published_by",t.who.actor)
+    row.set("reason","Legacy signed terms")
+    row.put("calendars",Map.new<str,Doc>())
+    let _ = t.save("agreement_revision","${id.clone()}.1",row)
+    let head = field("code",code)
+    head.set("name","Legacy operations")
+    head.set("latest_starts_at",stamp(t.now))
+    let _ = t.save("agreement",id,head)
+    id.clone()
+}
+
+test "duty contract round-trips boundary names and rejects invalid preview publication listing and submission" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("support-duty")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("support.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()-60
+        let fixture = eligibility_fixture(mut t,false)?
+        eligibility_persist(s,t)?
+        let owner = agreement_owner()
+        let lee = site_principal("lee")
+        let short = "a"
+        let long = eligibility_duty(64)
+        assert short.len() == 1 && long.len() == 64
+        let valid: Vec<str> = [short.clone(),long.clone()]
+        let codes: Vec<str> = ["duty-short","duty-long"]
+        let keys: Vec<str> = ["publish-short","publish-long"]
+        for index in 0..valid.len() {
+            let duty = valid[index].clone()
+            let offer = eligibility_duty_offer(fixture.first.customer_party,fixture.first.site,
+                duty.clone(),codes[index].clone())
+            let preview_q = offer.clone()
+            preview_q.set("tenant_id","acme")
+            let before = std.json.encode(eligibility_partition(s)?)
+            let preview = run_command(s.path,s.secret,owner,.PreviewAgreement,preview_q)?
+            assert preview.child("preview").items("clauses")[0].text("duty") == duty
+            assert std.json.encode(eligibility_partition(s)?) == before
+            let publish_q = offer.clone()
+            publish_q.set("tenant_id","acme")
+            publish_q.set("idempotency_key",keys[index].clone())
+            let published = run_command(s.path,s.secret,owner,.PublishAgreement,publish_q)?
+            assert published.child("agreement").num("version") == 1
+        }
+        let listed = run_command(s.path,s.secret,lee,.ListSupportDuties,field("site_id",fixture.first.site))?
+        let labels = listed.items("duties")
+        assert labels.len() == 3 && labels[0].text("duty") == short &&
+            labels[1].text("duty") == long && labels[2].text("duty") == "repair"
+        for index in 0..valid.len() {
+            let duty = valid[index].clone()
+            let q = eligibility_request(fixture.first,"boundary-case-$index",duty.clone())
+            let receipt = run_command(s.path,s.secret,lee,.RequestServiceSupport,q)?
+            let id = receipt.child("case").require("id")?
+            let case = eligibility_partition(s)?.get("service_case",id)?
+            assert case.text("duty") == duty && case.text("service_id") == fixture.first.service
+            let coverage_q = field("site_id",fixture.first.site)
+            coverage_q.set("service_id",fixture.first.service)
+            coverage_q.set("duty",duty)
+            let coverage = run_command(s.path,s.secret,lee,.GetSupportCoverage,coverage_q)?
+            assert coverage.child("coverage").text("support") == "ALLOWED"
+        }
+        let baseline = std.json.encode(eligibility_partition(s)?)
+        let invalid: Vec<str> = ["","Repair"," repair ","repair\n","repair service","-repair","repair-","repair_1",eligibility_duty(65)]
+        for index in 0..invalid.len() {
+            let duty = invalid[index].clone()
+            let offer = eligibility_duty_offer(fixture.first.customer_party,fixture.first.site,
+                duty.clone(),"invalid-${index}")
+            let preview_q = offer.clone()
+            preview_q.set("tenant_id","acme")
+            assert eligibility_error(try run_command(s.path,s.secret,owner,.PreviewAgreement,preview_q),
+                400,"invalid_argument",ELIGIBILITY_DUTY_ERROR)
+            let publish_q = offer.clone()
+            publish_q.set("tenant_id","acme")
+            publish_q.set("idempotency_key","invalid-publish-${index}")
+            assert eligibility_error(try run_command(s.path,s.secret,owner,.PublishAgreement,publish_q),
+                400,"invalid_argument",ELIGIBILITY_DUTY_ERROR)
+            let request = eligibility_request(fixture.first,"invalid-request-${index}",duty.clone())
+            assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,request),
+                400,"invalid_argument",ELIGIBILITY_DUTY_ERROR)
+            let coverage_q = field("site_id",fixture.first.site)
+            coverage_q.set("service_id",fixture.first.service)
+            coverage_q.set("duty",duty)
+            assert eligibility_error(try run_command(s.path,s.secret,lee,.GetSupportCoverage,coverage_q),
+                400,"invalid_argument",ELIGIBILITY_DUTY_ERROR)
+            assert std.json.encode(eligibility_partition(s)?) == baseline
+        }
+    }
+}
+
+test "eligible two-site request binds exact service duty parties calendars and independent deadlines after reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("support-two-site")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("support.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()-60
+        let fixture = eligibility_fixture(mut t,false)?
+        eligibility_persist(s,t)?
+        let lee = site_principal("lee")
+        let before = eligibility_partition(s)?
+        let before_json = std.json.encode(before)
+        let request = eligibility_request(fixture.first,"two-site-report")
+        let created = run_command(s.path,s.secret,lee,.RequestServiceSupport,request.clone())?
+        let case_id = created.child("case").require("id")?
+        let after = eligibility_partition(s)?
+        assert std.json.encode(after) != before_json
+        assert after.sequence() == before.sequence()+7 && after.rows.len() == before.rows.len()+7 &&
+            after.receipts.len() == before.receipts.len()+1
+        assert after.all("service_case").len() == 1 && after.all("work_item").len() == 1 &&
+            after.all("work_agreement").len() == 1 && after.all("work_duty").len() == 2 &&
+            after.all("work_duty_event").len() == 1 && after.all("service_case_message").len() == 1 &&
+            after.all("service_notice").is_empty()
+        let case = after.get("service_case",case_id)?
+        let work_id = case.require("work_item_id")?
+        let work = after.get("work_item",work_id)?
+        let binding = after.get("work_agreement",work_id)?
+        assert case.text("site_id") == fixture.first.site && case.text("service_id") == fixture.first.service &&
+            case.text("duty") == "repair" && case.text("origin") == "CUSTOMER" &&
+            work.text("visibility") == "MSP_INTERNAL" && !work.text("assigned_team_id").is_empty()
+        assert binding.strings("customer_ids").len() == 1 && binding.strings("supplier_ids").len() == 1 &&
+            binding.child("subject").text("site_id") == fixture.first.site &&
+            binding.child("subject").text("service_id") == fixture.first.service &&
+            binding.child("subject").text("duty") == "repair"
+        let customer = eligibility_duty_row(after,"CUSTOMER")?
+        let supplier = eligibility_duty_row(after,"SUPPLIER")?
+        assert customer.text("agreement_id") == fixture.first.customer_agreement &&
+            customer.text("clause_id") == "restore" && customer.text("party_id") == fixture.first.customer_party &&
+            customer.text("work_item_id") == work_id && customer.child("subject").text("site_id") == fixture.first.site &&
+            customer.child("subject").text("service_id") == fixture.first.service &&
+            customer.child("subject").text("duty") == "repair"
+        assert supplier.text("agreement_id") == fixture.first.supplier_agreement &&
+            supplier.text("clause_id") == "restore" && supplier.text("party_id") == fixture.first.supplier_party &&
+            supplier.text("work_item_id") == work_id && supplier.child("subject").text("site_id") == fixture.first.site &&
+            supplier.child("subject").text("service_id") == fixture.first.service &&
+            supplier.child("subject").text("duty") == "repair"
+        let customer_clock = eligibility_clock(customer,0)?
+        let supplier_clock = eligibility_clock(supplier,0)?
+        assert customer_clock.text("calendar_id") == fixture.first.customer_calendar &&
+            customer_clock.num("calendar_version") == 1 && customer_clock.child("calendar").num("version") == 1 &&
+            customer_clock.child("timer").num("target_duration_secs") == fixture.first.customer_target &&
+            customer_clock.read<Vec<str>>("pause_on_states")?.contains("WAITING_CUSTOMER")
+        assert supplier_clock.text("calendar_id") == fixture.first.supplier_calendar &&
+            supplier_clock.num("calendar_version") == 1 && supplier_clock.child("calendar").num("version") == 1 &&
+            supplier_clock.child("timer").num("target_duration_secs") == fixture.first.supplier_target &&
+            supplier_clock.read<Vec<str>>("pause_on_states")?.contains("WAITING_VENDOR")
+        let saved_parts: Vec<str> = [
+            std.json.encode(after.all("service_case")),std.json.encode(after.all("work_item")),
+            std.json.encode(after.all("work_agreement")),std.json.encode(after.all("work_duty")),
+            std.json.encode(after.all("service_case_message"))
+        ]
+        let saved_text = std.text.join(saved_parts,"")
+        for forbidden in [fixture.second.site.clone(),fixture.second.service.clone(),
+            fixture.second.customer_agreement.clone(),fixture.second.supplier_agreement.clone(),
+            fixture.second.customer_party.clone(),fixture.second.supplier_party.clone(),
+            fixture.second.customer_calendar.clone(),fixture.second.supplier_calendar.clone()] {
+            assert !saved_text.contains(forbidden)
+        }
+        let reopened = Server { path:s.path.clone(),secret:s.secret.clone(),keys:s.keys.clone() }
+        let replay = run_command(reopened.path,reopened.secret,lee,.RequestServiceSupport,request)?
+        assert replay.ordered() == created.ordered()
+        assert std.json.encode(eligibility_partition(reopened)?) == std.json.encode(after)
+        let detail_q = field("site_id",fixture.first.site)
+        detail_q.set("case_id",case_id)
+        let detail = run_command(reopened.path,reopened.secret,lee,.GetServiceCase,detail_q)?
+        assert detail.child("case").text("duty") == "repair" && detail.items("deadlines").len() == 1 &&
+            detail.items("deadlines")[0].num("target_duration_secs") == fixture.first.customer_target &&
+            detail.items("deadlines")[0].flag("business_time") &&
+            !detail.ordered().contains(fixture.first.supplier_calendar)
+        let work_query = field("work_item_id",work_id)
+        work_query.set("tenant_id","acme")
+        let work_detail = run_command(reopened.path,reopened.secret,agreement_owner(),.GetWorkAgreement,work_query)?
+        assert work_detail.items("customer").len() == 1 && work_detail.items("supplier").len() == 1 &&
+            work_detail.items("customer")[0].items("clocks")[0].child("timer").num("target_duration_secs") ==
+                fixture.first.customer_target &&
+            work_detail.items("supplier")[0].items("clocks")[0].child("timer").num("target_duration_secs") ==
+                fixture.first.supplier_target
+        assert test_owner(reopened,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}
+
+test "denied and invalid support requests check eligibility before supplier calendars and leave no effects" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("support-precedence")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("support.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()-60
+        let fixture = eligibility_fixture(mut t,true)?
+        eligibility_persist(s,t)?
+        let owner = agreement_owner()
+        let lee = site_principal("lee")
+        let pat = site_principal("pat")
+        let resolve_q = field("site_id",fixture.first.site)
+        resolve_q.set("service_id",fixture.first.service)
+        resolve_q.set("duty","repair")
+        resolve_q.set("tenant_id","acme")
+        assert eligibility_error(try run_command(s.path,s.secret,owner,.ResolveAgreement,resolve_q),
+            400,"invalid_argument","invalid time zone")
+        let baseline = std.json.encode(eligibility_partition(s)?)
+        let invalid = eligibility_request(fixture.first,"ordering-invalid","Bad Duty")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,invalid),
+            400,"invalid_argument",ELIGIBILITY_DUTY_ERROR)
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+        let missing = eligibility_request(fixture.first,"ordering-missing")
+        missing.set("service_id","missing-delivery")
+        let outside = eligibility_request(fixture.first,"ordering-outside")
+        outside.set("service_id",fixture.second.service)
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,missing),
+            403,"permission_denied","access denied")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,outside),
+            403,"permission_denied","access denied")
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+        let viewer = eligibility_request(fixture.first,"ordering-viewer")
+        assert eligibility_error(try run_command(s.path,s.secret,pat,.RequestServiceSupport,viewer),
+            403,"permission_denied","access denied")
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+        let withdraw = end_repair(fixture.first.customer_agreement,1)
+        withdraw.set("tenant_id","acme")
+        withdraw.set("idempotency_key","withdraw-first-customer")
+        let _ = run_command(s.path,s.secret,owner,.WithdrawAgreement,withdraw)?
+        let withdrawn_baseline = std.json.encode(eligibility_partition(s)?)
+        let withdrawn = eligibility_request(fixture.first,"ordering-withdrawn")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,withdrawn),
+            403,"permission_denied","access denied")
+        assert std.json.encode(eligibility_partition(s)?) == withdrawn_baseline
+        let revoke = field("grant_id",fixture.first.grant)
+        revoke.set("tenant_id","acme")
+        revoke.number("expected_version",1)
+        revoke.set("reason","Assignment ended")
+        revoke.set("idempotency_key","revoke-first-grant")
+        let _ = run_command(s.path,s.secret,owner,.RevokeSiteAccess,revoke)?
+        let revoked_baseline = std.json.encode(eligibility_partition(s)?)
+        let lost = eligibility_request(fixture.first,"ordering-lost-grant")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,lost),
+            403,"permission_denied","access denied")
+        assert std.json.encode(eligibility_partition(s)?) == revoked_baseline
+        let suspend = field("status","SUSPENDED")
+        suspend.number("expected_version",1)
+        let _ = test_owner(s,.UpdateTenant,suspend)?
+        let suspended_baseline = std.json.encode(eligibility_partition(s)?)
+        let blocked = eligibility_request(fixture.first,"ordering-suspended")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,blocked),
+            403,"permission_denied","access denied")
+        assert std.json.encode(eligibility_partition(s)?) == suspended_baseline
+    }
+}
+
+test "a corrected invalid and denied request retries once and persists across reopen without duplicate effects" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("support-retry")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("support.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()-60
+        let fixture = eligibility_fixture(mut t,false)?
+        eligibility_persist(s,t)?
+        let lee = site_principal("lee")
+        let baseline = eligibility_partition(s)?
+        let baseline_json = std.json.encode(baseline)
+        let invalid = eligibility_request(fixture.first,"fix-603","Bad Duty")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,invalid),
+            400,"invalid_argument",ELIGIBILITY_DUTY_ERROR)
+        assert std.json.encode(eligibility_partition(s)?) == baseline_json
+        let corrected_a = eligibility_request(fixture.first,"fix-603")
+        let created_a = run_command(s.path,s.secret,lee,.RequestServiceSupport,corrected_a.clone())?
+        let case_a = created_a.child("case").require("id")?
+        let after_a = eligibility_partition(s)?
+        assert after_a.sequence() == baseline.sequence()+7 && after_a.rows.len() == baseline.rows.len()+7 &&
+            after_a.receipts.len() == baseline.receipts.len()+1
+        assert after_a.get("service_case",case_a)?.text("duty") == "repair" &&
+            after_a.all("work_duty").len() == 2 && after_a.all("service_notice").is_empty()
+        let after_a_json = std.json.encode(after_a)
+        let denied = eligibility_request(fixture.first,"fix-603-denied")
+        denied.set("service_id","missing-delivery")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,denied),
+            403,"permission_denied","access denied")
+        assert std.json.encode(eligibility_partition(s)?) == after_a_json
+        let corrected_b = eligibility_request(fixture.second,"fix-603-denied")
+        let created_b = run_command(s.path,s.secret,lee,.RequestServiceSupport,corrected_b.clone())?
+        let case_b = created_b.child("case").require("id")?
+        let after_b = eligibility_partition(s)?
+        assert after_b.sequence() == baseline.sequence()+14 && after_b.rows.len() == baseline.rows.len()+14 &&
+            after_b.receipts.len() == baseline.receipts.len()+2 &&
+            after_b.all("service_case").len() == 2 && after_b.all("work_item").len() == 2 &&
+            after_b.all("work_agreement").len() == 2 && after_b.all("work_duty").len() == 4 &&
+            after_b.all("service_case_message").len() == 2 && after_b.all("service_notice").is_empty()
+        assert after_b.get("service_case",case_a)?.text("site_id") == fixture.first.site &&
+            after_b.get("service_case",case_b)?.text("site_id") == fixture.second.site &&
+            after_b.get("service_case",case_a)?.text("duty") == "repair" &&
+            after_b.get("service_case",case_b)?.text("duty") == "repair"
+        let after_b_json = std.json.encode(after_b)
+        let reopened = Server { path:s.path.clone(),secret:s.secret.clone(),keys:s.keys.clone() }
+        let replay_a = run_command(reopened.path,reopened.secret,lee,.RequestServiceSupport,corrected_a)?
+        let replay_b = run_command(reopened.path,reopened.secret,lee,.RequestServiceSupport,corrected_b)?
+        assert replay_a.ordered() == created_a.ordered() && replay_b.ordered() == created_b.ordered()
+        assert std.json.encode(eligibility_partition(reopened)?) == after_b_json
+        let detail_a = field("site_id",fixture.first.site)
+        detail_a.set("case_id",case_a)
+        let detail_b = field("site_id",fixture.second.site)
+        detail_b.set("case_id",case_b)
+        assert run_command(reopened.path,reopened.secret,lee,.GetServiceCase,detail_a)?.child("case").text("duty") == "repair" &&
+            run_command(reopened.path,reopened.secret,lee,.GetServiceCase,detail_b)?.child("case").text("duty") == "repair"
+        assert test_owner(reopened,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}
+
+test "legacy reference-valid duties stay in history without blocking unrelated reads replacement withdrawal saved replies or timing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("support-legacy")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("support.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()-60
+        let fixture = eligibility_fixture(mut t,false)?
+        let legacy_at = stamp(t.now)
+        t.who = agreement_owner()
+        let legacy = eligibility_store_revision(mut t,"legacy-repair","legacy-repair",
+            fixture.first.site,fixture.first.customer_party,"Repair")?
+        let legacy_inspect = eligibility_store_revision(mut t,"legacy-inspect","legacy-inspect",
+            fixture.first.site,fixture.first.customer_party,"Inspect")?
+        eligibility_persist(s,t)?
+        let owner = agreement_owner()
+        let lee = site_principal("lee")
+        let baseline = std.json.encode(eligibility_partition(s)?)
+        let first_labels = run_command(s.path,s.secret,lee,.ListSupportDuties,
+            field("site_id",fixture.first.site))?.items("duties")
+        assert first_labels.len() == 1 && first_labels[0].text("duty") == "repair"
+        let second_labels = run_command(s.path,s.secret,lee,.ListSupportDuties,
+            field("site_id",fixture.second.site))?.items("duties")
+        assert second_labels.len() == 1 && second_labels[0].text("duty") == "repair"
+        let history_q = field("agreement_id",legacy)
+        history_q.set("tenant_id","acme")
+        assert run_command(s.path,s.secret,owner,.GetAgreement,history_q)?
+            .child("publication").child("revision").items("clauses")[0].text("duty") == "Repair"
+        let resolve_upper = field("site_id",fixture.first.site)
+        resolve_upper.set("service_id",fixture.first.service)
+        resolve_upper.set("duty","Repair")
+        resolve_upper.set("tenant_id","acme")
+        assert run_command(s.path,s.secret,owner,.ResolveAgreement,resolve_upper.clone())?
+            .child("decision").text("support") == "ALLOWED"
+        let cover_q = field("site_id",fixture.first.site)
+        cover_q.set("service_id",fixture.first.service)
+        cover_q.set("duty","Repair")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.GetSupportCoverage,cover_q.clone()),
+            400,"invalid_argument",ELIGIBILITY_DUTY_ERROR)
+        cover_q.set("duty","repair")
+        assert run_command(s.path,s.secret,lee,.GetSupportCoverage,cover_q)?
+            .child("coverage").text("support") == "ALLOWED"
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,
+            eligibility_request(fixture.first,"legacy-upper","Repair")),
+            400,"invalid_argument",ELIGIBILITY_DUTY_ERROR)
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+        let saved_q = eligibility_request(fixture.first,"legacy-saved")
+        let created = run_command(s.path,s.secret,lee,.RequestServiceSupport,saved_q.clone())?
+        let case_id = created.child("case").require("id")?
+        let work_id = eligibility_partition(s)?.get("service_case",case_id)?.require("work_item_id")?
+        let after_saved = std.json.encode(eligibility_partition(s)?)
+        assert after_saved != baseline
+        let detail_q = field("site_id",fixture.first.site)
+        detail_q.set("case_id",case_id)
+        let detail_before = run_command(s.path,s.secret,lee,.GetServiceCase,detail_q.clone())?
+        assert detail_before.items("deadlines").len() == 1 &&
+            detail_before.items("deadlines")[0].num("target_duration_secs") == fixture.first.customer_target
+        let work_q = field("work_item_id",work_id)
+        work_q.set("tenant_id","acme")
+        let work_before = run_command(s.path,s.secret,owner,.GetWorkAgreement,work_q.clone())?
+        assert work_before.items("customer")[0].items("clocks")[0].child("timer").num("target_duration_secs") ==
+                fixture.first.customer_target &&
+            work_before.items("supplier")[0].items("clocks")[0].child("timer").num("target_duration_secs") ==
+                fixture.first.supplier_target
+        let term = repair_term(fixture.first.customer_party,fixture.first.site)
+        term.set("duty","restore")
+        let replacement = repair_revision(term,legacy,1)
+        replacement.set("tenant_id","acme")
+        replacement.set("idempotency_key","replace-legacy")
+        let replaced = run_command(s.path,s.secret,owner,.PublishAgreement,replacement)?
+        assert replaced.child("agreement").num("version") == 2
+        let old_q = field("agreement_id",legacy)
+        old_q.number("version",1)
+        old_q.set("tenant_id","acme")
+        assert run_command(s.path,s.secret,owner,.GetAgreement,old_q)?
+            .child("publication").child("revision").items("clauses")[0].text("duty") == "Repair"
+        let historic = resolve_upper.clone()
+        historic.set("at",legacy_at)
+        assert run_command(s.path,s.secret,owner,.ResolveAgreement,historic)?
+            .child("decision").text("support") == "ALLOWED"
+        let current = run_command(s.path,s.secret,owner,.ResolveAgreement,resolve_upper)?
+        assert current.child("decision").text("support") == "MISSING"
+        let kept = false
+        for row in current.child("decision").items("inactive") {
+            if row.child("clause").text("duty") == "Repair" { kept = true }
+        }
+        assert kept
+        let withdraw = end_repair(legacy_inspect,1)
+        withdraw.set("tenant_id","acme")
+        withdraw.set("idempotency_key","withdraw-legacy-inspect")
+        let withdrawn = run_command(s.path,s.secret,owner,.WithdrawAgreement,withdraw)?
+        assert withdrawn.child("agreement").has("withdrawn_at")
+        let inspect_q = field("agreement_id",legacy_inspect)
+        inspect_q.set("tenant_id","acme")
+        assert run_command(s.path,s.secret,owner,.GetAgreement,inspect_q)?
+            .child("publication").child("revision").items("clauses")[0].text("duty") == "Inspect"
+        let first_after = run_command(s.path,s.secret,lee,.ListSupportDuties,
+            field("site_id",fixture.first.site))?.items("duties")
+        assert first_after.len() == 2 && first_after[0].text("duty") == "repair" &&
+            first_after[1].text("duty") == "restore"
+        assert run_command(s.path,s.secret,lee,.ListSupportDuties,field("site_id",fixture.second.site))?
+            .items("duties")[0].text("duty") == "repair"
+        let after_changes = std.json.encode(eligibility_partition(s)?)
+        let reopened = Server { path:s.path.clone(),secret:s.secret.clone(),keys:s.keys.clone() }
+        let replay = run_command(reopened.path,reopened.secret,lee,.RequestServiceSupport,saved_q)?
+        assert replay.ordered() == created.ordered()
+        assert std.json.encode(eligibility_partition(reopened)?) == after_changes
+        let detail_after = run_command(reopened.path,reopened.secret,lee,.GetServiceCase,detail_q)?
+        assert detail_after.items("deadlines").len() == 1 &&
+            detail_after.items("deadlines")[0].num("target_duration_secs") == fixture.first.customer_target
+        let work_after = run_command(reopened.path,reopened.secret,owner,.GetWorkAgreement,work_q)?
+        assert work_after.items("customer")[0].items("clocks")[0].child("timer").num("target_duration_secs") ==
+                fixture.first.customer_target &&
+            work_after.items("supplier")[0].items("clocks")[0].child("timer").num("target_duration_secs") ==
+                fixture.first.supplier_target
+        assert test_owner(reopened,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}
+
+test "current missing supplier zone rejects ineligible requests before zone I/O and still fails admitted support" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("support-current-zone")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("support.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()-60
+        let fixture = eligibility_fixture(mut t,false)?
+        eligibility_bad_calendar_zone(mut t,fixture.first.supplier_calendar,"Etc/Nowhere")?
+        eligibility_persist(s,t)?
+        let owner = agreement_owner()
+        let lee = site_principal("lee")
+        let pat = site_principal("pat")
+        let files = ZoneFiles { portable:std.os.windows() }
+        let .Err(expected) = try named_zone(mut files,"Etc/Nowhere") else { fail conflict("expected missing zone") }
+        let baseline = std.json.encode(eligibility_partition(s)?)
+        let missing = eligibility_request(fixture.first,"current-missing")
+        missing.set("service_id","missing-delivery")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,missing),
+            403,"permission_denied","access denied")
+        let outside = eligibility_request(fixture.first,"current-outside")
+        outside.set("service_id",fixture.second.service)
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,outside),
+            403,"permission_denied","access denied")
+        let viewer = eligibility_request(fixture.first,"current-viewer")
+        assert eligibility_error(try run_command(s.path,s.secret,pat,.RequestServiceSupport,viewer),
+            403,"permission_denied","access denied")
+        let invalid = eligibility_request(fixture.first,"current-invalid","Bad Duty")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,invalid),
+            400,"invalid_argument",ELIGIBILITY_DUTY_ERROR)
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+        let admitted = eligibility_request(fixture.first,"current-admitted")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,admitted),
+            expected.status,expected.code,expected.message)
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.ListSupportDuties,
+            field("site_id",fixture.first.site)),expected.status,expected.code,expected.message)
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+
+        let repaired = trial_tx()
+        repaired.data = eligibility_partition(s)?
+        eligibility_bad_calendar_zone(mut repaired,fixture.first.supplier_calendar,"UTC")?
+        eligibility_persist(s,repaired)?
+        let reopened = Server { path:s.path.clone(),secret:s.secret.clone(),keys:s.keys.clone() }
+        let created = run_command(reopened.path,reopened.secret,lee,.RequestServiceSupport,admitted.clone())?
+        let case_id = created.child("case").require("id")?
+        let after = std.json.encode(eligibility_partition(reopened)?)
+        assert run_command(reopened.path,reopened.secret,lee,.RequestServiceSupport,admitted.clone())?.ordered() ==
+            created.ordered()
+        assert std.json.encode(eligibility_partition(reopened)?) == after
+        let broken = trial_tx()
+        broken.data = eligibility_partition(reopened)?
+        eligibility_bad_calendar_zone(mut broken,fixture.first.supplier_calendar,"Etc/Nowhere")?
+        eligibility_persist(reopened,broken)?
+        let failed_before = std.json.encode(eligibility_partition(reopened)?)
+        let unchanged = std.sys.Fs.read(reopened.path)?
+        for service in ["missing-delivery",fixture.second.service] {
+            let changed = admitted.clone()
+            changed.set("service_id",service)
+            assert eligibility_error(try run_command(reopened.path,reopened.secret,lee,.RequestServiceSupport,changed),
+                409,"aborted","idempotency key reused with different input")
+            assert std.sys.Fs.read(reopened.path)? == unchanged
+        }
+        assert eligibility_error(try run_command(reopened.path,reopened.secret,lee,.RequestServiceSupport,admitted),
+            expected.status,expected.code,expected.message)
+        assert std.json.encode(eligibility_partition(reopened)?) == failed_before &&
+            eligibility_partition(reopened)?.get("service_case",case_id)?.text("duty") == "repair"
+
+        let withdrawn_store = transport_fixture(dir.join("withdrawn.db")?)?
+        let closed = trial_tx()
+        closed.now = wall_seconds()-60
+        let closed_fixture = eligibility_fixture(mut closed,false)?
+        eligibility_persist(withdrawn_store,closed)?
+        let withdraw = end_repair(closed_fixture.first.customer_agreement,1)
+        withdraw.set("tenant_id","acme")
+        withdraw.set("idempotency_key","withdraw-current-zone")
+        let _ = run_command(withdrawn_store.path,withdrawn_store.secret,owner,.WithdrawAgreement,withdraw)?
+        let blocked = trial_tx()
+        blocked.data = eligibility_partition(withdrawn_store)?
+        eligibility_bad_calendar_zone(mut blocked,closed_fixture.first.supplier_calendar,"Etc/Nowhere")?
+        eligibility_persist(withdrawn_store,blocked)?
+        let blocked_before = std.json.encode(eligibility_partition(withdrawn_store)?)
+        assert eligibility_error(try run_command(withdrawn_store.path,withdrawn_store.secret,lee,
+            .RequestServiceSupport,eligibility_request(closed_fixture.first,"current-withdrawn")),
+            403,"permission_denied","access denied")
+        assert std.json.encode(eligibility_partition(withdrawn_store)?) == blocked_before
+    }
+}
+
+test "historical missing supplier snapshot fails admitted support while saved replies survive reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("support-historical-zone")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("support.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()-60
+        let fixture = eligibility_fixture(mut t,true)?
+        eligibility_persist(s,t)?
+        let lee = site_principal("lee")
+        let pat = site_principal("pat")
+        let baseline = std.json.encode(eligibility_partition(s)?)
+        let missing = eligibility_request(fixture.first,"historical-missing")
+        missing.set("service_id","missing-delivery")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,missing),
+            403,"permission_denied","access denied")
+        let outside = eligibility_request(fixture.first,"historical-outside")
+        outside.set("service_id",fixture.second.service)
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,outside),
+            403,"permission_denied","access denied")
+        let viewer = eligibility_request(fixture.first,"historical-viewer")
+        assert eligibility_error(try run_command(s.path,s.secret,pat,.RequestServiceSupport,viewer),
+            403,"permission_denied","access denied")
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,
+            eligibility_request(fixture.first,"historical-admitted")),
+            400,"invalid_argument","invalid time zone")
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+
+        let saved_store = transport_fixture(dir.join("saved.db")?)?
+        let saved = trial_tx()
+        saved.now = wall_seconds()-60
+        let saved_fixture = eligibility_fixture(mut saved,false)?
+        eligibility_persist(saved_store,saved)?
+        let request = eligibility_request(saved_fixture.first,"historical-saved-replay")
+        let created = run_command(saved_store.path,saved_store.secret,lee,.RequestServiceSupport,request.clone())?
+        let broken = trial_tx()
+        broken.data = eligibility_partition(saved_store)?
+        eligibility_snapshot_zone(mut broken,saved_fixture.first.supplier_agreement,
+            saved_fixture.first.supplier_calendar,"Etc/Nowhere")?
+        eligibility_persist(saved_store,broken)?
+        let reopened = Server { path:saved_store.path.clone(),secret:saved_store.secret.clone(),keys:saved_store.keys.clone() }
+        let before = std.json.encode(eligibility_partition(reopened)?)
+        assert run_command(reopened.path,reopened.secret,lee,.RequestServiceSupport,request)?.ordered() ==
+            created.ordered()
+        assert std.json.encode(eligibility_partition(reopened)?) == before
+    }
+}
+
+test "malformed stored clause duty fails generic integrity without writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("support-malformed")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("support.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()-60
+        let fixture = eligibility_fixture(mut t,false)?
+        t.who = agreement_owner()
+        let malformed = eligibility_store_revision(mut t,"malformed-duty","malformed-duty",
+            fixture.first.site,fixture.first.customer_party," repair ")?
+        eligibility_persist(s,t)?
+        let owner = agreement_owner()
+        let lee = site_principal("lee")
+        let baseline = std.json.encode(eligibility_partition(s)?)
+        let expected = "Each clause needs a distinct identifier, a party and a duty."
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.ListSupportDuties,
+            field("site_id",fixture.first.site)),400,"invalid_argument",expected)
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+        let resolve_q = field("site_id",fixture.first.site)
+        resolve_q.set("service_id",fixture.first.service)
+        resolve_q.set("duty","repair")
+        resolve_q.set("tenant_id","acme")
+        assert eligibility_error(try run_command(s.path,s.secret,owner,.ResolveAgreement,resolve_q),
+            400,"invalid_argument",expected)
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+        let term = repair_term(fixture.first.customer_party,fixture.first.site)
+        term.set("duty","restore")
+        let replacement = repair_revision(term,malformed,1)
+        replacement.set("tenant_id","acme")
+        replacement.set("idempotency_key","replace-malformed")
+        assert eligibility_error(try run_command(s.path,s.secret,owner,.PublishAgreement,replacement),
+            400,"invalid_argument",expected)
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.RequestServiceSupport,
+            eligibility_request(fixture.first,"malformed-request")),400,"invalid_argument",expected)
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+        let cover_q = field("site_id",fixture.first.site)
+        cover_q.set("service_id",fixture.first.service)
+        cover_q.set("duty","repair")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.GetSupportCoverage,cover_q),
+            400,"invalid_argument",expected)
+        assert std.json.encode(eligibility_partition(s)?) == baseline
+    }
+}

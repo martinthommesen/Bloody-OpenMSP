@@ -1,0 +1,180 @@
+namespace openmsp
+
+priv struct RestconfPathFixture {
+    priv code: str
+    priv root: str
+    priv datastore: RestconfDatastore
+    priv resource: YangResource
+    priv format: str
+    priv expected: str
+}
+
+/// Offline peer channel. It records one GET and rejects any other method,
+/// target or header before returning a synthetic YANG representation.
+priv layer PathSnapshot(expected: str,calls: std.sync.Atomic<u64>): WorkerChannel {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        let _ = calls.fetch_add(1,.Relaxed)
+        if method != .Get || !body.is_empty() || peer.path != expected || headers.contains("OpenMSP") ||
+            !headers.contains("Authorization: Bearer $PROVIDER_TEST_KEY\r\n") ||
+            !headers.contains("Accept: application/yang-data+json\r\n") ||
+            !headers.contains("Cache-Control: no-cache\r\n") { fail denied() }
+        let .Some(profile) = peer.restconf else { fail denied() }
+        let payload = match profile.resource {
+            .IetfInterfaces => r#"{"ietf-interfaces:interfaces":{"interface":[{"name":"uplink","oper-status":"up","statistics":{"discontinuity-time":"2025-01-01T00:00:00Z","in-octets":"300"}}]}}"#
+            .OpenConfigInterfaces => r#"{"openconfig-interfaces:interfaces":{"interface":[{"name":"uplink","state":{"oper-status":"UP","counters":{"in-octets":"430"}}}]}}"#
+            .IetfHardware => r#"{"ietf-hardware:hardware":{"component":[{"name":"rack","class":"iana-hardware:chassis","mfg-name":"Fjord","model-name":"Edge 4","serial-num":"N-102"}]}}"#
+            .OpenConfigPlatform => r#"{"openconfig-platform:components":{"component":[{"name":"rack","state":{"type":"openconfig-platform-types:CHASSIS","mfg-name":"Fjord","model-name":"Edge 4","serial-no":"N-103"}}]}}"#
+            .OpenConfigLldp => r#"{"openconfig-lldp:lldp":{"state":{"enabled":true,"chassis-id-type":"LOCAL","chassis-id":"north"},"interfaces":{"interface":[]}}}"#
+        }
+        let metadata = "Content-Type: application/yang-data+json\r\nDate: Fri, 15 Jan 2027 08:00:00 GMT\r\n"
+        http.Reply { status:200,headers:metadata,body:std.bytes.of_str(payload) }
+    }
+}
+
+priv fn path_worker(s: Server,c: RestconfPathFixture) -> Worker
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let path = restconf_resource_path(c.root,c.datastore,c.resource) ?? fail missing("path")
+    if c.resource is .IetfHardware | .OpenConfigPlatform {
+        let w = inventory_worker(s,worker_endpoint(),c.code,c.format,"capture-1")?
+        let source = test_owner(s,.GetInventorySource,field("source_id",w.profile.peers[0].id))?.child("source")
+        w.profile.peers[0].path = path
+        w.profile.peers[0].restconf = .Some(RestconfBinding { resource:c.resource,site_id:source.require("site_id")? })
+        return w
+    }
+    if c.resource == .OpenConfigLldp {
+        let input = site_input("",c.code)
+        input.set("idempotency_key","site-${c.code}")
+        let site = test_owner(s,.RegisterSite,input)?.child("site").require("id")?
+        let node = map_input(site,c.code)
+        node.set("idempotency_key","resource-${c.code}")
+        let resource = test_owner(s,.RegisterServiceResource,node)?.child("resource")
+        let observer = parse(r#"{"profile":{"format":"OPEN_CONFIG_LLDP","device":{"kind":"LOCAL","value":"north"}}}"#)?
+        observer.set("idempotency_key","link-${c.code}")
+        observer.set("site_id",site)
+        observer.set("resource_id",resource.require("id")?)
+        observer.number("resource_version",1)
+        observer.number("stale_after_secs",180)
+        observer.number("poll_interval_secs",10)
+        observer.set("source_actor","collector-north")
+        let id = test_owner(s,.RegisterLinkSource,observer)?.child("source").require("id")?
+        let peer = provider_peer()
+        peer.kind = .Link
+        peer.id = id
+        peer.path = path
+        peer.secret_ref_uri = "openbao://tenants/acme/link-${c.code}"
+        peer.restconf = .Some(RestconfBinding { resource:.OpenConfigLldp,site_id:site })
+        let settings = field("tenant_id","acme")
+        settings.set("actor","collector-north")
+        settings.toggle("timers",false)
+        settings.toggle("actions",false)
+        settings.toggle("orders",false)
+        let peer_doc = parse(std.json.encode(peer))?
+        settings.put<Vec<Doc>>("peers",[peer_doc])
+        return Worker { path:s.path.clone(),secret:s.secret.clone(),profile:worker_profile(settings.ordered())? }
+    }
+    let input = site_input("",c.code)
+    input.set("idempotency_key","site-${c.code}")
+    let site = test_owner(s,.RegisterSite,input)?.child("site").require("id")?
+    let monitor = monitor_definition(site,c.code,c.format)?
+    let profile = monitor.child("profile")
+    profile.set("channel","POLL")
+    monitor.put("profile",profile)
+    monitor.set("idempotency_key","monitor-${c.code}")
+    let resource_uri = monitor.require("resource_uri")?
+    let id = test_owner(s,.RegisterMonitor,monitor)?.child("monitor").require("id")?
+    let peer = parse(std.json.encode(provider_peer()))?
+    peer.set("kind","monitor")
+    peer.set("id",id)
+    peer.set("path",path)
+    peer.set("secret_ref_uri","openbao://tenants/acme/monitor-${c.code}")
+    let device = field("site_id",site)
+    device.set("resource",match c.resource {
+        .IetfInterfaces => "ietf_interfaces"
+        .OpenConfigInterfaces => "open_config_interfaces"
+        _ => fail missing("resource")
+    })
+    device.set("resource_uri",resource_uri)
+    peer.put("restconf",device)
+    let settings = field("tenant_id","acme")
+    settings.set("actor","source-1")
+    settings.toggle("timers",false)
+    settings.toggle("actions",false)
+    settings.toggle("orders",false)
+    settings.put<Vec<Doc>>("peers",[peer])
+    Worker { path:s.path.clone(),secret:s.secret.clone(),profile:worker_profile(settings.ordered())? }
+}
+
+priv fn path_cycle(w: Worker,expected: str,calls: std.sync.Atomic<u64>) -> Cycle
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerCredentials } fails { Fault } {
+    provide { PathSnapshot(expected,calls) } { run_cycle(w)? }
+}
+
+test "valid RESTCONF roots issue one GET to the exact composed path for data and operational reads" {
+    let cases: Vec<RestconfPathFixture> = [
+        RestconfPathFixture {
+            code:"std-data",root:"/restconf",datastore:.Data,resource:.IetfInterfaces,format:"IETF",
+            expected:"/restconf/data/ietf-interfaces:interfaces"
+        },
+        RestconfPathFixture {
+            code:"std-op",root:"/restconf",datastore:.Operational,resource:.OpenConfigInterfaces,format:"OPEN_CONFIG",
+            expected:"/restconf/ds/ietf-datastores:operational/openconfig-interfaces:interfaces"
+        },
+        RestconfPathFixture {
+            code:"pref-data",root:"/restconf/tenant-a",datastore:.Data,resource:.IetfInterfaces,format:"IETF",
+            expected:"/restconf/tenant-a/data/ietf-interfaces:interfaces"
+        },
+        RestconfPathFixture {
+            code:"pref-op",root:"/restconf/tenant-a",datastore:.Operational,resource:.OpenConfigInterfaces,format:"OPEN_CONFIG",
+            expected:"/restconf/tenant-a/ds/ietf-datastores:operational/openconfig-interfaces:interfaces"
+        },
+        RestconfPathFixture {
+            code:"root-data",root:"/",datastore:.Data,resource:.IetfInterfaces,format:"IETF",
+            expected:"/data/ietf-interfaces:interfaces"
+        },
+        RestconfPathFixture {
+            code:"root-op",root:"/",datastore:.Operational,resource:.OpenConfigInterfaces,format:"OPEN_CONFIG",
+            expected:"/ds/ietf-datastores:operational/openconfig-interfaces:interfaces"
+        },
+        RestconfPathFixture {
+            code:"hardware-data",root:"/restconf",datastore:.Data,resource:.IetfHardware,format:"IETF_HARDWARE",
+            expected:"/restconf/data/ietf-hardware:hardware"
+        },
+        RestconfPathFixture {
+            code:"platform-op",root:"/restconf/tenant-a",datastore:.Operational,resource:.OpenConfigPlatform,format:"OPEN_CONFIG",
+            expected:"/restconf/tenant-a/ds/ietf-datastores:operational/openconfig-platform:components"
+        },
+        RestconfPathFixture {
+            code:"lldp-data",root:"/restconf",datastore:.Data,resource:.OpenConfigLldp,format:"OPEN_CONFIG_LLDP",
+            expected:"/restconf/data/openconfig-lldp:lldp"
+        },
+        RestconfPathFixture {
+            code:"lldp-prefix-op",root:"/restconf/tenant-a",datastore:.Operational,resource:.OpenConfigLldp,format:"OPEN_CONFIG_LLDP",
+            expected:"/restconf/tenant-a/ds/ietf-datastores:operational/openconfig-lldp:lldp"
+        },
+        RestconfPathFixture {
+            code:"lldp-root-data",root:"/",datastore:.Data,resource:.OpenConfigLldp,format:"OPEN_CONFIG_LLDP",
+            expected:"/data/openconfig-lldp:lldp"
+        }
+    ]
+    for c in cases {
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,
+            TestWorkerKeys } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture("/yang/path-${c.code}.db")?
+            let w = path_worker(s,c)?
+            let path = restconf_resource_path(c.root,c.datastore,c.resource) ?? fail missing("path")
+            assert path == c.expected
+            let status = path_cycle(w,c.expected,calls)?
+            if c.resource is .IetfInterfaces | .OpenConfigInterfaces {
+                assert status.collected == 1 && status.poll_failures == 0
+            } else if c.resource is .IetfHardware | .OpenConfigPlatform {
+                assert status.inventory_collected == 1 && status.inventory_poll_failures == 0
+            } else {
+                assert status.links_collected == 1 && status.link_poll_failures == 0
+            }
+            assert calls.load(.Relaxed) == 1
+        }
+    }
+}
