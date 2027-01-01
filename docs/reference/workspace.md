@@ -56,6 +56,8 @@ Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
 Start a [parallel run](../incident-parallel.md) or return an unchanged queue. Supply the complete reviewed source export, `source_ready: true`, `source_ids` in binding order and the active digest. All six parallel writes require `tenant_id`, `queue_id`, `expected_version`, `cutover_seq` from `active`, `site_id`, `site_version`, `selection_digest` and `idempotency_key`. Site membership, the active import and local work must match. The original desk now writes; existing OpenMSP tickets become read-only. Import staging, confirmation and rollback no longer apply to this queue.
 
+To [cancel a freeze or recheck a stalled source](../incident-parallel.md#recover-a-frozen-or-stalled-source), include `position`, `prior_digest` and `reason` together. Match `run.source_position` and `run.head_digest`, submit the last recorded export with its newly reviewed `selection_digest` and confirm the original desk is ready. Only revisions of the same active site and team identities can change. `run.recovered` records the prior writer and mapping, actor, reason and both digests. Confirmed and pending positions stay intact. This operation cannot take authority from OpenMSP.
+
 ## RecordIncidentQueueUpdate
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
@@ -78,7 +80,7 @@ After inspection, reject a competing edit using the [parallel controls](#resumei
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Supply the [parallel controls](#resumeincidentqueuesource), latest source `position` and its digest (position zero uses the active digest). `writer: frozen` blocks ordinary edits on both sides while the remaining confirmed deliveries drain. A conflict blocks the freeze.
+Supply the [parallel controls](#resumeincidentqueuesource), latest source `position` and current `run.head_digest` as `selection_digest`. `writer: frozen` blocks ordinary edits on both sides while the remaining confirmed deliveries drain. A conflict blocks the freeze.
 
 ## TransferIncidentQueue
 

@@ -1,0 +1,175 @@
+namespace openmsp
+
+priv fn source_recheck_input(mut t: Tx,queue: Doc,site: str,data: Doc) -> Doc fails { Fault } {
+    let q = run_resume(queue,site,data)
+    q.merge(commit_test(mut t,.ReviewIncidentQueueImport,data)?.child("review"),"selection_digest")
+    q.number("site_version",t.get("site",site)?.num("version"))
+    let run = queue.child("run")
+    q.number("position",run.num("source_position"))
+    q.set("prior_digest",run.text("head_digest"))
+    q.set("reason","Rechecked the source and the same site and team after maintenance")
+    q
+}
+
+test "an administrator can cancel a freeze after a team edit without changing tickets or dropping the pending source export" {
+    provide { std.sys.Host } {
+        let data = import_export()?
+        let t = trial_tx()
+        let site = run_setup(mut t,data)?
+        let original = run_read(mut t)?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(original,site,data))?
+        for count in [0u64,1,2] {
+            let trial = t.clone()
+            let latest = data.clone()
+            for i in 0..count {
+                let before = run_read(mut trial)?
+                latest = run_edit(data,i+2)
+                let edit = run_record(mut trial,before,site,latest,i+1)?
+                let _ = commit_test(mut trial,.RecordIncidentQueueUpdate,edit)?
+            }
+            let source = run_read(mut trial)?
+            let _ = commit_test(mut trial,.FreezeIncidentQueue,run_position(source,site,count,"freeze"))?
+            let frozen = run_read(mut trial)?
+            let team = queue_team()
+            team.set("team_id",frozen.child("run").items("teams")[0].text("team_id"))
+            team.set("display_name","Renamed desk")
+            team.number("expected_version",1)
+            let _ = commit_test(mut trial,.UpsertTeam,team)?
+            let stale = run_position(frozen,site,count,"premature")
+            stale.merge(latest,IMPORT_FIELDS)
+            assert refused_command(mut trial,.TransferIncidentQueue,stale,409)
+            let cancel = source_recheck_input(mut trial,frozen,site,latest)?
+            let result = commit_test(mut trial,.ResumeIncidentQueueSource,cancel)?
+            assert result.child("queue").text("writer") == "source"
+            assert visible_import_output(result)
+            let after = std.json.encode(trial.data)
+            trial.data = std.json.decode<Partition>(after) ?? fail conflict("reopen")
+            assert commit_test(mut trial,.ResumeIncidentQueueSource,cancel)?.ordered() == result.ordered()
+            assert after == std.json.encode(trial.data)
+            let current = run_read(mut trial)?
+            let run = current.child("run")
+            assert run.flag("teams_current") && run.num("unresolved") == 0 && run.num("lag") == count
+            assert run.child("recovered").text("actor") == trial.who.actor && run.child("recovered").num("position") == count
+            assert run.child("recovered").text("reason") == cancel.text("reason")
+            assert current.only("bindings").ordered() == original.only("bindings").ordered()
+            assert run.only("updates").ordered() == frozen.child("run").only("updates").ordered()
+            assert run_old_link(mut trial)?.text("write_at") == "lab/north/desk/r1"
+            for i in 0..count {
+                let pending = run_read(mut trial)?
+                let _ = commit_test(mut trial,.DeliverIncidentQueueUpdate,run_position(pending,site,i+1,"drain-$i"))?
+            }
+            let drained = run_read(mut trial)?
+            let again = run_position(drained,site,count,"freeze-again")
+            again.merge(cancel,"selection_digest")
+            let _ = commit_test(mut trial,.FreezeIncidentQueue,again)?
+            let ready = run_read(mut trial)?
+            let transfer = run_position(ready,site,count,"transfer")
+            transfer.merge(cancel,"selection_digest $IMPORT_FIELDS")
+            let _ = commit_test(mut trial,.TransferIncidentQueue,transfer)?
+            assert run_matches(mut trial,original,"openmsp",count,0)?
+            let local = run_read(mut trial)?
+            let _ = commit_test(mut trial,.ResumeIncidentQueueSource,run_resume(local,site,latest))?
+            assert run_matches(mut trial,original,"source",count,0)?
+            let _ = inspect_partition(trial)?
+        }
+    }
+}
+
+test "a reopened site requires an explicit cancellation against the exact freeze and the unchanged export" {
+    provide { std.sys.Host } {
+        let data = import_export()?
+        let t = trial_tx()
+        let site = run_setup(mut t,data)?
+        let active = run_read(mut t)?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(active,site,data))?
+        let source = run_read(mut t)?
+        let _ = commit_test(mut t,.FreezeIncidentQueue,run_position(source,site,0,"freeze"))?
+        let frozen = run_read(mut t)?
+        let stale = source_recheck_input(mut t,frozen,site,data)?
+        change_site_status(mut t,site,"SUSPENDED",1)?
+        assert refused_command(mut t,.ResumeIncidentQueueSource,stale,403)
+        change_site_status(mut t,site,"ACTIVE",2)?
+        let cancel = source_recheck_input(mut t,frozen,site,data)?
+        let ready = cancel.clone()
+        ready.toggle("source_ready",false)
+        let position = cancel.clone()
+        position.number("position",1)
+        let other = cancel.clone()
+        other.set("site_id",site_fixture(mut t,"","other")?)
+        other.number("site_version",1)
+        let boundary = cancel.clone()
+        boundary.set("prior_digest","another-digest")
+        let members = cancel.clone()
+        members.put<Vec<str>>("source_ids",["r2","r1"])
+        let edit = source_recheck_input(mut t,frozen,site,run_edit(data,2))?
+        let ordinary = run_resume(frozen,site,data)
+        ordinary.number("site_version",3)
+        for wrong in [stale,ready,position,other,boundary,members,edit,ordinary] {
+            assert refused_command(mut t,.ResumeIncidentQueueSource,wrong,409)
+        }
+        let operator = t.clone()
+        operator.who.role = .Operator
+        assert refused_command(mut operator,.ResumeIncidentQueueSource,cancel,403)
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,cancel)?
+        let recovered = run_read(mut t)?
+        assert recovered.text("writer") == "source" && recovered.child("run").num("site_version") == 3
+        let replay = cancel.clone()
+        replay.set("idempotency_key","stale-freeze")
+        assert refused_command(mut t,.ResumeIncidentQueueSource,replay,409)
+        let first = run_record(mut t,recovered,site,run_edit(data,2),1)?
+        first.number("site_version",3)
+        let _ = commit_test(mut t,.RecordIncidentQueueUpdate,first)?
+        assert run_matches(mut t,active,"source",0,1)?
+    }
+}
+
+test "reviewing a renamed team keeps a source dispute on hold and recognizes the original position" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = import_export()?
+        let site = run_setup(mut t,data)?
+        let local = run_read(mut t)?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(local,site,data))?
+        let source = run_read(mut t)?
+        let accepted = run_edit(data,2)
+        let edit = run_record(mut t,source,site,accepted,1)?
+        let _ = commit_test(mut t,.RecordIncidentQueueUpdate,edit)?
+        let recorded = run_read(mut t)?
+        let other = accepted.clone()
+        other.set("csv",accepted.text("csv").replace(",2,front",",4,front"))
+        let proposal = run_record(mut t,recorded,site,other,1)?
+        let _ = commit_test(mut t,.RecordIncidentQueueUpdate,proposal)?
+        let held = run_read(mut t)?
+        let conflict = held.child("run").child("conflict")
+        let team = queue_team()
+        team.set("team_id",held.child("run").items("teams")[0].text("team_id"))
+        team.set("display_name","Updated desk")
+        team.number("expected_version",1)
+        let _ = commit_test(mut t,.UpsertTeam,team)?
+        let substitute = source_recheck_input(mut t,held,site,other)?
+        assert refused_command(mut t,.ResumeIncidentQueueSource,substitute,409)
+        let recheck = source_recheck_input(mut t,held,site,accepted)?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,recheck)?
+        let still = run_read(mut t)?
+        let run = still.child("run")
+        assert run.flag("teams_current") && run.num("unresolved") == 1
+        assert run.child("conflict").ordered() == conflict.ordered()
+        assert run.text("head_digest") != edit.text("selection_digest")
+        assert refused_command(mut t,.DeliverIncidentQueueUpdate,run_position(still,site,1,"deliver"),409)
+        let freeze = run_position(still,site,1,"freeze")
+        freeze.merge(recheck,"selection_digest")
+        assert refused_command(mut t,.FreezeIncidentQueue,freeze,409)
+        let resolve = run_position(still,site,1,"reject")
+        resolve.merge(conflict,"position selection_digest")
+        resolve.set("reason","Retain the priority from the accepted export")
+        let _ = commit_test(mut t,.ResolveIncidentQueueConflict,resolve)?
+        let resolved = run_read(mut t)?
+        let retry = run_record(mut t,resolved,site,accepted,1)?
+        let seq = t.seq()
+        assert commit_test(mut t,.RecordIncidentQueueUpdate,retry)?.flag("duplicate")
+        assert seq == t.seq()
+        let _ = commit_test(mut t,.DeliverIncidentQueueUpdate,run_position(resolved,site,1,"deliver"))?
+        assert run_matches(mut t,local,"source",1,0)?
+        assert run_read(mut t)?.items("bindings")[0].child("source").num("priority") == 2
+    }
+}
