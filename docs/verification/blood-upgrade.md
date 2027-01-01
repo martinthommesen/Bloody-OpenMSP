@@ -117,6 +117,8 @@ As a separate [process restart check](dependencies.md#restart-the-server), run `
 
 The [incident workload meter](../../tests/incident_latency/instrument.blood) must follow BSQLite's [main file open mode](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/pkg/bsqlite/storage/snapshot_guard.blood#L361-L368). With 0.0.30, watching `ReadWrite` missed every handle and the server returned no timing headers. Watching `ReadWriteNoFollow` restored the queue, detail and reply measurements without changing the [HTTP assertions](../../tests/incident_latency/fixture.blood). The [published latency results](../incident-latency.md) describe their original build, not this compiler.
 
+The [PostgreSQL incident drill](record-incident.md#run-the-drill) refused its own private directory before the first live observation. Blood 0.0.30 [writes the PID and nonce in lowercase base 36](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/std/test/temp_dir.blood#L90-L113), not decimal. The [selector](../../tests/postgres/incident_evidence.blood) still requires `/tmp/.openmsp-pg.blood-tmp-` followed by exactly two canonical positive fields within their integer bounds. Run trials serially and require exactly one uncached native pass in each phase, fresh and reopened.
+
 ## Decide who can support the pin
 
 These are responsibilities, not promises from named maintainers. Assign a person to each role before support. Blood is [pre-alpha](https://github.com/anomalyco/blood/blob/v0.0.30/CONTRIBUTING.md): upstream accepts minimal issue reports, not outside PRs, and gives no pre-1.0 compatibility guarantee. Use [private reporting](../../SECURITY.md#reporting) for sensitive findings.
