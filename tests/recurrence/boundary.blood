@@ -1,5 +1,111 @@
 namespace openmsp
 
+priv fn finish_boundary_day(mut t: Tx,item: ResponseFixture,other: str,forecast: Doc) fails { Fault } {
+    for slot in 1..24 {
+        t.now = forecast.num("starts_at")+slot*3600
+        recurrence_frame(mut t,item,other,true,true)?
+    }
+    t.now = forecast.num("ends_at")
+}
+
+test "the first confirmed failure at midnight counts even when its episode began with stale telemetry" {
+    let t = trial_tx()
+    let (item,other,forecast) = chiller_forecast(mut t)?
+    let start = forecast.read<u64>("starts_at")?
+    let get = field("forecast_id",forecast.require("id")?)
+    assert forecast.flag("model_warning") && forecast.flag("frequency_warning")
+    for offset in [0u64,1u64] {
+        let run = t.clone()
+        run.now = start-2
+        let _ = assess_response(mut run)?
+        let pending = impact_row(mut run,item)?
+        assert pending.text("status") == "UNCERTAIN" && pending.num("detected_at") == start-2
+        assert run.all("service_case").len() == 2
+        run.now += offset
+        recurrence_frame(mut run,item,other,false,true)?
+        let outage = impact_row(mut run,item)?
+        assert run.now == start+offset && outage.text("id") == pending.text("id")
+        assert outage.text("status") == "OUTAGE" && run.all("service_case").len() == 3
+        recurrence_frame(mut run,item,other,true,true)?
+        finish_boundary_day(mut run,item,other,forecast)?
+        let report = commit_test(mut run,.GetServiceRecurrenceForecast,get)?
+        let score = report.child("score")
+        let comparison = report.child("comparison")
+        assert score.text("status") == "SCORED" && score.num("recurrences") == 1 && score.num("unclassified") == 0
+        assert score.child("first_recurrence").num("observed_at") == start+offset
+        assert score.child("first_recurrence").num("impact_version") == outage.num("version")
+        assert comparison.num("scored") == 1 && comparison.child("model").num("hits") == 1
+        assert comparison.child("model").ordered() == comparison.child("frequency").ordered()
+    }
+}
+
+test "a midnight sample and a staff review keep the original hit on the day its case opened" {
+    let t = trial_tx()
+    let (item,other,first) = chiller_forecast(mut t,2)?
+    for slot in 0..24 {
+        t.now = first.num("starts_at")+slot*3600
+        recurrence_frame(mut t,item,other,true,true)?
+    }
+    let q = first.only("site_id service_id objective_id")
+    q.set("idempotency_key","midnight")
+    let second = commit_test(mut t,.ForecastServiceRecurrence,q)?.read<Doc>("forecast")?
+    let midnight = second.read<u64>("starts_at")?
+    assert midnight == first.num("ends_at") && second.flag("model_warning") && second.flag("frequency_warning")
+    t.now = midnight-4
+    recurrence_frame(mut t,item,other,false,true)?
+    let chiller = impact_row(mut t,item)?
+    let events = t.all("impact_event").len()
+    assert chiller.num("detected_at") == midnight-2 && t.all("service_case").len() == 3
+    recurrence_frame(mut t,item,other,false,true)?
+    assert t.now == midnight && t.all("impact_event").len() == events && t.all("service_case").len() == 3
+    let previous = field("forecast_id",first.require("id")?)
+    let hit = commit_test(mut t,.GetServiceRecurrenceForecast,previous)?
+    let original = hit.child("score").child("first_recurrence")
+    assert hit.child("score").text("status") == "SCORED" && hit.child("score").num("recurrences") == 1
+    assert original.num("observed_at") == midnight-2 && original.text("impact_id") == chiller.text("id")
+    assert hit.child("comparison").child("model").num("hits") == 1
+    assert hit.child("comparison").child("frequency").num("hits") == 1
+    for branch in ["pump","review","no pump"] {
+        let run = t.clone()
+        if branch == "review" {
+            let reviewed = scoped_call(mut run,"ReviewServiceImpact",impact_vote(chiller))?.child("impact")
+            assert reviewed.text("id") == chiller.text("id") && reviewed.num("version") == chiller.num("version")+1
+            assert reviewed.child("proof").num("assessed_at") == midnight && run.all("service_case").len() == 3
+        }
+        recurrence_frame(mut run,item,other,true,true)?
+        if branch != "no pump" {
+            recurrence_frame(mut run,item,other,true,false)?
+            recurrence_frame(mut run,item,other,true,true)?
+        }
+        finish_boundary_day(mut run,item,other,second)?
+        let saved = std.json.encode(run.data)
+        let get = field("forecast_id",second.require("id")?)
+        let report = commit_test(mut run,.GetServiceRecurrenceForecast,get)?
+        let score = report.child("score")
+        let comparison = report.child("comparison")
+        assert report.child("forecast").ordered() == second.ordered()
+        assert score.text("status") == "INCOMPLETE" && score.num("unclassified") == 1
+        assert score.num("recurrences") == 0 && !score.has("first_recurrence") && score.num("outage_intervals") == 1
+        assert score.num("other_incidents") == (if branch == "no pump" { 0u64 } else { 1u64 })
+        assert comparison.num("incomplete") == 1 && comparison.num("scored") == 0
+        for method in ["model","frequency"] {
+            assert std.json.encode(comparison.read<RecurrenceMetrics>(method)?) == std.json.encode(RecurrenceMetrics {})
+        }
+        get.number("days",2)
+        let both = commit_test(mut run,.GetServiceRecurrenceForecast,get)?.child("comparison")
+        assert both.num("scored") == 1 && both.num("incomplete") == 1
+        assert both.child("model").ordered() == hit.child("comparison").child("model").ordered()
+        assert both.child("frequency").ordered() == hit.child("comparison").child("frequency").ordered()
+        let retained = commit_test(mut run,.GetServiceRecurrenceForecast,previous)?
+        assert retained.only("forecast comparison").ordered() == hit.only("forecast comparison").ordered()
+        assert retained.child("score").num("recurrences") == 1 && retained.child("score").text("status") == "SCORED"
+        // Verified recovery revises the ticket. The opening observation stays pinned.
+        let opening = "case_id impact_id impact_version observation_id observed_at assessed_at"
+        assert retained.child("score").child("first_recurrence").only(opening).ordered() == original.only(opening).ordered()
+        assert saved == std.json.encode(run.data)
+    }
+}
+
 test "a continuing outage at midnight cannot hide behind a new case in the first interval" {
     let t = trial_tx()
     let (item,other,forecast) = chiller_forecast(mut t,2)?
@@ -22,11 +128,7 @@ test "a continuing outage at midnight cannot hide behind a new case in the first
         run.now = start+4
         recurrence_frame(mut run,item,other,true,false)?
         recurrence_frame(mut run,item,other,true,true)?
-        for slot in 1..24 {
-            run.now = start+slot*3600
-            recurrence_frame(mut run,item,other,true,true)?
-        }
-        run.now = forecast.num("ends_at")
+        finish_boundary_day(mut run,item,other,forecast)?
         let saved = std.json.encode(run.data)
         let report = commit_test(mut run,.GetServiceRecurrenceForecast,get)?
         assert saved == std.json.encode(run.data) && report.child("forecast").ordered() == forecast.ordered()

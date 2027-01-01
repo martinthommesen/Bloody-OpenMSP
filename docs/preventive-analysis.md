@@ -108,7 +108,9 @@ revised that episode several times. A missed report excludes both methods.
 An outage still unresolved at midnight also excludes the day, even if
 monitoring repeats the same failure without a new episode. A recovery
 recorded by midnight clears that condition. A later recovery leaves the
-earlier result intact.
+earlier result intact. An uncertain reading before midnight can become a
+first confirmed failure at midnight. That failure belongs to the new day.
+Reviewing yesterday's continuing outage does not start another case.
 
 For each method, `hits` plus `missed_recurrences` counts positive days.
 `false_positives` plus `correct_negatives` counts the remaining scored days.
