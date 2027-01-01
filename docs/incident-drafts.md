@@ -37,8 +37,9 @@ article scope is required or used.
 
 The original author can withdraw a report from this exercise with a newer
 comment `Withdraw recovery check: <timeline-id>` on the same ticket under the
-same role and visibility. The withdrawal takes effect in posting order and
-survives clock corrections. This does not delete history. The window for checks
+same role and visibility. A matching withdrawal stays effective across clock
+corrections and changes to the order in which stored rows are read. Both
+comments remain in the timeline. The window for checks
 and draft review is **under 15 minutes** from each record's creation. The
 fixture counts current reports and their first matching withdrawals together.
 It refuses more than 64 of these entries or more than two active reports.
