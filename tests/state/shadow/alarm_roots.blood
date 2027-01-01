@@ -1,0 +1,128 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct AlarmRootModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RootLayout { WindowBeforeDepth, Nearest, EqualDepth, EqualTime, StaleLink, AlternatePath, ForkedPath, DeepPath }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum GroupingRead { Valid, Customer, Omitted, Future }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AlarmRootCase {
+    priv layout: RootLayout = .Nearest
+    priv request: GroupingRead = .Valid
+    priv reverse: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AlarmRootEdit { Layout(RootLayout), Request(GroupingRead), Reverse }
+
+impl verify.Named<AlarmRootEdit> for AlarmRootModel {
+    fn action_name(_m: Self,a: AlarmRootEdit) -> str { std.text.show(a) }
+}
+
+priv fn check_grouping_roots(s: AlarmRootCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let start = t.now
+    let team = pager_team(mut t)?
+    let _ = pager_policy(mut t,team.require("id")?,true)?
+    let left = evidence_node("sid:left","RESOURCE")
+    let right = evidence_node("sid:right","RESOURCE")
+    let relay = evidence_node("sid:relay","RESOURCE")
+    let other = evidence_node("sid:other","RESOURCE")
+    let site = evidence_node("sid:site","RESOURCE")
+    let stale = s.layout is .StaleLink | .AlternatePath | .ForkedPath | .DeepPath
+    let edges: Vec<Doc> = [
+        evidence_edge(site,"DEPENDS_ON",left,if stale { 2 } else { 600 }),
+        evidence_edge(site,"DEPENDS_ON",relay),
+        evidence_edge(relay,"DEPENDS_ON",site)
+    ]
+    if s.layout is .EqualDepth | .EqualTime { edges.push(evidence_edge(site,"DEPENDS_ON",right)) }
+    else if s.layout is .AlternatePath | .ForkedPath | .DeepPath {
+        if s.layout != .DeepPath { edges.push(evidence_edge(relay,"DEPENDS_ON",left)) }
+        if s.layout != .AlternatePath {
+            let first = if s.layout == .DeepPath { relay.clone() } else { site.clone() }
+            edges.push(evidence_edge(first,"DEPENDS_ON",other))
+            edges.push(evidence_edge(other,"DEPENDS_ON",left))
+        }
+    }
+    else { edges.push(evidence_edge(relay,"DEPENDS_ON",right)) }
+    if s.reverse { edges.reverse() }
+    record_incident_context(mut t,[left,right,relay,other,site])?
+    record_incident_context(mut t,edges)?
+    let order: Vec<str> = ["right","left"]
+    if s.layout == .WindowBeforeDepth { order.reverse() }
+    let ids = Map.new<str,str>()
+    for name in order {
+        let row = commit_test(mut t,.IngestAlarm,disk_issue("sid:$name",name))?.child("alarm")
+        ids.insert(name.clone(),row.require("id")?)
+        if s.layout != .EqualTime { t.now += 4 }
+    }
+    let a = ids.get("left") ?? return false
+    let b = ids.get("right") ?? return false
+    t.now = start + (if s.layout == .WindowBeforeDepth { 10u64 } else { 9u64 })
+    let child = commit_test(mut t,.IngestAlarm,disk_issue("sid:site","site"))?.child("alarm").require("id")?
+    t.now = start+12
+    let alarms: Vec<str> = [a.clone(),b.clone()]
+    if s.request != .Omitted { alarms.push(child.clone()) }
+    if s.reverse { alarms.reverse() }
+    let q = grouping_query(start,t.now,[grouping_label("fault",start,alarms)],10,3)
+    match s.request {
+        .Customer => { t.who.role = .Client; return refused_command(mut t,.CompareAlarmGroupingShadow,q,403) }
+        .Omitted => return refused_command(mut t,.CompareAlarmGroupingShadow,q,409)
+        .Future => {
+            q.number("ends_at",t.now+1)
+            return refused_command(mut t,.CompareAlarmGroupingShadow,q,409)
+        }
+        .Valid => {}
+    }
+    let report = read_grouping(mut t,q)?
+    let row = grouping_member(report,"sid:site")?
+    let evidence = row.dependency ?? return false
+    let expected = match s.layout {
+        .Nearest | .AlternatePath | .ForkedPath | .DeepPath => a.clone()
+        .WindowBeforeDepth | .EqualDepth | .StaleLink => b.clone()
+        .EqualTime => if a.cmp(b) == .Less { a.clone() } else { b.clone() }
+    }
+    let via: Vec<str> = match s.layout {
+        .Nearest | .EqualDepth | .EqualTime => []
+        .ForkedPath => ["sid:other"]
+        .DeepPath => ["sid:relay","sid:other"]
+        _ => ["sid:relay"]
+    }
+    report.groups.len() == 2 && row.alarm_id == child && row.reason == .SharedDependency &&
+        evidence.alarm_id == expected && evidence.depth == via.len()+1 && evidence.via == via && evidence.window_ends_at > row.raised_at &&
+        report.baseline.pages == 3 && report.proposed.pages == 2 && report.suppressed_duplicates == 1
+}
+
+impl verify.Model<AlarmRootCase,AlarmRootEdit> for AlarmRootModel {
+    fn init(_m: Self,mut out: Vec<AlarmRootCase>) { out.push(AlarmRootCase {}) }
+    fn actions(_m: Self,_s: AlarmRootCase,mut out: Vec<AlarmRootEdit>) {
+        for value in RootLayout.values() { out.push(.Layout(value)) }
+        for value in GroupingRead.values() { out.push(.Request(value)) }
+        out.push(.Reverse)
+    }
+    fn step(_m: Self,s: AlarmRootCase,a: AlarmRootEdit) -> Option<AlarmRootCase> {
+        let next = s
+        match a {
+            .Layout(value) => next.layout = value
+            .Request(value) => next.request = value
+            .Reverse => next.reverse = !s.reverse
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AlarmRootCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_grouping_roots(s) ?? false) {
+            errors.push(verify.FailureId.invariant("AlarmRoots",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: active roots outrank expired or stale evidence before path length, time and ID" {
+    let spec = verify.spec<AlarmRootModel,AlarmRootCase,AlarmRootEdit>(AlarmRootModel {})
+    let run = spec.try_explore(.{ name:"AlarmRoots",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 64 && run.space.generated_edges() == 832
+}

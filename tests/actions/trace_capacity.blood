@@ -1,0 +1,227 @@
+namespace openmsp
+
+priv fn trace_chunk(prefix: str,after: u64,count: u64) -> Vec<Doc> {
+    let frames: Vec<Doc> = []
+    for i in 0..count {
+        let step = after+i+1
+        let frame = counted_frame("$prefix-$step","prompt_tokens",step)
+        frame.number("step_index",step)
+        frame.set("summary","Reading $prefix-$step.")
+        frames.push(move frame)
+    }
+    frames
+}
+
+priv fn trace_append(id: str,frames: Vec<Doc>) -> Doc {
+    let q = field("agent_execution_id",id)
+    q.put("frames",frames)
+    q
+}
+
+priv fn trace_bytes(data: Partition,id: str) -> u64 {
+    let bytes = 0u64
+    data.visit("trace") { row =>
+        if row.text("agent_execution_id") == id { bytes += std.json.encode(row).len() }
+    }
+    bytes
+}
+
+test "closed traces replay saved receipts and reject new appends before decoding frames on both paths" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(JAN_15.to_i64()*1000000000)
+        let s = transport_fixture("/trace/closed.db")?
+        let id = worker_execution(s)?
+        let t = trial_tx()
+        t.data = reopen_segment_fixture(s.path,.Complete)?
+        t.who = Principal { tenant:"acme",actor:"runner",role:.Worker }
+        t.now = wall_seconds()
+        let append = trace_append(id,trace_chunk("a",0,1))
+        append.set("idempotency_key","saved")
+        let saved = order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,append)?
+        let direct = commit_test(mut t,.AppendAgentTraceFrames,append)?
+        let close = field("agent_execution_id",id)
+        close.number("expected_version",1)
+        let _ = order_actor(s,.Worker,"runner",.CompleteAgentExecution,close)?
+        let _ = commit_test(mut t,.CompleteAgentExecution,close)?
+        let before = std.sys.Fs.read(s.path)?
+        let data = std.json.encode(t.data)
+        assert order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,append)?.ordered() == saved.ordered()
+        assert commit_test(mut t,.AppendAgentTraceFrames,append)?.ordered() == direct.ordered()
+        let empty = trace_append(id,[])
+        for key in ["new","saved"] {
+            empty.set("idempotency_key",key)
+            let reason = if key == "new" { "trace closed" } else { "idempotency key reused with different input" }
+            let in_memory = try commit_test(mut t,.AppendAgentTraceFrames,empty)
+            assert in_memory is .Err(e) && e.status == 409 && e.message == reason
+            let stored = try order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,empty)
+            assert stored is .Err(e) && e.status == 409 && e.message == reason
+        }
+        assert std.sys.Fs.read(s.path)? == before && std.json.encode(t.data) == data
+    }
+}
+
+test "the final worker slot accepts one distinct observation and reserves both recovery transitions" {
+    let t = recovery_fixture(false)?
+    t.who.role = .Worker
+    let ex = t.all("execution")[0].clone()
+    let id = ex.require("id")?
+    let limits = TraceLimits {}
+    assert limits.batch == 128 && limits.submitted.frames == 1024
+    assert refused_command(mut t,.AppendAgentTraceFrames,trace_append(id,[]),400)
+    assert refused_command(mut t,.AppendAgentTraceFrames,trace_append(id,trace_chunk("a",0,129)),400)
+    for i in 0..8 {
+        let q = trace_append(id,trace_chunk("a",128*i,if i == 7 { 127 } else { 128 }))
+        let _ = commit_test(mut t,.AppendAgentTraceFrames,q)?
+    }
+    let prior = trace_chunk("a",1022,1)[0].clone()
+    let last = trace_chunk("a",1023,1)[0].clone()
+    let over = trace_chunk("a",1024,1)[0].clone()
+    let q = trace_append(id,[prior.clone(),last.clone(),over.clone()])
+    q.set("idempotency_key","last-slot")
+    let before = std.json.encode(t.data)
+    let refused = try execute(mut t,q)
+    assert refused is .Err(e) && e.status == 409 && e.message.contains("frame limit")
+    assert std.json.encode(t.data) == before && t.get("execution",id)?.ordered() == ex.ordered()
+    q.put<Vec<Doc>>("frames",[prior,last.clone(),last.clone()])
+    let saved = commit_test(mut t,.AppendAgentTraceFrames,q)?
+    assert saved.num("latest_step_index") == 1024
+    t.data = std.json.decode<Partition>(std.json.encode(t.data))?
+    let full = std.json.encode(t.data)
+    assert commit_test(mut t,.AppendAgentTraceFrames,q)?.ordered() == saved.ordered()
+    assert commit_test(mut t,.AppendAgentTraceFrames,trace_append(id,[last]))?.num("latest_step_index") == 1024
+    assert refused_command(mut t,.AppendAgentTraceFrames,trace_append(id,[over]),409)
+    assert std.json.encode(t.data) == full && t.get("execution",id)?.ordered() == ex.ordered()
+    let lease = recovery_lease(mut t,false)?
+    let _ = commit_test(mut t,.ReportAgentAction,recovery_evidence(lease,"WAITING_CHANGE"))?
+    let _ = recovery_tick(mut t)?
+    assert refused_command(mut t,.AppendAgentTraceFrames,trace_append(id,trace_chunk("a",1025,1)),409)
+    t.who = Principal { actor:"oncall",tenant:"acme",role:.Admin }
+    let confirm = confirmation(t)
+    let _ = commit_test(mut t,.ConfirmIncidentRecovery,confirm)?
+    let read = field("agent_execution_id",id)
+    read.number("since_step_index",1023)
+    let tail = commit_test(mut t,.StreamAgentTrace,read)?
+    let rows = tail.items("frames")
+    assert rows.len() == 3 && rows[0].text("frame_id") == "a-1024" && tail.num("latest_step_index") == 1026
+    assert rows[1].text("phase") == "RECOVERY_WAITING_CHANGE" && rows[2].text("phase") == "RECOVERY_RESOLVED"
+    let index = t.data.traces.get(id)?
+    assert index.balance.submitted.frames == 1024 && index.balance.recovery.frames == 2
+    assert index.balance.recovery.bytes <= 2048 && t.get("execution",id)?.text("status") == "COMPLETED"
+    assert verify_journal(t).flag("chain_intact")
+    verify_trace_indexes(t)?
+}
+
+test "a reopened waiting incident can fill every worker slot and still record independent confirmation" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(JAN_15.to_i64()*1000000000)
+        let s = transport_fixture("/trace/confirmed.db")?
+        let action = pending_change_fixture(s)?
+        let id = action.require("agent_execution_id")?
+        let read = field("agent_execution_id",id)
+        let first = test_owner(s,.StreamAgentTrace,read)?.items("frames")
+        assert first.len() == 1 && first[0].text("phase") == "RECOVERY_WAITING_CHANGE"
+        for i in 0..8 { traced_steps(s,id,"worker",1+128*i,128)? }
+        let full = std.sys.Fs.read(s.path)?
+        let extra = trace_append(id,trace_chunk("worker",1025,1))
+        assert (try order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,extra)) is .Err(e) && e.status == 409
+        assert full == std.sys.Fs.read(s.path)?
+        let t = trial_tx()
+        t.data = reopen_segment_fixture(s.path,.Current)?
+        let confirm = confirmation(t)
+        confirm.set("target_uri","sid:queue")
+        let saved = order_actor(s,.Admin,"verifier",.ConfirmIncidentRecovery,confirm)?
+        assert saved.child("action").child("recovery").text("status") == "RESOLVED"
+        assert order_actor(s,.Admin,"verifier",.ConfirmIncidentRecovery,confirm)?.ordered() == saved.ordered()
+        read.number("since_step_index",1008)
+        let page = test_owner(s,.StreamAgentTrace,read)?
+        let token = page.child("page").require("next_page_token")?
+        assert token == "1024" && page.num("latest_step_index") == 1024 && page.child("page").num("total_count") == 1026
+        read.remove("since_step_index")
+        read.put("page",field("page_token",token))
+        let tail = test_owner(s,.StreamAgentTrace,read)?.items("frames")
+        assert tail.len() == 2 && tail[0].text("frame_id") == "worker-1025" && tail[1].text("phase") == "RECOVERY_RESOLVED"
+        let report = inspect_store(s.path,s.secret,"")?
+        assert report.trace_frames == 1026 && report.trace_indexes == 1
+    }
+}
+
+priv fn trace_padding(n: u64,size: u64) -> Doc {
+    let row = field("frame_id","padding-$n")
+    row.set("phase","capture")
+    row.set("summary","Measured \"Ø\"")
+    row.set("tokenized_detail_json",field("pad",std.text.repeat("x",size)).ordered())
+    row
+}
+
+test "one encoded byte, a reserved name and monthly overflow refuse the entire mixed batch at the last byte" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(JAN_15.to_i64()*1000000000)
+        let s = transport_fixture("/usage/last-byte.db")?
+        let a = worker_execution(s)?
+        let b = test_owner(s,.CreateAgentExecution,field("work_item_id","INC-1"))?.child("execution").require("id")?
+        let first = counted_frame("start","prompt_tokens",std.u64.MAX-1)
+        let _ = order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,trace_append(a,[first]))?
+        let period = field("billing_period","2026-01")
+        let original = test_owner(s,.GenerateTenantUsageStatement,period)?.child("statement")
+        assert original.num("llm_prompt_tokens_total") == std.u64.MAX-1
+        std.sim.ClockCtrl.set_wall_base(FEB_1.to_i64()*1000000000)
+        let bulk: Vec<Doc> = []
+        for i in 0..64 { bulk.push(trace_padding(i,15900)) }
+        let _ = order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,trace_append(b,bulk))?
+        let completion = counted_frame("start","completion_tokens",std.u64.MAX)
+        let late = counted_frame("  finish\t","prompt_tokens",1)
+        late.set("phase","  close ")
+        late.set("timestamp","2026-02-01T00:59:59+01:00")
+        let q = trace_append(b,[trace_padding(64,0),completion.clone(),late.clone()])
+        let before = std.sys.Fs.read(s.path)?
+        let probe = s.clone()
+        probe.path = "/usage/measurement.db"
+        std.sys.Fs.write(probe.path,before)?
+        let _ = order_actor(probe,.Worker,"runner",.AppendAgentTraceFrames,q)?
+        let bytes = trace_bytes(reopen_segment_fixture(probe.path,.Complete)?,b)
+        assert bytes < 1048576 && 1048576-bytes < 16370
+        let pad = 1048576-bytes
+        let ex = test_owner(s,.GetAgentExecution,field("agent_execution_id",b))?.child("execution")
+        q.set("idempotency_key","observations")
+        for attempt in 0..5 {
+            let last = late.clone()
+            if attempt == 1 { last.set("frame_id"," openmsp.recovery/check ") }
+            if attempt == 2 { last.set("phase"," RECOVERY_VERIFIED ") }
+            if attempt == 3 { last.set("tokenized_detail_json",r#"{"prompt_tokens":2}"#) }
+            let fill = trace_padding(64,if attempt == 0 { pad+1 } else { pad })
+            q.put<Vec<Doc>>("frames",[trace_padding(0,15900),fill,completion.clone(),completion.clone(),last])
+            if attempt == 4 { break }
+            let result = try order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,q)
+            if attempt == 0 { assert result is .Err(e) && e.status == 409 && e.message.contains("byte limit") }
+            else if attempt == 3 { assert result is .Err(e) && e.status == 409 && e.message.contains("2026-01 prompt_tokens") }
+            else { assert result is .Err(e) && e.status == 400 && e.message.contains("reserved") }
+            assert std.sys.Fs.read(s.path)? == before
+        }
+        let saved = order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,q)?
+        assert saved.num("latest_step_index") == 67
+        let full = std.sys.Fs.read(s.path)?
+        assert order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,q)?.ordered() == saved.ordered()
+        q.remove("idempotency_key")
+        assert order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,q)?.num("latest_step_index") == 67
+        let over = try order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,trace_append(b,[trace_padding(65,0)]))
+        assert over is .Err(e) && e.status == 409 && e.message.contains("byte limit")
+        assert std.sys.Fs.read(s.path)? == full
+        let data = reopen_segment_fixture(s.path,.Complete)?
+        assert trace_bytes(data,b) == 1048576 && data.traces.get(b)?.balance.submitted.bytes == 1048576
+        assert data.get("execution",b)?.ordered() == ex.ordered()
+        let tail = field("agent_execution_id",b)
+        tail.number("since_step_index",64)
+        let frames = test_owner(s,.StreamAgentTrace,tail)?.items("frames")
+        assert frames.len() == 3 && frames[1].text("frame_id") == "start" && frames[2].text("frame_id") == "finish"
+        assert test_owner(s,.GenerateTenantUsageStatement,period)?.child("statement").ordered() == original.ordered()
+        period.toggle("allow_new_revision",true)
+        let revised = test_owner(s,.GenerateTenantUsageStatement,period)?.child("statement")
+        assert revised.num("llm_prompt_tokens_total") == std.u64.MAX && revised.num("statement_revision") == 2
+        let check = test_owner(s,.VerifyUsageStatementSignature,field("statement_id",original.require("id")?))?
+        assert check.flag("signature_valid") && check.child("statement").ordered() == original.ordered()
+        period.set("billing_period","2026-02")
+        let feb = test_owner(s,.GenerateTenantUsageStatement,period)?.child("statement")
+        assert feb.num("llm_completion_tokens_total") == std.u64.MAX && feb.num("llm_prompt_tokens_total") == 0
+        assert inspect_store(s.path,s.secret,"")?.trace_frames == 68
+    }
+}

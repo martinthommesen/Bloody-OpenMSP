@@ -72,6 +72,8 @@ Use unsigned integers or decimal digit strings for `prompt_tokens` and `completi
 
 A bad counter or a monthly overflow rejects the whole append, including frames for other months. A conflict names the period and counter. Compare the frame IDs, timestamps and counters against your source. Correct the rejected input and retry with the same request key. Never split a genuine charge into another period or truncate a counter. After accepting late evidence, request `allow_new_revision: true` to include it in a new statement.
 
+The [execution limits](reference/automation.md#appendagenttraceframes) are separate from monthly totals. Exceeding either the frame or byte allowance rejects the whole batch without spending the request key or changing an issued statement. For reconciliation, follow [every page](reference/automation.md#streamagenttrace) of each affected execution. Resume after the last processed step, not `page.total_count`, and count each execution and frame ID pair once.
+
 If earlier evidence already exceeds the limit, retain the evidence and any signed revisions. Retrieve the last statement without requesting a revision. If none exists, issuance for that month remains blocked. Use `StreamAgentTrace` for each affected execution to reconcile the month against the source, record the adjustment separately with billing and preserve the original journal. OpenMSP cannot represent that larger total in a new revision. Other months remain usable. Do not reset the store.
 
 ## Explain a month-end breach

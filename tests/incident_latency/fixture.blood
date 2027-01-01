@@ -1,0 +1,96 @@
+namespace openmsp
+
+priv const INCIDENT_A: str = "acme"
+priv const INCIDENT_B: str = "west"
+priv const INCIDENT_QUEUE: str = "/app/queue?tenant=acme"
+
+priv fn incident_detail(tenant: str) -> str { "/app/item?tenant=$tenant&id=INC-1" }
+
+priv fn incident_person(tenant: str) -> Principal {
+    Principal { tenant:tenant.clone(),actor:"responder-$tenant",role:.Operator }
+}
+
+priv fn incident_fixture(path: str) -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = Server { path:path.clone(),secret:STORE_TEST_KEY,keys:Map.new() }
+    initialize_disposable_store(path,s.secret)?
+    let owner = Principal { tenant:"*",actor:"operator",role:.Owner }
+    for tenant in [INCIDENT_A,INCIDENT_B] {
+        let token = std.enc.hex_str(std.sys.Random.bytes(32) ?? fail conflict("fixture entropy"))
+        s.keys.insert(token,incident_person(tenant))
+        let company = field("slug",tenant)
+        company.set("display_name","Company $tenant")
+        let _ = run_command(path,s.secret,owner,.CreateTenant,company)?
+        let work = field("kind","TROUBLE_TICKET")
+        work.set("title","Incident $INCIDENT_SEED $tenant")
+        work.set("requester_pseudonym_id","client-$tenant")
+        let opened = run_command(path,s.secret,incident_person(tenant),.CreateWorkItem,work)?.child("work_item")
+        if opened.text("display_key") != "INC-1" { fail conflict("unexpected incident fixture") }
+    }
+    move s
+}
+
+priv fn incident_account(s: Server,tenant: str) -> str fails { Fault } {
+    for key in s.keys.keys_view() {
+        if s.keys.get_view(key) is .Some(who) && who.tenant == tenant { return key.clone() }
+    }
+    fail missing("incident operator")
+}
+
+priv fn incident_comment_form(page: str,tenant: str) -> (str,str) fails { Fault } {
+    for fragment in page.split("<form") {
+        let form = fragment.split("</form>")[0].clone()
+        if !form.contains("name='action' value='comment'") { continue }
+        if hidden_value(form,"tenant")? != tenant || hidden_value(form,"id")? != "INC-1" { fail denied() }
+        return (hidden_value(form,"csrf")?,hidden_value(form,"action_key")?)
+    }
+    fail missing("incident comment form")
+}
+
+priv fn incident_post(tenant: str,csrf: str,key: str,marker: str) -> str {
+    "tenant=$tenant&csrf=$csrf&action_key=$key&action=comment&id=INC-1&visibility=PUBLIC_REQUESTER&body_md=$marker"
+}
+
+test "incident workload refuses missing form authority and another company without changing either tenant" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("incident-control")?
+        defer dir.close_quiet()
+        let s = incident_fixture(dir.join("data.db")?)?
+        let before = inspect_store(s.path,s.secret,"")?
+        let book = std.sync.Shared.new_mutex<IncidentWindows>(IncidentWindows {})
+        defer book.release_mutex()
+        provide { IncidentStoreWindows(s.path,book),Web(s),IncidentHandler(book) } {
+            let cookie = desk_login(incident_account(s,INCIDENT_A)?)?
+            let queue = visit(INCIDENT_QUEUE,cookie)
+            let detail = visit(incident_detail(INCIDENT_A),cookie)
+            assert queue.status == 200 && detail.status == 200
+            let (csrf,key) = incident_comment_form(detail.body_text()?,INCIDENT_A)?
+            let missing_token = incident_post(INCIDENT_A,"",key,"missing-token")
+            let other = incident_post(INCIDENT_B,csrf,key,"other-tenant")
+            for input in [missing_token,other] {
+                assert http.call_req(form_request("/app/item",input,cookie)).status == 403
+                assert inspect_store(s.path,s.secret,"")? == before
+            }
+            let input = incident_post(INCIDENT_A,csrf,key,incident_marker(INCIDENT_A,0))
+            let reply = http.call_req(form_request("/app/item",input,cookie))
+            assert reply.status == 303
+            for (answer,count) in [(queue,2u64),(detail,6u64),(reply,2u64)] {
+                let reading = answer.header("X-Incident-Sample") ?? fail missing("incident sample")
+                let cost = std.json.decode<IncidentCost>(reading) ?? fail invalid("sample format")
+                assert cost.commands == count
+                assert cost.command_ns > 0 && cost.command_ns <= cost.finished-cost.started
+            }
+            let after = inspect_store(s.path,s.secret,"")?
+            let form = IncidentForm { key,body:input }
+            let acme = IncidentClient { port:3000,cookie:"",forms:[form] }
+            let west = IncidentClient { port:3000,cookie:"" }
+            let lost = IncidentSample { kind:.Reply,index:0,due:1,sent:2,ended:3 }
+            let trial = IncidentTrial { start:1,period:1,neighboring:false,samples:[lost],acme,west }
+            incident_reconcile(s,mut trial)?
+            assert !trial.samples[0].entry_id.is_empty()
+            assert incident_outcome(trial.samples[0]) == .Unresolved
+            trial.acme.forms[0].key = "unrelated-form"
+            assert (try incident_reconcile(s,mut trial)).is_err()
+            assert inspect_store(s.path,s.secret,"")? == after
+        }
+    }
+}

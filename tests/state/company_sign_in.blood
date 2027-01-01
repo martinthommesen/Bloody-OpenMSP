@@ -1,0 +1,103 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EvidenceCase { Verified, Otp, MissingMfa, Future, Expired, Long, Issuer, Subject, Company, Audience }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SignInGrantCase { Absent, Active, Retained, Revoked, Due, Suspended, Restored }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SignInCase {
+    priv evidence: EvidenceCase = .Verified
+    priv grant: SignInGrantCase = .Absent
+    priv hardware: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SignInEdit { Evidence(EvidenceCase), Grant(SignInGrantCase), Hardware }
+
+priv fn sign_in_case(s: SignInCase) -> bool fails { Fault } {
+    let t = identity_directory()
+    if s.grant != .Absent {
+        let q = identity_policy(0,if s.hardware { "SECURITY_KEY" } else { "MFA" })
+        let _ = commit_test(mut t,.ConfigureCompanySignIn,q)?
+    }
+    match s.grant {
+        .Absent | .Active => {}
+        .Revoked | .Retained => {
+            let decision = if s.grant == .Revoked { "REVOKE" } else { "RETAIN" }
+            let _ = commit_test(mut t,.ReviewCompanyAccess,identity_review(1,decision))?
+        }
+        .Due => t.now += 7*86400
+        .Suspended | .Restored => {
+            let company = t.get("tenant","acme")?
+            company.number("operator_epoch",1)
+            if s.grant == .Suspended { company.set("status","SUSPENDED") }
+            let _ = t.save("tenant","acme",company)
+        }
+    }
+    let facts = identity_facts(t.now)
+    match s.evidence {
+        .Verified => {}
+        .Otp => facts.factor = .Otp
+        .MissingMfa => facts.factor = .None
+        .Future => facts.issued_at = t.now+1
+        .Expired => { facts.issued_at = t.now-1; facts.expires_at = t.now }
+        .Long => facts.expires_at = t.now+3601
+        .Issuer => facts.issuer = "untrusted"
+        .Subject => facts.subject = "id-74"
+        .Company => facts.tenant_id = "west"
+        .Audience => facts.audience = "openmsp:west"
+    }
+    let before = std.json.encode(t.data)
+    let expected = (s.grant is .Active | .Retained) && (s.evidence == .Verified || (s.evidence == .Otp && !s.hardware))
+    let result = try company_identity(t.data,"acme",facts,t.now)
+    if result.is_ok() != expected || std.json.encode(t.data) != before { return false }
+    if result is .Ok(active) {
+        if active.who != (Principal { actor:"responder",role:.Operator,tenant:"acme" }) { return false }
+        t.who = active.who.clone()
+        t.company_session = .Some(active.clone())
+        let _ = commit_test(mut t,.GetTenant,field("tenant_id","acme"))?
+        if !refused_command(mut t,.GetTenant,field("tenant_id","west"),403) { return false }
+        t.company_session = .None
+        if !refused_command(mut t,.GetTenant,field("tenant_id","acme"),403) { return false }
+    } else if !(result is .Err(e) && e.status == 403) { return false }
+    before == std.json.encode(t.data)
+}
+
+@derive(Copy)
+priv struct CompanySignInModel {}
+
+impl verify.Named<SignInEdit> for CompanySignInModel {
+    fn action_name(_m: Self,a: SignInEdit) -> str { std.text.show(a) }
+}
+
+impl verify.Model<SignInCase,SignInEdit> for CompanySignInModel {
+    fn init(_m: Self,mut out: Vec<SignInCase>) { out.push(SignInCase {}) }
+    fn actions(_m: Self,_s: SignInCase,mut out: Vec<SignInEdit>) {
+        for value in EvidenceCase.values() { out.push(.Evidence(value)) }
+        for value in SignInGrantCase.values() { out.push(.Grant(value)) }
+        out.push(.Hardware)
+    }
+    fn step(_m: Self,s: SignInCase,a: SignInEdit) -> Option<SignInCase> {
+        let next = s
+        match a {
+            .Evidence(value) => next.evidence = value
+            .Grant(value) => next.grant = value
+            .Hardware => next.hardware = !s.hardware
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SignInCase,mut errors: Vec<verify.FailureId>) {
+        if !(sign_in_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("Company evidence and grant",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a provider assertion admits only the reviewed operator in the intended company" {
+    let spec = verify.spec<CompanySignInModel,SignInCase,SignInEdit>(CompanySignInModel {})
+    let run = spec.try_explore(.{ name:"Company sign-in",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 140 && run.space.generated_edges() == 2520
+}

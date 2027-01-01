@@ -26,6 +26,14 @@ blood test tests/state/session.blood --engine native
 
 The sign-in budget model allows two slots, three failures, three idle seconds and one- or seven-second waits. Checks include the instant before a deadline, recovery at equality, restart and a browser count that outlives a shorter process-wide wait.
 
+## Company sign-in and recurring reviews
+
+Run `blood test tests/company_sign_in tests/state/company_sign_in.blood --engine native`. The [finite model](../../tests/state/company_sign_in.blood) crosses ten evidence cases (verified security key, OTP, absent MFA, future, expired, excessive lifetime, wrong issuer, subject, company or audience) with seven grant states (absent, active, retained, revoked, due, suspended or restored) and two MFA requirements. Its exhaustive assertions require `Proved`, 140 states and 2,520 generated edges. Each case calls the [identity decision](../../domains/directory/identity.blood) on a real directory snapshot and checks that it did not change. Successful cases exercise same-company, other-company and no-proof directory commands.
+
+The [policy tests](../../tests/company_sign_in/policy.blood) check recurring deadlines, replacement, independent reviewers, role and version refusals, receipts and unchanged data. The [provider tests](../../tests/company_sign_in/provider.blood) exercise loopback-only setup, invalid evidence, mixed login attempts, origin, expiry, simultaneous code redemption, the shared retry budget and device limits. The [workspace exercise](../../tests/company_sign_in/workspace.blood) provisions two companies with the same email, binds only one, posts and retries a case update, then revokes access and compares the reopened SQLite partitions. It also checks `no-store`, a conditional read, a stale session, an attachment download, a direct retry with the original authority and fresh sign-in refusals. See the [tested combinations and recovery instructions](../company-sign-in.md).
+
+The finite proof does not cover the HTTP parser, provider code lookup, physical storage, browser history, concurrent clocks, cryptography, real MFA or external providers. The workspace exercise uses a native HTTP test client, not an independent live peer.
+
 ## Send files and browse records
 
 | Model | Finite scope and invariant | Outside this proof |
@@ -40,6 +48,8 @@ The sign-in budget model allows two slots, three failures, three idle seconds an
 | [Knowledge filters](../../tests/state/knowledge/filter.blood) | Missing, empty, valid and unknown types cross the list, stale page, search and denied list. Check the command, selected option, recovery link, appearance change and refusal. [Workspace requests](../../tests/workspace/knowledge_filter.blood) check visibility, recovery and the [cited revision](../analysis.md#verify-the-behavior) after saving preferences. | The model substitutes a query reader and excludes ranking, access decisions, storage and browser interaction. |
 
 ## Guide a request through the workspace
+
+The [incident workload and sizing report](../incident-latency.md) pairs a quiet run with concurrent updates from another company. The [accounting model](../../tests/state/incident_latency.blood) checks 44 states and 660 edges: four operations crossed with 11 observations, including refusal, missing replies, invalid timing and the inclusive 200 ms boundary. It does not model scheduling, disk, the HTTP stack or the actual latency distribution. [Native controls](../../tests/incident_latency/fixture.blood) check rejected submissions against unchanged encrypted snapshots and reconcile a lost response by its original key.
 
 Guided results and operational forms each build their own demo once. They copy
 the closed database to a fresh simulated disk for each scenario and restore
