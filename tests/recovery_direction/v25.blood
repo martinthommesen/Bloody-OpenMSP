@@ -44,7 +44,7 @@ priv fn recovery_worker(path: str,secret: str,subscription_id: str) -> Worker fa
     Worker { path:path.clone(),secret:secret.clone(),profile:worker_profile(std.json.encode(profile))? }
 }
 
-priv fn recovery_direction_case(ledger_available: bool,accepted_a: std.sync.Atomic<u64>,
+priv fn recovery_direction_case(ledger_available: bool,log: std.sync.Mutex<RecoveryDestinationLedger>,accepted_a: std.sync.Atomic<u64>,
     accepted_b: std.sync.Atomic<u64>,accepted_c: std.sync.Atomic<u64>) -> bool
     needs { std.sys.Host,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio } fails { Fault,std.sys.IoError,bsqlite.Error } {
     provide { std.tasks.Tasks.Deterministic,TestWorkerKeys } {
@@ -123,20 +123,18 @@ priv fn recovery_direction_case(ledger_available: bool,accepted_a: std.sync.Atom
         let a_payload = digest(checkpoint.get("delivery",a_id)?.require("payload")?)
         let b_payload = digest(checkpoint.get("delivery",b_id)?.require("payload")?)
         let sender = recovery_worker(s.path,s.secret,subscription_id)?
+        std.sync.Mutex.with<RecoveryDestinationLedger,()>(log,|mut receiver: RecoveryDestinationLedger| {
+            receiver.records.insert(b_id.clone(),DestinationRecord { payload:b_payload.clone(),outcome:.Pending })
+        })
         let observed = provide {
-            AcceptedCustomerUpdateDestination(accepted_a,accepted_b,accepted_c,
+            AcceptedCustomerUpdateDestination(log,accepted_a,accepted_b,accepted_c,
                 a_id.clone(),b_id.clone(),c_id.clone(),a_payload.clone(),b_payload.clone())
         } { dispatch_event(sender.profile,a_grant)? }
         if observed != 0 || accepted_a.load(.Relaxed) != 1 { fail conflict("expected lost acknowledgement") }
-        // The peer has a complete history for A and B. It cannot account for
-        // C. A missing entry is distinct from a confirmed absence of a send.
-        let ledger = RecoveryDestinationLedger { available:ledger_available }
-        if accepted_a.load(.Relaxed) == 1 {
-            ledger.records.insert(a_id.clone(),DestinationRecord { payload:a_payload.clone(),outcome:.Completed })
-        }
-        if accepted_b.load(.Relaxed) == 0 {
-            ledger.records.insert(b_id.clone(),DestinationRecord { payload:b_payload.clone(),outcome:.Pending })
-        }
+        // Interrupt before poll_event reports status zero. The receiver
+        // recorded A's actual reply before dropping it. C has no record.
+        let ledger = std.sync.Mutex.with<RecoveryDestinationLedger,RecoveryDestinationLedger>(log,
+            |mut entries: RecoveryDestinationLedger| { entries.clone() })
 
         // A separate incident edit and a keyed receipt-only change happen on
         // the later original after the checkpoint.
@@ -213,10 +211,13 @@ priv fn recovery_direction_case(ledger_available: bool,accepted_a: std.sync.Atom
         let verified = restored == earlier && later == after_seal
         let now = wall_seconds()
         let plan = ledger_plan(ledger,prior,current,verified,edit_matches,RECOVERY_RESTART_ACTOR,now)?
+        let stale_a = current.clone()
+        stale_a.rows.insert("delivery/$a_id",prior.get("delivery",a_id)?)
         if ledger_plan(ledger,prior,current,verified,edit_matches,"observer",now)?.resume ||
             ledger_plan(ledger,prior,current,verified,false,RECOVERY_RESTART_ACTOR,now)?.resume ||
             ledger_plan(ledger,prior,current,false,edit_matches,RECOVERY_RESTART_ACTOR,now)?.resume ||
-            ledger_plan(ledger,prior,prior,verified,false,RECOVERY_RESTART_ACTOR,now)?.resume {
+            ledger_plan(ledger,prior,prior,verified,edit_matches,RECOVERY_RESTART_ACTOR,now)?.resume ||
+            ledger_plan(ledger,prior,stale_a,verified,edit_matches,RECOVERY_RESTART_ACTOR,now)?.resume {
             fail conflict("unsafe restart allowed")
         }
         let elapsed = std.sys.Clock.now()-started
@@ -233,12 +234,13 @@ priv fn recovery_direction_case(ledger_available: bool,accepted_a: std.sync.Atom
             }
             // Preserve the verified later original and reconcile A from the
             // independent ledger without sending it again.
-            if (try recovery_complete(s.path,s.secret,"different-claimant",a_grant,202)).is_ok() ||
+            let response = receiver_status(ledger,a_grant) ?? fail conflict("missing original response")
+            if response != 204 || (try recovery_complete(s.path,s.secret,"different-claimant",a_grant,response)).is_ok() ||
                 std.sys.Fs.read(s.path)? != original_bytes { fail conflict("foreign claimant changed a copy") }
-            let completed = recovery_complete(s.path,s.secret,claim_actor,a_grant,202)?
+            let completed = recovery_complete(s.path,s.secret,claim_actor,a_grant,response)?
             if completed.text("status") != "delivered" { fail conflict("completed update not reconciled") }
             let worker_ok = provide {
-                AcceptedCustomerUpdateDestination(accepted_a,accepted_b,accepted_c,
+                AcceptedCustomerUpdateDestination(log,accepted_a,accepted_b,accepted_c,
                     a_id.clone(),b_id.clone(),c_id.clone(),a_payload.clone(),b_payload.clone())
             } {
                 let fresh = recovery_worker(s.path,s.secret,subscription_id)?
@@ -255,6 +257,11 @@ priv fn recovery_direction_case(ledger_available: bool,accepted_a: std.sync.Atom
             }
             if !worker_ok { fail conflict("fresh worker and restart did not send exactly once") }
             let final_rows = recovery_deliveries(s,subscription_id)?
+            let reconciled = incident_storage_partition(s.path,s.secret,"acme")?
+            if reconciled.get("delivery",a_id)?.num("last_http_status") != response ||
+                reconciled.get("delivery",b_id)?.num("last_http_status") != 202 {
+                fail conflict("stored response disagrees with destination")
+            }
             if !recovery_delivery_state(final_rows,a_id,"delivered",1) ||
                 !recovery_delivery_state(final_rows,b_id,"delivered",1) ||
                 !recovery_delivery_state(final_rows,c_id,"dead_letter",1) {
@@ -351,7 +358,9 @@ test "accepted customer update, later incident edit and receipt-only change reco
             defer { let _ = std.sync.Atomic.into_inner(move b) }
             let c = std.sync.Atomic.new(0u64)
             defer { let _ = std.sync.Atomic.into_inner(move c) }
-            assert recovery_direction_case(available,a,b,c)?
+            let log = std.sync.Mutex.new<RecoveryDestinationLedger>(RecoveryDestinationLedger { available })
+            defer { let _ = std.sync.Mutex.into_inner(move log) }
+            assert recovery_direction_case(available,log,a,b,c)?
         }
     }
 }

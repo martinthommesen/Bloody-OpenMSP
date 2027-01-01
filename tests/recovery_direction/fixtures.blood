@@ -64,6 +64,7 @@ priv fn recovery_plan(e: RecoveryEvidence) -> RestoreDecision {
 priv struct DestinationRecord {
     priv payload: str
     priv outcome: DestinationOutcome
+    priv response: Option<u64> = .None
 }
 
 priv struct RecoveryDestinationLedger {
@@ -76,6 +77,16 @@ priv fn destination_result(ledger: RecoveryDestinationLedger,delivery: Doc) -> D
     let observed = ledger.records.get_view(delivery.text("id")) ?? return .Unknown
     if observed.payload != digest(delivery.text("payload")) { return .Unknown }
     observed.outcome
+}
+
+/// Completion alone suppresses redispatch. To report a successful HTTP
+/// result we also need the receiver's original response for this exact event.
+priv fn receiver_status(ledger: RecoveryDestinationLedger,delivery: Doc) -> Option<u64> {
+    if destination_result(ledger,delivery) != .Completed { return .None }
+    let record = ledger.records.get_view(delivery.text("id")) ?? return .None
+    let status = record.response ?? return .None
+    if status < 200 || status >= 300 { return .None }
+    .Some(status)
 }
 
 /// Reconcile the entire queue by identity. An expired lease alone cannot
@@ -107,7 +118,7 @@ priv fn ledger_plan(ledger: RecoveryDestinationLedger,restored: Partition,origin
         match outcome {
             .Completed => {
                 evidence.completed += 1
-                if current.text("status") != "sending" || !current.has("lease_hash") ||
+                if receiver_status(ledger,row).is_none() || current.text("status") != "sending" || !current.has("lease_hash") ||
                     current.num("next_attempt_at") <= now { evidence.original_verified = false }
             }
             .Pending => {
@@ -130,6 +141,7 @@ priv fn ledger_plan(ledger: RecoveryDestinationLedger,restored: Partition,origin
 priv fn restore_receipt(s: Server,who: Principal,op: Operation,q: Doc,expected: Doc) -> bool
     needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
     let tx = Tx { tenant:"acme",op,who:who.clone(),now:0,secret:s.secret.clone() }
+    defer std.text.zeroize(mut tx.secret)
     let identity = request_identity(tx,q,"")? ?? fail conflict("missing recovery receipt key")
     let db = bsqlite.Database.open(s.path)?
     defer bsqlite.Database.close(move db)
@@ -143,6 +155,7 @@ priv fn restore_receipt(s: Server,who: Principal,op: Operation,q: Doc,expected: 
 /// Record the customer update before losing its acknowledgement. The caller
 /// sees a transport error, while the destination can attest to its acceptance.
 priv layer AcceptedCustomerUpdateDestination(
+    log: std.sync.Mutex<RecoveryDestinationLedger>,
     a_count: std.sync.Atomic<u64>,
     b_count: std.sync.Atomic<u64>,
     c_count: std.sync.Atomic<u64>,
@@ -158,18 +171,27 @@ priv layer AcceptedCustomerUpdateDestination(
             parse(body)?.text("eventId").is_empty() {
             fail denied()
         }
-        if headers.contains("X-OpenMSP-Idempotency-Key: $a_id\r\n") {
+        let lost = headers.contains("X-OpenMSP-Idempotency-Key: $a_id\r\n")
+        if lost {
             if digest(body) != a_payload { fail conflict("unexpected customer update") }
             let _ = a_count.fetch_add(1,.Relaxed)
-            fail conflict("acknowledgement dropped")
         } else if headers.contains("X-OpenMSP-Idempotency-Key: $b_id\r\n") {
             if digest(body) != b_payload { fail conflict("unexpected pending update") }
             let _ = b_count.fetch_add(1,.Relaxed)
         } else if headers.contains("X-OpenMSP-Idempotency-Key: $c_id\r\n") {
             let _ = c_count.fetch_add(1,.Relaxed)
+            fail conflict("unknown delivery was sent")
         } else {
             fail denied()
         }
-        http.Reply { status:202,headers:"",body:[] }
+        let reply = http.Reply { status:if lost { 204 } else { 202 },headers:"",body:[] }
+        let id = if lost { a_id.clone() } else { b_id.clone() }
+        std.sync.Mutex.with<RecoveryDestinationLedger,()>(log,|mut ledger: RecoveryDestinationLedger| {
+            ledger.records.insert(id.clone(),DestinationRecord {
+                payload:digest(body),outcome:.Completed,response:.Some(reply.status.to_u64())
+            })
+        })
+        if lost { fail conflict("acknowledgement dropped") }
+        reply
     }
 }
