@@ -6,6 +6,8 @@ Use this drill to answer one question: can the responder recover the exact resul
 
 Use an unprivileged Linux x86-64 account, the [pinned compiler](../toolchain.md) and sealed PostgreSQL 17.12 and 18.7 installations. Follow the [private runner build](record-linux.md#exercise-the-private-database) through both locked package fetches and the `pgcheck` build. Keep the same exported `BLOOD_PKG_CACHE` outside the checkout. From the checkout root, replace the example binary directories below. Do not supply a socket, data directory, source file, database credentials, restore target or measurement flag.
 
+Run the trials in sequence, after other Blood tests in that checkout finish. The full suite can hold the workspace test lock long enough for the runner's 480-second `Live` stage to expire before the incident test starts. A timeout is not a pass. Check shutdown and rerun in a fresh private cluster; do not bypass the limit or remove a lock.
+
 ```sh
 for bin in /opt/pgsql17/bin /opt/pgsql18/bin; do
   for trial in incident incident-16 incident-64; do
