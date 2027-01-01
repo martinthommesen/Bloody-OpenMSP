@@ -28,7 +28,7 @@ Resubmit the complete reviewed input, its `queue_id`, `selection_digest` and `ex
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-After freezing the synthetic source, supply `source_frozen: true`, the complete reviewed input, `queue_id`, `selection_digest` and the ready queue's `expected_version`. The command rechecks the selection, team versions and stored content and publishes the complete batch or nothing. `queue.active` reports applied and repeated incidents, transferred totals, cutover position and actor. [Later exports](../incident-queue.md#apply-a-later-export-or-return-the-queue) use the same review, stage and confirm steps.
+After freezing the synthetic source, supply `source_frozen: true`, the complete reviewed input, `queue_id`, `selection_digest` and the ready queue's `expected_version`. The command rechecks the selection, team versions and stored content and publishes the complete batch or nothing. `queue.active` reports applied and repeated incidents, transferred totals, cutover position, actor, mapped teams and the digest of the source export. [Later exports](../incident-queue.md#apply-a-later-export-or-return-the-queue) use the same review, stage and confirm steps.
 
 ## GetIncidentQueueImport
 
@@ -56,7 +56,9 @@ Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
 Start a [parallel run](../incident-parallel.md) or return an unchanged queue. Supply the complete reviewed source export, `source_ready: true`, `source_ids` in binding order and the active digest. All six parallel writes require `tenant_id`, `queue_id`, `expected_version`, `cutover_seq` from `active`, `site_id`, `site_version`, `selection_digest` and `idempotency_key`. Site membership, the active import and local work must match. The original desk now writes; existing OpenMSP tickets become read-only. Import staging, confirmation and rollback no longer apply to this queue.
 
-To [cancel a freeze or recheck a stalled source](../incident-parallel.md#recover-a-frozen-or-stalled-source), include `position`, `prior_digest` and `reason` together. Match `run.source_position` and `run.head_digest`, submit the last recorded export with its newly reviewed `selection_digest` and confirm the original desk is ready. Only revisions of the same active site and team identities can change. `run.recovered` records the prior writer and mapping, actor, reason and both digests. Confirmed and pending positions stay intact. This operation cannot take authority from OpenMSP.
+To [return after a site or team revision](../incident-parallel.md#return-after-a-site-or-team-revision), supply `handback_digest` from `active.selection_digest`, a `reason` and the newly reviewed `selection_digest`. Keep the source export, incident identities and team IDs unchanged. This requires OpenMSP authority, a changed site or team revision and no local edits or pending updates. Before first pairing only a team revision can qualify. Inspect `run.handback` and the current writer after the change.
+
+To [cancel a freeze or recheck a stalled source](../incident-parallel.md#recover-a-frozen-or-stalled-source), include `position`, `prior_digest` and `reason` together. Match `run.source_position` and `run.head_digest`, submit the last recorded export with its newly reviewed `selection_digest` and confirm the original desk is ready. Only revisions of the same active site and team identities can change. `run.recovered` records the prior writer and mapping, actor, reason and both digests. Confirmed and pending positions stay intact. A source recheck cannot take authority from OpenMSP or include `handback_digest`.
 
 ## RecordIncidentQueueUpdate
 
