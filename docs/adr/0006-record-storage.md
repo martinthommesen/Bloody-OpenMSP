@@ -28,6 +28,12 @@ The company checkpoint preserves journal order. It also serializes writers for a
 
 The [worker comparison](../verification/record-deliveries.md) uses `ClaimDelivery` and `CompleteDelivery` with active TMF642 hubs and at most 16 pending or sending jobs. Check the [alarm and delivery byte limits](../verification/record-capacity.md#which-fixtures-qualify) even when the queue is empty. Keep that small ordered queue in the encrypted checkpoint. Refuse a seventeenth job before commit. A claim has no saved reply. A worker must never send on an unconfirmed claim. The test [commits the first claim](../verification/record-lease-recovery.md) and checks the lease after restart. It rolls back the later worker changes in PostgreSQL. It does not contact a receiver.
 
+## Qualify a separate incident transaction
+
+The [incident drill](../verification/record-incident.md) reuses the record envelopes, transfer and application rules, but only on its own newly created layout. Its authenticated checkpoint names one trouble ticket, its resolution policy, one TMF621 route and up to two pending deliveries. The complete source must exclude linked workflows that would require other records. At command time read only those dependencies, the current directory authority, the source header, the checkpoint and the keyed receipt. Reject any unexpected effect rather than persist a subset.
+
+An unpartitioned trial saw a serialization abort at the supposed winner's commit while another company posted a reply. The incident profile splits the record heap and indexes by a hash of the opaque company scope. These two companies must occupy different partitions; that is not a guarantee for arbitrary companies. Keep serializable isolation, check committed inventory independently and require receipt reconciliation after shutdown and restart. Socket readiness alone establishes no outcome.
+
 ## Protect records
 
 The [schema](../../adapters/database/postgres/schema.sql) separates records from ordered membership. The application role has no database ownership or schema creation rights. Row policies restrict queries to the transaction's selected scopes. The adapter supplies those scopes, so the policies cannot authenticate an end user or protect against an untrusted application role with arbitrary SQL access.

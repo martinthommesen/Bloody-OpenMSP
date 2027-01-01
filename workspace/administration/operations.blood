@@ -1,15 +1,27 @@
 namespace openmsp
 
 priv const COMPANIES_PER_REPORT: u64 = 8
+priv const OPERATIONS_BUDGET: u64 = 64
+priv const OPERATIONS_FRESH_SECONDS: u64 = 300
 
 priv struct CompanyRow {
     priv slug: str
     priv name: str
-    priv rank: u64
+    priv rank: u64 = 6
+    priv stale: bool = false
     priv report: Option<CompanyOperations> = .None
 }
 
-priv fn operations_url() -> str { app_param(address(.Organizations,"*"),"tab","operations") }
+priv struct OperationsSelection {
+    priv total: u64
+    priv as_of: u64
+    priv rows: Vec<CompanyRow> = []
+    priv stale: u64 = 0
+    priv unavailable: u64 = 0
+    priv token: str = ""
+}
+
+priv fn operations_url(tenant: str = "*") -> str { app_param(address(.Organizations,tenant),"tab","operations") }
 
 priv fn company_rank(data: CompanyOperations) -> u64 {
     if data.overview.failed > 0 { return 0 }
@@ -18,7 +30,7 @@ priv fn company_rank(data: CompanyOperations) -> u64 {
     if data.customer.attention + data.supplier.attention + data.signals.unacknowledged > 0 { return 3 }
     if data.overview.unknown + data.overview.reduced + data.signals.missing + data.readiness.blocked > 0 { return 4 }
     if data.overview.needs_reply + data.overview.orders + data.readiness.waiting > 0 { return 5 }
-    6
+    7
 }
 
 priv fn operations_window(input: Doc) -> u64 fails { Fault } {
@@ -29,7 +41,11 @@ priv fn operations_window(input: Doc) -> u64 fails { Fault } {
 }
 
 priv fn operations_input(c: ViewContext) -> Doc fails { Fault } {
-    let q = page_input(c,COMPANIES_PER_REPORT)
+    if c.person.role == .ProviderOperator {
+        if c.query.has("group") { fail denied() }
+        declared_members(c.query,"tenant tab q window window_unit offset selection")?
+    }
+    let q = field("page",field("page_size",OPERATIONS_BUDGET))
     q.toggle("active_only",true)
     if !c.query.text("q").trim().is_empty() { q.set("search",c.query.text("q")) }
     if !c.query.text("group").is_empty() {
@@ -41,22 +57,59 @@ priv fn operations_input(c: ViewContext) -> Doc fails { Fault } {
 
 /// A provider can see a company's name in the directory yet lack
 /// elevation to read its operations. Keep that row visibly incomplete.
-priv fn read_company_row(c: ViewContext,company: Doc,window: u64) -> CompanyRow
+priv fn read_company_row(company: Doc,window: u64) -> CompanyRow
     needs { WorkspaceQueries } fails { Fault } {
-    let local = c.clone()
-    local.tenant = company.require("id")?
-    let row = CompanyRow { slug:local.tenant.clone(),name:company.require("display_name")?,rank:7 }
-    let reply = try WorkspaceQueries.get(local.tenant,.GetCompanyOperations,field("window_seconds",window))
+    let row = CompanyRow { slug:company.require("id")?,name:company.require("display_name")? }
+    let reply = try WorkspaceQueries.get(row.slug,.GetCompanyOperationsSummary,field("window_seconds",window))
     match reply {
         .Err(e) => {
             if !(e.status == 403 || e.status == 404 || e.status == 409) { fail e }
             row
         }
         .Ok(value) => {
+            if !value.has("operations") { return row }
             let report = value.read<CompanyOperations>("operations")?
             row.rank = company_rank(report)
             row.report = .Some(report)
             row
         }
     }
+}
+
+priv fn operations_selection(c: ViewContext,window: u64) -> OperationsSelection
+    needs { WorkspaceQueries } fails { Fault } {
+    let query = operations_input(c)?
+    let directory = WorkspaceQueries.get(c.tenant,.ListAuthorizedTenants,query)?
+    let total = directory.child("page").read<u64>("total_count")?
+    let selection = OperationsSelection { total,as_of:directory.read<u64>("as_of")? }
+    if total > OPERATIONS_BUDGET { return selection }
+    let companies = directory.read<Vec<Doc>>("tenants")?
+    if companies.len() != total { fail conflict("Company count changed. Refresh the page.") }
+    for company in companies {
+        selection.rows.push(read_company_row(company,window)?)
+    }
+    if total > 0 {
+        let current = WorkspaceQueries.get(c.tenant,.ListAuthorizedTenants,query)?
+        if current.only("tenants page").ordered() != directory.only("tenants page").ordered() {
+            fail conflict("Company access changed. Refresh service operations.")
+        }
+        selection.as_of = current.read<u64>("as_of")?
+    }
+    for i in 0..selection.rows.len() {
+        let .Some(report) = selection.rows[i].report else {
+            selection.unavailable += 1
+            continue
+        }
+        if selection.as_of > report.as_of && selection.as_of - report.as_of > OPERATIONS_FRESH_SECONDS {
+            selection.rows[i].stale = true
+            selection.stale += 1
+        }
+    }
+    selection.rows.sort_by { a,b => a.rank.cmp(b.rank).then(a.slug.cmp(b.slug)) }
+    let parts: Vec<str> = [c.person.role.label(),c.person.actor.clone(),c.query.text("q"),c.query.text("group"),"$window"]
+    for row in selection.rows {
+        parts.push("${row.slug}:${row.rank}:${row.stale}")
+    }
+    selection.token = digest(encode_parts(parts))
+    selection
 }
