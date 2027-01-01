@@ -5,7 +5,7 @@ Start with an empty synthetic company in a [private local store](workspace.md#us
 ## Choose a template and resume
 
 1. **Provider owner or company administrator:** open **Sites → Managed network**. Enter the site name, permanent code and time zone. In **Access**, [designate the onboarding lead](sites.md#designate-an-onboarding-lead). Give a separate customer signatory `VIEW` and `SIGN_OFF` and a requester `VIEW` and `SUPPORT`. Use different synthetic accounts for the three people.
-2. **Lead:** open the location under **Sites → Setup** and select **Managed network**. Bookmark the page. After any interruption, sign back into the same company and reopen the bookmark. Without it, find the site by code and choose the template again. Check **Assets** by serial and purchase reference before repeating any work.
+2. **Lead:** open the location under **Sites → Setup** and select **Managed network**. Bookmark the page. After any interruption, sign back into the same company and reopen the bookmark. Without it, find the site by code and choose the template again. Check **Assets** by serial and purchase reference before repeating any work. If a purchase is still awaiting stock, open **Purchases**, select the existing order and choose **Receive units** when they arrive.
 3. Return to **Setup** after each change. **Next** names the responsible person or role. If it shows only a role, confirm the person with the administrator. Only site administrators and the appointed lead see suggested customer contacts. A suggestion does not confer access.
 
 The bookmark selects a template and optionally a delivery. The guide reads the current records and suggests contact instructions for a blank proposal. Switching templates does not create records, replace the saved scope, publish terms or carry an approval forward.
@@ -26,7 +26,8 @@ The bookmark selects a template and optionally a delivery. The guide reads the c
 2. The customer withdraws the pending handover. A direct swap cannot change equipment under that review. The lead can now [swap the units](assets.md#replace-an-installed-unit), map `east` to the replacement and bind the service resource to it. Send a matching [fresh report](inventory.md#record-evidence) after the manifest change and resolve the open discrepancy.
 3. Update the summary to identify `N-103`, check readiness again and repeat the [lead review and submission](handover-workspace.md#prepare-support). The old approval still fails. The preparer, lead and submitter cannot sign as the customer, even under another role.
 4. The independent signatory reviews the new terms in **Handover** and accepts. Confirm **Ready for support**. If this delivery has a purchase link, also check [activation](service-activation.md). The guide checks the delivery's signed inputs and purchase status separately from the repair terms.
-5. **Requester:** in [Cases and notices](support.md#use-the-workspace), report the east replacement problem against **Internet** under `repair`. Check the delivery on the new case and both customer deadlines. An earlier request before sign-off must not create a case.
+5. If **Setup** shows **Repair targets unavailable**, the provider owner must check the repair calendars and restore the missing clock settings. Reopen **Setup** to check the correction.
+6. **Requester:** in [Cases and notices](support.md#use-the-workspace), report the east replacement problem against **Internet** under `repair`. Check the delivery on the new case and both customer deadlines. An earlier request before sign-off must not create a case.
 
 ## Repeat for cold storage
 

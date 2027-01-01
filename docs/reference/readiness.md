@@ -26,7 +26,9 @@ For the [first-site guide](../first-site.md), add `template` (`managed_network` 
 
 For a blocking inventory review, `discrepancy` describes the issue at `review_position`. Use `review_source_id` and `review_id` to open that exact review. The guide prefers unexpected equipment and skips reviews covered by a current approved exception. The review identifiers and position are empty when no review blocks handover.
 
-`next` suggests an action: `APPOINT`, `IMPORT`, `INSTALL`, `MAP`, `DELIVERY`, `COVERAGE`, `PREPARE`, `LEAD_REVIEW`, `SUBMIT`, `RESTORE`, `WITHDRAW`, `SIGN_OFF`, `INPUTS`, `ACTIVATION` or `REQUEST`. The guide is advisory; no template, contact or review is saved by this read.
+`next` suggests one action from `APPOINT`, `IMPORT`, `RECEIVE`, `INSTALL`, `MAP`, `DELIVERY`, `COVERAGE`, `PREPARE`, `LEAD_REVIEW`, `SUBMIT`, `RESTORE`, `WITHDRAW`, `SIGN_OFF`, `INPUTS`, `ACTIVATION`, `CLOCKS` or `REQUEST`. Reading the guide saves no template, contact or review.
+
+When a managed site has no installed or usable units, `RECEIVE` directs the lead to an existing order awaiting delivery at this site. Before suggesting `REQUEST`, the guide checks whether the repair clocks can be set. `CLOCKS` asks the provider owner to review the calendars, even if the repair duty is allowed. The guide omits the private clock details.
 
 `lead` identifies the appointed operator. Only owners, company administrators and that lead can see suggested `signatory` and `requester` actor IDs. These are individual current site or company grant contacts, not a directory or proof of an account. Empty fields mean no suggestion is available to this reader. The case and decision commands check live authority independently.
 
