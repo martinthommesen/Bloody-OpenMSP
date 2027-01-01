@@ -27,7 +27,7 @@ The demo and ordinary test suite need no PostgreSQL server. Use a matching serve
 
 ## CI PostgreSQL source build
 
-In a [full run](development.md#what-ci-verifies), the separate Linux `postgres-source` job qualifies a source-built PostgreSQL 18.7 server and client on `ubuntu-26.04`. The [workflow](../.github/workflows/blood.yml) is the reviewed command sequence and pin source; the [source workflow model](../tests/state/postgres_build_workflow.blood) pins its fragments, guards, cleanup and configured limits on every host.
+In a [full run](development.md#what-ci-verifies), the separate Linux `postgres-source` job qualifies a source-built PostgreSQL 18.7 server and client on `ubuntu-26.04`. The [workflow](../.github/workflows/blood.yml) is the reviewed command sequence and pin source. The [source workflow model](../tests/state/postgres_build_workflow.blood) checks selected fragments on every host. See [how the temporary directory checks work](verification/postgres-build.md) before editing a precondition or its digest.
 
 Run the model from the checkout root to inspect the current finite scope, Linux-only cases and recorded limits:
 
