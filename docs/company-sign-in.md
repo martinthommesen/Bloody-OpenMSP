@@ -58,6 +58,54 @@ If the grant is still open, use the exact version in the response (here `1`) and
 
 Check `REVOKED` and the recorded reviewer `local`. If the version changed, review the latest decision before acting. Restart without the fixture to keep ordinary administrator access available. To replace a revoked grant, prepare fresh evidence issued **after** revocation and enroll the same operator again with the intended issuer, subject, factor and interval. Old sessions and saved request keys do not transfer. Never reset a store or relax remote transport to regain access.
 
+## Check a replacement issuer after restore
+
+Use this [installed exercise](../evidence/private-install/issuer.py) to
+verify which decisions survive a restore. It creates two synthetic
+companies on a new desk and uses the offline provider only. It cannot
+qualify a remote provider, physical factor or browser.
+
+Use an isolated, unprivileged [Linux x86-64-v3 lab](deployment/single-server.md#1-receive-two-selected-builds)
+with Python 3.11 or later, Bash, GNU coreutils, procfs and a private
+memory-backed `/dev/shm`. Reserve `127.0.0.1:3000` without forwarding.
+Use a clean shell without `OPENMSP_*` settings. Set `volume` to the
+canonical absolute path of a private local volume with at least 64 MiB free.
+
+[Stage and verify one build](deployment/native.md#stage-on-the-build-host).
+Set `STAGE` to its canonical absolute directory. Use the trusted build
+record for the full source commit `REVISION`, executable SHA-256 `EXE_SHA`
+and SHA-256 of `SHA256SUMS` in `MANIFEST_SHA`. From the reviewed checkout
+root, copy both scripts to a fresh directory.
+
+```bash
+set +x
+set -euo pipefail
+umask 077
+run=$(mktemp -d "${volume:?select the lab volume}/issuer.XXXXXXXX")
+printf 'Private run %s\n' "$run"
+mkdir "$run/desk"
+install -m 0400 evidence/private-install/{issuer,rehearse}.py "$run/"
+python3 -I -B "$run/issuer.py" "$run/desk" \
+  --stage "${STAGE:?}" "${REVISION:?}" "${EXE_SHA:?}" "${MANIFEST_SHA:?}"
+```
+
+1. Acme revokes the original grant, enrolls the same responder with a new
+   issuer and subject, then retains the new grant. West retains its own
+   grant. A closed backup and a separate restored copy must both verify
+   against the latest checkpoint.
+2. Expect both active grants and all three review decisions in the
+   restored desk. The check compares the full policies and review records,
+   including grant IDs, reviewer, reason, times and next review dates.
+3. A fresh company sign-in must show the new issuer, subject and factor
+   alongside Acme's original `INC-1`. The driver checks the installed
+   workspace over loopback. The original, backup and restored database
+   must still match byte for byte.
+
+Stop on any mismatch. Preserve the run directory and the separate keys
+named by `desk/key-directory` before reboot. Reconcile the build, checkpoint
+and review history. Use a new directory for a repeat. After reviewing the
+results, dispose of the lab and temporary keys privately.
+
 ## Tested combinations
 
 For the [interoperability trial](https://github.com/martinthommesen/Bloody-OpenMSP/issues/623), these are separate results, not an end-to-end qualification. The local build used the v25 store, Blood 0.0.23 and OpenSSL 3.5.10 on Ubuntu 24.04.5 LTS x86-64.
