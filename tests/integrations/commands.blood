@@ -1,8 +1,53 @@
 namespace openmsp
 
+priv fn contract_action_scope(tool: AgentTool) -> ActionScope {
+    let scope = ActionScope { tools:[tool],target_uris:["sid:queue"] }
+    if tool == .ChangeProfile {
+        scope.profile_transitions.push(ProfileTransition {
+            target_uri:"sid:queue",from_profile:"basic",to_profile:"priority"
+        })
+    }
+    scope
+}
+
+priv fn contract_binding(kind: str,plane: str,zone: str,secret: str,config: Doc) -> Doc {
+    let q = Doc {}
+    q.set("name","Contract")
+    q.set("connector_type",kind)
+    q.set("execution_plane",plane)
+    if !zone.is_empty() { q.set("edge_zone",zone) }
+    if !secret.is_empty() { q.set("secret_ref_uri",secret) }
+    if !config.fields.is_empty() { q.set("config_payload_json",config.ordered()) }
+    q
+}
+
+priv fn contract_refused(t: Tx,q: Doc,marker: str = "") -> bool fails { Fault } {
+    let before = std.json.encode(t.data)
+    let trial = t.clone()
+    trial.op = .RegisterConnectorBinding
+    let attempt = try execute(mut trial,q)
+    match attempt {
+        .Ok(_) => false,
+        .Err(e) => e.status == 400 && before == std.json.encode(trial.data) &&
+            (marker.is_empty() || (!e.message.contains(marker) && !std.json.encode(trial.data).contains(marker)))
+    }
+}
+
+priv fn legacy_contract_binding(mut t: Tx,enabled: bool) -> Doc {
+    let row = Doc {}
+    row.set("name","Legacy")
+    row.set("connector_type","cloud.kubernetes")
+    row.set("execution_plane","CONTROL_PLANE")
+    row.toggle("enabled",enabled)
+    row.set("secret_ref_uri","openbao://tenants/acme/actions")
+    row.set("config_payload_json","{}")
+    row.put("action_scope",ActionScope { tools:[.ScaleDeployment],target_uris:["sid:queue"] })
+    t.save("binding","legacy-binding",row)
+}
+
 test "the public commands reject destinations outside worker routing policy before persisting any change" {
     let t = trial_tx()
-    let setup = parse(r#"{"name":"Reports","connector_type":"catalog.webhook","execution_plane":"CONTROL_PLANE"}"#)?
+    let setup = parse(r#"{"name":"Reports","connector_type":"catalog.webhook","execution_plane":"CONTROL_PLANE","secret_ref_uri":"openbao://tenants/acme/worker"}"#)?
     let sub = field("tmf_api_code","TMF621")
     let before = std.json.encode(t.data)
     for url in ["http://notify.test/receive","https://127.0.0.1/events","https://notify.test:443/events",
@@ -21,6 +66,7 @@ test "the public commands reject destinations outside worker routing policy befo
         let hub = try commit_test(mut t,.RegisterHubSubscription,sub)
         assert hub is .Err(e) && e.status == 400
         let binding = setup.clone()
+        binding.set("config_payload_json",field("endpoint_url","https://notify.test/events").ordered())
         binding.set("secret_ref_uri",ref)
         let connector = try commit_test(mut t,.RegisterConnectorBinding,binding)
         assert connector is .Err(e) && e.status == 400
@@ -28,8 +74,239 @@ test "the public commands reject destinations outside worker routing policy befo
     setup.set("execution_plane","EDGE_MTLS")
     setup.set("edge_zone","west")
     setup.set("secret_ref_uri","edge-secret://tenants/acme/east/ops")
+    setup.set("config_payload_json",field("endpoint_url","https://notify.test/events").ordered())
     assert (try commit_test(mut t,.RegisterConnectorBinding,setup)).is_err()
     assert before == std.json.encode(t.data)
+}
+
+test "raw connector bindings use one typed contract for purpose shape references and destination" {
+    let t = trial_tx()
+    let inbound = contract_binding("monitoring.events","CONTROL_PLANE","","",Doc {})
+    let _ = commit_test(mut t,.RegisterConnectorBinding,inbound)?
+    let topology = contract_binding("topology","CONTROL_PLANE","","",Doc {})
+    let _ = commit_test(mut t,.RegisterConnectorBinding,topology)?
+    let order = contract_binding("catalog.webhook","CONTROL_PLANE","","openbao://tenants/acme/orders",
+        field("endpoint_url","https://provider.test/orders"))
+    let contract_config = field("endpoint_url","https://provider.test/orders")
+    let contract = binding_contract("acme",order,mut contract_config)?
+    assert contract.purpose == .OrderProvider && contract.shape == .Outbound &&
+        contract.destination == "https://provider.test/orders" &&
+        contract.credential_ref == "openbao://tenants/acme/orders" &&
+        contract.credential_store == Option<CredentialStore>.Some(.OpenBao) &&
+        contract.inbound_ref.is_empty() && contract.inbound_store == Option<CredentialStore>.None
+    let order_row = commit_test(mut t,.RegisterConnectorBinding,order)?.child("binding")
+    let edge = contract_binding("cloud.kubernetes","EDGE_MTLS","west","edge-secret://tenants/acme/west/actions",
+        field("endpoint_url","https://edge.test/actions"))
+    let _ = commit_test(mut t,.RegisterConnectorBinding,edge)?
+    assert t.all("binding").len() == 4
+    let families = supported_connector_families()
+    for kind in ["monitoring.events","observability.prometheus-alertmanager","catalog.webhook","cloud.kubernetes","managed.service","topology"] {
+        assert families.contains(kind)
+    }
+    assert !families.contains("local") && !families.contains("unknown.connector")
+
+    assert contract_refused(t,contract_binding("catalog.webhook","CONTROL_PLANE","","",
+        field("endpoint_url","https://provider.test/orders")))?
+    assert contract_refused(t,contract_binding("catalog.webhook","CONTROL_PLANE","","openbao://tenants/acme/orders",Doc {}))?
+    assert contract_refused(t,contract_binding("monitoring.events","CONTROL_PLANE","","",
+        field("endpoint_url","https://provider.test/events")))?
+    assert contract_refused(t,contract_binding("monitoring.events","CONTROL_PLANE","","openbao://tenants/acme/events",Doc {}))?
+    assert contract_refused(t,contract_binding("unknown.connector","CONTROL_PLANE","","",Doc {}))?
+    assert contract_refused(t,contract_binding("catalog.webhook","CONTROL_PLANE","","openbao://tenants/west/orders",
+        field("endpoint_url","https://provider.test/orders")))?
+    assert contract_refused(t,contract_binding("cloud.kubernetes","EDGE_MTLS","west","edge-secret://tenants/acme/east/actions",
+        field("endpoint_url","https://edge.test/actions")))?
+    assert contract_refused(t,contract_binding("catalog.webhook","CONTROL_PLANE","","raw-value-marker",
+        field("endpoint_url","https://provider.test/orders")),"raw-value-marker")?
+    for bad in ["http://provider.test/orders","https://provider.test/orders?token=x",
+        "https://provider.test/../orders","https://127.0.0.1/orders"] {
+        assert contract_refused(t,contract_binding("catalog.webhook","CONTROL_PLANE","","openbao://tenants/acme/orders",
+            field("endpoint_url",bad)))?
+    }
+    let top_secret = field("endpoint_url","https://provider.test/orders")
+    top_secret.set("token","inline-secret-marker")
+    assert contract_refused(t,contract_binding("catalog.webhook","CONTROL_PLANE","","openbao://tenants/acme/orders",
+        top_secret),"inline-secret-marker")?
+    let nested_secret = field("endpoint_url","https://provider.test/orders")
+    nested_secret.put("metadata",field("token","nested-secret-marker"))
+    assert contract_refused(t,contract_binding("catalog.webhook","CONTROL_PLANE","","openbao://tenants/acme/orders",
+        nested_secret),"nested-secret-marker")?
+    let compact_secret = field("endpoint_url","https://provider.test/orders")
+    compact_secret.set("apiKey","compact-secret-marker")
+    assert contract_refused(t,contract_binding("catalog.webhook","CONTROL_PLANE","","openbao://tenants/acme/orders",
+        compact_secret),"compact-secret-marker")?
+    let array_secret = field("endpoint_url","https://provider.test/orders")
+    array_secret.put<Vec<Doc>>("items",[field("accessKey","array-secret-marker")])
+    assert contract_refused(t,contract_binding("catalog.webhook","CONTROL_PLANE","","openbao://tenants/acme/orders",
+        array_secret),"array-secret-marker")?
+    let catalog = field<Vec<str>>("catalog_keys",["access.vpn"])
+    assert contract_refused(t,contract_binding("topology","CONTROL_PLANE","","",catalog))?
+    let tool = contract_binding("catalog.webhook","CONTROL_PLANE","","openbao://tenants/acme/orders",
+        field("endpoint_url","https://provider.test/orders"))
+    tool.put("action_scope",ActionScope { tools:[.ScaleDeployment],target_uris:["sid:queue"] })
+    assert contract_refused(t,tool)?
+
+    let order_id = order_row.require("id")?
+    let update = field("connector_binding_id",order_id)
+    update.number("expected_version",1)
+    let changed = field("endpoint_url","https://provider.test/orders")
+    changed.put("metadata",field("token","update-secret-marker"))
+    update.set("config_payload_json",changed.ordered())
+    let before = std.json.encode(t.data)
+    let rejected = try commit_test(mut t,.UpdateConnectorBinding,update)
+    assert rejected is .Err(e) && e.status == 400 && !e.message.contains("update-secret-marker")
+    assert before == std.json.encode(t.data)
+    let current = t.get("binding",order_id)?
+    assert current.ordered() == order_row.ordered() && current.num("version") == 1
+    let previous = ApprovedPeer { id:order_id,version:1,url:"https://provider.test/orders",secret_ref_uri:"openbao://tenants/acme/orders" }
+    assert approved(previous,.Order,current,"")
+}
+
+test "all supported enum connector families register with expected purpose shape and enable disable" {
+    let t = trial_tx()
+    let expected_orders: Vec<str> = []
+    for provider in Provisioner.values() {
+        let kind = provider.connector()
+        if !kind.is_empty() && !expected_orders.contains(kind) { expected_orders.push(kind) }
+    }
+    let expected_tools: Vec<str> = []
+    for tool in AgentTool.values() {
+        if tool == .Discover { continue }
+        let kind = tool.connector()
+        if !expected_tools.contains(kind) { expected_tools.push(kind) }
+    }
+    let expected_families: Vec<str> = ["monitoring.events","observability.prometheus-alertmanager"]
+    for kind in expected_orders {
+        if !expected_families.contains(kind) { expected_families.push(kind.clone()) }
+    }
+    for kind in expected_tools {
+        if !expected_families.contains(kind) { expected_families.push(kind.clone()) }
+    }
+    if !expected_families.contains("topology") { expected_families.push("topology") }
+    let families = supported_connector_families()
+    assert families.len() == expected_families.len()
+    for kind in expected_families { assert families.contains(kind) }
+    for kind in expected_families {
+        let orders = expected_orders.contains(kind)
+        let tools = expected_tools.contains(kind)
+        let expected_purpose = if kind == "monitoring.events" || kind == "observability.prometheus-alertmanager" {
+            ConnectorPurpose.InboundFeed
+        } else if kind == "topology" {
+            ConnectorPurpose.TopologySource
+        } else if orders && tools {
+            ConnectorPurpose.OrderAndToolProvider
+        } else if orders {
+            ConnectorPurpose.OrderProvider
+        } else {
+            ConnectorPurpose.ToolProvider
+        }
+        let expected_shape = if expected_purpose is .InboundFeed { BindingShape.Inbound }
+            else if expected_purpose is .TopologySource { BindingShape.TopologySource }
+            else { BindingShape.Outbound }
+        let purpose = connector_purpose(kind) ?? fail missing("connector purpose")
+        assert purpose == expected_purpose && purpose_shape(purpose) == expected_shape
+        let chosen_tool = AgentTool.Discover
+        for tool in AgentTool.values() {
+            if tool != .Discover && tool.connector() == kind && chosen_tool == .Discover { chosen_tool = tool }
+        }
+        let outbound = expected_shape is .Outbound
+        let q = if outbound {
+            contract_binding(kind,"CONTROL_PLANE","","openbao://tenants/acme/actions",
+                field("endpoint_url","https://provider.test/actions"))
+        } else {
+            contract_binding(kind,"CONTROL_PLANE","","",Doc {})
+        }
+        if outbound && chosen_tool != .Discover {
+            q.put("action_scope",contract_action_scope(chosen_tool))
+        }
+        let config = if outbound { field("endpoint_url","https://provider.test/actions") } else { Doc {} }
+        let contract = binding_contract("acme",q,mut config)?
+        assert contract.purpose == expected_purpose && contract.shape == expected_shape
+        if outbound {
+            assert contract.destination == "https://provider.test/actions" &&
+                contract.credential_ref == "openbao://tenants/acme/actions" &&
+                contract.credential_store == Option<CredentialStore>.Some(.OpenBao)
+        }
+        let row = commit_test(mut t,.RegisterConnectorBinding,q)?.child("binding")
+        let id = row.require("id")?
+        if outbound {
+            let disable = field("connector_binding_id",id.clone())
+            disable.number("expected_version",1)
+            disable.toggle("enabled",false)
+            let disabled = commit_test(mut t,.UpdateConnectorBinding,disable)?.child("binding")
+            assert !disabled.flag("enabled") && disabled.num("version") == 2
+            let enable = field("connector_binding_id",id.clone())
+            enable.number("expected_version",2)
+            enable.toggle("enabled",true)
+            let enabled = commit_test(mut t,.UpdateConnectorBinding,enable)?.child("binding")
+            assert enabled.flag("enabled") && enabled.num("version") == 3
+            let peer = ApprovedPeer {
+                id:id.clone(),version:3,url:"https://provider.test/actions",secret_ref_uri:"openbao://tenants/acme/actions"
+            }
+            if orders { assert approved(peer.clone(),.Order,enabled,"") }
+            if tools { assert approved(peer,.Tool,enabled,"") }
+        }
+    }
+}
+
+test "legacy connector bindings allow reductions and explicit remediation without invalid publication" {
+    let peer = ApprovedPeer {
+        id:"legacy-binding",version:2,url:"https://provider.test/actions",secret_ref_uri:"openbao://tenants/acme/actions"
+    }
+
+    let t_disable = trial_tx()
+    let _ = legacy_contract_binding(mut t_disable,true)
+    let disable = field("connector_binding_id","legacy-binding")
+    disable.number("expected_version",1)
+    disable.toggle("enabled",false)
+    let disabled = commit_test(mut t_disable,.UpdateConnectorBinding,disable)?.child("binding")
+    assert !disabled.flag("enabled") && disabled.num("version") == 2
+    assert !approved(peer.clone(),.Order,disabled,"") && !approved(peer.clone(),.Tool,disabled,"")
+
+    let t_clear = trial_tx()
+    let _ = legacy_contract_binding(mut t_clear,true)
+    let clear = field("connector_binding_id","legacy-binding")
+    clear.number("expected_version",1)
+    clear.toggle("clear_action_scope",true)
+    let cleared = commit_test(mut t_clear,.UpdateConnectorBinding,clear)?.child("binding")
+    assert cleared.flag("enabled") && cleared.num("version") == 2 && !cleared.has("action_scope")
+    assert !approved(peer.clone(),.Order,cleared,"") && !approved(peer.clone(),.Tool,cleared,"")
+
+    let t_enable = trial_tx()
+    let _ = legacy_contract_binding(mut t_enable,false)
+    let enable = field("connector_binding_id","legacy-binding")
+    enable.number("expected_version",1)
+    enable.toggle("enabled",true)
+    let before_enable = std.json.encode(t_enable.data)
+    let refused = try commit_test(mut t_enable,.UpdateConnectorBinding,enable)
+    assert refused is .Err(e) && e.status == 400 && before_enable == std.json.encode(t_enable.data)
+    let still = t_enable.get("binding","legacy-binding")?
+    assert !still.flag("enabled") && still.num("version") == 1
+
+    let t_remediate = trial_tx()
+    let _ = legacy_contract_binding(mut t_remediate,true)
+    let remediate = field("connector_binding_id","legacy-binding")
+    remediate.number("expected_version",1)
+    remediate.set("config_payload_json",field("endpoint_url","https://provider.test/actions").ordered())
+    let fixed = commit_test(mut t_remediate,.UpdateConnectorBinding,remediate)?.child("binding")
+    assert fixed.flag("enabled") && fixed.num("version") == 2 &&
+        fixed.text("config_payload_json") == field("endpoint_url","https://provider.test/actions").ordered()
+    assert approved(peer.clone(),.Order,fixed,"") && approved(peer,.Tool,fixed,"")
+    let mismatch = ApprovedPeer {
+        id:"legacy-binding",version:2,url:"https://other.test/actions",secret_ref_uri:"openbao://tenants/acme/actions"
+    }
+    assert !approved(mismatch,.Order,fixed,"")
+
+    let t_bad = trial_tx()
+    let _ = legacy_contract_binding(mut t_bad,true)
+    let bad = field("connector_binding_id","legacy-binding")
+    bad.number("expected_version",1)
+    bad.set("config_payload_json",field("endpoint_url","http://provider.test/actions").ordered())
+    let before_bad = std.json.encode(t_bad.data)
+    let rejected = try commit_test(mut t_bad,.UpdateConnectorBinding,bad)
+    assert rejected is .Err(e) && e.status == 400 && before_bad == std.json.encode(t_bad.data)
+    let unchanged = t_bad.get("binding","legacy-binding")?
+    assert unchanged.num("version") == 1 && unchanged.text("config_payload_json") == "{}"
 }
 
 test "replay and removal reject stale revisions and ordinary subscriptions cannot retire a paging route" {
@@ -55,7 +332,7 @@ test "saving the settings form leaves unrendered configuration intact and keeps 
         std.sim.TapeCtrl.seed(824)
         let s = integration_server()?
         let initial = parse(r#"{"name":"Ops","connector_type":"cloud.kubernetes","execution_plane":"CONTROL_PLANE","secret_ref_uri":"openbao://tenants/acme/ops"}"#)?
-        let config = parse(r#"{"endpoint_url":"https://provider.test/apply","catalog_keys":["old"],"metadata":{"note":"private-extension"},"local_setting":"preserved-field"}"#)?
+        let config = parse(r#"{"endpoint_url":"https://provider.test/apply","catalog_keys":["old"],"metadata":{"note":"private-extension","secret_rotation_policy":"weekly","secret_ref_uri":"openbao://tenants/acme/rotation","token_rotation_policy":"monthly","credential_store_name":"deployment"},"local_setting":"preserved-field"}"#)?
         initial.set("config_payload_json",config.ordered())
         let binding = test_owner(s,.RegisterConnectorBinding,initial)?.child("binding")
         provide { Web(s.clone()) } {
@@ -69,7 +346,12 @@ test "saving the settings form leaves unrendered configuration intact and keeps 
             let saved = saved_binding(s)?
             let current = parse(saved.require("config_payload_json")?)?
             assert saved.num("provider_since") == binding.num("provider_since")
-            assert current.text("local_setting") == "preserved-field" && current.child("metadata").text("note") == "private-extension"
+            let metadata = current.child("metadata")
+            assert current.text("local_setting") == "preserved-field" && metadata.text("note") == "private-extension" &&
+                metadata.text("secret_rotation_policy") == "weekly" &&
+                metadata.text("secret_ref_uri") == "openbao://tenants/acme/rotation" &&
+                metadata.text("token_rotation_policy") == "monthly" &&
+                metadata.text("credential_store_name") == "deployment"
             assert current.strings("catalog_keys").contains("new")
         }
     }
@@ -88,5 +370,161 @@ test "connector catalog key checks apply to both the stored JSON and the typed s
             let result = try commit_test(mut t,.RegisterConnectorBinding,q)
             assert result is .Err(e) && e.status == 400 && before == std.json.encode(t.data)
         }
+    }
+}
+priv fn seed_legacy_bindings(s: Server) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let t = trial_tx()
+    let malformed = Doc {}
+    malformed.set("name","Legacy malformed")
+    malformed.set("connector_type","cloud.kubernetes")
+    malformed.set("execution_plane","CONTROL_PLANE")
+    malformed.toggle("enabled",true)
+    malformed.set("secret_ref_uri","openbao://tenants/acme/actions")
+    malformed.set("config_payload_json","{invalid")
+    malformed.number("provider_since",1)
+    malformed.put("action_scope",ActionScope { tools:[.ScaleDeployment],target_uris:["sid:queue"] })
+    let _ = t.save("binding","legacy-malformed",malformed)
+    let unsupported = Doc {}
+    unsupported.set("name","Legacy unsupported")
+    unsupported.set("connector_type","unknown.connector")
+    unsupported.set("execution_plane","CONTROL_PLANE")
+    unsupported.toggle("enabled",true)
+    unsupported.set("secret_ref_uri","openbao://tenants/acme/actions")
+    unsupported.set("config_payload_json","{}")
+    unsupported.number("provider_since",1)
+    let _ = t.save("binding","legacy-unsupported",unsupported)
+    let writer = bsqlite.Database.open_rw(s.path)?
+    defer bsqlite.Database.close(move writer)
+    let _ = writer.exec("BEGIN IMMEDIATE")?
+    write_partition(mut writer,s.secret,"acme",t.data)?
+    let _ = writer.exec("COMMIT")?
+}
+
+test "connector refusals preserve the persisted binding revision across reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("connector-refusals")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("connectors.db")?)?
+        let admin = Principal { role:.Admin, tenant:"acme", actor:"operator" }
+        let initial = field("tenant_id","acme")
+        initial.set("name","Ops")
+        initial.set("connector_type","cloud.kubernetes")
+        initial.set("execution_plane","CONTROL_PLANE")
+        initial.set("secret_ref_uri","openbao://tenants/acme/ops")
+        initial.set("config_payload_json",field("endpoint_url","https://provider.test/apply").ordered())
+        let saved = run_command(s.path,s.secret,admin,.RegisterConnectorBinding,initial)?.child("binding")
+        let id = saved.require("id")?
+        let before = inspect_store(s.path,s.secret,"")?
+        let before_bytes = std.sys.Fs.read(s.path)?
+
+        let update = field("connector_binding_id",id.clone())
+        update.set("tenant_id","acme")
+        update.number("expected_version",1)
+        let nested = field("endpoint_url","https://provider.test/apply")
+        nested.put("metadata",field("token","update-marker"))
+        update.set("config_payload_json",nested.ordered())
+        let refused = try run_command(s.path,s.secret,admin,.UpdateConnectorBinding,update)
+        assert refused is .Err(e) && e.status == 400 && e.message == "Use a credential reference." &&
+            !e.message.contains("update-marker")
+        assert inspect_store(s.path,s.secret,"")? == before && std.sys.Fs.read(s.path)? == before_bytes
+        let reopened = run_command(s.path,s.secret,admin,.GetConnectorBinding,field("connector_binding_id",id.clone()))?.child("binding")
+        assert reopened.num("version") == 1 &&
+            reopened.text("config_payload_json") == field("endpoint_url","https://provider.test/apply").ordered()
+
+        for key in ["token","password","apiKey","secret","credential"] {
+            let top = initial.clone()
+            top.set(key,"top-level-marker")
+            let rejected = try run_command(s.path,s.secret,admin,.RegisterConnectorBinding,top)
+            assert rejected is .Err(e) && e.status == 400 && e.message == "Use a credential reference." &&
+                !e.message.contains("top-level-marker")
+            assert inspect_store(s.path,s.secret,"")? == before && std.sys.Fs.read(s.path)? == before_bytes
+        }
+
+        let deep = "{}"
+        for _ in 0..17 { deep = "{\"nested\":$deep}" }
+        let budget = initial.clone()
+        budget.set("config_payload_json",deep)
+        let limited = try run_command(s.path,s.secret,admin,.RegisterConnectorBinding,budget)
+        assert limited is .Err(e) && e.status == 400 && e.message == "expected a JSON object" &&
+            !e.message.contains("Use a credential reference.")
+        assert inspect_store(s.path,s.secret,"")? == before && std.sys.Fs.read(s.path)? == before_bytes
+        assert run_command(s.path,s.secret,admin,.ListConnectorBindings,field("tenant_id","acme"))?.items("bindings").len() == 1
+    }
+}
+
+test "legacy connector reductions remediation and unsupported families persist truthfully across reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("connector-legacy")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("legacy.db")?)?
+        seed_legacy_bindings(s)?
+        let admin = Principal { role:.Admin, tenant:"acme", actor:"operator" }
+        let _ = inspect_store(s.path,s.secret,"")?
+
+        let disable = field("connector_binding_id","legacy-malformed")
+        disable.set("tenant_id","acme")
+        disable.number("expected_version",1)
+        disable.toggle("enabled",false)
+        let disabled = run_command(s.path,s.secret,admin,.UpdateConnectorBinding,disable)?.child("binding")
+        assert disabled.num("version") == 2 && !disabled.flag("enabled") && disabled.num("provider_since") == 1
+        let cleared = field("connector_binding_id","legacy-malformed")
+        cleared.set("tenant_id","acme")
+        cleared.number("expected_version",2)
+        cleared.toggle("clear_action_scope",true)
+        let scope_cleared = run_command(s.path,s.secret,admin,.UpdateConnectorBinding,cleared)?.child("binding")
+        assert scope_cleared.num("version") == 3 && !scope_cleared.flag("enabled") &&
+            !scope_cleared.has("action_scope") && scope_cleared.num("provider_since") == 1
+        let after_clear = inspect_store(s.path,s.secret,"")?
+        let after_clear_bytes = std.sys.Fs.read(s.path)?
+
+        let typed = field("connector_binding_id","legacy-malformed")
+        typed.set("tenant_id","acme")
+        typed.number("expected_version",3)
+        let settings = field("endpoint_url","https://provider.test/actions")
+        settings.put<Vec<str>>("catalog_keys",[])
+        typed.put("connection_settings",settings)
+        let typed_refused = try run_command(s.path,s.secret,admin,.UpdateConnectorBinding,typed)
+        assert typed_refused is .Err(e) && e.status == 400 && e.message == "expected a JSON object"
+        assert inspect_store(s.path,s.secret,"")? == after_clear && std.sys.Fs.read(s.path)? == after_clear_bytes
+
+        let remediate = field("connector_binding_id","legacy-malformed")
+        remediate.set("tenant_id","acme")
+        remediate.number("expected_version",3)
+        remediate.toggle("enabled",true)
+        remediate.set("config_payload_json",field("endpoint_url","https://provider.test/actions").ordered())
+        let fixed = run_command(s.path,s.secret,admin,.UpdateConnectorBinding,remediate)?.child("binding")
+        assert fixed.num("version") == 4 && fixed.flag("enabled") && fixed.num("provider_since") == 4 &&
+            fixed.text("config_payload_json") == field("endpoint_url","https://provider.test/actions").ordered()
+        let peer = ApprovedPeer {
+            id:"legacy-malformed",version:4,url:"https://provider.test/actions",secret_ref_uri:"openbao://tenants/acme/actions"
+        }
+        assert approved(peer,.Order,fixed,"")
+        let reopened = run_command(s.path,s.secret,admin,.GetConnectorBinding,field("connector_binding_id","legacy-malformed"))?.child("binding")
+        assert reopened.ordered() == fixed.ordered() && reopened.num("version") == 4
+
+        let unsupported_disable = field("connector_binding_id","legacy-unsupported")
+        unsupported_disable.set("tenant_id","acme")
+        unsupported_disable.number("expected_version",1)
+        unsupported_disable.toggle("enabled",false)
+        let unsupported_disabled = run_command(s.path,s.secret,admin,.UpdateConnectorBinding,unsupported_disable)?.child("binding")
+        assert unsupported_disabled.num("version") == 2 && !unsupported_disabled.flag("enabled") &&
+            unsupported_disabled.num("provider_since") == 1
+        let unsupported_before = inspect_store(s.path,s.secret,"")?
+        let unsupported_before_bytes = std.sys.Fs.read(s.path)?
+        let unsupported_fix = field("connector_binding_id","legacy-unsupported")
+        unsupported_fix.set("tenant_id","acme")
+        unsupported_fix.number("expected_version",2)
+        unsupported_fix.toggle("enabled",true)
+        unsupported_fix.set("config_payload_json",field("endpoint_url","https://provider.test/actions").ordered())
+        let unsupported_refused = try run_command(s.path,s.secret,admin,.UpdateConnectorBinding,unsupported_fix)
+        assert unsupported_refused is .Err(e) && e.status == 400 && e.message == "Choose a supported connector type."
+        assert inspect_store(s.path,s.secret,"")? == unsupported_before && std.sys.Fs.read(s.path)? == unsupported_before_bytes
+        let remove = field("connector_binding_id","legacy-unsupported")
+        remove.set("tenant_id","acme")
+        remove.number("expected_version",2)
+        let _ = run_command(s.path,s.secret,admin,.DeleteConnectorBinding,remove)?
+        let gone = try run_command(s.path,s.secret,admin,.GetConnectorBinding,field("connector_binding_id","legacy-unsupported"))
+        assert gone is .Err(e) && e.status == 404
+        assert run_command(s.path,s.secret,admin,.ListConnectorBindings,field("tenant_id","acme"))?.items("bindings").len() == 1
     }
 }

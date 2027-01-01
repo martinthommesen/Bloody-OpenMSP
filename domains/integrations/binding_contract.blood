@@ -1,0 +1,201 @@
+namespace openmsp
+
+/// One connector binding contract shared by commands, workspace forms and
+/// worker peer validation. A binding names a supported purpose and keeps
+/// credentials as scoped placeholders rather than secret values.
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum BindingShape { Inbound, TopologySource, Outbound }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ConnectorPurpose {
+    InboundFeed,
+    TopologySource,
+    OrderProvider,
+    ToolProvider,
+    OrderAndToolProvider
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CredentialStore { OpenBao, EdgeSecret }
+
+@derive(Eq,Hash,Show)
+priv struct BindingContract {
+    priv purpose: ConnectorPurpose
+    priv shape: BindingShape
+    priv destination: str
+    priv credential_ref: str
+    priv credential_store: Option<CredentialStore>
+    priv inbound_ref: str
+    priv inbound_store: Option<CredentialStore>
+}
+
+priv fn reference_prefix(tenant: str,zone: str) -> str {
+    if zone.is_empty() { "openbao://tenants/$tenant" } else { "edge-secret://tenants/$tenant/$zone" }
+}
+
+priv fn scoped_reference(value: str,tenant: str,zone: str) -> bool {
+    let root = reference_prefix(tenant,zone)
+    !value.contains("..") && value.starts_with("$root/") && value.len() > root.len()+1 &&
+        safe_target(value[root.len()..value.len()])
+}
+
+priv fn credential_store_for(value: str,tenant: str,zone: str) -> Option<CredentialStore> {
+    if !scoped_reference(value,tenant,zone) { return .None }
+    if value.starts_with("openbao://") { .Some(.OpenBao) } else { .Some(.EdgeSecret) }
+}
+
+priv fn inbound_families() -> Vec<str> {
+    ["monitoring.events","observability.prometheus-alertmanager"]
+}
+
+priv fn dispatches_service_orders(kind: str) -> bool {
+    for provider in Provisioner.values() {
+        if provider.connector() == kind && !kind.is_empty() { return true }
+    }
+    false
+}
+
+priv fn connector_has_tools(kind: str) -> bool {
+    for tool in AgentTool.values() {
+        if tool != .Discover && tool.connector() == kind { return true }
+    }
+    false
+}
+
+priv fn supported_connector_families() -> Vec<str> {
+    let families = inbound_families()
+    for provider in Provisioner.values() {
+        let kind = provider.connector()
+        if !kind.is_empty() && !families.contains(kind) { families.push(kind) }
+    }
+    for tool in AgentTool.values() {
+        let kind = tool.connector()
+        if tool != .Discover && !families.contains(kind) { families.push(kind) }
+    }
+    if !families.contains("topology") { families.push("topology") }
+    families
+}
+
+priv fn connector_purpose(kind: str) -> Option<ConnectorPurpose> {
+    if inbound_families().contains(kind) { return .Some(.InboundFeed) }
+    if kind == "topology" { return .Some(.TopologySource) }
+    let orders = dispatches_service_orders(kind)
+    let tools = connector_has_tools(kind)
+    if orders && tools { return .Some(.OrderAndToolProvider) }
+    if orders { return .Some(.OrderProvider) }
+    if tools { return .Some(.ToolProvider) }
+    .None
+}
+
+priv fn purpose_shape(purpose: ConnectorPurpose) -> BindingShape {
+    match purpose {
+        .InboundFeed => .Inbound,
+        .TopologySource => .TopologySource,
+        .OrderProvider | .ToolProvider | .OrderAndToolProvider => .Outbound
+    }
+}
+
+priv fn compact_field_name(name: str) -> str {
+    let lower = std.text.lower(name)
+    let compact: str = ""
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { compact.push_byte(b) }
+    }
+    compact
+}
+
+/// A descriptor suffix names a policy, reference, store or other metadata
+/// rather than secret material. Keep the material vocabulary narrow enough
+/// that documented metadata such as secret_rotation_policy,
+/// token_rotation_policy, credential_store_name or metadata.secret_ref_uri is
+/// preserved instead of treated as an inline credential.
+priv fn benign_descriptor_field(compact: str) -> bool {
+    compact.ends_with("policy") || compact.ends_with("rotation") ||
+        compact.ends_with("name") || compact.ends_with("uri") ||
+        compact.ends_with("ref") || compact.ends_with("reference") ||
+        compact.ends_with("store") || compact.ends_with("provider") ||
+        compact.ends_with("type") || compact.ends_with("format") ||
+        compact.ends_with("ttl") || compact.ends_with("expiry") ||
+        compact.ends_with("length") || compact.ends_with("enabled") ||
+        compact.ends_with("required")
+}
+
+priv fn credential_material_field(name: str) -> bool {
+    let compact = compact_field_name(name)
+    if compact.is_empty() { return false }
+    let material = compact.contains("password") || compact.contains("passwd") ||
+        compact.contains("passphrase") || compact.contains("token") ||
+        compact.contains("secret") || compact.contains("apikey") ||
+        compact.contains("accesskey") || compact.contains("privatekey") ||
+        compact.contains("clientkey") || compact.contains("authorization") ||
+        compact.contains("bearer") || compact.contains("credential")
+    material && !benign_descriptor_field(compact)
+}
+
+/// Traverse the already-bounded parsed configuration directly. Raw command
+/// config_payload_json is checked by the shared #586 embedded-JSON owner
+/// (domains/embedded_json.blood) before parse and before this scan; this scan
+/// adds no second budget and never exposes rejected keys or values.
+priv fn inline_value(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                if credential_material_field(keys.get(i)) { return true }
+                if inline_value(values.get(i)) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if inline_value(items.get(i)) { return true }
+            }
+            false
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => false
+    }
+}
+
+priv fn inline_credential(d: Doc) -> bool {
+    for k in d.fields.keys_view() {
+        if credential_material_field(k) { return true }
+        if d.fields.get_view(k) is .Some(value) && inline_value(value) { return true }
+    }
+    false
+}
+
+/// Validate the complete persisted binding shape. Callers apply the returned
+/// normalized configuration; rejected values never enter diagnostics. The
+/// descriptor contains only validated references and destination metadata,
+/// never inline configuration values.
+priv fn binding_contract(tenant: str,binding: Doc,mut config: Doc) -> BindingContract fails { Fault } {
+    let kind = binding.require("connector_type")?
+    let purpose = connector_purpose(kind) ?? fail invalid("Choose a supported connector type.")
+    let shape = purpose_shape(purpose)
+    let zone = binding_zone(binding)?
+    let secret = if binding.has("secret_ref_uri") { binding.read<str>("secret_ref_uri")? } else { "" }
+    let inbound = if binding.has("inbound_hmac_ref") { binding.read<str>("inbound_hmac_ref")? } else { "" }
+    let secret_store: Option<CredentialStore> = if secret.is_empty() { .None } else {
+        .Some(credential_store_for(secret,tenant,zone) ?? fail invalid("Use a reference in this tenant's credential store."))
+    }
+    let inbound_store: Option<CredentialStore> = if inbound.is_empty() { .None } else {
+        .Some(credential_store_for(inbound,tenant,"") ?? fail invalid("Use a reference in this tenant's credential store."))
+    }
+    let endpoint = if config.has("endpoint_url") { config.require("endpoint_url")? } else { "" }
+    if shape is .Outbound {
+        if endpoint.is_empty() || secret.is_empty() {
+            fail invalid("A worker URL and its credential reference are required.")
+        }
+    } else if endpoint.is_empty() != secret.is_empty() {
+        fail invalid("A worker URL and its credential reference are required.")
+    }
+    if !endpoint.is_empty() {
+        config.set("endpoint_url",destination_url(endpoint)?)
+    }
+    if inline_credential(config) { fail invalid("Use a credential reference.") }
+    BindingContract {
+        purpose,shape,destination:config.text("endpoint_url"),credential_ref:secret.clone(),
+        credential_store:secret_store,inbound_ref:inbound.clone(),inbound_store
+    }
+}

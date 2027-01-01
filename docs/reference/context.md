@@ -30,7 +30,9 @@ Supply 1–1,000 `assertions` with `assertion_kind`, `subject_layer` and `subjec
 
 Omit both binding fields for manual input. Empty IDs and versions without IDs are invalid. A matching retry rechecks manual authority or the enabled binding's company, identity and exact revision. It returns the saved acknowledgement without ingesting the batch again. Observation expiry alone does not invalidate that acknowledgement.
 
-`valid_from` defaults to receipt time. Omit `valid_to` for an open interval or supply a [timestamp](timestamps.md) in a later whole second than `valid_from`. An invalid interval rejects the entire batch.
+`valid_from` defaults to receipt time. Omit `valid_to` for an open interval or supply a [timestamp](timestamps.md) in a later whole second than `valid_from`. An explicit Unix epoch end rejects the entire batch on both intake paths. Existing history retains its original interpretation: a stored end of zero means open-ended. A retirement applies only to the reporting source.
+
+Supply the exact binding ID as a string and its revision as an unsigned JSON integer. `ttl_seconds` also takes an unsigned integer, `confidence` a number from zero to one, and `freshness_policy` and `attributes_json` strings. Correct a rejected batch with the same request key.
 
 ## ListNodeAssertions
 

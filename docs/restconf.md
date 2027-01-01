@@ -39,7 +39,7 @@ Inventory identifies the site and source. Omit `resource_uri`. This example sele
 }
 ```
 
-The approved root may differ between deployments. It must be followed by `/data/` or `/ds/ietf-datastores:operational/` and the named top-level container. Keep query strings, list keys, fragments and extra segments out of the path. See [RFC 8040 section 3.5](https://www.rfc-editor.org/rfc/rfc8040#section-3.5) and [RFC 8527 section 3](https://www.rfc-editor.org/rfc/rfc8527#section-3). A path only selects a representation. Bind each peer to its approved deployment independently.
+The approved root may be the standard `/restconf` root or a configured deployment prefix. The runner joins the root, `/data/` or `/ds/ietf-datastores:operational/`, and the named top-level container exactly once; root `/` therefore produces `/data/...`, not `//data/...`. Keep ambiguous double slashes, query strings, list keys, fragments, unsupported suffixes and extra segments out of the path. A path only selects a representation. Bind each peer to its approved deployment independently.
 
 ## Share one device reading
 
@@ -63,7 +63,9 @@ A successful read contributes an observation only. [Reconcile](inventory.md) equ
 ## Verify locally
 
 ```sh
-blood test tests/yang tests/state/yang_source.blood tests/state/yang_reply.blood tests/state/yang_groups.blood --engine native
+blood test tests/yang tests/state/yang_source.blood tests/state/yang_reply.blood tests/state/yang_groups.blood tests/state/yang_paths.blood --engine native
 ```
+
+The [offline peer](../tests/yang/paths.blood) records one GET per supported read. The [path tests](../tests/state/yang_paths.blood) cover all five resources on the data and operational datastores, with `/restconf`, a deployment prefix and `/` as roots. For example, the data path for link observers under the standard root is `/restconf/data/openconfig-lldp:lldp`.
 
 The loopback test uses disposable client and server identities. The [port history test](../tests/yang/group.blood) shows what happens when one port is missing from a shared response.
