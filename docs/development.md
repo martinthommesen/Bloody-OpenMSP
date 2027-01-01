@@ -227,6 +227,7 @@ The [diagnostic](../.agents/skills/guide-setup/doctor.blood) checks the required
 | The script cannot start | Check `blood --version` and `clang --version`. Run the setup for this shell first. |
 | macOS reports the wrong OpenSSL | Put Homebrew’s `openssl@3` bin directory first on `PATH`. Keep its library directory on `LIBRARY_PATH`. |
 | Windows reports missing libraries | Use the x64 developer shell. Add the OpenSSL directory containing the two static MD libraries to `LIB`. |
+| A version check timed out | Run the named command in the same shell. The diagnostic allows 30 seconds for `clang --version` on Linux and 10 seconds for each other probe. A timeout fails even if a version was printed. |
 | A tool failed to print its version | Run its version command directly in the same shell. Use `openssl version` for OpenSSL and `--version` for the others. |
 
 Then run `blood run .agents/skills/check.blood -- host`. Only the native checks establish that the toolchain links and the selected libraries work. A successful version check alone cannot verify the ABI, architecture or runtime library search path.
