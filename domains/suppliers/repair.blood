@@ -1,0 +1,201 @@
+namespace openmsp
+
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct RepairCondition {
+    priv target_uri: str
+    priv revision: str
+    priv signal: openmsp.topology.Signal
+    priv observed_at: u64
+    priv reference: str
+}
+
+@derive(Eq,std.Json)
+priv struct RepairPolicy {
+    priv version: u64 = 1
+    priv scope: RolloutScope
+    priv condition: RepairCondition
+    priv execution_limit: u64 = 1
+    priv expires_at: u64 = 130
+}
+
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct RepairDispatch {
+    priv policy_version: u64
+    priv approval_version: u64
+    priv change: ProfileTransition
+    priv binding_version: u64
+    priv revision: str
+    priv condition: RepairCondition
+    priv remaining: u64
+    priv lease: str
+    priv lease_until: u64
+}
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum RepairAction { Approve, Apply, Stop, Reconcile, Observe, CheckTimeout }
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum RepairDelivery { Acknowledged, Lost, Timeout }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct RepairStep {
+    priv actor: RolloutActor
+    priv at: u64
+    priv action: RepairAction
+    priv policy_version: u64 = 0
+    priv dispatch: Option<RepairDispatch> = .None
+    priv delivery: RepairDelivery = .Acknowledged
+    priv reference: str = ""
+    priv reading: Option<RolloutReading> = .None
+}
+
+@derive(std.Json)
+priv struct RepairWorker {
+    priv policy: RepairPolicy
+    priv rollout: RolloutReport
+    priv grant: Option<RepairDispatch> = .None
+    priv stopped_at: u64 = 0
+    priv reserved_at: u64 = 0
+    priv delivery: Option<RepairDelivery> = .None
+    priv verification_timed_out_at: u64 = 0
+}
+
+priv fn repair_policy() -> RepairPolicy {
+    let scope = rollout_fixture(.A)
+    let condition = RepairCondition {
+        target_uri:scope.change.target_uri.clone(),revision:scope.revision.clone(),signal:.Failed,
+        observed_at:99,reference:"monitor/a/outage"
+    }
+    RepairPolicy { scope,condition }
+}
+
+priv fn simulate_repair() -> RepairWorker fails { Fault } {
+    let policy = repair_policy()
+    let drill = supplier_drill()?
+    let preview = drill.report.site_a.preview
+    if preview.rule != .EligibleForPreauthorization || preview.scope != policy.scope {
+        fail conflict("Review the supplier plan before considering a repair.")
+    }
+    RepairWorker { policy,rollout:drill.report }
+}
+
+priv fn repair_authority(worker: RepairWorker,at: u64) -> RepairDispatch fails { Fault } {
+    let policy = worker.policy
+    let scope = policy.scope
+    let stage = worker.rollout.site_a
+    if worker.stopped_at != 0 || stage.stopped { fail conflict("The operator or supplier stage stopped this exercise.") }
+    if policy != repair_policy() || stage.preview.scope != scope || stage.preview.rule != .EligibleForPreauthorization ||
+        at >= policy.expires_at || at < worker.rollout.at || stage.calls >= policy.execution_limit {
+        fail conflict("Check the approved policy, target, window and remaining budget.")
+    }
+    let trigger = policy.condition
+    if trigger.target_uri != scope.change.target_uri || trigger.revision != scope.revision || trigger.signal != .Failed ||
+        at < trigger.observed_at || at-trigger.observed_at >= 15 {
+        fail conflict("Require a fresh failure of the reviewed primary revision.")
+    }
+    RepairDispatch {
+        policy_version:policy.version,approval_version:1,change:scope.change.clone(),binding_version:scope.binding_version,
+        revision:scope.revision.clone(),condition:trigger.clone(),remaining:policy.execution_limit-stage.calls,
+        lease:"owner/a/1",lease_until:110
+    }
+}
+
+priv fn repair_dispatch_guard(worker: RepairWorker,step: RepairStep) fails { Fault } {
+    let grant = worker.grant ?? fail denied()
+    let current = step.dispatch ?? fail invalid("Supply the current scoped dispatch facts.")
+    let stage = worker.rollout.site_a
+    if step.actor != .Owner || !stage.dispatch_approved { fail denied() }
+    if current != grant || grant != repair_authority(worker,step.at)? || step.at >= grant.lease_until ||
+        stage.approvals.len() != grant.approval_version || stage.approvals[0].preview.scope != worker.policy.scope {
+        fail conflict("Recheck the lease, approval, budget, observation and exact binding before dispatch.")
+    }
+}
+
+priv fn repair_verification_start(stage: RolloutStage) -> u64 fails { Fault } {
+    let attempt = stage.attempts.get(0) ?? fail conflict("No repair to verify.")
+    if attempt.reconciliation is .Some(readback) { return readback.at }
+    attempt.sent_at
+}
+
+priv fn advance_repair(mut worker: RepairWorker,supplier: RolloutController,step: RepairStep) fails { Fault } {
+    if step.at < worker.rollout.at || step.at > std.u64.MAX-30 { fail invalid("Use increasing exercise times.") }
+    if (step.action != .Apply && (step.dispatch.is_some() || step.delivery != .Acknowledged)) ||
+        (step.action != .Approve && step.policy_version != 0) || (step.reading.is_some() != (step.action == .Observe)) ||
+        (!(step.action is .Reconcile | .Observe) && !step.reference.is_empty()) {
+        fail invalid("Unexpected repair step fields.")
+    }
+    let drill = RolloutDrill { report:worker.rollout.clone(),supplier_a:supplier.clone() }
+    match step.action {
+        .Approve => {
+            if step.actor != .Reviewer { fail denied() }
+            let grant = repair_authority(worker,step.at)?
+            if worker.grant.is_some() || step.policy_version != grant.policy_version || step.at >= grant.lease_until {
+                fail conflict("Approve the simulated policy once, within the lease.")
+            }
+            apply_rollout_step(mut drill,RolloutStep { actor:.Reviewer,action:.Approve,site:.A,at:step.at })?
+            worker.grant = .Some(grant)
+        }
+        .Apply => {
+            if worker.reserved_at != 0 || supplier.calls != 0 { fail conflict("Attempt spent. Do not retry an uncertain repair.") }
+            repair_dispatch_guard(worker,step)?
+            worker.reserved_at = step.at
+        }
+        .Stop => {
+            if step.actor != .Owner { fail denied() }
+            if worker.stopped_at != 0 { fail conflict("The repair is already stopped.") }
+            worker.stopped_at = step.at
+            drill.report.site_a.stopped = true
+            drill.report.site_a.dispatch_approved = false
+        }
+        .CheckTimeout => {
+            if step.actor != .Owner { fail denied() }
+            let stage = drill.report.site_a
+            if stage.recovery != .VerifyService || worker.verification_timed_out_at != 0 ||
+                step.at < repair_verification_start(stage)?+15 {
+                fail conflict("No overdue service verification.")
+            }
+            worker.verification_timed_out_at = step.at
+            drill.report.site_a.stopped = true
+        }
+        .Reconcile | .Observe => {
+            let response = "supplier/${worker.policy.scope.change.target_uri}/1"
+            if !separate_evidence(step.reference,[worker.policy.condition.reference.clone(),response]) {
+                fail conflict("Use evidence separate from the trigger and supplier response.")
+            }
+            if step.reading is .Some(sample) && (sample.observed_at <= worker.verification_timed_out_at ||
+                sample.observed_at <= repair_verification_start(drill.report.site_a)?) {
+                fail conflict("Obtain fresh telemetry after confirmation or timeout.")
+            }
+            if drill.report.site_a.attempts.len() == 1 && drill.report.site_a.attempts[0].observations.len() >= 16 {
+                fail conflict("The exercise observation log is full.")
+            }
+            let action: RolloutAction = if step.action == .Observe { .Observe } else { .Reconcile }
+            apply_rollout_step(mut drill,RolloutStep {
+                at:step.at,actor:step.actor,site:.A,action,reference:step.reference.clone(),reading:step.reading.clone()
+            })?
+        }
+    }
+    drill.report.at = step.at
+    drill.report.can_continue = false
+    worker.rollout = drill.report
+}
+
+priv fn send_reserved_repair(mut worker: RepairWorker,mut supplier: RolloutController,step: RepairStep) fails { Fault } {
+    if step.action != .Apply || worker.reserved_at == 0 || step.at != worker.reserved_at || supplier.calls != 0 {
+        fail conflict("No matching unused dispatch.")
+    }
+    repair_dispatch_guard(worker,step)?
+    let drill = RolloutDrill { report:worker.rollout.clone(),supplier_a:supplier.clone() }
+    apply_rollout_step(mut drill,RolloutStep {
+        at:step.at,site:.A,actor:.Owner,action:.Apply,scope:.Some(worker.policy.scope.clone()),
+        drop_reply:step.delivery != .Acknowledged
+    })?
+    worker.rollout = drill.report
+    worker.delivery = .Some(step.delivery)
+    supplier = drill.supplier_a
+}

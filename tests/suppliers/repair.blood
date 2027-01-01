@@ -1,0 +1,197 @@
+namespace openmsp
+
+priv fn repair_vote() -> RepairStep {
+    RepairStep { actor:.Reviewer,action:.Approve,at:100,policy_version:1 }
+}
+
+priv fn repair_send(worker: RepairWorker,delivery: RepairDelivery = .Acknowledged) -> RepairStep {
+    RepairStep { actor:.Owner,action:.Apply,at:101,dispatch:worker.grant.clone(),delivery }
+}
+
+priv fn repair_probe(signal: openmsp.topology.Signal,at: u64 = 103) -> RepairStep {
+    RepairStep {
+        actor:.ProbeA,action:.Observe,at,reference:"telemetry/a/$at",
+        reading:.Some(RolloutReading { target_uri:"sid:device:a-primary",revision:"rev-19.n",observed_at:at,signal })
+    }
+}
+
+priv fn repair_reconcile() -> RepairStep {
+    RepairStep { actor:.Reviewer,action:.Reconcile,at:102,reference:"controller/log/2" }
+}
+
+priv fn repair_refusal(mut worker: RepairWorker,supplier: RolloutController,step: RepairStep,status: u64) -> bool {
+    let before = std.json.encode(worker)
+    let controller = std.json.encode(supplier)
+    let result = try advance_repair(mut worker,supplier,step)
+    result is .Err(fault) && fault.status == status && before == std.json.encode(worker) && controller == std.json.encode(supplier)
+}
+
+priv fn exercise_repair(delivery: RepairDelivery) -> (RepairWorker,RolloutController) fails { Fault } {
+    let worker = simulate_repair()?
+    let supplier = RolloutController {}
+    advance_repair(mut worker,supplier,repair_vote())?
+    let send = repair_send(worker,delivery)
+    advance_repair(mut worker,supplier,send)?
+    send_reserved_repair(mut worker,mut supplier,send)?
+    (worker,supplier)
+}
+
+test "repair: review one disabled plan; neither the worker nor another version can enable it" {
+    let worker = simulate_repair()?
+    let supplier = RolloutController {}
+    let preview = repair_report(worker,supplier)
+    assert preview.flag("offline") && !preview.flag("enabled") && !preview.has("dispatch")
+    assert preview.num("supplier_calls") == 0 && worker.policy.execution_limit == 1
+    assert worker.policy.scope.deliveries[0].service_id == "branch-a" && worker.policy.scope.change.to_profile == "reserve"
+    assert preview.child("reversal").text("to_profile") == "standard" && !preview.strings("stop_conditions").is_empty()
+    let disabled = repair_send(worker)
+    assert repair_refusal(mut worker,supplier,disabled,403)
+    let stale = repair_vote()
+    stale.policy_version = 2
+    assert repair_refusal(mut worker,supplier,stale,409)
+    let own = repair_vote()
+    own.actor = .Owner
+    assert repair_refusal(mut worker,supplier,own,403)
+    advance_repair(mut worker,supplier,repair_vote())?
+    assert repair_report(worker,supplier).flag("enabled")
+    assert repair_refusal(mut worker,supplier,repair_vote(),409)
+    let send = repair_send(worker)
+    advance_repair(mut worker,supplier,RepairStep { actor:.Owner,action:.Stop,at:101 })?
+    assert repair_refusal(mut worker,supplier,send,403)
+    assert repair_metrics(worker) == RepairMetrics { human_interventions:1 }
+}
+
+test "repair: the persisted reservation covers a crash before the call and rechecks a stop before sending" {
+    let worker = simulate_repair()?
+    let supplier = RolloutController {}
+    advance_repair(mut worker,supplier,repair_vote())?
+    let send = repair_send(worker)
+    advance_repair(mut worker,supplier,send)?
+    worker = std.json.decode<RepairWorker>(std.json.encode(worker)) ?? fail invalid("restart")
+    assert repair_refusal(mut worker,supplier,send,409)
+    let hold = repair_report(worker,supplier)
+    assert hold.text("recovery") == "RECONCILE_EFFECT" && hold.num("supplier_calls") == 0 && !hold.flag("enabled")
+    advance_repair(mut worker,supplier,RepairStep { actor:.Owner,action:.Stop,at:101 })?
+    let snapshot = std.json.encode(worker)
+    assert (try send_reserved_repair(mut worker,mut supplier,send)) is .Err(e) && e.status == 403
+    assert std.json.encode(worker) == snapshot && supplier.calls == 0
+}
+
+test "repair: supplier success is not service health and a failed first check is not a false recovery" {
+    let (worker,supplier) = exercise_repair(.Acknowledged)?
+    assert worker.rollout.site_a.recovery == .VerifyService && repair_metrics(worker) == RepairMetrics { attempts:1 }
+    let healthy = repair_probe(.Healthy)
+    for actor in [RolloutActor.Reviewer,RolloutActor.Owner,RolloutActor.ProbeB,RolloutActor.Supplier] {
+        let wrong = healthy.clone()
+        wrong.actor = actor
+        assert repair_refusal(mut worker,supplier,wrong,403)
+    }
+    for prior in ["monitor/a/outage","monitor/a/out\u{200b}age","supplier/sid:device:a-primary/1","readiness/a/1"] {
+        let wrong = healthy.clone()
+        wrong.reference = prior.clone()
+        assert repair_refusal(mut worker,supplier,wrong,409)
+    }
+    let wrong = healthy.clone()
+    wrong.at = 118
+    assert repair_refusal(mut worker,supplier,wrong,409)
+    wrong.at = 103
+    wrong.reading = .Some(RolloutReading { target_uri:"sid:device:a-primary",revision:"rev-19",observed_at:103,signal:.Healthy })
+    assert repair_refusal(mut worker,supplier,wrong,409)
+    let failed = worker.clone()
+    advance_repair(mut failed,supplier,repair_probe(.Failed))?
+    assert failed.rollout.site_a.recovery == .InvestigateUnhealthy && repair_metrics(failed) == RepairMetrics { attempts:1 }
+    advance_repair(mut worker,supplier,healthy)?
+    assert repair_metrics(worker) == RepairMetrics { attempts:1,successful_recoveries:1 }
+    assert !worker.rollout.can_continue && worker.rollout.site_b.calls == 0
+    advance_repair(mut worker,supplier,repair_probe(.Impaired,104))?
+    assert repair_metrics(worker) == RepairMetrics { attempts:1,false_recoveries:1 }
+    assert repair_report(worker,supplier).flag("needs_intervention") && worker.rollout.site_a.attempts[0].observations.len() == 2
+}
+
+test "repair: timeout and lost reply retain the unknown result through independent readback and a separate probe" {
+    for delivery in [RepairDelivery.Timeout,RepairDelivery.Lost] {
+        let (worker,supplier) = exercise_repair(delivery)?
+        assert supplier.calls == 1 && supplier.applied is .Some(profile) && profile.profile == "reserve"
+        assert worker.delivery == .Some(delivery) && worker.rollout.site_a.recovery == .ReconcileEffect
+        let readback = repair_reconcile()
+        readback.actor = .Owner
+        assert repair_refusal(mut worker,supplier,readback,403)
+        assert repair_refusal(mut worker,supplier,repair_probe(.Healthy),409)
+        let missing_record = RolloutController { calls:1 }
+        assert repair_refusal(mut worker,missing_record,repair_reconcile(),409)
+        advance_repair(mut worker,supplier,repair_reconcile())?
+        assert repair_metrics(worker) == RepairMetrics { attempts:1,human_interventions:1 }
+        assert worker.rollout.site_a.recovery == .VerifyService && worker.rollout.site_a.attempts[0].reply == .Lost
+        let reused = repair_probe(.Healthy)
+        reused.reference = "controller/log/2"
+        assert repair_refusal(mut worker,supplier,reused,409)
+        assert repair_refusal(mut worker,supplier,repair_probe(.Healthy,102),409)
+        advance_repair(mut worker,supplier,repair_probe(.Healthy))?
+        assert repair_metrics(worker) == RepairMetrics { attempts:1,successful_recoveries:1,human_interventions:1 }
+        assert worker.rollout.site_a.stopped && !worker.rollout.can_continue && worker.rollout.site_b.calls == 0
+    }
+}
+
+test "repair: verification timeout keeps the confirmed mutation and requires a new service observation" {
+    let (worker,supplier) = exercise_repair(.Acknowledged)?
+    let check = RepairStep { actor:.Owner,action:.CheckTimeout,at:115 }
+    assert repair_refusal(mut worker,supplier,check,409)
+    check.at = 116
+    advance_repair(mut worker,supplier,check)?
+    assert repair_refusal(mut worker,supplier,check,409)
+    let overdue = repair_report(worker,supplier)
+    assert overdue.flag("needs_intervention") && overdue.text("recovery") == "VERIFY_SERVICE"
+    assert overdue.num("verification_timed_out_at") == 116 && repair_metrics(worker) == RepairMetrics { attempts:1 }
+    assert repair_refusal(mut worker,supplier,repair_probe(.Healthy,116),409)
+    advance_repair(mut worker,supplier,repair_probe(.Healthy,117))?
+    assert !repair_report(worker,supplier).flag("needs_intervention") && supplier.calls == 1 && !worker.rollout.can_continue
+    assert repair_metrics(worker) == RepairMetrics { attempts:1,successful_recoveries:1 }
+}
+
+priv fn repair_args(path: str,step: str) -> Vec<str> {
+    ["rehearse-repair",path.clone(),step.clone()]
+}
+
+test "repair CLI: a restart reads the durable attempt without dispatch, and rejected steps preserve the exercise file" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("offline-repair")?
+        defer dir.close_quiet()
+        let path = dir.join("one.repair")?
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("OPENMSP_DB","/unrelated.db")
+            std.sys.Env.Test.set("OPENMSP_SECRET","invalid")
+            assert (try cli(repair_args(path,std.json.encode(repair_vote())))) is .Err(absent) && absent.status == 404
+            assert !std.sys.Fs.exists(path)?
+            assert cli(repair_args(path,"simulate"))? == 0
+            std.sys.Stdio.Capture.clear_stdout()
+            assert cli(repair_args(path,std.json.encode(repair_vote())))? == 0
+            let report = parse(std.sys.Stdio.Capture.stdout_text()?)?
+            let send = RepairStep { actor:.Owner,action:.Apply,at:101,dispatch:.Some(report.read<RepairDispatch>("dispatch")?),delivery:.Lost }
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.feed_text(std.json.encode(send))
+            assert cli(repair_args(path,"-"))? == 0
+            let original = std.sys.Fs.read(path)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert cli(["rehearse-repair",path.clone()])? == 0
+            let raw = std.sys.Stdio.Capture.stdout_text()?
+            let unknown = parse(raw)?
+            assert !raw.contains("rev-19.n") && unknown.num("supplier_calls") == 1 && unknown.text("recovery") == "RECONCILE_EFFECT"
+            assert !unknown.flag("enabled") && !unknown.flag("can_continue") && unknown.child("metrics").num("attempts") == 1
+            for step in ["simulate",std.json.encode(send),std.json.encode(repair_probe(.Healthy))] {
+                assert (try cli(repair_args(path,step))) is .Err(fault) && fault.status == 409
+                assert original == std.sys.Fs.read(path)?
+            }
+            for bad in [r#"{"action":"APPLY","site":"B","actor":"OWNER","at":101}"#,r#"{"action":"STOP","actor":"OWNER","at":101,"at":102}"#] {
+                assert (try cli(repair_args(path,bad))) is .Err(fault) && fault.status == 400
+                assert original == std.sys.Fs.read(path)?
+            }
+            assert cli(repair_args(path,std.json.encode(repair_reconcile())))? == 0
+            std.sys.Stdio.Capture.clear_stdout()
+            assert cli(repair_args(path,std.json.encode(repair_probe(.Healthy))))? == 0
+            let recovered = parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert recovered.text("recovery") == "VERIFIED_HEALTHY" && recovered.num("supplier_calls") == 1
+            assert recovered.num("site_b_calls") == 0 && !recovered.flag("can_continue")
+            assert recovered.read<RepairMetrics>("metrics")? == RepairMetrics { attempts:1,successful_recoveries:1,human_interventions:1 }
+        }
+    }
+}
