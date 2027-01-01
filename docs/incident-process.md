@@ -47,6 +47,8 @@ Each `durations` object reconciles `observed_seconds` to the sum of:
 
 `history_complete: false` flags a `partial` or `unclassified` history. Check `incomplete_reasons` before comparing. Missing clocks and broken event chains are not reconstructed from today's state. For each incident the read retains up to 256 relevant timeline entries, including earlier transitions needed to establish the initial state, and 128 overlapping approvals. Truncation is explicit. A missing approval clock omits that wait, not the known work history.
 
+Locally opened incidents record `handoffs_from_creation`. Without that marker, the current assignment cannot establish which team or policy applied at creation. The report marks earlier coverage `assignment_history_unavailable`, omits the interval's team and schedule and leaves nonterminal seconds unclassified until the first captured handoff. A later period can use that handoff without inventing earlier assignments.
+
 An accepted timing change stamps `timing_since` on the policy or calendar. A name edit or target-only change does not move it. The report uses known policy and calendar versions and leaves time before the available timing basis unclassified. An unavailable schedule does not become an all-hours schedule. It cannot recover reassignments that were never recorded or prove an older calendar configuration. Reading the report does not update work, run a timer, record a threshold or change an archived journal.
 
 ## Verify the implementation
