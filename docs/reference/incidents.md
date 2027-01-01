@@ -115,3 +115,24 @@ Provider staff supply `master_work_item_id` and a reviewed `sanitized_public_mes
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
 Provider staff supply `master_work_item_id`, `child_work_item_id` and the current `membership_id`. Include `child_tenant_id` for a cross-tenant child as owner. A stale membership fails. Both incidents remain.
+
+## GetIncidentCommand
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Pass `master_work_item_id` (ID or display key) and optional `page` for the newest decisions first. Returns `as_of`, `command`, `audiences`, `decisions` and `page` for one [major incident](../incident-command.md). Use the canonical `command.master_work_item_id` for writes. Before start, use each audience’s `membership_id` to prepare the schedules. In progress, read the deadline independently of `delivery`, `last_delivery` and `escalations`. Each permitted destination has a scoped `preview_token` and `message`; an empty `previews` means no new send. Closed reports retain the service summaries instead. Reads do not advance the timer worker.
+
+## UpdateIncidentCommand
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Pass `master_work_item_id`, `expected_version` (zero on start), `idempotency_key` and an `action` below. Include an internal `reason` of 1–150 visible-line characters except on `SEND`. Returns the master `id` and new command `version`. Reload for current permissions, previews and delivery receipts. The selected company and all linked companies must still admit the owner.
+
+| Action | Fields and authority |
+| --- | --- |
+| `START` | The caller takes command. Set `technical_lead`, `communications_lead` and `schedules`: one `{membership_id, due_at, interval_minutes}` per child. Use UTC timestamps and 1–1,440 minutes. |
+| `DECIDE` | Any current lead records a private decision. |
+| `REQUEST` / `WITHDRAW` | Only the incident lead may request a different `incoming_lead` or withdraw the pending transfer. |
+| `ACKNOWLEDGE` | Only that incoming actor can accept the current transfer. |
+| `SEND` | The incident or communications lead submits `membership_id`, `route_id` and `preview_token` from one preview. No body, recipient URL or recovery override is accepted. |
+| `CLOSE` | The incident lead supplies `prevention`, one to sixteen `{owner, task}` entries. No pending handover, pending send or unverified service permitted. |

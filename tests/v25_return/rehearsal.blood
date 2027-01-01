@@ -1,0 +1,198 @@
+namespace openmsp
+
+priv fn return_restore(source: str,path: str,expected: StoreInspection)
+    needs { std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault,std.sys.IoError } {
+    require_unused_store(path)?
+    let bytes = std.sys.Fs.read(source)?
+    {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,bytes)?
+    }
+    assert std.sys.Fs.read(path)? == bytes
+    assert inspect_store(path,STORE_TEST_KEY,expected.snapshot_id)? == expected
+}
+
+priv fn return_lookup(path: str) -> u64 needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    provide { TestWorkerKeys,SyntheticProvider } {
+        let profile = WorkerProfile { tenant_id:"acme",actor:"lookup",orders:false,timers:false,max_per_cycle:1 }
+        let worker = Worker { path:path.clone(),secret:STORE_TEST_KEY,profile }
+        let cycle = Cycle { tenant_id:"acme" }
+        let routes = destinations(worker.profile,.Tool,mut cycle)?
+        let _ = poll_action(worker,routes,mut cycle)?
+        cycle.local_lookups
+    }
+}
+
+priv fn return_held(path: str,c: ReturnCase,edited: bool)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,std.sys.IoError } {
+    let original = std.sys.Fs.read(path)?
+    let q = trial_edit(c.incident.work,true)
+    if edited {
+        q.number("expected_version",3)
+        q.set("idempotency_key","after-return")
+        q.set("title","Confirmed after return")
+    }
+    let refused = try trial_command(path,.UpdateWorkItem,q)
+    assert refused is .Err(e) && e.status == 500 && e.code == "internal"
+    let directory = directory_epoch_tenant_input("new-site","New site")
+    let added = try run_command(path,STORE_TEST_KEY,agreement_owner(),.CreateTenant,directory)
+    assert added is .Err(e) && e.status == 500 && e.code == "internal"
+    let acme = incident_storage_partition(path,STORE_TEST_KEY,"acme")?
+    let pending = acme.all("delivery")[0].require("subscription_id")?
+    let claimed = try recovery_claim(path,STORE_TEST_KEY,"delivery-probe",pending)
+    assert claimed is .Err(e) && e.status == 500 && e.code == "internal"
+    assert (try return_lookup(path)) is .Err(e) && e.status == 500 && e.code == "internal"
+    let server = return_server(path)
+    server.keys.insert(TEST_OWNER.clone(),agreement_owner())
+    provide { Web(server) } {
+        let incoming = repeated_ticket("rpc-probe")
+        incoming.set("tenant_id","west")
+        let _ = exchange(http.TestReq.post("/rpc/CreateWorkItem").json(incoming),500)
+    }
+    assert std.sys.Fs.read(path)? == original
+}
+
+priv fn return_prepare(leg: ReturnLeg,wire: str,witness: str,ledger: RecoveryDestinationLedger) -> ReturnPermit
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error,std.sys.IoError } {
+    let packet = return_open(leg,wire)?
+    let edited = leg.generation == 2
+    return_held(leg.source,packet.control,edited)?
+    let stopped = try { return_stage(leg,wire,true)?; false } catch {
+        Fault { message,.. } => message == "interrupted after Acme"
+        _ => ?
+    }
+    let partial = "${leg.target}.partial"
+    assert stopped && inspect_store(partial,STORE_TEST_KEY,"")?.rows == 0
+    assert (try require_unused_store(partial)) is .Err(e) && e.status == 409
+    return_stage(leg,wire,false)?
+    let permit = return_reconcile(leg,wire)?
+    return_held(leg.target,packet.control,edited)?
+    let unavailable = ledger.clone()
+    unavailable.available = false
+    let blocked = try { return_authorize(agreement_owner(),witness,permit,wire,unavailable)?; false } catch {
+        Fault { message,.. } => message == "hold: independent delivery evidence missing"
+        _ => ?
+    }
+    assert blocked
+    return_authorize(agreement_owner(),witness,permit,wire,ledger)?
+    let failed = try { return_release(witness,permit,.BeforeDecision)?; false } catch {
+        Fault { message,.. } => message == "activation interrupted"
+        _ => ?
+    }
+    assert failed
+    return_held(leg.source,packet.control,edited)?
+    return_held(leg.target,packet.control,edited)?
+    assert return_reconcile(leg,wire)? == permit
+    permit
+}
+
+priv fn return_activate(witness: str,permit: ReturnPermit,c: ReturnCase)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error,std.sys.IoError } {
+    return_release(witness,permit,.None)?
+    let duplicate = try { return_release(witness,permit,.None)?; false } catch {
+        Fault { message,.. } => message == "hold release: verify both locked copies"
+        _ => ?
+    }
+    assert duplicate
+    return_held(permit.leg.source,c,permit.leg.generation == 2)?
+    let db = bsqlite.Database.open_rw(permit.leg.target)?
+    defer bsqlite.Database.close(move db)
+    begin_partition_access(mut db,true)?
+    assert return_phase(mut db)? == "active" && trial_head(mut db)? == permit.staged
+    trial_blocked(permit.leg.target,c.incident)?
+    let waiting = repeated_ticket("timeout")
+    waiting.set("tenant_id","west")
+    let timeout = try run_command(permit.leg.target,STORE_TEST_KEY,agreement_owner(),.CreateWorkItem,waiting,StoreBudget { nanos:4000000 })
+    assert timeout is .Err(e) && e.code == "store_busy" && e.status == 503
+    assert trial_head(mut db)? == permit.staged
+}
+
+priv fn return_finish(path: str,c: ReturnCase)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error } {
+    return_saved_edit(path,c)?
+    let s = return_server(path)
+    let ready = inspect_store(path,s.secret,"")?
+    assert (try return_ticket(path,return_session(c.grant,wall_seconds()))) is .Err(e) && e.status == 403
+    let idle = test_owner(s,.SealMerkleAnchor,field("idempotency_key","return-receipt"))?
+    assert idle.flag("no_unanchored_entries")
+    let q = field<Vec<str>>("subscription_ids",[c.subscription.clone()])
+    assert worker_call(return_worker(path,c.subscription)?,.ClaimDelivery,q)?.flag("idle")
+    assert inspect_store(path,s.secret,ready.snapshot_id)? == ready
+    let edit = trial_edit(c.incident.work,true)
+    edit.number("expected_version",3)
+    edit.set("idempotency_key","after-return")
+    edit.set("title","Confirmed after return")
+    let saved = trial_command(path,.UpdateWorkItem,edit)?.child("work_item")
+    assert saved.num("version") == 4 && saved.text("title") == "Confirmed after return"
+    assert inspect_store(path,s.secret,"")?.receipts == ready.receipts+1
+    assert return_lookup(path)? == 1
+    let completed = inspect_store(path,s.secret,"")?
+    assert test_owner(s,.GetAgentAction,field("agent_action_id",c.action))?.child("action").text("status") == "SUCCEEDED"
+    assert return_lookup(path)? == 0 && inspect_store(path,s.secret,completed.snapshot_id)? == completed
+}
+
+test "v25 transfer checks every stored owner and the retained delivery and trace evidence" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("v25-return")?
+        defer root.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base((period_april()?+30*86400).to_i64()*1000000000)
+            try {
+                let path = root.join("source.db")?
+                let c = return_fixture(path)?
+                let control = inspect_store(path,STORE_TEST_KEY,"")?
+                let closed = root.join("closed.db")?
+                return_restore(path,closed,control)?
+                let original = std.sys.Fs.read(closed)?
+                std.sys.Stdio.eprintln(std.json.encode(control))
+                let packet = return_export(path,c,control,false)?
+                for owner in packet.owners {
+                    let families = Set.new<str>()
+                    for entry in owner.journal { let _ = families.insert(entry.change.collection.clone()) }
+                    std.sys.Stdio.eprintln("${owner.owner}: ${owner.rows.len()} rows, ${owner.journal.len()} history, ${owner.receipts.len()} receipts, ${std.json.encode(families.items())}")
+                }
+                let leg = ReturnLeg { source:path.clone(),target:root.join("stage.db")?,from:"local",to:"local",
+                    generation:1,snapshot:control.snapshot_id.clone() }
+                return_freeze(path,control)?
+                let frozen = std.sys.Fs.read(path)?
+                let wire = return_seal(leg,"inventory",packet)?
+                let witness = root.join("witness.db")?
+                let permit = return_prepare(leg,wire,witness,return_pending(c))?
+                let checkpoint = inspect_store(leg.target,STORE_TEST_KEY,permit.staged)?
+                let backup = root.join("backup.db")?
+                return_restore(leg.target,backup,checkpoint)?
+                return_activate(witness,permit,c)?
+                let (later,ledger) = return_destination(leg,wire)?
+                let stale = root.join("stale.db")?
+                return_restore(backup,stale,checkpoint)?
+                assert (try inspect_store(stale,STORE_TEST_KEY,later.origin.snapshot_id)) is .Err(e) && e.status == 409
+                return_held(stale,c,false)?
+                let recent = root.join("recent.db")?
+                return_restore(leg.target,recent,later.origin)?
+                return_compare(later.owners,return_ledgers(recent,later.origin)?,false)?
+                let back = ReturnLeg { source:leg.target.clone(),target:root.join("returned.db")?,from:"local",to:"local",
+                    generation:2,snapshot:later.origin.snapshot_id.clone() }
+                let reverse = return_seal(back,"inventory",later)?
+                let cleared = return_prepare(back,reverse,witness,ledger)?
+                let revoked = try { return_release(witness,permit,.None)?; false } catch {
+                    Fault { message,.. } => message == "stale release decision"
+                    _ => ?
+                }
+                assert revoked
+                return_activate(witness,cleared,c)?
+                return_finish(back.target,c)?
+                return_held(path,c,false)?
+                return_held(leg.target,c,true)?
+                assert std.sys.Fs.read(path)? == frozen && std.sys.Fs.read(closed)? == original
+                assert inspect_store(closed,STORE_TEST_KEY,control.snapshot_id)? == control
+            } catch {
+                Fault { status,code,message } => {
+                    std.sys.Stdio.eprintln("Hold: $status $code $message")
+                    fail Fault { status,code,message }
+                }
+                _ => ?
+            }
+        }
+    }
+}
