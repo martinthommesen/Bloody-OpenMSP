@@ -49,7 +49,7 @@ The finite proof does not cover the HTTP parser, provider code lookup, physical 
 
 ## Guide a request through the workspace
 
-The [incident workload and sizing report](../incident-latency.md) pairs a quiet run with concurrent updates from another company. The [accounting model](../../tests/state/incident_latency.blood) checks 44 states and 660 edges: four operations crossed with 11 observations, including refusal, missing replies, invalid timing and the inclusive 200 ms boundary. It does not model scheduling, disk, the HTTP stack or the actual latency distribution. [Native controls](../../tests/incident_latency/fixture.blood) check rejected submissions against unchanged encrypted snapshots and reconcile a lost response by its original key.
+The [incident workload and sizing report](../incident-latency.md) pairs a quiet run with concurrent updates from another company. The [accounting model](../../tests/state/incident_latency.blood) checks 44 states and 660 edges: four operations crossed with 11 observations, including refusal, missing replies, invalid timing and the inclusive 200 ms boundary. It does not model scheduling, disk, the HTTP stack or the actual latency distribution. [Native controls](../../tests/incident_latency/fixture.blood) check rejected submissions against unchanged encrypted snapshots and reconcile a lost response by its original key. The fixture expects 3 store windows for queue, 1 for detail and 3 for reply with the operator sign-in check and ticket read snapshot; the [recorded sizing metrics](../incident-latency.md) remain at their pinned revision.
 
 Guided results and operational forms each build their own demo once. They copy
 the closed database to a fresh simulated disk for each scenario and restore
