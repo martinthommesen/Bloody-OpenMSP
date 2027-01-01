@@ -1,0 +1,141 @@
+namespace openmsp
+
+priv fn policy_comparison_query(t: Tx,deliveries: Vec<Doc>,at: u64) -> Doc {
+    let q = field("tenant_id",t.tenant)
+    q.number("started_at",at)
+    q.number("ends_at",at+1)
+    q.number("interval_secs",1)
+    let targets: Vec<Doc> = []
+    for service in deliveries {
+        let target = service.only("site_id")
+        target.set("service_id",service.text("id"))
+        targets.push(target)
+    }
+    q.put("deliveries",targets)
+    q.put("proposal",Doc {})
+    let rates = field("currency","GBP")
+    rates.number("case_minor",1200)
+    rates.number("notice_minor",50)
+    rates.number("approval_minor",175)
+    q.put("rates",rates)
+    q
+}
+
+priv fn comparison_report(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let report = commit_test(mut t,.CompareServiceActionPolicies,q)?.read<Doc>("report")?
+    if before != std.json.encode(t.data) || directory != std.json.encode(t.directory) ||
+        report.read<bool>("activation_allowed")? || report.has("review_token") { fail conflict("response trial had effects") }
+    report
+}
+
+priv fn prepare_trial_policy(mut t: Tx,item: ResponseFixture,profile: Doc,monitors: Vec<str>) fails { Fault } {
+    let config = profile.clone()
+    config.put("monitor_ids",monitors)
+    let _ = enroll_response(mut t,item)?
+    let _ = signatory_access(mut t,item.site)?
+    let _ = submit_reviewed_handover(mut t,handover_form(item.site,config))?
+    t.who = site_principal("lee")
+    let _ = scoped_call(mut t,"DecideSiteReadiness",handover_consent(handover_status(mut t,item.site)?)?)?
+    t.who = agreement_owner()
+    let _ = apply_reviewed_policy(mut t,action_configuration(item))?
+}
+
+test "the same policies match; only unknown requests a case and site notice, never the working backup" {
+    let t = trial_tx()
+    let clinic = response_setup(mut t,"clinic")?
+    let depot = response_setup(mut t,"depot")?
+    let backup = map_monitor(mut t,depot.site,"radio")?
+    let radio = map_resource(mut t,depot.site,"reserve",backup)?
+    let edit = map_edit(depot.service)?
+    map_links(mut edit,[depot.node.clone(),radio.clone()],1)?
+    depot.service = scoped_call(mut t,"UpdateServiceDelivery",edit)?.child("delivery")
+    let other = response_setup(mut t,"unrelated")?
+    let config = handover_profile(mut t)?
+    t.now += 1
+    for id in [clinic.monitor.clone(),depot.monitor.clone(),backup.clone()] { let _ = monitor_sample(mut t,id,"DECLARED",true)? }
+    prepare_trial_policy(mut t,clinic,config,[clinic.monitor.clone()])?
+    prepare_trial_policy(mut t,depot,config,[depot.monitor.clone(),backup.clone()])?
+    t.now += 19
+    let _ = monitor_sample(mut t,depot.monitor,"DECLARED",false)?
+    let _ = monitor_sample(mut t,backup,"DECLARED",true)?
+    let sample = sample_input(t,clinic.monitor,"DECLARED",false)?
+    let at = t.now+1
+    t.now = at+3
+    let q = policy_comparison_query(t,[depot.service.clone(),clinic.service.clone()],at)
+    q.number("started_at",at-1)
+    let control = comparison_report(mut t,q)?
+    assert control.items("differences").is_empty() && control.strings("changed_deliveries").is_empty()
+    for policy in control.items("policies") {
+        assert policy.child("current").num("version") == 1 && policy.child("current").flag("enabled")
+        assert policy.child("current").ordered() == policy.child("proposed").ordered()
+    }
+    q.put("proposal",field("unknown_site","REQUEST_CASE_AND_NOTICE"))
+    let result = comparison_report(mut t,q)?
+    assert result.strings("changed_deliveries") == [clinic.service.text("id")]
+    assert !result.ordered().contains(other.site) && !result.ordered().contains(other.monitor)
+    let points = result.items("assessments")
+    assert points.len() == 4 && points[1].text("status") == "UNAFFECTED"
+    assert points[2].text("status") == "REDUNDANCY_LOST" && !points[2].flag("changed")
+    assert points[2].child("current").text("gate") == "IMPACT_REVIEW" && !points[2].child("current").flag("affected")
+    let paths = points[2].child("known").items("nodes")[0].items("requirements")[0]
+    assert paths.child("guaranteed").strings("supporting") == [radio.text("id")]
+    assert points[3].flag("incomplete") && points[3].child("known").items("nodes")[1].child("evidence").text("gap") == "EXPIRED"
+    assert result.items("differences").len() == 1
+    let change = result.items("differences")[0]
+    assert change.text("rule") == "unknown_site" && change.num("at") == at && change.text("status") == "UNKNOWN"
+    assert change.text("site_id") == clinic.site && !change.child("current").flag("affected")
+    let revised = change.child("proposed")
+    assert revised.flag("affected") && revised.text("case_action") == "REQUEST" && revised.text("notice_action") == "REQUEST"
+    assert revised.strings("notification_audiences") == ["SITE_VIEWERS"]
+    assert revised.strings("required_approvals") == ["PROVIDER_OWNER","SITE_APPROVER"]
+    assert revised.num("estimated_minor") == 1600 && change.num("cost_change_minor") == 1600
+    let retry = q.clone()
+    retry.set("expected_comparison",result.require("comparison_id")?)
+    t.now += 1
+    assert comparison_report(mut t,retry)?.ordered() == result.ordered()
+    let _ = attributed_sample(mut t,sample)?
+    assert refused_command(mut t,.CompareServiceActionPolicies,retry,409)
+    let fresh = comparison_report(mut t,q)?
+    let late = fresh.items("assessments")[3]
+    assert fresh.text("comparison_id") != result.text("comparison_id")
+    assert late.flag("late") && late.child("revised").text("status") == "FAILED"
+    assert late.child("known").ordered() == points[3].child("known").ordered()
+    assert fresh.items("differences")[0].ordered() == change.ordered()
+    let activate = action_configuration(clinic)
+    activate.set("tenant_id",t.tenant)
+    activate.number("expected_version",1)
+    activate.set("idempotency_key","not-an-approval")
+    let _ = scoped_call(mut t,"PreviewServiceActionPolicy",activate)?
+    for report in [result,fresh] {
+        activate.set("review_token",report.require("comparison_id")?)
+        assert refused_command(mut t,.SetServiceActionPolicy,activate,409)
+    }
+}
+
+test "current agreement permissions gate known interruptions and estimate reductions on the selected path" {
+    let t = trial_tx()
+    let supported = supported_delivery(mut t,true,false)?
+    let item = supported.item
+    let _ = apply_reviewed_policy(mut t,action_configuration(item))?
+    response_sample(mut t,item,false)?
+    let q = policy_comparison_query(t,[item.service.clone()],t.now)
+    response_sample(mut t,item,true)?
+    q.put("proposal",field("publish_notices",false))
+    let unchanged = comparison_report(mut t,q)?
+    assert unchanged.items("differences").is_empty()
+    let current = unchanged.items("assessments")[0].child("current")
+    assert current.text("gate") == "ASSESSED" && current.text("case_action") == "OPEN"
+    assert current.num("priority") == 2 && current.text("notice_action") == "NONE"
+    q.put("proposal",field("create_cases",false))
+    let result = comparison_report(mut t,q)?
+    let change = result.items("differences")[0]
+    assert change.text("rule") == "create_cases" && !change.child("proposed").flag("affected")
+    assert change.read<i64>("cost_change_minor")? == -1200
+    q.set("expected_comparison",result.require("comparison_id")?)
+    let replacement = action_configuration(item)
+    replacement.number("expected_version",1)
+    let _ = apply_reviewed_policy(mut t,replacement)?
+    assert refused_command(mut t,.CompareServiceActionPolicies,q,409)
+}

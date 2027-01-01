@@ -1,0 +1,144 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum MarginKind { Labor, Included, SupplierCharge, SupplierClaim }
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum MarginClaim { Proposed, Disputed, Uncollected, Collected }
+
+priv struct MarginCosts {
+    priv sources: Set<str> = Set.new()
+    priv hours: u64 = 0
+    priv included: u64 = 0
+    priv labor: i64 = 0
+    priv supplier: i64 = 0
+    priv proposed: i64 = 0
+    priv disputed: i64 = 0
+    priv uncollected: i64 = 0
+    priv collected: i64 = 0
+    priv has_labor: bool = false
+    priv has_allowance: bool = false
+    priv has_supplier: bool = false
+}
+
+priv fn margin_source(mut costs: MarginCosts,reference: str) fails { Fault } {
+    if !evidence_reference(reference) { fail invalid("Use a stable source line reference.") }
+    if !costs.sources.insert(std.text.lower(reference)) { fail conflict("Count each source line only once.") }
+}
+
+priv fn full_labor_cost(hours: u64,rate: u64) -> i64 fails { Fault } {
+    let whole = std.u64.checked_mul(hours/1000,rate) ?? fail invalid("Labor cost exceeds the billing range.")
+    let fraction = (hours%1000)*(rate/1000) + ((hours%1000)*(rate%1000)+500)/1000
+    bill_sum(minor_value(whole)?,minor_value(fraction)?)?
+}
+
+priv fn margin_costs(facts: Vec<Doc>,currency: str) -> MarginCosts fails { Fault } {
+    if facts.len() > 500 { fail invalid("Use at most 500 delivery cost records.") }
+    let costs = MarginCosts {}
+    let common = "kind source_reference currency"
+    for fact in facts {
+        if fact.read<str>("currency")? != currency { fail invalid("Use one currency for every cost record.") }
+        margin_source(mut costs,fact.read<str>("source_reference")?)?
+        match fact.read<MarginKind>("kind")? {
+            .Labor => {
+                declared_members(fact,"$common hours_millis cost_rate_minor")?
+                let hours = fact.read<u64>("hours_millis")?
+                let rate = fact.read<u64>("cost_rate_minor")?
+                if rate == 0 { fail invalid("Supply the full hourly labor cost.") }
+                costs.hours = std.u64.checked_add(costs.hours,hours) ?? fail invalid("Too many labor hours.")
+                costs.labor = bill_sum(costs.labor,full_labor_cost(hours,rate)?)?
+                costs.has_labor = true
+            }
+            .Included => {
+                declared_members(fact,"$common hours_millis")?
+                let hours = fact.read<u64>("hours_millis")?
+                costs.included = std.u64.checked_add(costs.included,hours) ?? fail invalid("Too many included hours.")
+                costs.has_allowance = true
+            }
+            .SupplierCharge => {
+                declared_members(fact,"$common amount_minor")?
+                costs.supplier = bill_sum(costs.supplier,minor_value(fact.read<u64>("amount_minor")?)?)?
+                costs.has_supplier = true
+            }
+            .SupplierClaim => {
+                let amount = minor_value(fact.read<u64>("amount_minor")?)?
+                if amount == 0 { fail invalid("Supply a positive claim amount.") }
+                let status = fact.read<MarginClaim>("status")?
+                let fields = "$common amount_minor status"
+                declared_members(fact,if status == .Collected { "$fields receipt_reference" } else { fields.clone() })?
+                match status {
+                    .Proposed => costs.proposed = bill_sum(costs.proposed,amount)?
+                    .Disputed => costs.disputed = bill_sum(costs.disputed,amount)?
+                    .Uncollected => costs.uncollected = bill_sum(costs.uncollected,amount)?
+                    .Collected => {
+                        margin_source(mut costs,fact.read<str>("receipt_reference")?)?
+                        costs.collected = bill_sum(costs.collected,amount)?
+                    }
+                }
+            }
+        }
+    }
+    costs
+}
+
+priv fn margin_revenue(evidence: MarginEvidence,mut report: Doc) -> i64 fails { Fault } {
+    let subscriptions = Set.new<str>()
+    for link in evidence.purchases { let _ = subscriptions.insert(link.require("subscription_id")?) }
+    let lines: Vec<Doc> = []
+    let gross = 0i64
+    let credits = 0i64
+    let usage = 0i64
+    let number = 0u64
+    for line in billing_evidence<Vec<BillLine>>(evidence.bill,"lines")? {
+        number += 1
+        let entry = line.entry
+        if !subscriptions.contains(entry.subscription_id) { continue }
+        let trace = field("line_number",number)
+        trace.put("line",line)
+        lines.push(trace)
+        if entry.kind == .Credit {
+            credits = bill_sum(credits,minor_value(entry.unit_minor)?)?
+        } else {
+            gross = bill_sum(gross,entry.amount_minor)?
+            if entry.kind == .Usage { usage = bill_sum(usage,entry.amount_minor)? }
+        }
+    }
+    report.put("lines",lines)
+    report.put("billed_revenue_minor",gross)
+    report.put("usage_overages_minor",usage)
+    report.put("customer_credits_minor",credits)
+    report.put("net_revenue_minor",gross-credits)
+    gross-credits
+}
+
+priv fn calculate_margin(evidence: MarginEvidence,costs: MarginCosts,mut report: Doc) fails { Fault } {
+    let net = margin_revenue(evidence,mut report)?
+    let missing = evidence.missing.clone()
+    if !costs.has_labor { missing.push("labor") }
+    if !costs.has_allowance { missing.push("included_hours") }
+    if !costs.has_supplier { missing.push("supplier_charges") }
+    report.put("missing_inputs",missing)
+    report.toggle("complete",missing.is_empty())
+    report.number("labor_hours_millis",costs.hours)
+    report.number("included_hours_millis",costs.included)
+    if costs.has_labor && costs.has_allowance {
+        report.number("overage_hours_millis",costs.hours-std.num.min(costs.hours,costs.included))
+    }
+    report.put("labor_cost_minor",costs.labor)
+    report.put("supplier_charges_minor",costs.supplier)
+    report.put("proposed_minor",costs.proposed)
+    report.put("disputed_minor",costs.disputed)
+    report.put("uncollected_minor",costs.uncollected)
+    report.put("collected_minor",costs.collected)
+    if !missing.is_empty() { return }
+    let net_cost = bill_sum(bill_sum(costs.labor,costs.supplier)?,-costs.collected)?
+    let realized = bill_sum(net,-net_cost)?
+    report.put("net_cost_minor",net_cost)
+    report.put("realized_margin_minor",realized)
+    if report.has("renewal_estimate") {
+        let gross = report.read<Doc>("renewal_estimate")?.read<i64>("gross_supplier_margin_minor")?
+        report.put("realized_minus_renewal_gross_minor",bill_sum(realized,-gross)?)
+    }
+}
