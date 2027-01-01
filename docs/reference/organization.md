@@ -244,6 +244,24 @@ Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
 Browse departments, teams and sites in one company. Use a department as `anchor_id` for reporting lines. Filter by `kind` of `DEPARTMENT`, `TEAM` or `SITE`. To see direct presence, choose `DEPARTMENTS_AT_SITE` with a site ID or `SITES_FOR_DEPARTMENT` with a department ID. See the [structure query](../administration.md#query-the-structure) for paging, search and exclusions.
 
+## ConfigureCompanySignIn
+
+Write · Access `admin` · Scope `directory` · Retry `require_key`
+
+Send `tenant_id`, `expected_version` (zero for the first grant), `issuer`, `subject`, `operator_actor`, `required_mfa` (`MFA` or `SECURITY_KEY`), `review_days` (1–365) and an `idempotency_key`. The [offline provider](../company-sign-in.md) uses exact slug IDs, not email. The company has one enrolled operator. Choose an actor distinct from the administrator or owner making the grant. `local` is reserved for owner recovery. The server chooses role `operator` and audience `openmsp:<tenant_id>`. The operator's static key cannot substitute for provider sign-in, even after revocation. Revoke before replacing a grant; the enrolled operator ID stays fixed. Returns `policy`.
+
+## GetCompanySignIn
+
+Read · Access `admin` · Scope `directory` · Retry `read_only`
+
+Supply `tenant_id` and optionally `page`. `policy` is absent until enrollment. Its computed `status` is `ACTIVE`, `DUE` (access paused), `REVOKED` or `CHANGED` (company suspended and restored). The `reviews` page lists the company's decisions in descending order by `reviewed_version`, including who decided, when and why. Read this command after a retry to see current authority rather than the original receipt.
+
+## ReviewCompanyAccess
+
+Write · Access `admin` · Scope `directory` · Retry `require_key`
+
+Supply `tenant_id`, the exact `expected_version` of the policy, `decision` (`RETAIN` or `REVOKE`), `reason` and an `idempotency_key`. The server records the signed-in reviewer, who cannot be the operator. `RETAIN` starts the next interval at the decision time. A late retain requires a fresh sign-in. `REVOKE` ends access on the next authorization check and cannot be undone by a retain. A suspension invalidates the grant; after restoration only revocation is allowed. Returns `review` and `policy`. All three commands require an active company.
+
 ## ProposeOperatorAssignment
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
