@@ -51,6 +51,24 @@ The [reconciliation model](../../tests/state/reconciliation_independence.blood) 
 | --- | --- | --- |
 | [Agent observations](../../tests/state/observations.blood) | Clock-only expiry, equivalent and distinct trace instants, and targets-only local lookup through the command boundary. | Higher than nanosecond precision, unrelated sync collections and external peers |
 | [Execution traces](../../tests/state/agent_trace.blood) | Ordering, duplicate evidence, token totals, redaction, revision visibility and serialized restart; reserved IDs and phases with or without surrounding whitespace, corrected batches and replay. | Arbitrary sensitive content and parallel writers |
+| [Trace capacity and pages](../../tests/state/trace_window.blood) | 64 states and 704 edges. The production append checks a two-frame allowance calibrated to the exact stored bytes. Cross eight batches (exact fit, extra byte, extra frame, replay, changed duplicate, reserved name, system recovery and gap) with serialized restart, first or resumed single-step page and visible or hidden work. A refused batch leaves the provisional partition unchanged; successful pages preserve sequence, token totals and current visibility. | Other lengths, SQLite faults, concurrent requests, and recovery workflow transitions outside this single system frame |
 | [Monthly token limits](../../tests/state/monthly_frames.blood) | Both counters at the last three values around the limit with one or two executions, late events and duplicate frames. [Reopened statements](../../tests/usage/traces.blood) compare the first signature, corrected receipt and two adjacent UTC months. | Reconciliation of external invoices |
 | [Cache reconciliation](../../tests/state/sync_clock.blood) | New and resumed clients across response, warning, breach and subscription expiry, including repeated subscriptions and [canonical, alias and combined service references](../../tests/sync/alias_health.blood). Reads leave the partition unchanged. | Many concurrent clients, clock rollback and multiple business calendars |
 | [Worker](../../tests/state/worker.blood) | Destinations and peer conditions run real cycles on simulated storage with a clock advance and restored configuration: healthy work proceeds, lost order replies freeze and failed events retry. | Concurrent workers, external credential rotation and the network. The [native receiver test](../../tests/worker/network.blood) checks mutual TLS separately. |
+
+### Reproduce the page measurement
+
+Run from the checkout root with synthetic data. The [page fixture](../../tests/actions/trace_pages.blood) interleaves two executions. It stops after processing steps 17–19 of A's second page, grows B alone and rereads the page. It then appends to A, checks the retried page, resumes after 19 and follows new arrivals through 37. The ordered IDs and details match the input, with 703 prompt tokens for A. A 17-step poll passes `latest_step_index` straight back and receives 16, then one, then zero steps. Separate cases check a second tenant, malformed positions with a stale guard and lost visibility.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test tests/state/trace_window.blood tests/actions/trace_capacity.blood tests/actions/trace_pages.blood tests/store_audit/trace_records.blood tests/workspace/trace.blood --engine native --show-output
+```
+
+| A at read | B frames | Frame bodies loaded | Frame rows visited | Reply bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Steps 17–32 of 35 | 256 | 16 | 16 | 6,028 |
+| Steps 17–32 of 35 | 896 | 16 | 16 | 6,028 |
+
+The fixture checks a SQLite integer-key seek, counts materialized frame rows and projection lookups, and encodes the whole command reply including page and consistency metadata. Adding 640 unrelated frames changed the measured rows and bytes by zero. These are not disk page counts, heap or latency measurements. Each read also opens the active provider and company seals and one execution index. The company seal still contains other live records, trace heads, monthly totals and up to 127 active journal entries. Larger consistency sequence numbers can increase the JSON length.
+
+The [capacity scenarios](../../tests/actions/trace_capacity.blood) use the full 1,024 frames and 1,048,576 encoded bytes separately. They cover both recovery transitions after a full worker trace, a closed and reopened store with a waiting incident, a four-digit continuation to the final recovery step and the [mixed monthly batch](../../tests/usage/traces.blood) at the final byte. [Storage checks](../../tests/store_audit/trace_records.blood) cover incomplete or extra records, rollback, layout refusal and ordered source recovery. The [workspace test](../../tests/workspace/trace.blood) follows the rendered links in both directions without advancing the action list.

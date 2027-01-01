@@ -16,6 +16,24 @@ Open **Signals and history** for a direct monitor, or **View unit** for linked e
 
 **Input changed** means a direct requirement expects a different revision of the linked resource or delivery. Compare **Expected revision** with **Current revision** and follow the link to review the current input. Health reflects current evidence, so even a healthy service can need review. If the revision or site is unavailable, check the input and your site access before editing.
 
+## Compare an incident with the live map
+
+Open **Services → site → delivery → Map history**. Enter the incident time in UTC and choose **Compare**. Staff can start at a resource too. [ReconstructServiceMap](reference/service-map.md#reconstructservicemap) reads one delivery or resource and its dependencies from a single company snapshot. It does not write a snapshot, start a case or send a notice.
+
+| View | Which map and readings count? |
+| --- | --- |
+| Known then | Definitions in force at the selected second. Both observation and receipt must be no later than that second. |
+| With later evidence | The same definitions and observation cutoff. A reading first received afterwards can change the assessment. Look for **Late reading** and compare its two timestamps. |
+| Live now | Current bindings, paths, maintenance and readings at the server clock. |
+
+For example, a reading observed at 09:59 but received at 10:05 is absent from **Known then** at 10:00. In the second view it is 60 seconds old. Replacing the unit at 10:10 changes only the live map. Age is relative to the view, not the receipt. At the expiry second a reading no longer establishes health. A failure may still be conclusive if another reading is missing, and a working backup can keep a service available with reduced redundancy.
+
+**Try the demo:** Sign in as Alex Kim and select **Bergen terminal → Resilient internet** in **Services**. Open **Map history**. Find North Coast fibre's observation time under **Live now** and enter that time as the incident time. The failure arrived 30 seconds later. **Known then** shows healthy service. With the late reading, Metro Wireless keeps the branch online with less backup. A requester with site access sees only the delivery summaries, never the resources, collector or other companies.
+
+**Limits.** One comparison covers one root and at most 255 distinct upstream inputs. Whole seconds include the last committed revision in that second visible to the read. The two historical views use retained service and monitor revisions, alias destinations and equipment movements. A missing definition, missing alias history or a site changed since the incident without a prior snapshot leaves a gap. The assessment checks suppression intervals and requires a new sample after maintenance, rebinding or an equipment change. Live grants and supplier consent are rechecked on each read, not rewound to the incident.
+
+Each metric retains its configured number of readings (up to 256). A shared source retains up to 64 changed publications while available, not the supplier's topology or raw readings. Its receipt time is the directory publication time. A revoked, superseded or no longer verifiable connection cannot supply earlier evidence. Prior alias values and shared publications are retained as changes occur; the feature cannot recover discarded records. The read loads the company journal, including archived segments, to distinguish a missing historical alias from a resource that had no alias. A missing segment stops the read. Look for **Outside retained history** rather than assuming the nearest current reading held in the past. A missing reading has no measured age. See the [finite checks and exclusions](verification/topology.md#change-a-service-map).
+
 ## Forecast a loss
 
 Open **Services** and choose **Loss forecast**. Alternatively, choose **Forecast loss** on a resource or delivery. Add inputs one by one across sites, then compare live and projected outcomes. Use **Remove** to test an alternative plan. The selection is in the page link. **Recalculate** reloads the inputs using current signals and permissions.
