@@ -4,74 +4,134 @@ namespace openmsp
 priv struct OperationsCoverageModel {}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum CoverageVisit { Empty, Full, First, Gaps, Last, Restricted, Past, Busy, Inconsistent }
+priv enum CoverageVisit {
+    Empty, Full, First, Gaps, Last, Restricted, Past, Busy, Inconsistent,
+    Missing, Stale, Changed, AtBudget, OverBudget, Operator, OperatorOver, AccessChanged
+}
 
-/// Use the directory's pager. A read outside the selected page fails the check.
-priv layer OperationsPageReads(visit: CoverageVisit): WorkspaceQueries {
+priv fn coverage_total(visit: CoverageVisit) -> u64 {
+    match visit {
+        .Empty => 0
+        .Full => 8
+        .Restricted | .Missing | .Operator => 1
+        .AtBudget => 64
+        .OverBudget | .OperatorOver => 65
+        _ => 9
+    }
+}
+
+priv layer OperationsPageReads(visit: CoverageVisit,calls: std.sync.Atomic<u64>): WorkspaceQueries {
     fn get(tenant: str,method: Operation,input: Doc) -> Doc fails { Fault } {
+        let call = calls.fetch_add(1,.Relaxed)
+        let total = coverage_total(visit)
         if method == .ListAuthorizedTenants {
-            if tenant != "*" || !input.flag("active_only") || input.child("page").num("page_size") != 8 {
+            let scope = if visit is .Operator | .OperatorOver { "_provider" } else { "*" }
+            if tenant != scope || !input.flag("active_only") || input.child("page").num("page_size") != 64 ||
+                input.child("page").num("offset") != 0 || input.has("company_group_id") ||
+                (call != 0 && call != total+1) {
                 fail invalid("directory scope")
             }
-            let total: u64 = match visit { .Empty => 0, .Full => 8, .Restricted => 1, _ => 9 }
             let rows: Vec<Doc> = []
             for i in 0..total {
+                if visit == .AccessChanged && call > 0 && i == 0 { continue }
                 let row = field("id","dock-$i")
                 row.set("display_name","Dock $i")
                 rows.push(row)
             }
             let result = page("tenants",rows,input)?
+            result.number("as_of",if call == 0 { 100 } else { 401 })
             if visit == .Inconsistent { result.put("page",field("total_count",1u64)) }
             return result
         }
-        let in_page = match visit {
-            .Empty | .Past => false
-            .Restricted => tenant == "dock-0"
-            .Last => tenant == "dock-8"
-            _ => among(tenant,"dock-0 dock-1 dock-2 dock-3 dock-4 dock-5 dock-6 dock-7")
+        if total > 64 || call == 0 || call > total || tenant != "dock-${call-1}" ||
+            method != .GetCompanyOperationsSummary || input.num("window_seconds") != 3600 {
+            fail invalid("report scope")
         }
-        if method != .GetCompanyOperations || !in_page { fail invalid("report scope") }
         if visit == .Busy { fail Fault { status:503,code:"store_busy",message:"Retry" } }
         if visit == .Restricted { fail denied() }
+        if visit == .Missing { return Doc {} }
         if visit == .Gaps {
             if tenant == "dock-0" { fail denied() }
             if tenant == "dock-1" { fail missing("company") }
             if tenant == "dock-2" { fail conflict("company changed") }
         }
+        let failed = (visit == .Changed && tenant == "dock-8") || (visit == .AtBudget && tenant == "dock-63")
+        let counts = if failed { OverviewCounts { services:1,failed:1 } }
+            else if visit == .Full { OverviewCounts { services:1,unknown:1 } }
+            else { OverviewCounts { services:1,unaffected:1 } }
         field("operations",CompanyOperations {
-            as_of:100,window_seconds:3600,overview:OverviewCounts { services:1,unknown:1 },
-            backlog:OperationsBacklog {},signals:OperationsSignals { monitors:1,missing:1 },
-            impacts:ImpactCounts {},customer:DeadlineTotals {},supplier:DeadlineTotals {}
+            as_of:if visit == .Stale && tenant == "dock-0" { 100 } else { 101 },
+            window_seconds:3600,overview:counts,signals:OperationsSignals {},
+            impacts:ImpactCounts {},supplier:DeadlineTotals {},
+            customer:if visit == .Operator { DeadlineTotals { active:1,attention:1,breached:1 } } else { DeadlineTotals {} },
+            fulfillment:if visit == .Operator { OrderReviewCounts { needs_peer:1 } } else { OrderReviewCounts {} },
+            uncertain_actions:if visit == .Operator { 1 } else { 0 }
         })
     }
 }
 
-priv fn check_report_coverage(visit: CoverageVisit) -> bool {
-    let offset: u64 = match visit { .Last => 8, .Past => std.u64.MAX, _ => 0 }
-    let c = ViewContext { person:agreement_owner(),tenant:"*",organization:"Provider",
-        query:field("offset","$offset"),now:100,csrf:"form",action_key:"key",page:.Organizations }
+priv fn render_coverage(visit: CoverageVisit,c: ViewContext,calls: std.sync.Atomic<u64>) -> str fails { Fault } {
     let groups = ReportingOptions { rows:[],total:0,next_page:"",layer:.Group }
-    provide { OperationsPageReads(visit) } {
-        let result = try operations_page(c,groups)
-        if visit == .Busy { return result is .Err(e) && e.status == 503 }
-        if visit == .Inconsistent { return result is .Err(e) && e.status == 409 }
-        let .Ok(body) = result else { return false }
-        let text = body.into_str()
-        let (checked,unavailable,outside) = match visit {
-            .Empty => (0u64,0u64,0u64)
-            .Full => (8u64,0u64,0u64)
-            .First => (8u64,0u64,1u64)
-            .Gaps => (5u64,3u64,1u64)
-            .Last => (1u64,0u64,8u64)
-            .Restricted => (0u64,1u64,0u64)
-            .Past => (0u64,0u64,9u64)
-            .Busy | .Inconsistent => return false
-        }
-        text.contains("· $checked checked") && text.contains("· $outside matching") &&
-            text.contains("$unavailable report") && text.contains("Other pages may contain urgent work") == (outside > 0) &&
-            text.contains("No active companies found") == (visit == .Empty) &&
-            text.contains("First page") == (visit == .Past)
+    provide { OperationsPageReads(visit,calls) } {
+        operations_page(c,groups)?.into_str()
     }
+}
+
+priv fn operations_coverage_page(visit: CoverageVisit,c: ViewContext) -> str fails { Fault } {
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    let body = render_coverage(visit,c,calls)?
+    let total = coverage_total(visit)
+    let expected = if total == 0 || total > 64 { 1u64 } else { total+2 }
+    if calls.load(.Relaxed) != expected { fail invalid("unexpected query count") }
+    body
+}
+
+priv fn check_report_coverage(visit: CoverageVisit) -> bool fails { Fault } {
+    let operator = visit is .Operator | .OperatorOver
+    let person = if operator { assigned_responder() } else { agreement_owner() }
+    let c = ViewContext { person:person.clone(),tenant:person.tenant.clone(),organization:"Provider",
+        query:field("tab","operations"),now:100,csrf:"form",action_key:"key",page:.Organizations }
+    if visit is .Last | .Past | .Changed {
+        let next = activity_link(operations_coverage_page(.First,c)?,"next")?
+        c.query = query_params((std.text.split_once(next,"?") ?? fail missing("query")).after)?
+        if visit == .Past { c.query.set("offset","${std.u64.MAX}") }
+    }
+    let result = try operations_coverage_page(visit,c)
+    if visit == .Busy { return result is .Err(e) && e.status == 503 }
+    if visit is .Inconsistent | .AccessChanged { return result is .Err(e) && e.status == 409 }
+    let .Ok(text) = result else { return false }
+    let total = coverage_total(visit)
+    let unchecked = if total > 64 { total } else { 0u64 }
+    let unavailable: u64 = match visit { .Gaps => 3, .Restricted | .Missing => 1, _ => 0 }
+    let stale = if visit == .Stale { 1u64 } else { 0u64 }
+    let checked = total-unavailable-stale-unchecked
+    let shown = if visit == .Last { 1u64 } else { std.num.min(8u64,total-unchecked) }
+    if !text.contains("Showing $shown of $total ") ||
+        !text.contains("· $checked checked · $stale stale · $unavailable unavailable · $unchecked still unchecked") ||
+        !text.contains("· ${total-shown} compan") || text.contains("Incomplete coverage") != (checked != total) ||
+        text.contains("No active companies found") != (visit == .Empty) ||
+        text.contains("Stale observation") != (visit == .Stale) ||
+        text.contains("Selection changed") != (visit is .Past | .Changed) ||
+        text.contains("Direct group") == operator || text.contains("Operations unavailable") != (unavailable > 0) {
+        return false
+    }
+    if unchecked > 0 {
+        return text.contains("Too many companies to rank") && !text.contains("Dock ") &&
+            !text.contains("rel='next'") && text.contains("or group") != operator
+    }
+    if visit == .Gaps { return (text.find("Dock 2") ?? return false) < (text.find("Dock 3") ?? return false) }
+    if visit == .Restricted || visit == .Missing { return !text.contains("Service health") && !text.contains("healthy") }
+    if visit == .Changed { return operations_ids(text)?[0] == "dock-8" }
+    if visit == .AtBudget { return operations_ids(text)?[0] == "dock-63" }
+    if visit == .Last { return operations_ids(text)? == ["dock-8"] }
+    if visit == .Full { return text.contains("1 unknown") }
+    if visit == .Operator {
+        return text.contains("1 overdue") && text.contains("1 order to check") && text.contains("1 unconfirmed action") &&
+            !text.contains("/app/agreements") && !text.contains("tab=fulfillment") && !text.contains("tab=uncertain") &&
+            text.contains("/app/queue?tenant=dock-0") && !text.contains("tenant=%2A")
+    }
+    true
 }
 
 impl verify.Named<CoverageVisit> for OperationsCoverageModel {
@@ -85,7 +145,7 @@ impl verify.Model<CoverageVisit,CoverageVisit> for OperationsCoverageModel {
     }
     fn step(_m: Self,_s: CoverageVisit,a: CoverageVisit) -> Option<CoverageVisit> { .Some(a) }
     fn check(_m: Self,s: CoverageVisit,mut errors: Vec<verify.FailureId>) {
-        if !check_report_coverage(s) { errors.push(verify.FailureId.invariant("OperationsCoverage",.Custom(std.text.show(s)))) }
+        if !(check_report_coverage(s) ?? false) { errors.push(verify.FailureId.invariant("OperationsCoverage",.Custom(std.text.show(s)))) }
     }
 }
 
@@ -93,5 +153,5 @@ test "model: operations counts missing reports separately from companies outside
     let spec = verify.spec<OperationsCoverageModel,CoverageVisit,CoverageVisit>(OperationsCoverageModel {})
     let run = spec.try_explore(.{ name:"OperationsCoverage",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 9 && run.space.generated_edges() == 81
+    assert run.space.states_len() == 17 && run.space.generated_edges() == 289
 }
