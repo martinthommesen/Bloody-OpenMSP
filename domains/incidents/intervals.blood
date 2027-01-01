@@ -53,32 +53,25 @@ priv fn process_schedule(t: Tx,id: str) -> ProcessSchedule fails { Fault } {
     ProcessSchedule { clock,known_from:known,evidence }
 }
 
-/// A status event can precede the monotonic timer cursor after wall-clock
-/// rollback. Keep the earlier pause evidence separate from the work state.
-priv struct ResponseTransition {
-    priv at: u64
-    priv state: WorkStatus
-    priv policy: str
-    priv entry_id: str
-    priv policy_entry_id: str
-    priv reason_recorded: bool
-}
-
 priv struct ProcessCursor {
     priv at: u64
     priv changed_at: u64
     priv state: WorkStatus = .Open
     priv entry_id: str = ""
-    priv policy_entry_id: str = ""
-    priv reason_recorded: bool = true
     priv assignment_known: bool
     priv team: str
     priv policy: str
+    priv clock_index: u64 = 0
+    priv clock_state: WorkStatus = .Open
+    priv clock_entry_id: str = ""
+    priv policy_entry_id: str = ""
+    priv reason_recorded: bool = true
+    priv pending_since: u64 = std.u64.MAX
+    priv last_clock_at: u64 = 0
     priv schedule: Option<ProcessSchedule>
     priv timed: bool
     priv response_until: u64 = 0
     priv response_continuous: bool = false
-    priv response_transition: Option<ResponseTransition> = .None
     priv resolution: bool = false
 }
 
@@ -101,6 +94,7 @@ priv fn process_start(t: Tx,history: ProcessHistory,created: u64,mut gaps: Vec<s
         if timers.is_empty() { process_gap(mut gaps,"missing_service_clock") }
         for timer in timers {
             let at = process_time(field("at",timer.last_resumed_at),"at")
+            cursor.last_clock_at = std.num.max(cursor.last_clock_at,at ?? 0)
             if !seen.insert(timer.metric_kind) || !timer_target_in_range(timer.target_duration_secs) ||
                 at.is_none() || (at ?? 0) < created {
                 process_gap(mut gaps,"missing_service_clock")
@@ -184,17 +178,17 @@ priv fn process_known_interval(mut path: ProcessPath,cursor: ProcessCursor,sched
     let outside = seconds-business
     let response = cursor.timed && start < cursor.response_until
     let resolution = cursor.timed && cursor.resolution
-    let held = (response || resolution) && schedule.clock.pauses.contains(cursor.state)
-    if response && cursor.response_transition is .Some(prior) {
+    let held = (response || resolution) && schedule.clock.pauses.contains(cursor.clock_state)
+    if cursor.pending_since != std.u64.MAX {
         // A newer pause list cannot prove the old rule. A timer charged
         // for every second since creation independently proves no pause.
-        let paused = schedule.known_from <= prior.at && schedule.clock.pauses.contains(prior.state)
-        if prior.policy != cursor.policy || (schedule.known_from > prior.at && !cursor.response_continuous) ||
-            (cursor.response_continuous && (paused || business != seconds)) {
+        let revised = cursor.pending_since < schedule.known_from
+        let continuous = response && cursor.response_continuous
+        if (revised && !continuous) || (continuous && (business != seconds || (!revised && held))) {
             unknown_schedule(mut path,cursor,start,end,"clock_transition")
             return
         }
-        held = paused
+        if continuous { held = false }
     }
     let category = process_wait(cursor.state,held)
     let interval = process_interval(cursor,start,end,category)
@@ -211,14 +205,9 @@ priv fn process_known_interval(mut path: ProcessPath,cursor: ProcessCursor,sched
     interval.toggle("clock_paused",held)
     if held {
         path.clocks.paused_seconds += seconds
-        if response && cursor.response_transition is .Some(prior) {
-            interval.set("pause_entry_id",prior.entry_id)
-            interval.toggle("reason_recorded",prior.reason_recorded)
-            if !prior.policy_entry_id.is_empty() { interval.set("policy_entry_id",prior.policy_entry_id) }
-        } else {
-            interval.toggle("reason_recorded",cursor.reason_recorded)
-            if !cursor.policy_entry_id.is_empty() { interval.set("policy_entry_id",cursor.policy_entry_id) }
-        }
+        if cursor.clock_entry_id != cursor.entry_id { interval.set("pause_entry_id",cursor.clock_entry_id) }
+        interval.toggle("reason_recorded",cursor.reason_recorded)
+        if !cursor.policy_entry_id.is_empty() { interval.set("policy_entry_id",cursor.policy_entry_id) }
     } else {
         if response { path.clocks.first_response_seconds += business }
         if resolution { path.clocks.resolution_seconds += business }
@@ -234,37 +223,60 @@ priv fn process_known_interval(mut path: ProcessPath,cursor: ProcessCursor,sched
     path.intervals.push(move interval)
 }
 
-priv fn process_move(t: Tx,mut cursor: ProcessCursor,event: Doc) -> bool {
+priv fn process_move(mut cursor: ProcessCursor,event: Doc) -> bool {
     if event.num("at_epoch") < cursor.at { return false }
     cursor.at = event.num("at_epoch")
     if event.text("entry_type") == "status_change" {
         let next = event.read<WorkStatus>("to") ?? return false
         let before = Lifecycle { kind:.TroubleTicket,state:cursor.state }
         if cursor.state.code() != event.text("from") || !before.permits(next,.Staff) { return false }
-        if next == .InProgress && cursor.timed && cursor.response_transition.is_none() &&
-            cursor.at < cursor.response_until && cursor.response_until != std.u64.MAX {
-            cursor.response_transition = .Some(ResponseTransition {
-                at:cursor.at,state:cursor.state,policy:cursor.policy.clone(),entry_id:cursor.entry_id.clone(),
-                policy_entry_id:cursor.policy_entry_id.clone(),reason_recorded:cursor.reason_recorded
-            })
-        }
         cursor.state = next
         cursor.entry_id = event.text("entry_id")
-        cursor.policy_entry_id = ""
-        cursor.reason_recorded = event.flag("reason_recorded")
         cursor.changed_at = cursor.at
     } else {
         if cursor.assignment_known && (cursor.policy != event.text("from_sla_policy_id") || cursor.team != event.text("from_team_id")) { return false }
         cursor.team = event.text("to_team_id")
-        if !cursor.assignment_known || cursor.policy != event.text("to_sla_policy_id") {
-            cursor.policy = event.text("to_sla_policy_id")
-            cursor.policy_entry_id = event.text("entry_id")
-            cursor.timed = cursor.timed || event.flag("clock_assigned") || !cursor.policy.is_empty()
-            cursor.schedule = (try process_schedule(t,cursor.policy)).ok()
-        }
+        cursor.policy = event.text("to_sla_policy_id")
         cursor.assignment_known = true
     }
     true
+}
+
+/// Walk the same posting order twice. Team and work state follow the wall
+/// time. Pauses and calendars change only when the service clock catches up.
+priv fn process_clock_events(t: Tx,mut path: ProcessPath,mut cursor: ProcessCursor,events: Vec<Doc>,limit: u64,start: u64,end: u64) {
+    cursor.pending_since = std.u64.MAX
+    while cursor.clock_index < limit {
+        let event = events[cursor.clock_index]
+        if event.text("entry_type") == "sla_threshold" { cursor.clock_index += 1; continue }
+        let observed = event.num("at_epoch")
+        let effective = if event.has("service_clock_at") { exact_second(event.text("service_clock_at")) ?? 0 } else { observed }
+        if effective < observed || effective < cursor.at || (effective > observed && effective > cursor.last_clock_at) ||
+            (cursor.timed && event.text("to") == "IN_PROGRESS" && effective < cursor.response_until) ||
+            (!event.has("service_clock_at") && (cursor.timed || event.flag("clock_assigned"))) {
+            process_gap(mut path.incomplete_reasons,"missing_service_clock")
+            return
+        }
+        if effective > observed { cursor.pending_since = observed }
+        if effective > end { return }
+        process_elapsed(mut path,cursor,start,effective)
+        cursor.at = effective
+        cursor.pending_since = std.u64.MAX
+        if event.text("entry_type") == "status_change" {
+            cursor.clock_state = event.read<WorkStatus>("to") ?? cursor.clock_state
+            cursor.clock_entry_id = event.text("entry_id")
+            cursor.policy_entry_id = ""
+            cursor.reason_recorded = event.flag("reason_recorded")
+        } else {
+            let policy = event.text("to_sla_policy_id")
+            if cursor.schedule.is_none() || event.text("from_sla_policy_id") != policy {
+                cursor.policy_entry_id = event.text("entry_id")
+                cursor.timed = cursor.timed || event.flag("clock_assigned") || !policy.is_empty()
+                cursor.schedule = (try process_schedule(t,policy)).ok()
+            }
+        }
+        cursor.clock_index += 1
+    }
 }
 
 priv fn process_replay(t: Tx,mut path: ProcessPath,history: ProcessHistory,start: u64,end: u64) {
@@ -273,13 +285,16 @@ priv fn process_replay(t: Tx,mut path: ProcessPath,history: ProcessHistory,start
     if created.is_none() { process_gap(mut path.incomplete_reasons,"missing_work_clock") }
     if changed.is_none() { process_gap(mut path.incomplete_reasons,"missing_status_clock") }
     let cursor = process_start(t,history,created ?? start,mut path.incomplete_reasons)
-    for event in history.events {
+    for i in 0..history.events.len() {
+        let event = history.events[i]
         let at = event.num("at_epoch")
         if at >= start { path.events.push(event.clone()) }
         if event.text("entry_type") == "sla_threshold" { continue }
+        process_clock_events(t,mut path,mut cursor,history.events,i,start,at)
         process_elapsed(mut path,cursor,start,at)
-        if !process_move(t,mut cursor,event) { process_gap(mut path.incomplete_reasons,"broken_event_chain") }
+        if !process_move(mut cursor,event) { process_gap(mut path.incomplete_reasons,"broken_event_chain") }
     }
+    process_clock_events(t,mut path,mut cursor,history.events,history.events.len(),start,end)
     let status_at_end = if changed is .Some(at) && at < end {
         if at != cursor.changed_at { process_gap(mut path.incomplete_reasons,"missing_status_events") }
         history.work.text("lifecycle_state")
