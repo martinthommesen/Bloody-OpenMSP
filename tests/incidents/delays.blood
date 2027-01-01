@@ -261,6 +261,121 @@ test "only timing edits limit the provable prefix; assumptions survive neither a
     assert unavailable.child("durations").num("unclassified_seconds") == 300
 }
 
+test "existing default schedules still classify new incidents after reload and a later rename" {
+    let t = trial_tx()
+    t.now = exact_second("2026-11-02T08:54:00Z")?
+    let calendar = delay_calendar(mut t)?
+    let input = field("name","Desk")
+    input.set("calendar_id",calendar)
+    input.toggle("default_for_new_work",true)
+    input.put<Vec<TargetRule>>("target_rules",[TargetRule { response_target_secs:3600,resolution_target_secs:14400 }])
+    let policy = commit_test(mut t,.UpsertSlaPolicy,input)?.child("sla_policy").require("id")?
+    for (kind,id) in [("calendar",calendar.clone()),("sla_policy",policy.clone())] {
+        let row = t.get(kind,id)?
+        row.remove("timing_since")
+        t.data.rows.insert("$kind/$id",row)
+    }
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("reload")
+    t.now += 60
+    let start = t.now
+    let ticket = field("kind","TROUBLE_TICKET")
+    ticket.set("title","Link down")
+    let work = commit_test(mut t,.CreateWorkItem,ticket)?.child("work_item")
+    assert work.text("sla_policy_id") == policy && work.flag("handoffs_from_creation")
+    t.now += 600
+    let q = delay_query(start,t.now)
+    let path = delay_read(mut t,q)?.items("incidents")[0]
+    assert path.flag("history_complete")
+    assert path.read<ProcessDurations>("durations")? == ProcessDurations {
+        observed_seconds:600,active_seconds:300,calendar_excluded_seconds:300
+    }
+    assert path.read<ProcessClocks>("clocks")? == ProcessClocks { first_response_seconds:300,resolution_seconds:300 }
+    for (op,key,id) in [(Operation.UpsertBusinessCalendar,"calendar_id",calendar),(.UpsertSlaPolicy,"sla_policy_id",policy)] {
+        let edit = field(key,id)
+        edit.number("expected_version",1)
+        edit.set("name","Renamed")
+        let _ = commit_test(mut t,op,edit)?
+    }
+    let renamed = delay_read(mut t,q)?.items("incidents")[0]
+    assert renamed.flag("history_complete") && renamed.value("durations") == path.value("durations")
+    assert renamed.value("clocks") == path.value("clocks")
+}
+
+test "the later schedule revision bounds history and damaged timestamps cannot supply that bound" {
+    for kind in ["calendar","sla_policy"] {
+        let t = trial_tx()
+        t.now = exact_second("2026-11-02T08:30:00Z")?
+        let start = t.now
+        let calendar = delay_calendar(mut t)?
+        let policy = delay_policy(mut t,"Desk",calendar,[.Held])?
+        let _ = delay_work(mut t,"",policy)?
+        t.now += 120
+        let id = if kind == "calendar" { calendar } else { policy }
+        let row = t.get(kind,id)?
+        row.remove("timing_since")
+        let saved = t.save(kind,id,row)
+        t.now += 60
+        let q = delay_query(start,t.now)
+        let path = delay_read(mut t,q)?.items("incidents")[0]
+        assert path.strings("incomplete_reasons").contains("calendar_transition")
+        assert path.read<ProcessDurations>("durations")? == ProcessDurations {
+            observed_seconds:180,unclassified_seconds:120,active_seconds:60
+        }
+        assert path.read<ProcessClocks>("clocks")? == ProcessClocks { first_response_seconds:60,resolution_seconds:60 }
+        for flaw in ["missing","invalid","reversed","damaged_marker"] {
+            let damaged = saved.clone()
+            if flaw == "missing" { damaged.remove("updated_at") }
+            if flaw == "invalid" { damaged.set("updated_at","unknown") }
+            if flaw == "reversed" { damaged.set("updated_at",stamp(start-1)) }
+            if flaw == "damaged_marker" { damaged.set("timing_since","unknown") }
+            t.data.rows.insert("$kind/$id",damaged)
+            let unknown = delay_read(mut t,q)?.items("incidents")[0]
+            assert unknown.strings("incomplete_reasons").contains("schedule_unavailable")
+            assert unknown.child("durations").num("unclassified_seconds") == 180
+            assert unknown.read<ProcessClocks>("clocks")? == ProcessClocks {}
+        }
+    }
+}
+
+test "renaming a damaged schedule never backdates its service hours or pauses" {
+    for kind in ["calendar","sla_policy"] {
+        for flaw in ["late_marker","bad_marker","bad_update","missing_update","bad_creation","bad_version"] {
+            let t = trial_tx()
+            t.now = exact_second("2026-11-02T08:00:00Z")?
+            let start = t.now
+            let calendar = delay_calendar(mut t)?
+            let policy = delay_policy(mut t,"Desk",calendar,[.Held])?
+            let _ = delay_work(mut t,"",policy)?
+            let id = if kind == "calendar" { calendar } else { policy }
+            let row = t.get(kind,id)?
+            row.set("updated_at",stamp(start+1200))
+            if flaw == "late_marker" { row.set("timing_since",stamp(start+1800)) }
+            if flaw == "bad_marker" { row.set("timing_since","unknown") }
+            if flaw == "bad_update" { row.set("updated_at","unknown") }
+            if flaw == "missing_update" { row.remove("updated_at"); row.remove("timing_since") }
+            if flaw == "bad_creation" { row.set("created_at","unknown") }
+            if flaw == "bad_version" { row.set("version","1") }
+            t.data.rows.insert("$kind/$id",row)
+            t.now = start+2400
+            let before = delay_read(mut t,delay_query(start+1800,t.now))?.items("incidents")[0]
+            assert before.strings("incomplete_reasons").contains("schedule_unavailable")
+            assert before.child("durations").num("unclassified_seconds") == 600
+            let edit = field("${kind}_id",id)
+            edit.number("expected_version",1)
+            edit.set("name","Renamed")
+            let op = if kind == "calendar" { Operation.UpsertBusinessCalendar } else { Operation.UpsertSlaPolicy }
+            let _ = commit_test(mut t,op,edit)?
+            t.now += 60
+            let after = delay_read(mut t,delay_query(start+1800,t.now))?.items("incidents")[0]
+            let active = if flaw == "bad_creation" { 0u64 } else { 60u64 }
+            assert after.read<ProcessDurations>("durations")? == ProcessDurations {
+                observed_seconds:660,unclassified_seconds:660-active,active_seconds:active
+            }
+            assert after.read<ProcessClocks>("clocks")? == ProcessClocks { first_response_seconds:active,resolution_seconds:active }
+        }
+    }
+}
+
 test "approval evidence stops at a decision or expiry, overlaps the clock and does not expose a justification" {
     for cancel in [false,true] {
         let t = elevation_setup(.ClientCustomerLockbox)?

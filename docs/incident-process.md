@@ -51,7 +51,9 @@ Each `durations` object reconciles `observed_seconds` to the sum of:
 
 Locally opened incidents record `handoffs_from_creation`. Without that marker, the current assignment cannot establish which team or policy applied at creation. The report marks earlier coverage `assignment_history_unavailable`, omits the interval's team and schedule and leaves nonterminal seconds unclassified until the first captured handoff. A later period can use that handoff without inventing earlier assignments.
 
-An accepted timing change stamps `timing_since` on the policy or calendar. A name edit or target-only change does not move it. The report uses known policy and calendar versions and leaves time before the available timing basis unclassified. An unavailable schedule does not become an all-hours schedule. It cannot recover reassignments that were never recorded or prove an older calendar configuration. Reading the report does not update work, run a timer, record a threshold or change an archived journal.
+An accepted timing change stamps `timing_since` on the policy or calendar. If a current record lacks this field, its last saved update establishes the earliest time the report can use that revision. A name edit or target-only change preserves the established time. The later of the policy and calendar times applies. For example, if the policy is known from 08:30 and the calendar from 08:45, a period starting at 08:40 has five unclassified minutes.
+
+Missing or inconsistent revision timestamps and damaged timing markers leave the schedule unavailable. A later save can establish a new baseline only from the save time and only if the saved revision is valid. Renaming a schedule cannot fill gaps in earlier history. The report cannot recover unrecorded reassignments or prove an older calendar configuration. Reading it does not update work, run a timer, record a threshold or change an archived journal.
 
 ## Verify the implementation
 
