@@ -86,3 +86,5 @@ Read the [work lifecycle guide](docs/work.md) for status changes, holds and reop
 Use the [mutual TLS guide](docs/transport.md) to provision a gateway and client. The remote path requires ML-KEM-1024, ML-DSA-87 and AES-256-GCM. Use `./openmsp request client.json ListWorkItems` with `OPENMSP_TOKEN` on a provisioned client. Keep the local HTTP listener on trusted loopback.
 
 See the [service integration guide](docs/protocols.md) for SCIM 2.0 provisioning, CloudEvents alarm ingestion and TM Forum API projections.
+
+[Check the four connections](docs/interoperability.md) before planning a trial. Trace a synthetic carrier outage through Chrome to one simulated desk update and see which real installations remain untested.
