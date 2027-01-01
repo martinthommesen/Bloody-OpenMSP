@@ -44,6 +44,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Return to a fresh v25 copy](verification/v25-return.md) | Check the one-use release decision, retain later work and hold stale backups with two companies on the indexed trace layout. |
 | [PostgreSQL client](verification/postgres.md) | Check the peer identity and the outcome of a database transaction. |
 | [PostgreSQL preflight](verification/postgres-preflight.md) | Verify the local peer, restricted login and read-only transaction before loading a fixture. |
+| [PostgreSQL incident recovery](verification/record-incident.md) | Race two resolutions, commit an independent reply, interrupt the winner's commit response and reconcile after a real restart. |
 | [Local commit outcome](verification/command-commit.md) | Check confirmed rollback, uncertain commit guidance, store initialization uncertainty, keyed replay, no-receipt reconciliation, edge 503 classification and workspace failure guidance on local stores. |
 | [Directory epochs](verification/directory-epoch.md) | Compare provider and company guards before and after replacing only the directory. Check the first write and the limits of detecting identical initial states. |
 | [Sealed record envelope](verification/record-encryption.md) | Check record identity, revision binding and separation from v25 storage contexts. |
