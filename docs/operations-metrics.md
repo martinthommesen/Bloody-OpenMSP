@@ -50,6 +50,36 @@ All names begin with `openmsp_`. Label values come from fixed categories. The re
 
 A read never ticks a scheduler, reclaims a delivery, retries an action or creates a seal. A recorded queue state says nothing about downstream acceptance. The snapshot contains gauges only. Keep historical samples externally and monitor scrape failures separately.
 
+## Rehearse a collection gap
+
+Use the [two-company exercise](../evidence/private-install/metrics.py) and its [release and copy checks](../evidence/private-install/rehearse.py) together in a disposable, disconnected Linux x86-64 lab. The exercise creates synthetic companies and runs the local CLI. It starts no listener or worker and contacts no sensor.
+
+1. As an unprivileged user, [stage one trusted build](deployment/native.md#stage-on-the-build-host) and [verify its files and runtime](deployment/native.md#verify-without-blood). Set `STAGE` to its absolute directory. Set `REVISION`, `EXE_SHA` and `MANIFEST_SHA` from the independently retained commit, executable digest and digest of `SHA256SUMS`.
+2. Use Python 3.11 or later, procfs, private tmpfs at `/dev/shm` for the generated key and a stable clock. Set `volume` to a canonical absolute path on a private local filesystem with at least 64 MiB free. Keep the lab and stage under your exclusive control. Start with no `OPENMSP_*` settings.
+3. From the checkout root, run the following in Bash.
+
+```bash
+set +x
+set -euo pipefail
+umask 077
+lab=$(mktemp -d "${volume:?}/metrics.XXXXXXXX")
+printf 'Private lab %s\n' "$lab"
+python3 -I -B evidence/private-install/metrics.py "$lab" \
+    --stage "${STAGE:?}" "${REVISION:?}" "${EXE_SHA:?}" "${MANIFEST_SHA:?}"
+```
+
+Require a zero exit and all three results.
+
+| Step | Expected result |
+| --- | --- |
+| Compare | Acme has two enabled monitors without readings. West starts at zero and gains one without a reading. Both companies use the same site code. West’s journal advances while Acme’s counts and journal stay fixed. |
+| Interrupt | With all readers stopped and a verified backup, the exercise moves only its own closed lab file into `held/`. Both reads of the empty live directory exit 1 with `503 store_missing`, empty standard output and no replacement database. Record a collection gap. Never substitute West’s earlier zero or reuse a previous sample. |
+| Restore | A fresh copy in `restored/` rejects the earlier checkpoint with 409 and accepts the latest one. Both companies recover their latest counts and journal positions. The held file, backup and restored copy have identical bytes. |
+
+Each comparison checks `GetSiteHealth` against the known monitor counts and releases `metrics acme 900` and `metrics west 1800` together. For each company it matches 39 samples against `GetCompanyOperations` at the same horizon. It checks the snapshot time separately between that report’s timestamp and the host clock. The checkpoint and closed database bytes must stay unchanged across the reads.
+
+On any failure keep the lab private, preserve every copy and check the selected build, volume, key and checkpoint before retrying in a new directory. The lab’s `key-directory` file records the private key directory path. After reconciliation retire only this disposable lab and its matching key directory. This exercise leaves listener access, downstream collector behavior, live failover and portfolio-scale load untested.
+
 ## Verify
 
 Run `blood test tests/provider tests/state/provider --engine native`.
