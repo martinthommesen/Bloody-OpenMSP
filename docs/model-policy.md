@@ -47,6 +47,11 @@ history or command-line arguments.
 ./openmsp call SetLocalModelPolicy '{"tenant_id":"acme","expected_version":1,"enabled":false,"idempotency_key":"stop-1"}'
 ```
 
+An administrator can also select [service recurrence analysis](preventive-analysis.md)
+with `service_recurrence` on `local-quote` version `2`. This separate scope
+permits no article retrieval by itself. One forecast uses one unit from the
+same allowance. Its prediction and human reviews remain in a staff record.
+
 ## What one question can do
 
 `AskLocalKnowledgeQuestion` is a tenant command for any current knowledge

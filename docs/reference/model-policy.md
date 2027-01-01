@@ -2,6 +2,24 @@
 
 [Command reference](../reference.md) · [Access and retries](../commands.md) · [Worked example](../model-policy.md)
 
+## ForecastServiceRecurrence
+
+Write · Access `operations` · Scope `tenant` · Retry `require_key`
+
+Supply `site_id`, `service_id` and its active `objective_id`. Requires current staff access to the site and incidents, plus `service_recurrence` on `local-quote` version `2`. Freezes the [next UTC day's predictions](../preventive-analysis.md) and citations, returns `forecast_id`, `forecast` and simulated usage metadata, and consumes one shared unit. An authorized exact retry returns `already_charged` and the ID without the forecast. A second key cannot replace the trial.
+
+## GetServiceRecurrenceForecast
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+Supply `forecast_id` and optionally `days` (1–31, default 1). Returns the original predictions and review state in `forecast`, the selected window’s `score` and both methods’ `comparison` over this delivery and the requested UTC days ending with that window. Checks current evidence permissions and policy. Reading after the shared ceiling is reached costs no units.
+
+## ReviewServiceRecurrence
+
+Write · Access `operations` · Scope `tenant` · Retry `require_key`
+
+Supply `forecast_id`, `expected_version`, `decision` and a visible `reason`. Choose `DISMISS` or, before a warned window, `ACCEPT` with a reviewed `link_id`, `expected_problem_version` and `expected_target_version`. After that window the same owner can record `KEEP`, `REVISE` or `STOP` with `expected_problem_version` and `evidence_reference`. Returns `forecast_id`, `state` and `version`. This records decisions without changing work, links or service configuration.
+
 ## GetLocalModelPolicy
 
 Read · Access `admin` · Scope `tenant` · Retry `read_only`
@@ -12,7 +30,7 @@ Returns `approved_models`, policy `version`, `enabled`, `settings` if selected, 
 
 Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
-Supply the current `expected_version` and a `settings` object with `model_id`, `model_version`, `evidence_types` and `usage_ceiling`. Select a listed model and exact string version, distinct article kinds and a positive unsigned question count. Returns the proposed next version, evidence and budget effect, `max_citations`, `simulated:true` and a reviewer-bound `preview_token`. `budget_scope: company_lifetime` means all readers share the allowance, with no per-reader reservation.
+Supply the current `expected_version` and a `settings` object with `model_id`, `model_version`, `evidence_types` and `usage_ceiling`. Select a listed model and exact string version, distinct eligible evidence types and a positive shared usage ceiling. Returns the proposed next version, evidence and budget effect, `max_citations`, `simulated:true` and a reviewer-bound `preview_token`. `budget_scope: company_lifetime` means all readers share the allowance, with no per-reader reservation.
 
 ## SetLocalModelPolicy
 

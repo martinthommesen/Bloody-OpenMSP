@@ -1,0 +1,134 @@
+namespace openmsp
+
+/// A case pins its opening impact revision. Later recovery, a renamed ticket
+/// or a new diagnosis must never replace the observations at that revision.
+@derive(std.Json)
+priv struct RecurrenceIncident {
+    priv case_id: str
+    priv work_item_id: str
+    priv work_version: u64
+    priv display_key: str
+    priv impact_id: str
+    priv impact_version: u64
+    priv input_id: str
+    priv input_version: u64
+    priv reported_at: u64
+    priv assessed_at: u64
+    priv observation_id: str
+    priv observed_at: u64
+}
+
+priv struct RecurrenceHistory {
+    priv candidates: u64 = 0
+    priv incidents: Vec<RecurrenceIncident> = []
+    priv unclassified: u64 = 0
+}
+
+priv fn same_recurrence(a: RecurrenceIncident,b: RecurrenceIncident) -> bool {
+    a.input_id == b.input_id && a.input_version == b.input_version
+}
+
+priv fn recurrence_service(t: Tx,scope: Doc) -> Doc fails { Fault } {
+    if !site_staff(t) { fail denied() }
+    let _ = assurance_site(t,scope,true)?
+    let service = objective_delivery(t,scope)?
+    require_service_site(t,service)?
+    service
+}
+
+priv fn recurrence_ticket(t: Tx,scope: Doc,id: str) -> Doc fails { Fault } {
+    let row = accessible_case(t,scope.require("site_id")?,id)?
+    if row.text("service_id") != scope.require("service_id")? ||
+        row.read<ServiceCaseOrigin>("origin")? != .Monitoring || row.read<ImpactStatus>("initial_impact")? != .Outage {
+        fail denied()
+    }
+    let work = linked_case_work(t,row)?
+    if work.text("tenant_id") != t.tenant || work.text("id") != row.require("work_item_id")? ||
+        !t.visible(work) || work.read<WorkKind>("kind")? != .TroubleTicket { fail denied() }
+    work
+}
+
+priv fn recurrence_opening(t: Tx,scope: Doc,row: Doc,event: Doc) -> Option<RecurrenceIncident> fails { Fault } {
+    let work = recurrence_ticket(t,scope,row.require("id")?)?
+    let impact = event.read<Doc>("impact")?
+    let reported = row.time("created_at")?
+    let proof = impact.read<ImpactProof>("proof")?
+    let recorded = event.time("created_at")?
+    if row.text("tenant_id") != t.tenant || event.text("tenant_id") != t.tenant || impact.text("tenant_id") != t.tenant ||
+        !matches(impact,scope,"site_id service_id") || impact.require("id")? != row.require("impact_id")? ||
+        impact.read<ImpactStatus>("status")? != .Outage || recorded > reported ||
+        proof.assessed_at > recorded { fail conflict("Check the incident and its original outage evidence.") }
+    if proof.causes.len() != 1 || proof.observations.len() != 1 || proof.requires_rebind ||
+        proof.service_version != scope.read<u64>("service_version")? { return .None }
+    let root = proof.causes[0]
+    let observation = proof.observations[0]
+    if root.basis != .Snapshot || root.status != .Failed || observation.signal != .Failed ||
+        observation.company_id != t.tenant || observation.node_id != root.node_id ||
+        observation.observed_at > proof.assessed_at || observation.valid_until <= proof.assessed_at { return .None }
+    require_service_links(t,service_node(t,root.node_id)?)?
+    .Some(RecurrenceIncident {
+        case_id:row.require("id")?,work_item_id:work.require("id")?,work_version:work.read<u64>("version")?,
+        display_key:work.require("display_key")?,impact_id:impact.require("id")?,impact_version:impact.read<u64>("version")?,
+        input_id:root.node_id.clone(),input_version:root.version,reported_at:reported,
+        assessed_at:proof.assessed_at,observation_id:observation.evidence_id.clone(),observed_at:observation.observed_at
+    })
+}
+
+priv struct RecurrenceWindow {
+    priv scope: Doc
+    priv from: u64
+    priv until: u64
+}
+
+priv struct RecurrenceOpening {
+    priv window: u64
+    priv row: Doc
+}
+
+/// A single history window or disjoint whole days of one delivery. Select
+/// completed windows before joining cases to immutable impact revisions.
+/// A late report becomes available when the case opens.
+priv fn recurrence_histories(t: Tx,windows: Vec<RecurrenceWindow>) -> Vec<RecurrenceHistory> fails { Fault } {
+    let histories: Vec<RecurrenceHistory> = []
+    let by_day = Map.new<u64,u64>()
+    for i in 0..windows.len() {
+        histories.push(RecurrenceHistory {})
+        let window = windows[i]
+        let day = utc_service_day(window.from)
+        while day < window.until {
+            by_day.insert(day,i)
+            day += openmsp.reliability.DAY_SECS
+        }
+    }
+    if by_day.is_empty() { return histories }
+    let openings = Map.new<str,RecurrenceOpening>()
+    t.data.visit("service_case") { row =>
+        if matches(row,windows[0].scope,"site_id service_id") && row.read<ServiceCaseOrigin>("origin")? == .Monitoring &&
+            row.read<ImpactStatus>("initial_impact")? == .Outage {
+            let at = row.time("created_at")?
+            if by_day.get(utc_service_day(at)) is .Some(i) && at >= windows[i].from && at < windows[i].until {
+                let id = row.require("impact_id")?
+                if openings.contains(id) { fail conflict("Review duplicate incidents for one outage.") }
+                if histories[i].candidates >= 256 { fail conflict("Review the service manually. More than 256 outage cases.") }
+                histories[i].candidates += 1
+                openings.insert(id,RecurrenceOpening { window:i,row:row.clone() })
+            }
+        }
+    }?
+    if openings.is_empty() { return histories }
+    let found = Set.new<str>()
+    t.data.visit("impact_event") { event =>
+        let id = event.text("impact_id")
+        if openings.get_view(id) is .Some(report) &&
+            event.child("impact").read<u64>("version")? == report.row.read<u64>("impact_version")? {
+            if !found.insert(id.clone()) { fail conflict("Review duplicate impact evidence.") }
+            let i = report.window
+            match recurrence_opening(t,windows[i].scope,report.row,event)? {
+                .Some(incident) => histories[i].incidents.push(incident)
+                .None => histories[i].unclassified += 1
+            }
+        }
+    }?
+    if found.len() != openings.len() { fail conflict("Missing original outage evidence.") }
+    histories
+}

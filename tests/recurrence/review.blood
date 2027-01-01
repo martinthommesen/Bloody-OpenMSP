@@ -1,0 +1,109 @@
+namespace openmsp
+
+priv fn recurrence_decision(row: Doc,decision: str,revision: u64 = 1) -> Doc fails { Fault } {
+    let q = field("forecast_id",row.require("id")?)
+    q.set("decision",decision)
+    q.number("expected_version",revision)
+    q.set("reason","Independent probe check at the next service review")
+    q.set("idempotency_key","decision-$decision")
+    q
+}
+
+priv fn preventive_candidate(mut t: Tx,row: Doc,title: str,owner: str = "ada") -> Doc fails { Fault } {
+    let work = investigation_item(.Problem,title)
+    work.remove("primary_resource_uri")
+    work.set("assignee_pseudonym_id",owner)
+    work.set("planned_end_at",stamp(row.num("ends_at")+3600))
+    let problem = commit_test(mut t,.CreateWorkItem,work)?.child("work_item").require("id")?
+    let incident = row.items("incidents")[0].require("work_item_id")?
+    let preview = preview_problem_link(mut t,problem,incident)?
+    let link = problem_pair(problem,incident,"suspected_cause_of")
+    link.number("expected_problem_version",preview.child("source").num("version"))
+    link.number("expected_target_version",preview.child("target").num("version"))
+    let saved = commit_test(mut t,.LinkWorkItems,link)?.read<Doc>("link")?
+    let decision = recurrence_decision(row,"ACCEPT")?
+    decision.merge(link,"expected_problem_version expected_target_version")
+    decision.set("link_id",saved.require("id")?)
+    decision
+}
+
+priv fn proposed_recurrence(mut t: Tx) -> Doc fails { Fault } {
+    let (item,q) = recurrence_setup(mut t)?
+    recurrence_incident(mut t,item)?
+    recurrence_incident(mut t,item)?
+    let _ = enable_fixture(mut t,recurrence_policy())?
+    commit_test(mut t,.ForecastServiceRecurrence,q)?.read<Doc>("forecast")?
+}
+
+test "a person confirms one hypothesis and follows up without changing either problem or the incident" {
+    let t = trial_tx()
+    let row = proposed_recurrence(mut t)?
+    let get = field("forecast_id",row.require("id")?)
+    let accept = preventive_candidate(mut t,row,"Check the controller supply")?
+    let alternative = preventive_candidate(mut t,row,"Check the sensor","lin")?
+    let work = std.json.encode(t.all("work_item"))
+    let links = std.json.encode(t.all("link"))
+    let cases = std.json.encode(t.all("service_case"))
+    assert t.all("link").len() == 2
+    assert refused_command(mut t,.ReviewServiceRecurrence,alternative,403)
+    for member in ["expected_version","expected_problem_version","expected_target_version"] {
+        let stale = accept.clone()
+        stale.number(member,88)
+        assert refused_command(mut t,.ReviewServiceRecurrence,stale,409)
+    }
+    let late = t.clone()
+    late.now = row.num("starts_at")
+    assert refused_command(mut late,.ReviewServiceRecurrence,accept,409)
+    let accepted = commit_test(mut t,.ReviewServiceRecurrence,accept)?
+    assert accepted.text("state") == "ACCEPTED" && accepted.num("version") == 2
+    assert refused_command(mut t,.ReviewServiceRecurrence,recurrence_decision(row,"DISMISS",2)?,409)
+    let report = commit_test(mut t,.GetServiceRecurrenceForecast,get)?.child("forecast")
+    let action = report.child("action")
+    assert action.text("owner") == "ada" && action.time("review_due")? == row.num("ends_at")+3600
+    assert action.text("link_id") == accept.text("link_id") && report.child("review").text("actor") == "ada"
+    let review = recurrence_decision(row,"REVISE",2)?
+    review.number("expected_problem_version",1)
+    review.set("evidence_reference","review/check-45")
+    assert refused_command(mut t,.ReviewServiceRecurrence,review,409)
+    t.now = row.num("ends_at")
+    t.who.actor = "lin"
+    assert refused_command(mut t,.ReviewServiceRecurrence,review,403)
+    t.who.actor = "ada"
+    let stale = review.clone()
+    stale.number("expected_problem_version",8)
+    assert refused_command(mut t,.ReviewServiceRecurrence,stale,409)
+    let removed = t.clone()
+    let _ = commit_test(mut removed,.UnlinkWorkItems,field("link_id",accept.require("link_id")?))?
+    assert refused_command(mut removed,.ReviewServiceRecurrence,review,409)
+    let saved = commit_test(mut t,.ReviewServiceRecurrence,review)?
+    assert saved.text("state") == "REVIEWED" && saved.num("version") == 3
+    t.data = std.json.decode<Partition>(std.json.encode(t.data))?
+    let before = std.json.encode(t.data)
+    let result = commit_test(mut t,.GetServiceRecurrenceForecast,get)?.child("forecast")
+    let follow = result.child("follow_up")
+    assert follow.text("decision") == "REVISE" && follow.text("evidence_reference") == "review/check-45"
+    assert follow.text("coverage") == "INCOMPLETE" && result.child("action").ordered() == action.ordered()
+    assert commit_test(mut t,.ReviewServiceRecurrence,accept)?.ordered() == accepted.ordered()
+    assert commit_test(mut t,.ReviewServiceRecurrence,review)?.ordered() == saved.ordered()
+    assert refused_command(mut t,.ReviewServiceRecurrence,recurrence_decision(row,"STOP",3)?,409)
+    assert std.json.encode(t.data) == before && local_units_used(t) == 1
+    assert std.json.encode(t.all("work_item")) == work && std.json.encode(t.all("link")) == links
+    assert std.json.encode(t.all("service_case")) == cases && verify_journal(t).flag("chain_intact")
+}
+
+test "dismissal records the reviewer while leaving monitoring and work unchanged" {
+    let t = trial_tx()
+    let row = proposed_recurrence(mut t)?
+    let dismiss = recurrence_decision(row,"DISMISS")?
+    let wrong = dismiss.clone()
+    wrong.set("link_id","unrelated")
+    assert refused_command(mut t,.ReviewServiceRecurrence,wrong,400)
+    let seq = t.seq()
+    let result = commit_test(mut t,.ReviewServiceRecurrence,dismiss)?
+    assert result.text("state") == "DISMISSED" && t.seq() == seq+1
+    let get = field("forecast_id",row.require("id")?)
+    let final = commit_test(mut t,.GetServiceRecurrenceForecast,get)?.child("forecast")
+    assert !final.has("action") && final.child("review").text("actor") == "ada"
+    assert t.all("link").is_empty() && local_units_used(t) == 1
+    assert refused_command(mut t,.ReviewServiceRecurrence,recurrence_decision(row,"ACCEPT",2)?,409)
+}

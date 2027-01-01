@@ -1,0 +1,147 @@
+namespace openmsp
+
+priv fn recurrence_frame(mut t: Tx,item: ResponseFixture,other: str,a: bool,b: bool) fails { Fault } {
+    t.now += 2
+    let readings: Vec<Doc> = [frame_member(t,item.monitor,"DECLARED",a)?,frame_member(t,other,"DECLARED",b)?]
+    let _ = send_frame(mut t,readings)?
+}
+
+priv fn paired_service(mut t: Tx) -> (ResponseFixture,str,Doc) fails { Fault } {
+    let site = site_fixture(mut t,"","cold-store")?
+    let monitor = map_monitor(mut t,site,"chiller")?
+    let other = map_monitor(mut t,site,"pump")?
+    let node = map_resource(mut t,site,"unit",monitor)?
+    let second = map_resource(mut t,site,"supply",other)?
+    let input = map_input(site,"cooling")
+    map_links(mut input,[node.clone(),second],2)?
+    let service = scoped_call(mut t,"RegisterServiceDelivery",input)?.read<Doc>("delivery")?
+    let item = ResponseFixture { site,monitor,node,service }
+    let _ = enroll_response(mut t,item)?
+    recurrence_frame(mut t,item,other,true,true)?
+    let _ = accept_delivery(mut t,item,true,false,[other.clone()])?
+    let q = recurrence_objective(mut t,item)?
+    (item,other,q)
+}
+
+priv fn score_day(mut t: Tx,forecast: Doc,item: ResponseFixture,other: str,repeat: bool,unrelated: bool,
+    gap: bool = false) -> Doc fails { Fault } {
+    let start = forecast.read<u64>("starts_at")?
+    for slot in 0..24 {
+        if gap && slot == 9 { continue }
+        t.now = start+slot*3600
+        let failed = slot == 4
+        recurrence_frame(mut t,item,other,!(failed && repeat),!(failed && unrelated))?
+        if failed && (repeat || unrelated) { recurrence_frame(mut t,item,other,true,true)? }
+    }
+    t.now = forecast.read<u64>("ends_at")?
+    let input = field("forecast_id",forecast.require("id")?)
+    input.number("days",2)
+    let saved = std.json.encode(t.data)
+    let report = commit_test(mut t,.GetServiceRecurrenceForecast,input)?
+    if saved != std.json.encode(t.data) || report.child("forecast").ordered() != forecast.ordered() {
+        fail conflict("Scoring modified the forecast or the store.")
+    }
+    report
+}
+
+test "the backtest counts a repeat, an unrelated outage and a missing interval separately" {
+    let t = trial_tx()
+    let (item,other,q) = paired_service(mut t)?
+    for _ in 0..2 {
+        recurrence_frame(mut t,item,other,false,true)?
+        recurrence_frame(mut t,item,other,true,true)?
+    }
+    let _ = enable_fixture(mut t,recurrence_policy())?
+    let forecast = commit_test(mut t,.ForecastServiceRecurrence,q)?.read<Doc>("forecast")?
+    assert forecast.flag("model_warning") && forecast.flag("frequency_warning")
+    for branch in ["repeat","other","quiet","missing","ambiguous"] {
+        let run = t.clone()
+        let repeat = branch == "repeat" || branch == "ambiguous"
+        let other_input = branch == "other" || branch == "ambiguous"
+        let report = score_day(mut run,forecast,item,other,repeat,other_input,branch == "missing")?
+        let score = report.child("score")
+        let comparison = report.child("comparison")
+        let metric = comparison.child("model")
+        assert score.num("expected_intervals") == 24 && comparison.num("days") == 2
+        assert comparison.num("no_forecast") == 1 && comparison.num("pending") == 0
+        assert metric.ordered() == comparison.child("frequency").ordered()
+        if branch == "missing" || branch == "ambiguous" {
+            assert score.text("status") == "INCOMPLETE" && comparison.num("incomplete") == 1
+            assert comparison.num("scored") == 0 && metric.num("false_positives") == 0 && metric.num("hits") == 0
+            if branch == "missing" { assert score.num("missing_intervals") == 1 }
+            else { assert score.num("unclassified") == 1 }
+        } else {
+            assert score.text("status") == "SCORED" && comparison.num("scored") == 1
+            if repeat {
+                let at = forecast.num("starts_at")+4*3600+2
+                assert score.num("recurrences") == 1 && metric.num("hits") == 1
+                assert score.child("first_recurrence").num("observed_at") == at
+                assert metric.num("total_warning_secs") == at-forecast.num("cutoff")
+                assert metric.num("total_warning_secs") == 71992
+            } else {
+                assert score.num("recurrences") == 0 && metric.num("false_positives") == 1
+                assert score.num("other_incidents") == (if other_input { 1u64 } else { 0u64 })
+            }
+        }
+    }
+}
+
+test "two distinct inputs produce the same outage symptom but only the frequency rule warns" {
+    let t = trial_tx()
+    let (item,other,q) = paired_service(mut t)?
+    recurrence_frame(mut t,item,other,true,false)?
+    recurrence_frame(mut t,item,other,true,true)?
+    recurrence_frame(mut t,item,other,false,true)?
+    recurrence_frame(mut t,item,other,true,true)?
+    let _ = enable_fixture(mut t,recurrence_policy())?
+    let forecast = commit_test(mut t,.ForecastServiceRecurrence,q)?.read<Doc>("forecast")?
+    assert forecast.num("matching_incidents") == 1 && !forecast.flag("model_warning") && forecast.flag("frequency_warning")
+    let citations = forecast.items("incidents")
+    assert citations.len() == 2 && citations[0].text("input_id") != citations[1].text("input_id")
+    for repeat in [true,false] {
+        let run = t.clone()
+        let report = score_day(mut run,forecast,item,other,repeat,false)?
+        let comparison = report.child("comparison")
+        assert comparison.num("scored") == 1 && comparison.num("incomplete") == 0
+        let model = comparison.child("model")
+        let frequency = comparison.child("frequency")
+        if repeat {
+            assert model.num("missed_recurrences") == 1 && frequency.num("hits") == 1
+            assert model.num("total_warning_secs") == 0 && frequency.num("total_warning_secs") == 71992
+        } else {
+            assert model.num("correct_negatives") == 1 && frequency.num("false_positives") == 1
+        }
+    }
+}
+
+test "a multi-day comparison keeps a verified quiet day, a repeat and a day without a trial distinct" {
+    let t = trial_tx()
+    let (item,q) = recurrence_setup(mut t)?
+    recurrence_incident(mut t,item)?
+    recurrence_incident(mut t,item)?
+    let _ = enable_fixture(mut t,recurrence_policy(2))?
+    let first = commit_test(mut t,.ForecastServiceRecurrence,q)?.read<Doc>("forecast")?
+    for slot in 0..24 {
+        t.now = first.num("starts_at")+slot*3600
+        response_sample(mut t,item,true)?
+    }
+    q.set("idempotency_key","next-day")
+    let second = commit_test(mut t,.ForecastServiceRecurrence,q)?.read<Doc>("forecast")?
+    assert first.num("ends_at") == second.num("starts_at")
+    for slot in 0..24 {
+        t.now = second.num("starts_at")+slot*3600
+        if slot == 4 { recurrence_incident(mut t,item)? }
+        else { response_sample(mut t,item,true)? }
+    }
+    let get = field("forecast_id",second.require("id")?)
+    get.number("days",3)
+    let pending = commit_test(mut t,.GetServiceRecurrenceForecast,get)?.child("comparison")
+    assert pending.num("pending") == 1 && pending.num("scored") == 1 && pending.num("no_forecast") == 1
+    t.now = second.num("ends_at")
+    let report = commit_test(mut t,.GetServiceRecurrenceForecast,get)?
+    let comparison = report.child("comparison")
+    assert comparison.num("scored") == 2 && comparison.num("no_forecast") == 1 && comparison.num("pending") == 0
+    assert comparison.child("model").num("hits") == 1 && comparison.child("model").num("false_positives") == 1
+    assert comparison.child("model").ordered() == comparison.child("frequency").ordered()
+    assert report.child("score").num("recurrences") == 1 && local_units_used(t) == 2
+}

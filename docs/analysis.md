@@ -22,6 +22,10 @@ For a read that must include a specific commit, pass the [common consistency fie
 
 Compare `brief.work_version` with the ticket. The `evidence_digest` identifies the returned evidence and advice, including the revisions of the selected citations. It can change when observations age, articles change or a different reader has access to other material. It is a comparison aid. It has no signing, permission or concurrency semantics. Keep the entire response inside the same access boundary as the ticket.
 
+## Investigate a possible repeat
+
+For a monitored delivery, compare its [next-day recurrence forecast](preventive-analysis.md) with a simple frequency rule. A problem manager can inspect the cited outages and confirm a separately reviewed problem link. The company must enable that simulation explicitly. The investigation above and manual problem workflow remain available with the simulation disabled.
+
 ## Verify the behavior
 
 Run `blood test tests/analysis tests/state/incident_brief.blood tests/state/incident_delivery.blood tests/state/incident_reading.blood --engine native` from the checkout root.

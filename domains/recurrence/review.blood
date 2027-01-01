@@ -1,0 +1,88 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum RecurrenceDecision { Accept, Dismiss, Keep, Revise, Stop }
+
+/// Only a human can select the existing hypothesis. The ordinary problem
+/// link command retains other explanations and owns both endpoint checks.
+priv fn preventive_action(t: Tx,row: Doc,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"forecast_id expected_version decision reason link_id expected_problem_version expected_target_version")?
+    if t.now >= row.read<u64>("starts_at")? { fail conflict("The prediction window has already started.") }
+    if !row.read<bool>("model_warning")? { fail conflict("No repeated input to investigate.") }
+    let reference = row.read<Vec<RecurrenceIncident>>("incidents")?.get(0) ?? fail conflict("Missing forecast evidence.")
+    let link = t.get("link",service_id_field(q,"link_id")?)?
+    if link.text("tenant_id") != t.tenant || link.read<WorkLinkKind>("link_kind")? != .SuspectedCauseOf ||
+        link.text("target_work_item_id") != reference.work_item_id { fail conflict("Review a hypothesis for the latest cited incident.") }
+    let problem = retained_parent(t,link.require("source_work_item_id")?)?
+    let target = retained_parent(t,reference.work_item_id)?
+    check_problem_versions(q,problem,target)?
+    if problem_link_review(t,problem,target)?.kind != .SuspectedCauseOf ||
+        problem.text("visibility") != "MSP_INTERNAL" || lifecycle(problem)?.state.terminal() ||
+        problem.time("planned_end_at")? < row.read<u64>("ends_at")? {
+        fail conflict("Choose an open internal problem with a review date after the observation window.")
+    }
+    if problem.require("assignee_pseudonym_id")? != t.who.actor { fail denied() }
+    let action = field("problem_id",problem.require("id")?)
+    action.number("problem_version",problem.read<u64>("version")?)
+    action.number("target_version",target.read<u64>("version")?)
+    action.set("owner",t.who.actor)
+    action.put("owner_role",t.who.role)
+    action.set("review_due",problem.require("planned_end_at")?)
+    action.set("link_id",link.require("id")?)
+    action
+}
+
+priv fn recurrence_follow_up(t: Tx,row: Doc,q: Doc,mut review: Doc) fails { Fault } {
+    service_input(q,"forecast_id expected_version decision reason expected_problem_version evidence_reference")?
+    if t.now < row.read<u64>("ends_at")? { fail conflict("Wait for the complete observation window.") }
+    let action = row.read<Doc>("action")?
+    if action.text("owner") != t.who.actor || action.read<Role>("owner_role")? != t.who.role { fail denied() }
+    let problem = retained_parent(t,action.require("problem_id")?)?
+    if problem.read<u64>("version")? != q.read<u64>("expected_problem_version")? ||
+        problem.text("assignee_pseudonym_id") != t.who.actor || !t.data.has("link",action.require("link_id")?) {
+        fail conflict("Review the current owner, problem revision and link.")
+    }
+    let histories = recurrence_histories(t,[held_out_window(t,row)?])?
+    let score = recurrence_score(t,row,histories[0])?
+    review.number("problem_version",problem.read<u64>("version")?)
+    review.set("evidence_reference",asset_evidence_text(q,"evidence_reference")?)
+    review.put("coverage",score.status)
+    review.number("reported_recurrences",score.recurrences)
+}
+
+priv fn review_recurrence(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let id = service_id_field(q,"forecast_id")?
+    let row = checked_forecast(t,id)?
+    service_revision(row,q)?
+    let decision = q.read<RecurrenceDecision>("decision")?
+    let review = field("decision",decision)
+    review.set("actor",t.who.actor)
+    review.put("role",t.who.role)
+    review.number("at",t.now)
+    review.set("reason",tokenize(t,decision_reason(q)?))
+    match decision {
+        .Accept | .Dismiss => {
+            if row.text("state") != "PROPOSED" { fail conflict("This forecast was already reviewed.") }
+            if decision == .Accept {
+                row.put("action",preventive_action(t,row,q)?)
+                row.set("state","ACCEPTED")
+            } else {
+                service_input(q,"forecast_id expected_version decision reason")?
+                row.set("state","DISMISSED")
+            }
+            row.put("review",review)
+        }
+        .Keep | .Revise | .Stop => {
+            if row.text("state") != "ACCEPTED" { fail conflict("Review an accepted action once.") }
+            recurrence_follow_up(t,row,q,mut review)?
+            row.put("follow_up",review)
+            row.set("state","REVIEWED")
+        }
+    }
+    checked_next_change(t,row.read<u64>("version")?)?
+    let saved = t.save("recurrence_forecast",id,row)
+    let result = saved.only("version state")
+    result.set("forecast_id",id)
+    result
+}
