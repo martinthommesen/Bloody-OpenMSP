@@ -2,7 +2,7 @@
 
 This [local comparison](https://github.com/martinthommesen/Bloody-OpenMSP/issues/627) varies stored data at fixed foreground concurrency. One requester opens the queue, reads the same ticket and posts one public reply. Then a worker delivers one pending event. Each journey starts from a fresh copy of an encrypted v25 store. No customer files, configured installation, network service or live peer are needed.
 
-It uses the queue, detail and comment routes from the [loopback workload](../incident-latency.md), but holds the requester’s visible data fixed and adds a worker. The loopback operators also read a sign-in directory on queue and reply; this requester does not. Do not compare the active-time rates here with the arrival rates there.
+It uses the queue, detail and comment routes from the [loopback workload](../incident-latency.md), but holds the requester’s visible data fixed and adds a worker. On this build, the loopback operators also read a sign-in directory on queue and reply; this requester does not. Do not compare the active-time rates here with the arrival rates there.
 
 [See the three Linux runs](incident-growth-results.md) for the first measured slowdown, stage costs, sizing recommendation, historical v24 comparison and unavailable PostgreSQL operations.
 
