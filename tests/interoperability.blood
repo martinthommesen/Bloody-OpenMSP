@@ -1,0 +1,143 @@
+namespace openmsp
+
+priv fn carrier_service(s: Server) -> ResponseFixture
+    needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let t = trial_tx()
+    t.secret = s.secret.clone()
+    let site = site_fixture(mut t,"","oslo")?
+    let monitor = map_monitor(mut t,site,"carrier")?
+    let node = map_resource(mut t,site,"uplink",monitor)?
+    let service = map_branch(mut t,site,"branch-network",node)?
+    let item = ResponseFixture { site,monitor,node,service }
+    let _ = enroll_response(mut t,item)?
+    response_sample(mut t,item,true)?
+    let _ = accept_delivery(mut t,item,true,false)?
+    let settings = action_configuration(item)
+    let policy = settings.child("policy")
+    policy.toggle("publish_notices",false)
+    settings.put("policy",policy)
+    let _ = apply_reviewed_policy(mut t,settings)?
+    save_office_company(s,t)?
+    item
+}
+
+priv fn carrier_event(s: Server,item: ResponseFixture) -> Doc
+    needs { http.App,std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts } fails { Fault,std.Malformed,std.json.Bad } {
+    let event = field("monitor_id",item.monitor)
+    event.number("expected_version",1)
+    event.number("observed_at",wall_seconds())
+    event.put("values",field("ready",field("value",0u64)))
+    let path = "/rpc/RecordMonitorSnapshot"
+    assert order_storage(s)?.all("service_case").is_empty()
+    let before = inspect_store(s.path,s.secret,"")?
+    assert http.call_req(http.TestReq.post(path).json(event)).status == 401
+    let _ = exchange(http.TestReq.post(path).json(event),403,"other-source")
+    assert inspect_store(s.path,s.secret,"")? == before
+    let first = exchange(http.TestReq.post(path).json(event),200,"carrier").json<Doc>()?
+    assert first.num("samples") == 1 && first.num("raised") == 1 && !first.flag("duplicate")
+    let stored = inspect_store(s.path,s.secret,"")?
+    let repeat = exchange(http.TestReq.post(path).json(event),200,"carrier").json<Doc>()?
+    assert repeat.flag("duplicate") && repeat.num("samples") == 0
+    assert inspect_store(s.path,s.secret,"")? == stored
+    let data = order_storage(s)?
+    let cases = data.all("service_case")
+    assert cases.len() == 1 && data.all("service_impact").len() == 1 && data.all("work_item").len() == 1
+    let row = cases[0]
+    assert row.text("tenant_id") == "acme" && row.text("site_id") == item.site && row.text("service_id") == item.service.text("id")
+    assert row.text("initial_impact") == "OUTAGE" && data.all("service_notice").is_empty()
+    let incident = data.get("work_item",row.require("work_item_id")?)?
+    assert incident.text("service_case_id") == row.require("id")? && incident.text("visibility") == "MSP_INTERNAL"
+    row.clone()
+}
+
+priv fn record_carrier_update(s: Server,id: str,reference: str) -> DeskReceipt
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts } fails { Fault } {
+    let target = desk_targets()[0].clone()
+    assert target.peer == "fixture-desk/1.0.0" && target.connector_version == "1.0.0"
+    assert target.destination == "offline://desk/updates" && target.transport == "in_process"
+    let proof = order_actor(s,.Admin,"coordinator",.QualifySandboxConnector,desk_trial_qualify(target))?
+    let install = desk_trial_install(target,proof.child("qualification").require("evidence_id")?,0)
+    let _ = order_actor(s,.Admin,"coordinator",.InstallSandboxConnector,install)?
+    let update = DeskUpdate {
+        case_id:id.clone(),request_id:reference.clone(),note:"Service interruption under investigation."
+    }
+    let queue = desk_trial_command("queue-carrier",1)
+    queue.put("target",target)
+    queue.put("update",update)
+    let _ = order_actor(s,.Admin,"coordinator",.QueueSandboxUpdate,queue)?
+    let send = desk_trial_command("send-carrier",2)
+    send.put("target",target)
+    send.set("request_id",reference)
+    send.put("simulation",DeskSimulation.LostAck)
+    let lost = order_actor(s,.Admin,"coordinator",.DispatchSandboxUpdate,send)?
+    assert lost.child("binding").text("status") == "uncertain"
+    let uncertain = inspect_store(s.path,s.secret,"")?
+    assert order_actor(s,.Admin,"coordinator",.DispatchSandboxUpdate,send)?.ordered() == lost.ordered()
+    assert inspect_store(s.path,s.secret,"")? == uncertain
+    let lookup = desk_trial_command("reconcile-carrier",3)
+    lookup.set("request_id",reference)
+    let result = order_actor(s,.Admin,"coordinator",.ReconcileSandboxUpdate,lookup)?
+    assert result.child("binding").text("status") == "applied"
+    DeskReceipt { target,update }
+}
+
+test "an authenticated carrier outage opens one scoped case and a revoked responder cannot repeat its review" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("carrier-case")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000006000000000)
+            let s = transport_fixture(dir.join("trial.db")?)?
+            let item = carrier_service(s)?
+            let _ = test_owner(s,.CreateTenant,parse(r#"{"slug":"west","display_name":"West"}"#)?)?
+            s.keys.insert("admin",Principal { actor:"coordinator",tenant:"acme",role:.Admin })
+            s.keys.insert("carrier",Principal { actor:"source-1",tenant:"acme",role:.Worker })
+            s.keys.insert("other-source",Principal { actor:"source-2",tenant:"acme",role:.Worker })
+            let code = synthetic_code()?
+            let unused = synthetic_code()?
+            let facts = identity_facts(wall_seconds())
+            let codes: Vec<OfflineAssertion> = [provider_assertion(code,facts),provider_assertion(unused,facts)]
+            s.identity_codes = offline_assertions(std.json.encode(codes),true)?
+            provide { Web(s) } {
+                let admin = office_login("admin")?
+                enroll_workspace_responder(admin)?
+                let responder = form_cookie(office_post("",sign_in_form(code),"/login"))?
+                let row = carrier_event(s,item)?
+                let id = row.require("id")?
+                let impact = row.require("impact_id")?
+                let case_url = "$CASES_URL&site=${item.site}&id=$id"
+                let page = visit(case_url,responder).body_text()?
+                assert page.contains("Service outage") && page.contains("branch-network")
+                assert page.contains("Verified by desk-id") && page.contains("MFA: security key")
+                assert visit(case_url.replace("tenant=acme","tenant=west"),responder).status == 403
+                let detail = visit("$IMPACT_URL&tab=detail&id=$impact",responder).body_text()?
+                assert detail.contains(id) && detail.contains(item.node.text("id"))
+                let fields = office_form(detail,"review_impact")?
+                let review = "$fields&decision=INVESTIGATING&reason=Carrier+signal+lost&evidence_reference=carrier-1"
+                assert office_post(responder,review,IMPACT_ROUTE).status == 303
+                let saved = inspect_store(s.path,s.secret,"")?
+                assert office_post(responder,review,IMPACT_ROUTE).status == 303
+                assert inspect_store(s.path,s.secret,"")? == saved
+                let view = order_actor(s,.Admin,"coordinator",.GetServiceImpact,field("impact_id",impact))?
+                assert view.child("action").text("case_id") == id
+                let decision = view.child("impact").child("review")
+                assert decision.text("reviewed_by") == "responder" && decision.text("decision") == "INVESTIGATING"
+                assert decision.text("evidence_reference") == "carrier-1"
+                let expected = record_carrier_update(s,id,decision.require("evidence_reference")?)?
+                let form = signed_controls_for(visit(SIGN_IN_POLICY_PAGE,admin).body_text()?,"review_company_access")?
+                assert office_post(admin,"$form&decision=REVOKE&reason=Rotation+ended&confirm=on").status == 303
+                let revoked = inspect_store(s.path,s.secret,"")?
+                assert office_post(responder,review,IMPACT_ROUTE).status == 403
+                assert !visit(case_url,responder).body_text()?.contains("branch-network")
+                assert office_post("",sign_in_form(unused),"/login").status == 401
+                assert inspect_store(s.path,s.secret,"")? == revoked
+                let data = order_storage(s)?
+                let receipts = data.all("desk_receipt")
+                assert receipts.len() == 1 && receipts[0].num("version") == 1
+                assert receipts[0].read<DeskReceipt>("receipt")? == expected
+                assert data.all("service_notice").is_empty() && data.all("delivery").is_empty()
+                assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+            }
+        }
+    }
+}

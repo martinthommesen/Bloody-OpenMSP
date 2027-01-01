@@ -73,7 +73,7 @@ export OPENMSP_KEYS="{\"$TOKEN\":{\"actor\":\"ada\",\"role\":\"admin\",\"tenant\
 
 Run `./openmsp serve 3000` in the same terminal. Enter the key in the [local sign-in form](http://127.0.0.1:3000/) and find `INC-1`. API clients can POST `{}` to `/rpc/ListWorkItems` with `Authorization: Bearer <token>`. Use the exact loopback address shown by the server. [Check sign-in and browser settings](docs/workspace.md#retry-a-private-sign-in) if the page returns to sign-in. Stop the server with Ctrl+C. Closing the shell clears its variables and leaves the disposable database on disk.
 
-Read the [work lifecycle guide](docs/work.md) for status changes, holds and reopening, or [process an order](docs/orders.md). [Reconcile usage](docs/usage.md) for a current or closed UTC month. [Find a command by task](docs/reference.md) or [inspect the registry](docs/commands.md) with `./openmsp methods --json`. To make a change, [trace the ticket and its retry](docs/commands.md#trace-a-request) from the route to the database, then run the focused tests. See [verification](docs/verification.md) for state models, full checks and counterexamples.
+Read the [work lifecycle guide](docs/work.md) for status changes, holds and reopening, [record an operational decision](docs/operational-reviews.md) or [process an order](docs/orders.md). [Reconcile usage](docs/usage.md) for a current or closed UTC month. [Find a command by task](docs/reference.md) or [inspect the registry](docs/commands.md) with `./openmsp methods --json`. To make a change, [trace the ticket and its retry](docs/commands.md#trace-a-request) from the route to the database, then run the focused tests. See [verification](docs/verification.md) for state models, full checks and counterexamples.
 
 ## Run background work
 
@@ -86,3 +86,5 @@ Read the [work lifecycle guide](docs/work.md) for status changes, holds and reop
 Use the [mutual TLS guide](docs/transport.md) to provision a gateway and client. The remote path requires ML-KEM-1024, ML-DSA-87 and AES-256-GCM. Use `./openmsp request client.json ListWorkItems` with `OPENMSP_TOKEN` on a provisioned client. Keep the local HTTP listener on trusted loopback.
 
 See the [service integration guide](docs/protocols.md) for SCIM 2.0 provisioning, CloudEvents alarm ingestion and TM Forum API projections.
+
+[Check the four connections](docs/interoperability.md) before planning a trial. Trace a synthetic carrier outage through Chrome to one simulated desk update and see which real installations remain untested.

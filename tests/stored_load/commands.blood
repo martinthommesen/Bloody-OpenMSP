@@ -1,0 +1,203 @@
+namespace openmsp
+
+priv struct LoadIntent {
+    priv id: u64
+    priv company: u64
+    priv who: Principal
+    priv op: Operation
+    priv input: Doc
+}
+
+priv fn load_intent(id: u64,single_target: bool,purchases: Vec<Doc>) -> LoadIntent {
+    let lane = id%10
+    let company = if lane == 8 { 4u64 } else if single_target { 0u64 } else { (lane+id/10)%4 }
+    let tenant = load_tenant(company)
+    let who = incident_person(tenant)
+    let (op,input) = match lane {
+        0 | 1 => {
+            let q = note_request("run-42-$tenant-$id")
+            q.set("idempotency_key","reply-$id")
+            (Operation.AppendTimelineEntry,q)
+        }
+        2 => (Operation.ListAssets,field("serial","stock-$company-0-0"))
+        3 => {
+            let q = field("root_sid_uri",load_uri(company,0,76))
+            q.number("max_depth",1)
+            (Operation.GetServiceSubgraph,q)
+        }
+        4 => (Operation.GetBlastRadius,field<Vec<str>>("target_sid_uris",[load_uri(company,0,50)]))
+        5 => (Operation.ListNodeAssertions,field("subject_uri",load_uri(company,0,0)))
+        6 => (Operation.GetAssetPurchase,purchases[company].clone())
+        7 | 8 => (Operation.GetWorkItem,field("id_or_display_key","INC-1"))
+        _ => {
+            who = load_provider()
+            (Operation.ListAuthorizedTenants,Doc {})
+        }
+    }
+    LoadIntent { id,company,who,op,input }
+}
+
+priv fn load_expected(intent: LoadIntent,reply: Doc) -> bool {
+    let company = intent.company
+    let tenant = intent.who.tenant
+    match intent.op {
+        .AppendTimelineEntry => {
+            let entry = reply.child("entry")
+            entry.text("author_pseudonym_id") == intent.who.actor && entry.text("tenant_id") == tenant &&
+                entry.text("body_tokenized_md") == intent.input.text("body_md") && !entry.text("id").is_empty()
+        }
+        .ListAssets => {
+            let assets = reply.items("assets")
+            assets.len() == 1 && assets[0].text("tenant_id") == tenant &&
+                assets[0].text("serial") == intent.input.text("serial")
+        }
+        .GetServiceSubgraph => {
+            let targets = Set.new<str>()
+            for edge in move reply.items("edges") {
+                if edge.text("source_uri") != load_uri(company,0,76) || edge.text("predicate") != "DEPENDS_ON" ||
+                    !targets.insert(edge.text("target_uri")) { return false }
+            }
+            for i in 50..60 { if !targets.remove(load_uri(company,0,i)) { return false } }
+            targets.is_empty() && reply.items("nodes").len() == 11
+        }
+        .GetBlastRadius => {
+            let expected = Map.new<str,u64>()
+            expected.insert(load_uri(company,0,76),1)
+            for node in 77..80 { expected.insert(load_uri(company,0,node),3) }
+            for item in move reply.items("authorized_impacted_services") {
+                let hops = expected.remove(item.text("cfs_uri")) ?? return false
+                if item.text("tenant_id") != tenant || (item.read<u64>("min_hop_distance") ?? 0) != hops ||
+                    (item.read<bool>("has_stale_topology_hop") ?? true) { return false }
+            }
+            expected.is_empty()
+        }
+        .ListNodeAssertions => {
+            let rows = reply.items("assertions")
+            for row in rows { if row.text("subject_uri") != load_uri(company,0,0) { return false } }
+            rows.len() == 2
+        }
+        .GetAssetPurchase => {
+            let order = reply.child("purchase")
+            order.text("tenant_id") == tenant && order.text("id") == intent.input.text("purchase_id") &&
+                order.num("amount_minor") == 240000 && order.text("currency") == "NOK"
+        }
+        .GetWorkItem => {
+            let work = reply.child("work_item")
+            work.text("tenant_id") == tenant && work.text("title") == "Sensor outage $tenant"
+        }
+        .ListAuthorizedTenants => {
+            let rows = reply.items("tenants")
+            for i in 0..rows.len() { if rows[i].text("id") != load_tenant(i) { return false } }
+            rows.len() == load_shape(.Pilot).companies
+        }
+        _ => false
+    }
+}
+
+priv fn load_orders(s: Server,tier: LoadTier) -> Vec<Doc> needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let purchases: Vec<Doc> = []
+    for company in 0..load_shape(tier).companies {
+        let q = field("serial","stock-$company-0-0")
+        let assets = run_command(s.path,s.secret,incident_person(load_tenant(company)),.ListAssets,q)?.items("assets")
+        if assets.len() != 1 { fail conflict("missing purchase") }
+        purchases.push(assets[0].only("purchase_id site_id"))
+    }
+    purchases
+}
+
+test "stored impact requires the exact direct and indirect services once each" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("stored-impact")?
+        defer dir.close_quiet()
+        let s = load_fixture(dir.join("impact.db")?,.Pilot)?
+        let before = inspect_store(s.path,s.secret,"")?
+        let intent = load_intent(4,false,[])
+        let reply = run_command(s.path,s.secret,intent.who,intent.op,intent.input)?
+        let services = reply.read<Vec<Doc>>("authorized_impacted_services")?
+        assert services.len() == 4 && load_expected(intent,reply)
+        services.reverse()
+        reply.put("authorized_impacted_services",services)
+        assert load_expected(intent,reply)
+        let extra = services[0].clone()
+        extra.set("cfs_uri",load_uri(0,0,75))
+        for item in [extra,services[0].clone()] {
+            let changed = services.clone()
+            changed.push(item.clone())
+            let invalid = reply.clone()
+            invalid.put("authorized_impacted_services",changed)
+            assert !load_expected(intent,invalid)
+        }
+        let foreign = services[1].clone()
+        foreign.set("tenant_id",load_tenant(1))
+        let distant = services[1].clone()
+        distant.number("min_hop_distance",2)
+        let stale = services[1].clone()
+        stale.toggle("has_stale_topology_hop",true)
+        for replacement in [services[0].clone(),foreign,distant,stale] {
+            let changed = services.clone()
+            changed[1] = replacement.clone()
+            reply.put("authorized_impacted_services",changed)
+            assert !load_expected(intent,reply)
+        }
+        let _ = services.pop()?
+        reply.put("authorized_impacted_services",services)
+        assert !load_expected(intent,reply)
+        assert inspect_store(s.path,s.secret,"")? == before
+    }
+}
+
+priv fn load_attempt(s: Server,intent: LoadIntent,mut sample: LoadSample,reads: std.sync.Atomic<u64>,
+    sleeps: std.sync.Atomic<u64>,wait: std.sync.Atomic<u64>) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    provide { LoadBackoff(sleeps,wait),LoadReads(reads) } {
+        let first = run_command(s.path,s.secret,intent.who,intent.op,intent.input)?
+        if intent.id != 0 { return first }
+        sample.retries = 1
+        run_command(s.path,s.secret,intent.who,intent.op,intent.input)?
+    }
+}
+
+priv fn load_execute(s: Server,intent: LoadIntent,due: u64) -> LoadSample needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    let sample = LoadSample { id:intent.id,tenant:intent.who.tenant.clone(),operation:intent.op.wire(),due,
+        started:0,ended:0,result:.UnknownAdmission }
+    let reads = std.sync.Atomic.new(0u64)
+    let sleeps = std.sync.Atomic.new(0u64)
+    let wait = std.sync.Atomic.new(0u64)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= due { break }
+        std.sys.Clock.sleep(std.time.nanos(due-now))
+    }
+    let written = load_written()
+    let cpu = incident_thread_cpu()
+    let bytes = std.perf.heap_bytes()
+    sample.started = std.sys.Clock.now()
+    let answer = try load_attempt(s,intent,mut sample,reads,sleeps,wait)
+    sample.ended = std.sys.Clock.now()
+    sample.allocated = std.perf.heap_bytes()-bytes
+    let end_cpu = incident_thread_cpu()
+    if cpu > 0 && end_cpu >= cpu { sample.cpu_ns = .Some(end_cpu-cpu) }
+    sample.read_bytes = reads.load(.Relaxed)
+    if written is .Some(before) && load_written() is .Some(after) && after >= before {
+        sample.written_bytes = .Some(after-before)
+    }
+    sample.waits = sleeps.load(.Relaxed)
+    sample.wait_ns = wait.load(.Relaxed)
+    match answer {
+        .Ok(reply) => {
+            if load_expected(intent,reply) {
+                sample.result = .Verified
+                if intent.op == .AppendTimelineEntry { sample.entry = reply.child("entry").text("id") }
+            } else {
+                sample.result = .Failed
+                sample.error = "incorrect_reply"
+            }
+        }
+        .Err(f) => {
+            sample.error = f.code.clone()
+            if sample.retries > 0 { sample.result = .Unresolved }
+            else if f.status < 500 || f.code == "store_busy" { sample.result = .Refused }
+        }
+    }
+    sample
+}
