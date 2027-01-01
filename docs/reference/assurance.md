@@ -16,6 +16,14 @@ Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
 Supply `site_id` and `service_id`. Returns `settings`, including the pinned support team, site approvals, dependency revisions and response version. A missing record means no policy has been saved.
 
+## CompareServiceActionPolicies
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Supply `tenant_id`, `started_at`, exclusive `ends_at`, `interval_secs`, one to eight distinct `deliveries` (`site_id`, `service_id`), `proposal` and `rates`. Choose whole intervals in an ended window of up to seven days, at most 64 delivery assessments. An empty `proposal` compares current rules with themselves; otherwise change one [policy field or unknown-site rule](../response-comparison.md). Supply an uppercase three-letter `rates.currency` and optional nonnegative integer `case_minor`, `notice_minor`, `approval_minor`.
+
+Returns `report` with policy revisions, evidence, decisions, `changed_deliveries`, `differences` and `comparison_id`. For review or JSON export repeat with `expected_comparison` set to that ID. The command checks present access, reconstructs both runs and refuses a mismatch with 409. No saved snapshot, automatic action, activation or review token.
+
 ## ListServiceActions
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
