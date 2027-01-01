@@ -10,6 +10,12 @@ Read · Access `owner` · Scope `directory` · Retry `read_only`
 
 Provide `manifest` with a native `schema` object and optional `source_ref`. Returns the normalized `manifest` and `manifest_sha256` without creating a revision. Review [the admitted schema and expression subset](../blueprint-releases.md#write-a-manifest).
 
+## SimulateBlueprintWorkflow
+
+Read · Access `owner` · Scope `directory` · Retry `read_only`
+
+Supply a [workflow manifest](../service-workflows.md), its `expected_manifest_sha256`, a typed `example` object and `scenario` (`APPROVED`, `REFUSED`, `TIMEOUT` or `FULFILLMENT_FAILED`). Returns visited `steps`, `outcome`, `scenario`, `example`, `manifest_sha256` and `live_effects: false`. A digest mismatch returns 409. The simulation never calls a provisioner.
+
 ## PlanBlueprintRelease
 
 Read · Access `owner` · Scope `directory` · Retry `read_only`
