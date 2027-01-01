@@ -42,7 +42,7 @@ In Bash, start in the checkout root with a fresh shell. On Windows, follow the [
 
 **Existing installation?** Use the [matching build](docs/store-formats.md#check-an-existing-installation) with the original absolute `OPENMSP_DB` filename and `OPENMSP_SECRET`. If the file is missing, check the mount and path before resuming traffic. Never initialize a replacement to clear a failed check.
 
-This build uses **v25**. There is no migration from v24. Keep the v24 database and executable together and protect its key separately. To try v25, use a new path and key as shown below.
+This build uses **v25** with [indexed execution traces](docs/architecture.md#execution-trace-records). There is no migration from v24 or from earlier v25 layouts. Keep the original database and matching executable together and protect the key separately. To try this build, use a new path and key as shown below.
 
 ```sh
 set -e

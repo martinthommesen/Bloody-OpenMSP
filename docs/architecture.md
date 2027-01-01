@@ -70,6 +70,14 @@ A retry can return the original result even after the record changes. Restore th
 
 Retained [receipts](../kernel/receipts.blood) use [receipt pages](../adapters/database/receipts.blood) that grow as needed with no eviction. The authenticated partition checks each required page against its stored [revision](../kernel/receipt_pages.blood); a missing, stale or misplaced page fails before domain work, while unrelated pages remain unchecked until accessed. Restoring an older snapshot rolls back both records and checks. Keep an independent trusted backup and compare the audit head before resuming external work.
 
+## Execution trace records
+
+The active company row holds [per-execution balances](../kernel/trace_index.blood), one reference per nonempty trace and token totals by UTC month. The [local adapter](../adapters/database/traces.blood) stores the ordered index for each execution and its immutable frames separately in `trace_records`. Each reference pins a SQLite integer key, sealed content digest and revision. Record envelopes authenticate the tenant, schema, collection, logical key and revision. The provider directory uses a distinct record context so a reader expecting inline traces cannot silently discard the index. Use a [fresh store](store-formats.md) for this layout.
+
+An append checks canonical frame identity, sequence, the [two allowances](reference/automation.md#appendagenttraceframes) and affected monthly counters before saving any frame. New rows, the replacement index, balances, journal and retry receipt commit together. A [page read](reference/automation.md#streamagenttrace) authorizes the caller and linked work in the same snapshot, opens only that execution's bounded index and seeks only the selected frame bodies. It still reads the active directory, tenant and journal tail. The amount of active state depends on the company, not just the page size.
+
+Complete-history operations open all referenced bodies and reconstruct insertion order from the journal. Billing recomputes the requested month from the recorded frames. `verify-store` checks every monthly balance, rebuilds the execution indexes and charges, checks the live rows against history and accounts for every physical trace record. A successful page read does not check unselected bodies. Restore the complete snapshot, never an index or frame in isolation.
+
 ## Trade-offs
 
 - **Capacity.** The local deployment serializes writes. Time and memory depend on the live records and the size of any selected receipt page. Commands requiring all history also grow with the journal. Replaying an unchanged receipt avoids a second encryption and write. Keep the database private to one installation.
