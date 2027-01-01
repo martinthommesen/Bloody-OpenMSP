@@ -23,7 +23,9 @@ The embedded comparison answers whether one small host needs a database daemon f
 
 ## Rehearse database failover
 
-Use a trusted Linux x86-64 checkout and the [staged runner build](record-linux.md#exercise-the-private-database), including both locked package fetches, the exported private `BLOOD_PKG_CACHE` and two sealed installations. The `standby` selector additionally requires each installation's own `pg_basebackup` and reserves `openmsp_replica` for replication, not the OS account. Substitute the absolute binary directories. Run serially after other tests in that checkout finish.
+Use a trusted Linux x86-64 checkout and the [staged runner build](record-linux.md#exercise-the-private-database), including both locked package fetches, the exported private `BLOOD_PKG_CACHE` and two sealed installations. The `standby` selector additionally requires each installation's own `pg_basebackup`. Substitute the absolute binary directories. Run serially after other tests in that checkout finish.
+
+Only `standby` reserves `openmsp_replica` for replication. If you pass it as the OS username, `pgcheck` explains the conflict and exits 2 before creating either private directory. Run the trial under a different unprivileged account and pass that account's actual name. Other modes keep their existing account checks.
 
 ```sh
 for bin in /opt/pgsql17/bin /opt/pgsql18/bin; do
@@ -41,6 +43,8 @@ done
 
 Require exit 0, `STANDBY sync=flush lag=observed primary=immediate` with both times, and `PostgreSQL standby trial passed.` with exactly one uncached, executed and passing case in **each** phase. An offline test alone cannot produce this evidence. Each native stage has 480 seconds, the exercise 1,140 seconds. Allow time for **both** owned servers to stop. On uncertainty, [preserve both paths](postgres-runner.md#if-the-runner-is-interrupted); never point the runner at either one.
 
+If startup fails, check stderr for the failed stage. The runner identifies initialization, primary spawn or follower spawn without forwarding child output. A follower spawn failure still requires the primary to stop before cleanup.
+
 Check the command guard independently from the checkout root:
 
 ```sh
@@ -49,7 +53,7 @@ blood test guide-setup/postgres_standby_model.blood --engine native
 cd ../..
 ```
 
-The [promotion model](../../.agents/skills/guide-setup/postgres_standby_model.blood) requires exhaustive `Proved`, 256 states and 2,048 edges. It varies confirmed stop, recovery, pause, receipt and replay position, path, expected digest presence and inventory match. It checks whether a promotion command can be constructed, not PostgreSQL, actual process death or replication.
+The [promotion model](../../.agents/skills/guide-setup/postgres_standby_model.blood) requires exhaustive `Proved`, 256 states and 2,048 edges. It varies confirmed stop, recovery, pause, receipt and replay position, path, expected digest presence and inventory match. It checks whether a promotion command can be constructed. Separate offline controls exercise the account refusal and startup diagnostics with simulated files and processes. Actual process shutdown and replication require the full trial.
 
 ## Local results
 
