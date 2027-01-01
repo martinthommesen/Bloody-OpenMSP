@@ -56,7 +56,7 @@ The second command should run and pass one test. If it fails, save the command a
 
 | If the change affects | Start here | Check |
 | --- | --- | --- |
-| A command, its permissions or a retry | [Trace a request](docs/commands.md#trace-a-request) and [follow the transaction](docs/architecture.md#from-caller-to-commit) | The original caller, another company, an exact retry and a conflicting edit |
+| A command, its permissions or a retry | [Trace a request](docs/commands.md#trace-a-request), [extend a reviewed command](docs/commands.md#extend-a-reviewed-command) and [follow the transaction](docs/architecture.md#from-caller-to-commit) | The original caller, another company, an exact retry and a conflicting edit |
 | A form or screen | [Workspace components](workspace/components/README.md) | Which controls appear and what the server permits on submit |
 | A guide or contributor tool | [Guide checks](docs/development.md#verify-a-guide) and [the contributor package](.agents/skills/package.blood) | For external content, [obtain approval and isolate execution](#review-external-changes-safely) before testing the example from the specified directory |
 

@@ -102,3 +102,19 @@ blood test tests/work.blood
 ```
 
 Do not add `--engine native` to `tests/work.blood`: its generated priority test needs the VM, so Blood refuses that selection. Let the plain test run choose engines, or run the native [workspace model](../tests/state/workspace.blood) directly. The [verification guide](verification.md) lists focused selections; the [reference check](../tests/state/reference.blood) compares command metadata with the registry.
+
+## Extend a reviewed command
+
+Consider `include_impairment` in [service action policies](reference/assurance.md#setserviceactionpolicy). An owner wants a confirmed performance problem to open a case or send a notice. An outage already qualifies. A missing checkbox should leave impairment handling off.
+
+1. **Declare the input once.** In [ServiceActionPolicy](../domains/assurance/policy.blood), `priv include_impairment: bool = false` gives an omitted member its meaning. The derived JSON decoder accepts both Booleans and rejects null, strings and unknown fields. `validate_action_policy` owns the duty, action and priority rules. [The decision](../domains/assurance/decision.blood) passes the decoded Boolean to `response_gate`.
+2. **Check the outer request.** [Command authorization](../application/authorization.blood) owns scope, access and shared controls. In the domain, `action_policy_request` checks exact site and service identifiers, the current policy revision and a visible reason. Use [Doc.read](../kernel/document.blood) for required fields and `optional` when absence has a separate meaning. `expected_version: 0` explicitly selects a new policy. Missing or ill-typed revisions fail with 400; a well-formed stale revision fails with 409. Keep `num`, `text` and `flag` for presentation defaults.
+3. **Separate enabling from disabling.** An enabled request carries a complete policy, current monitoring and sign-off revisions and a basis derived from the signed service inputs. `enabled: false` requires an existing enabled policy and excludes all three enable-only request fields, even if null. The staged writer takes only `ActionPolicyRequest`.
+4. **Share review and confirmation.** [Review setup](../domains/assurance/setup.blood) stages the proposal in a private transaction copy. Preview returns the review and a token. Confirmation rebuilds the request against current state and compares the token before accepting the copy. The [receipt](architecture.md#retry-receipts) still binds the original submitted fields. Use the same body on an exact retry, even when omission and an explicit default would produce the same review.
+5. **Translate form values at the edge.** RPC and the CLI pass JSON through the same command. A [workspace checkbox](../workspace/impacts/settings.blood) sends `on` when checked and no member otherwise. Map that representation into the typed policy and carry it through the [confirmation form](../workspace/components/impacts/confirmation.blood). Keep the decision rule in the domain.
+
+For a new field, extend the [conformance cases](../tests/assurance/policy_input.blood). Pass the preview and submit operations, a candidate, a valid correction and the expected status to `reviewed_input_case`. The helper uses a real token, compares both refusals with the original partition and directory, commits the correction with the rejected key and checks exact replay. Compare the resulting business effect separately.
+
+```sh
+blood test tests/assurance/policy_input.blood tests/state/assurance/policy_input.blood tests/workspace/impacts/settings.blood --engine native
+```
