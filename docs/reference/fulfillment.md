@@ -56,7 +56,7 @@ Supply `blueprint_id` as an exact revision ID or key. Owners, administrators and
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Read a page of `blueprints`, optionally filtered by `kind`. For clients and requesters the page contains only current effective offerings. Owners, administrators and operators see the original definitions, including drafts and deprecated editions. Use `ResolveEffectiveCatalog` for a list of offers under the reader’s current role.
+Read a page of `blueprints`, optionally filtered by `kind` and the boolean `has_workflow_graph`. Set it to `true` for graph-bearing definitions, `false` for definitions without a graph, or omit it for both. Filters apply before counting and paging. For clients and requesters the page contains only current effective offerings. Owners, administrators and operators see the original definitions, including drafts and deprecated editions. Use `ResolveEffectiveCatalog` for a list of offers under the reader’s current role.
 
 ## ResolveEffectiveCatalog
 

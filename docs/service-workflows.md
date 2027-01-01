@@ -24,6 +24,8 @@ An owner can rehearse one request before deciding whether to save its blueprint.
 
 Use the [release commands](blueprint-releases.md#command-contracts) with `owner_tenant_id` inside the manifest or export lookup. `workflow_graph` is optional and absent for ordinary blueprints. Version **1** requires `kind: RUNBOOK_WORKFLOW`, `max_autonomy_tier: DISABLED`, no live binding, layout sections or rules, and `entry: check`. `version` inside the graph is independent of the blueprint's major/minor pair. Both views use the same [validation](../domains/blueprints/workflow.blood).
 
+Use visible, single-line labels, instructions and comparison strings without control characters. Spaces in a comparison string count, including leading and trailing spaces. Enter `true` or `false` for a boolean condition and its example. Only a published workflow can be deprecated. To list just these workflows, pass `kind: RUNBOOK_WORKFLOW` and `has_workflow_graph: true` to [ListBlueprints](reference/fulfillment.md#listblueprints).
+
 | Ordered step ID | Required meaning |
 | --- | --- |
 | `check` | Equality against the sole required field of a closed schema. Use `string`, `boolean` (`true`/`false`), `integer` or `number`. The scalar `equals` and example must be typed. Exact catalog numbers are compared without floating-point conversion. A match requires approval. |
