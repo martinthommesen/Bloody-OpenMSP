@@ -12,7 +12,13 @@ DROP POLICY revise_records ON work.records;
 ALTER POLICY revise_records ON work.records
     USING (tenant = current_setting('openmsp.tenant', true) AND family IN ('position','site_grant','site_order','service_delivery','billing_adjustment','bill_delivery','subject'))
     WITH CHECK (tenant = current_setting('openmsp.tenant', true) AND family IN ('position','site_grant','site_order','service_delivery','billing_adjustment','bill_delivery','subject'));
-\set profile 'business-qualification/1'
+-- Capture both values in the original insert. No owner-list work is
+-- needed to select the short identity on a later order read.
+ALTER TABLE work.source_snapshot
+    ADD COLUMN business_identity text NOT NULL CHECK (octet_length(business_identity) BETWEEN 1 AND 1024),
+    ADD COLUMN transfer_digest text NOT NULL,
+    ADD CONSTRAINT business_transfer_digest CHECK (transfer_digest = encode(sha256(convert_to(sealed,'UTF8')),'hex'));
+\set profile 'business-qualification/2'
 \elif :{?openmsp_credit}
 ALTER POLICY revise_records ON work.records
     USING (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position','service_decision','asset'))
