@@ -108,7 +108,7 @@ Read a page of `actions`. Supply exact nonempty strings for the filters you want
 | Filter | Accepted values |
 | --- | --- |
 | `agent_action_id`, `agent_execution_id` | Exact ID without surrounding spaces |
-| `work_item_id` | Work ID or display key |
+| `work_item_id` | Exact work ID or display key without surrounding spaces or line breaks |
 | `mcp_tool_name` | Registered [tool name](../../domains/actions/tools.blood) |
 | `execution_plane` | `LOCAL`, `CONTROL_PLANE`, `EDGE_MTLS` |
 | `status` | `PENDING`, `READY`, `LEASED`, `SUCCEEDED`, `FAILED`, `CANCELLED`, `EXPIRED`, `REJECTED`, `REVIEW` |
