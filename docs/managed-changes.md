@@ -4,6 +4,8 @@ A branch needs its backup circuit switched to a higher service tier. A cold stor
 
 Use a synthetic controller for the first run. The supplier must compare its current profile and revision with the approved values before applying anything. It must deduplicate on the action ID, keep the result available for investigation and support a read independent of the write. A successful write alone cannot establish customer recovery.
 
+To practice stopping at the first site, [rehearse a two-site rollout offline](supplier-rollout.md). Its preauthorization rule applies only to that exercise. It cannot authorize a workspace request or worker.
+
 ## Define the permitted change
 
 1. Register the target's monitor and link it to a [resource or service](service-map.md) at the site. A service can use a controller directly. The review includes that service and every service that relies on it. Check every service that depends on it, including standby paths. Obtain [customer sign-off](readiness.md) at the affected sites. Check the freshness and ownership of the observation.

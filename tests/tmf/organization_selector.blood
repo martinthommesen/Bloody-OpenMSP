@@ -1,0 +1,151 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OrganizationRole { Owner, Provider }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OrganizationSelector { Omitted, Acme, West, Conflict, Unassigned }
+
+priv const ORG_API: str = "/tmf-api/partyManagement/v5/organization"
+
+priv fn organization_owner() -> Principal {
+    Principal { role:.Owner,tenant:"*",actor:"operator" }
+}
+
+priv fn organization_company(s: Server,slug: str,label: str) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let q = field("slug",slug)
+    q.set("display_name",label)
+    run_command(s.path,s.secret,organization_owner(),Operation.CreateTenant,q)?.child("tenant")
+}
+
+priv fn organization_assignment(s: Server,tenant: str) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let now = wall_seconds()
+    let propose = field("tenant_id",tenant)
+    propose.set("operator_actor","rowan")
+    propose.set("starts_at",stamp(now))
+    propose.set("ends_at",stamp(now+3600))
+    propose.set("reason","Dual-company coverage")
+    propose.set("idempotency_key","organization-propose-$tenant")
+    let proposal = run_command(s.path,s.secret,organization_owner(),Operation.ProposeOperatorAssignment,propose)?.child("assignment")
+    let admin = Principal { role:.Admin,tenant:tenant.clone(),actor:"principal" }
+    let inspect = field("tenant_id",tenant)
+    inspect.set("assignment_id",proposal.require("id")?)
+    let review = run_command(s.path,s.secret,admin,Operation.GetOperatorAssignment,inspect)?
+    let decide = field("tenant_id",tenant)
+    decide.set("assignment_id",proposal.require("id")?)
+    decide.number("expected_version",proposal.read<u64>("version")?)
+    decide.set("review_token",review.require("review_token")?)
+    decide.set("decision","APPROVE")
+    decide.set("reason","Approved selector coverage")
+    decide.set("idempotency_key","organization-approve-$tenant")
+    run_command(s.path,s.secret,admin,Operation.DecideOperatorAssignment,decide)?.child("assignment")
+}
+
+priv fn organization_fixture(suspended: bool) -> Server
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = transport_fixture("/tmf/organization-selector")?
+    let _ = organization_company(s,"west","West")?
+    let _ = organization_company(s,"other","Unassigned")?
+    let _ = organization_assignment(s,"acme")?
+    let _ = organization_assignment(s,"west")?
+    if suspended {
+        let q = field("tenant_id","west")
+        q.number("expected_version",1)
+        q.set("status","SUSPENDED")
+        let _ = run_command(s.path,s.secret,organization_owner(),Operation.UpdateTenant,q)?
+    }
+    s.keys.insert("organization-provider",assigned_responder())
+    s
+}
+
+priv fn organization_expected_ids(role: OrganizationRole,selector: OrganizationSelector,suspended: bool) -> Vec<str> {
+    let ids: Vec<str> = []
+    if role == .Owner {
+        match selector {
+            .Omitted => { ids.push("acme"); ids.push("other"); ids.push("west") }
+            .Acme | .Conflict => ids.push("acme")
+            .West => ids.push("west")
+            .Unassigned => ids.push("other")
+        }
+        return ids
+    }
+    match selector {
+        .Omitted => { ids.push("acme"); if !suspended { ids.push("west") } }
+        .Acme | .Conflict => ids.push("acme")
+        .West => { if !suspended { ids.push("west") } }
+        .Unassigned => {}
+    }
+    ids
+}
+
+priv fn organization_case(role: OrganizationRole,selector: OrganizationSelector,suspended: bool) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let s = organization_fixture(suspended)?
+    let token = if role == .Owner { TEST_OWNER.clone() } else { "organization-provider" }
+    let query = match selector {
+        .Omitted => ""
+        .Acme | .Conflict => "?tenantId=acme"
+        .West => "?tenantId=west"
+        .Unassigned => "?tenantId=other"
+    }
+    let list = "$ORG_API$query"
+    let response = provide { Web(s) } { http.call_req(http.TestReq.get(list).bearer(token)) }
+    if response.status != 200 { return false }
+    let expected = organization_expected_ids(role,selector,suspended)
+    if (response.header("X-Total-Count") ?? "") != "${expected.len()}" { return false }
+    let rows = response.json<Vec<Doc>>()?
+    if rows.len() != expected.len() { return false }
+    for i in 0..rows.len() { if rows[i].text("id") != expected[i] { return false } }
+    let detail_id = match selector {
+        .Omitted | .Acme => "acme"
+        .West | .Conflict => "west"
+        .Unassigned => "other"
+    }
+    let detail = "$ORG_API/$detail_id$query"
+    let allowed = match selector {
+        .Conflict => false
+        .Unassigned => role == .Owner
+        .West => role == .Owner || !suspended
+        .Omitted | .Acme => true
+    }
+    let expected_status: u16 = if allowed { 200 } else { 404 }
+    let read = provide { Web(s) } { http.call_req(http.TestReq.get(detail).bearer(token)) }
+    if read.status != expected_status { return false }
+    if expected_status == 404 { return true }
+    if selector == .Omitted && role == .Provider {
+        let hidden = provide { Web(s) } { http.call_req(http.TestReq.get("$ORG_API/other").bearer(token)) }
+        if hidden.status != 404 { return false }
+    }
+    let body = read.json<Doc>()?
+    body.text("id") == detail_id
+}
+
+test "explicit tenant selectors bind TMF632 lists, counts and details to one authorized company" {
+    for role in OrganizationRole.values() {
+        for selector in OrganizationSelector.values() {
+            for suspended in [false,true] {
+                provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+                    assert organization_case(role,selector,suspended)?
+                }
+            }
+        }
+    }
+}
+
+test "an operator keeps directory navigation across assignments when TMF632 narrows a request" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = organization_fixture(false)?
+        let operator = assigned_responder()
+        let context = field("tenant_id","acme")
+        let all = run_command(s.path,s.secret,operator,.ListAuthorizedTenants,context)?
+        assert all.child("page").num("total_count") == 2
+        provide { Web(s) } {
+            let response = exchange(http.TestReq.get("$ORG_API?tenantId=acme&limit=0"),200,"organization-provider")
+            assert response.header("X-Total-Count") == .Some("1") && response.json<Vec<Doc>>()?.is_empty()
+        }
+        assert run_command(s.path,s.secret,operator,.ListAuthorizedTenants,context)?.ordered() == all.ordered()
+        assert (try run_command(s.path,s.secret,operator,.GetTenant,field("tenant_id","other"))) is .Err(e) && e.status == 403
+    }
+}
