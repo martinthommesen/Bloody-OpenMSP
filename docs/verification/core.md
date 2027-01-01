@@ -46,6 +46,7 @@ Before a command reaches the store, the [document model](../../tests/state/docum
 | [Audit forms](../../tests/state/evidence.blood) | Exact replay, access loss, late appends, changed boundaries, rejection and signed inclusion across actors, journal conditions and batch limits. | Arbitrarily long journals and independent witnesses |
 | [Audit sealing](../../tests/state/audit.blood) | Interleaved incidents with fresh polls check contiguous ranges, boundary proofs, chain integrity and unchanged idle snapshots. | Unbounded journals, simultaneous writers and external witnesses. A [database test](../../tests/database.blood) reopens the store and confirms idle polls leave the file byte-for-byte unchanged. |
 | [Durability](../../tests/state/storage.blood) | Reopen the SQLite adapter on Blood's simulated filesystem after a full disk, a retry or use of the wrong key. | Kernel failures, arbitrary crash timing and physical media |
+| [Restored delivery queue](recovery-direction.md) | [Restart decisions](../../tests/state/recovery_direction.blood) compare copy verification, a later edit, restart authority and independent destination evidence. [Claims after restore](../../tests/state/restore_claim.blood) check expiry, exhausted attempts and payload mismatches. | Live destinations, human approval and automated failback |
 
 ### Recheck saved results
 

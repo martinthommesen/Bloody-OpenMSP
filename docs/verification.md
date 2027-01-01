@@ -37,6 +37,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | --- | --- |
 | [Commands, access and encrypted storage](verification/core.md) | Follow a change from role checks to the restored journal. |
 | [Attachment evidence](verification/attachment-evidence.md) | Check stored bytes, private uploader principal bindings, public projection and declarations on download, confirmation and recovery. |
+| [Restored delivery queue](verification/recovery-direction.md) | Compare the restored checkpoint, a later edit and receipts with an independent destination ledger before authorizing a restart. |
 | [Verified source](verification/source.md) | Read a frozen snapshot in order and reject an incomplete transfer. |
 | [PostgreSQL client](verification/postgres.md) | Check the peer identity and the outcome of a database transaction. |
 | [PostgreSQL preflight](verification/postgres-preflight.md) | Verify the local peer, restricted login and read-only transaction before loading a fixture. |

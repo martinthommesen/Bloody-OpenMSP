@@ -1,0 +1,366 @@
+namespace openmsp
+
+priv fn recovery_deliveries(s: Server,subscription_id: str) -> Vec<Doc>
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    test_owner(s,.ListWebhookDeliveries,field("subscription_id",subscription_id))?.items("deliveries")
+}
+
+priv fn recovery_claim(path: str,secret: str,actor: str,subscription_id: str) -> Doc
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let q = field<Vec<str>>("subscription_ids",[subscription_id.clone()])
+    let who = Principal { actor:actor.clone(),tenant:"acme",role:.Worker }
+    let reply = run_command(path,secret,who,.ClaimDelivery,q)?
+    if reply.flag("idle") { fail conflict("expected a queued customer update") }
+    reply.child("delivery")
+}
+
+priv fn recovery_complete(path: str,secret: str,actor: str,grant: Doc,status: u64) -> Doc
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let report = field("delivery_id",grant.require("id")?)
+    report.set("lease",grant.require("lease")?)
+    report.number("http_status",status)
+    let who = Principal { actor:actor.clone(),tenant:"acme",role:.Worker }
+    run_command(path,secret,who,.CompleteDelivery,report)?
+}
+
+priv fn recovery_delivery_state(rows: Vec<Doc>,id: str,status: str,attempts: u64) -> bool {
+    for row in rows {
+        if row.text("id") == id {
+            return row.text("status") == status && row.num("attempt_count") == attempts
+        }
+    }
+    false
+}
+
+priv fn recovery_worker(path: str,secret: str,subscription_id: str) -> Worker fails { Fault } {
+    let peer = WorkerPeer {
+        kind:.Event,id:subscription_id.clone(),path:"/events",client:worker_endpoint(),
+        secret_ref_uri:"openbao://tenants/acme/events",credential_env:"OPENMSP_WORKER_KEY_EVENTS"
+    }
+    let profile = WorkerProfile {
+        tenant_id:"acme",actor:"fresh-worker",orders:false,timers:false,actions:false,
+        max_per_cycle:8,peers:[peer]
+    }
+    Worker { path:path.clone(),secret:secret.clone(),profile:worker_profile(std.json.encode(profile))? }
+}
+
+priv fn recovery_direction_case(ledger_available: bool,log: std.sync.Mutex<RecoveryDestinationLedger>,accepted_a: std.sync.Atomic<u64>,
+    accepted_b: std.sync.Atomic<u64>,accepted_c: std.sync.Atomic<u64>) -> bool
+    needs { std.sys.Host,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio } fails { Fault,std.sys.IoError,bsqlite.Error } {
+    provide { std.tasks.Tasks.Deterministic,TestWorkerKeys } {
+        let source = std.r#test.TempDir.with_prefix("recovery-direction")?
+        defer source.close_quiet()
+        let restored_root = std.r#test.TempDir.with_prefix("recovery-direction-restored")?
+        defer restored_root.close_quiet()
+        let original_path = source.join("original.db")?
+        let backup_path = source.join("checkpoint.db")?
+        let restored_path = restored_root.join("restored.db")?
+        let s = transport_fixture(original_path)?
+
+        let registration_peer = WorkerPeer {
+            kind:.Event,id:"",path:"/events",client:worker_endpoint(),
+            secret_ref_uri:"openbao://tenants/acme/events",credential_env:"OPENMSP_WORKER_KEY_EVENTS"
+        }
+        let registration = field("callback_url",registration_peer.url()?)
+        registration.set("tmf_api_code","TMF621")
+        registration.set("hmac_secret_ref_uri",registration_peer.secret_ref_uri)
+        registration.put("delivery_policy",DeliveryPolicy {
+            max_attempts:1,lease_seconds:300,retry_base_seconds:5,retry_limit_seconds:60
+        })
+        let subscription = test_owner(s,.RegisterHubSubscription,registration)?.child("subscription")
+        let subscription_id = subscription.require("id")?
+
+        let work_ids: Vec<str> = []
+        for title in ["Recovery update A","Recovery update B","Recovery update C"] {
+            let q = field("kind","TROUBLE_TICKET")
+            q.set("title",title)
+            let work = test_owner(s,.CreateWorkItem,q)?.child("work_item")
+            work_ids.push(work.require("id")?)
+        }
+        if work_ids.len() != 3 { fail conflict("expected three update identities") }
+        let queued = recovery_deliveries(s,subscription_id)?
+        if queued.len() != 3 { fail conflict("expected three queued customer updates") }
+        for row in queued {
+            if row.text("subscription_id") != subscription_id || row.text("status") != "pending" ||
+                row.num("attempt_count") != 0 {
+                fail conflict("unexpected queued delivery")
+            }
+        }
+
+        let earlier = inspect_store(s.path,s.secret,"")?
+        let earlier_id = earlier.snapshot_id.clone()
+        let checkpoint = incident_storage_partition(s.path,s.secret,"acme")?
+        let backup_bytes = std.sys.Fs.read(s.path)?
+        std.sys.Fs.write(backup_path,backup_bytes)?
+
+        // After the checkpoint the destination accepts A and its acknowledgement
+        // is lost; C's outcome is unknown; B remains confirmed pending.
+        let claim_actor = "recovery-worker"
+        let a_grant = recovery_claim(s.path,s.secret,claim_actor,subscription_id)?
+        let a_id = a_grant.require("id")?
+        let c_grant = recovery_claim(s.path,s.secret,claim_actor,subscription_id)?
+        let c_id = c_grant.require("id")?
+        if a_id == c_id || a_grant.require("lease")? == c_grant.require("lease")? {
+            fail conflict("leases must name distinct deliveries")
+        }
+        let claimed = recovery_deliveries(s,subscription_id)?
+        let b_id = ""
+        let pending_count = 0u64
+        let sending_count = 0u64
+        for row in claimed {
+            let status = row.text("status")
+            if status == "pending" && row.num("attempt_count") == 0 {
+                b_id = row.require("id")?
+                pending_count += 1
+            } else if status == "sending" && row.num("attempt_count") == 1 {
+                sending_count += 1
+            }
+        }
+        if pending_count != 1 || sending_count != 2 || b_id.is_empty() ||
+            b_id == a_id || b_id == c_id {
+            fail conflict("expected two leases and one pending update")
+        }
+        let a_payload = digest(checkpoint.get("delivery",a_id)?.require("payload")?)
+        let b_payload = digest(checkpoint.get("delivery",b_id)?.require("payload")?)
+        let sender = recovery_worker(s.path,s.secret,subscription_id)?
+        std.sync.Mutex.with<RecoveryDestinationLedger,()>(log,|mut receiver: RecoveryDestinationLedger| {
+            receiver.records.insert(b_id.clone(),DestinationRecord { payload:b_payload.clone(),outcome:.Pending })
+        })
+        let observed = provide {
+            AcceptedCustomerUpdateDestination(log,accepted_a,accepted_b,accepted_c,
+                a_id.clone(),b_id.clone(),c_id.clone(),a_payload.clone(),b_payload.clone())
+        } { dispatch_event(sender.profile,a_grant)? }
+        if observed != 0 || accepted_a.load(.Relaxed) != 1 { fail conflict("expected lost acknowledgement") }
+        // Interrupt before poll_event reports status zero. The receiver
+        // recorded A's actual reply before dropping it. C has no record.
+        let ledger = std.sync.Mutex.with<RecoveryDestinationLedger,RecoveryDestinationLedger>(log,
+            |mut entries: RecoveryDestinationLedger| { entries.clone() })
+
+        // A separate incident edit and a keyed receipt-only change happen on
+        // the later original after the checkpoint.
+        let staff = incident_storage_staff("acme")
+        let edit_request = incident_storage_reply_request("acme",work_ids[0].clone(),"later-edit")
+        let edit_reply = run_command(s.path,s.secret,staff,.AppendTimelineEntry,edit_request)?
+        let edit_id = edit_reply.child("entry").require("id")?
+        let entries = test_owner(s,.ListTimelineEntries,
+            incident_storage_timeline_request("acme",work_ids[0].clone()))?.items("entries")
+        if entries.len() != 1 || entries[0].require("id")? != edit_id ||
+            entries[0].text("body_tokenized_md") != "Engineer confirmed the line is stable." {
+            fail conflict("later incident edit missing")
+        }
+        let sealed = test_owner(s,.SealMerkleAnchor,Doc {})?
+        if sealed.flag("no_unanchored_entries") { fail conflict("missing changes to seal") }
+        let before_seal = inspect_store(s.path,s.secret,"")?
+        let idle_request = field("idempotency_key","receipt-only")
+        idle_request.set("tenant_id","acme")
+        let idle = test_owner(s,.SealMerkleAnchor,idle_request)?
+        if !idle.flag("no_unanchored_entries") { fail conflict("expected a receipt only") }
+        let after_seal = inspect_store(s.path,s.secret,"")?
+        if after_seal.receipts != before_seal.receipts + 1 ||
+            after_seal.journal_entries != before_seal.journal_entries ||
+            after_seal.snapshot_id == before_seal.snapshot_id {
+            fail conflict("receipt-only change did not match")
+        }
+        if after_seal.journal_entries != earlier.journal_entries + 4 ||
+            after_seal.receipts != earlier.receipts + 2 {
+            fail conflict("unexpected journal or receipt delta")
+        }
+        let later_id = after_seal.snapshot_id.clone()
+        let later = inspect_store(s.path,s.secret,later_id)?
+        if later != after_seal { fail conflict("later original did not verify") }
+        if !(try inspect_store(s.path,s.secret,before_seal.snapshot_id)).is_err() {
+            fail conflict("receipt-only advance accepted as an unchanged checkpoint")
+        }
+
+        // Restore the earlier checkpoint into an unused private directory.
+        let started = std.sys.Clock.now()
+        if std.sys.Fs.exists(restored_path)? { fail conflict("restored directory was not unused") }
+        std.sys.Fs.write(restored_path,std.sys.Fs.read(backup_path)?)?
+        let restored = inspect_store(restored_path,s.secret,earlier_id)?
+        if restored != earlier { fail conflict("restored checkpoint mismatch") }
+        let restored_server = Server { path:restored_path.clone(),secret:s.secret.clone(),keys:Map.new() }
+        let original_bytes = std.sys.Fs.read(s.path)?
+        let restored_bytes = std.sys.Fs.read(restored_path)?
+        if restored_bytes != backup_bytes || std.sys.Fs.read(backup_path)? != backup_bytes {
+            fail conflict("original, restored or backup copy changed")
+        }
+
+        let prior = incident_storage_partition(restored_path,s.secret,"acme")?
+        let current = incident_storage_partition(s.path,s.secret,"acme")?
+        let owner = Principal { role:.Owner,tenant:"*",actor:"operator" }
+        if std.json.encode(prior) != std.json.encode(checkpoint) || prior.journal.is_empty() ||
+            current.journal.len() != prior.journal.len()+4 ||
+            current.journal[prior.journal.len()-1].hash != prior.journal[prior.journal.len()-1].hash ||
+            restore_receipt(restored_server,staff,.AppendTimelineEntry,edit_request,edit_reply)? ||
+            restore_receipt(restored_server,owner,.SealMerkleAnchor,idle_request,idle)? ||
+            !restore_receipt(s,staff,.AppendTimelineEntry,edit_request,edit_reply)? ||
+            !restore_receipt(s,owner,.SealMerkleAnchor,idle_request,idle)? {
+            fail conflict("receipt or history mismatch")
+        }
+        for grant in [a_grant.clone(),c_grant.clone()] {
+            let local = current.get("delivery",grant.require("id")?)?
+            if local.text("lease_actor") != claim_actor ||
+                local.text("lease_hash") != digest(grant.require("lease")?) ||
+                local.num("next_attempt_at") != grant.num("next_attempt_at") {
+                fail conflict("claim is missing or has changed")
+            }
+        }
+        let recorded_edit = test_owner(s,.ListTimelineEntries,
+            incident_storage_timeline_request("acme",work_ids[0].clone()))?.items("entries")
+        let edit_matches = recorded_edit.len() == 1 && recorded_edit[0].ordered() == entries[0].ordered()
+        let verified = restored == earlier && later == after_seal
+        let now = wall_seconds()
+        let plan = ledger_plan(ledger,prior,current,verified,edit_matches,RECOVERY_RESTART_ACTOR,now)?
+        let stale_a = current.clone()
+        stale_a.rows.insert("delivery/$a_id",prior.get("delivery",a_id)?)
+        if ledger_plan(ledger,prior,current,verified,edit_matches,"observer",now)?.resume ||
+            ledger_plan(ledger,prior,current,verified,false,RECOVERY_RESTART_ACTOR,now)?.resume ||
+            ledger_plan(ledger,prior,current,false,edit_matches,RECOVERY_RESTART_ACTOR,now)?.resume ||
+            ledger_plan(ledger,prior,prior,verified,edit_matches,RECOVERY_RESTART_ACTOR,now)?.resume ||
+            ledger_plan(ledger,prior,stale_a,verified,edit_matches,RECOVERY_RESTART_ACTOR,now)?.resume {
+            fail conflict("unsafe restart allowed")
+        }
+        let elapsed = std.sys.Clock.now()-started
+        let actor = if plan.resume { RECOVERY_RESTART_ACTOR } else { "none" }
+        let unresolved = if ledger_available { c_id.clone() } else { "$a_id,$b_id,$c_id" }
+        std.sys.Stdio.eprintln("RESTORE_DRILL point=$earlier_id journal=${earlier.journal_entries} later=$later_id decision=${std.text.show(plan.decision)} elapsed_ns=$elapsed completed=${plan.completed} pending=${plan.pending} unknown=${plan.unknown} unresolved=$unresolved authorized_by=$actor")
+        if plan.decision == .ResumeOriginal {
+            if !ledger_available || !plan.resume || !plan.select_original || plan.activate_restored ||
+                destination_result(ledger,a_grant) != .Completed ||
+                destination_result(ledger,prior.get("delivery",b_id)?) != .Pending ||
+                destination_result(ledger,c_grant) != .Unknown ||
+                plan.completed != 1 || plan.pending != 1 || plan.unknown != 1 {
+                fail conflict("unsafe resume plan")
+            }
+            // Preserve the verified later original and reconcile A from the
+            // independent ledger without sending it again.
+            let response = receiver_status(ledger,a_grant) ?? fail conflict("missing original response")
+            if response != 204 || (try recovery_complete(s.path,s.secret,"different-claimant",a_grant,response)).is_ok() ||
+                std.sys.Fs.read(s.path)? != original_bytes { fail conflict("foreign claimant changed a copy") }
+            let completed = recovery_complete(s.path,s.secret,claim_actor,a_grant,response)?
+            if completed.text("status") != "delivered" { fail conflict("completed update not reconciled") }
+            let worker_ok = provide {
+                AcceptedCustomerUpdateDestination(log,accepted_a,accepted_b,accepted_c,
+                    a_id.clone(),b_id.clone(),c_id.clone(),a_payload.clone(),b_payload.clone())
+            } {
+                let fresh = recovery_worker(s.path,s.secret,subscription_id)?
+                let first = run_cycle(fresh)?
+                let second = provide { std.sim.SimClockStore,std.sim.SimClock } {
+                    std.sim.ClockCtrl.set_wall_base((c_grant.num("next_attempt_at")*1000000000).to_i64())
+                    let restart = recovery_worker(s.path,s.secret,subscription_id)?
+                    run_cycle(restart)?
+                }
+                first.submitted == 0 && first.delivered == 1 && first.order_changes == 0 &&
+                    second.submitted == 0 && second.delivered == 0 && second.dead_letters == 1 &&
+                    accepted_a.load(.Relaxed) == 1 && accepted_b.load(.Relaxed) == 1 &&
+                    accepted_c.load(.Relaxed) == 0
+            }
+            if !worker_ok { fail conflict("fresh worker and restart did not send exactly once") }
+            let final_rows = recovery_deliveries(s,subscription_id)?
+            let reconciled = incident_storage_partition(s.path,s.secret,"acme")?
+            if reconciled.get("delivery",a_id)?.num("last_http_status") != response ||
+                reconciled.get("delivery",b_id)?.num("last_http_status") != 202 {
+                fail conflict("stored response disagrees with destination")
+            }
+            if !recovery_delivery_state(final_rows,a_id,"delivered",1) ||
+                !recovery_delivery_state(final_rows,b_id,"delivered",1) ||
+                !recovery_delivery_state(final_rows,c_id,"dead_letter",1) {
+                fail conflict("unexpected reconciled delivery states")
+            }
+            let entries_after = test_owner(s,.ListTimelineEntries,
+                incident_storage_timeline_request("acme",work_ids[0].clone()))?.items("entries")
+            if entries_after.len() != 1 || entries_after[0].ordered() != entries[0].ordered() ||
+                !restore_receipt(s,staff,.AppendTimelineEntry,edit_request,edit_reply)? ||
+                !restore_receipt(s,owner,.SealMerkleAnchor,idle_request,idle)? {
+                fail conflict("later edit lost")
+            }
+            let final = inspect_store(s.path,s.secret,"")?
+            if final.receipts != later.receipts || final.journal_entries != later.journal_entries+4 {
+                fail conflict("unexpected revision after restart")
+            }
+            if inspect_store(restored_path,s.secret,earlier_id)? != earlier ||
+                std.sys.Fs.read(restored_path)? != restored_bytes ||
+                std.sys.Fs.read(backup_path)? != backup_bytes {
+                fail conflict("restored or backup copy changed")
+            }
+            return true
+        }
+        if plan.decision == .Hold {
+            if ledger_available || plan.resume || plan.select_original || plan.activate_restored ||
+                plan.completed != 0 || plan.pending != 0 || plan.unknown != 3 {
+                fail conflict("unsafe hold plan")
+            }
+            let stale = recovery_deliveries(restored_server,subscription_id)?
+            if stale.len() != 3 { fail conflict("stale restore lost queued updates") }
+            for row in stale {
+                if row.text("status") != "pending" || row.num("attempt_count") != 0 {
+                    fail conflict("stale restore was resumed")
+                }
+            }
+            if std.sys.Fs.read(s.path)? != original_bytes ||
+                std.sys.Fs.read(restored_path)? != restored_bytes ||
+                std.sys.Fs.read(backup_path)? != backup_bytes {
+                fail conflict("hold changed a copy")
+            }
+            if inspect_store(s.path,s.secret,later_id)? != later ||
+                inspect_store(restored_path,s.secret,earlier_id)? != earlier {
+                fail conflict("hold changed verification")
+            }
+            if accepted_a.load(.Relaxed) != 1 || accepted_b.load(.Relaxed) != 0 ||
+                accepted_c.load(.Relaxed) != 0 {
+                fail conflict("hold reached the destination")
+            }
+            return true
+        }
+        false
+    }
+}
+
+test "recovery inference refuses stale, unauthorized, unverified and unavailable testimony without activation" {
+    let base = RecoveryEvidence { completed:1, pending:1, unknown:1, isolated:true }
+    assert recovery_plan(base).resume
+    let exposed = base
+    exposed.isolated = false
+    assert recovery_plan(exposed).decision == .Hold
+    let stale = base
+    stale.restored_verified = false
+    let refused = recovery_plan(stale)
+    assert refused.decision == .RefuseStale && !refused.resume &&
+        !refused.select_original && !refused.activate_restored
+    let unauthorized = base
+    unauthorized.authorized = false
+    let held = recovery_plan(unauthorized)
+    assert held.decision == .Hold && !held.resume && !held.select_original && !held.activate_restored
+    let unverified = base
+    unverified.original_verified = false
+    let held_original = recovery_plan(unverified)
+    assert held_original.decision == .Hold && !held_original.resume &&
+        !held_original.select_original && !held_original.activate_restored
+    let edited = base
+    edited.later_edit_matches = false
+    let held_edit = recovery_plan(edited)
+    assert held_edit.decision == .Hold && !held_edit.resume &&
+        !held_edit.select_original && !held_edit.activate_restored
+    let unavailable = base
+    unavailable.ledger_available = false
+    let held_ledger = recovery_plan(unavailable)
+    assert held_ledger.decision == .Hold && !held_ledger.resume &&
+        !held_ledger.select_original && !held_ledger.activate_restored &&
+        held_ledger.completed == 0 && held_ledger.pending == 0 && held_ledger.unknown == 3
+}
+
+test "accepted customer update, later incident edit and receipt-only change reconcile before worker restart" {
+    provide { std.sys.Host } {
+        for available in [true,false] {
+            let a = std.sync.Atomic.new(0u64)
+            defer { let _ = std.sync.Atomic.into_inner(move a) }
+            let b = std.sync.Atomic.new(0u64)
+            defer { let _ = std.sync.Atomic.into_inner(move b) }
+            let c = std.sync.Atomic.new(0u64)
+            defer { let _ = std.sync.Atomic.into_inner(move c) }
+            let log = std.sync.Mutex.new<RecoveryDestinationLedger>(RecoveryDestinationLedger { available })
+            defer { let _ = std.sync.Mutex.into_inner(move log) }
+            assert recovery_direction_case(available,log,a,b,c)?
+        }
+    }
+}
