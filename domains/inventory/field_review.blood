@@ -9,20 +9,82 @@ priv fn new_field_review(policy: Doc,key: str,data: Doc) -> Doc {
     row
 }
 
+// When a collector reports a discrepancy before its peers arrive, retain
+// the exact comparison until it can be completed or the evidence changes.
+// Never turn a missing peer into a field winner.
+priv struct FieldSignals {
+    priv incomplete: bool = false
+    priv tied: bool = false
+    priv reports: Vec<str> = []
+}
+
+priv fn field_signals(data: Doc) -> FieldSignals fails { Fault } {
+    let baseline = inventory_key(data.require("baseline")?)?
+    let signals = FieldSignals {}
+    let best = std.u64.MAX
+    for row in data.items("candidates") {
+        let rank = row.read<u64>("rank")?
+        if rank < best { best = rank; signals.tied = false }
+        else if rank == best { signals.tied = true }
+        if !row.has("sequence") { signals.incomplete = true; continue }
+        let problem = row.text("problem")
+        let value = if row.has("value") { inventory_key(row.require("value")?)? } else { "" }
+        if problem == "AMBIGUOUS" || ((problem.is_empty() || problem == "EXPIRED") && !value.is_empty() && value != baseline) {
+            // A new poll changes the evidence being reviewed, even when this
+            // field still presents the same dispute at the same position.
+            let identity = row.only("source_id source_version manifest_version source_key")
+            identity.set("value",value)
+            identity.toggle("ambiguous",problem == "AMBIGUOUS")
+            signals.reports.push(identity.ordered())
+        }
+    }
+    signals
+}
+
+priv fn pending_field_review(policy: Doc,key: str,pending: Doc) -> Doc fails { Fault } {
+    let row = new_field_review(policy,key,pending.read<Doc>("finding")?)
+    row.number("policy_version",pending.read<u64>("policy_version")?)
+    row
+}
+
+priv fn track_inventory_field(mut t: Tx,policy: Doc,key: str,data: Doc) fails { Fault } {
+    let base = policy.require("id")?
+    let id = "$base/$key"
+    let review = t.get("inventory_field_review",id) ?? Doc {}
+    if review.text("status") == "OPEN" { return }
+    let current = field_signals(data)?
+    let pending = t.get("inventory_field_pending",id) ?? Doc {}
+    if pending.has("id") {
+        let original = field_signals(pending.read<Doc>("finding")?)?
+        let superseded = pending.num("policy_version") != policy.num("version")
+        for report in original.reports {
+            if !current.reports.contains(report) { superseded = true; break }
+        }
+        if superseded || !current.incomplete {
+            let row = if superseded { pending_field_review(policy,key,pending)? } else { new_field_review(policy,key,data) }
+            t.delete("inventory_field_pending",id)?
+            let _ = t.save("inventory_field_review",id,row)
+            return
+        }
+        // Refresh the private comparison as peers arrive. Keep their latest
+        // values and times without advancing the public assignment version.
+        if pending.child("finding").text("evidence_digest") == data.text("evidence_digest") { return }
+    }
+    if current.incomplete {
+        if !current.reports.is_empty() {
+            let row = field("finding",data)
+            row.number("policy_version",policy.num("version"))
+            let _ = t.save("inventory_field_pending",id,row)
+        }
+    } else if !current.reports.is_empty() || current.tied {
+        let _ = t.save("inventory_field_review",id,new_field_review(policy,key,data))
+    }
+}
+
 priv fn flag_inventory_fields(mut t: Tx,policy: Doc,asset: Doc,mut evidence: FieldEvidence) fails { Fault } {
     let fields = inventory_fields(t,policy,asset,mut evidence)?
-    let id = policy.require("id")?
     for key in ["manufacturer","model","serial"] {
-        let data = fields.read<Doc>(key)?
-        if data.text("status") != "DISCREPANCY" && !among(data.text("reason"),"TIE AMBIGUOUS") { continue }
-        if data.text("reason") == "AMBIGUOUS" {
-            for candidate in data.items("candidates") {
-                if !candidate.has("sequence") { return }
-            }
-        }
-        let prior = t.get("inventory_field_review","$id/$key") ?? Doc {}
-        if prior.text("status") == "OPEN" { continue }
-        let _ = t.save("inventory_field_review","$id/$key",new_field_review(policy,key,data))
+        track_inventory_field(mut t,policy,key,fields.read<Doc>(key)?)?
     }
 }
 
@@ -78,11 +140,13 @@ priv fn review_inventory_field(mut t: Tx,q: Doc) -> Doc fails { Fault } {
         fail conflict("inspect the current field evidence")
     }
     if assigning {
+        let pending = t.get("inventory_field_pending","$site/$id/$key") ?? Doc {}
         if row.text("status") != "OPEN" {
             if data.text("status") == "AGREED" { fail conflict("no discrepancy to assign") }
-            row = new_field_review(policy,key,data)
+            row = if pending.has("id") { pending_field_review(policy,key,pending)? } else { new_field_review(policy,key,data) }
         }
         assign_field_review(t,q,mut row)?
+        if pending.has("id") { t.delete("inventory_field_pending","$site/$id/$key")? }
     } else {
         if row.text("status") != "OPEN" || !row.has("owner") { fail conflict("assign an open discrepancy first") }
         if row.text("owner") != t.who.actor || row.read<Role>("owner_role")? != t.who.role { fail denied() }
