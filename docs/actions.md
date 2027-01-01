@@ -77,7 +77,11 @@ Set `environment` in the `attributes_json` of a customer-facing service. [Classi
 | `staging`, `test` | Apply nonproduction rules. Denials, freezes, trust, impact and budget checks still apply. |
 | Omitted or unclassifiable stored value | Apply production rules and require human review with reason `unclassified_environment`. |
 
-[Topology intake](reference/context.md#ingestassertions) rejects a supplied blank, unknown or nonstring environment for the whole batch. It also bounds service attributes so the complete projected node, graph response, action and approval policy, saved approval reply and stored local-discovery graph fit the shared depth allowance; an over-limit batch rejects atomically and can be corrected with the same request key. Correct the observation and resubmit. An amendment recalculates the required voters. If service impact changes after approval, dispatch cancels the action without issuing a lease. An unavailable or failed impact calculation cannot authorize dispatch. Review the original decision and submit a fresh proposal.
+[Topology intake](reference/context.md#ingestassertions) rejects the whole batch for a blank, unknown or nonstring environment. It reserves room for the projected node, graph, action and approval policy, saved approval reply and stored discovery graph. Correct a rejected observation and reuse its request key.
+
+A mutation requires the complete [impact preview](reference/context.md#getblastradius) through dispatch. Even a deeply nested note can make the preview unavailable. Inspect the original observations and correct the affected source. If its binding was deleted, an administrator or owner can [retire the exact observation](reference/context.md#recover-a-node-after-connector-deletion). Check the remaining services and signers again.
+
+An amendment recalculates the required voters. If service impact changes after approval or cannot be checked, dispatch cancels the action without issuing a lease. Review the original decision and submit a fresh proposal.
 
 ## Reasons and independent evidence
 

@@ -36,6 +36,20 @@ Supply the exact binding ID as a string and its revision as an unsigned JSON int
 
 `attributes_json` reserves six levels for projections, graph responses, action and approval policies, saved approval replies and stored discovery graphs. With the default depth of 16, the embedded object may use 10 counted levels. A field containing eight nested arrays fits; one more level rejects the whole batch and preserves prior evidence and receipts. If historical attributes cannot be decoded, projected reads and proposals return 400. Parseable attributes remain usable while the complete representation fits the storage and response limits.
 
+### Recover a node after connector deletion
+
+Use [ListNodeAssertions](#listnodeassertions) to inspect the source history even when projection fails. A corrected observation must come from the same source. A manual update cannot replace a connector observation. If the binding still exists, restore its configuration and submit the correction with its current revision.
+
+For a **deleted** binding, a company administrator or owner can retire one current node observation. Copy the exact stored `subject_uri`, `source_binding_id` and numeric `assertion_id` from the history. Send this form of `IngestAssertions` with a fresh request key and a visible reason of up to 512 UTF-8 bytes:
+
+```json
+{"tenant_id":"acme","idempotency_key":"retire-west-72","retire_orphaned_node":{"subject_uri":"sid:cfs:app","source_binding_id":"west-feed","assertion_id":72,"reason":"The retired feed supplied unreadable attributes."}}
+```
+
+Omit the normal batch and connector controls. Edge submission is unavailable. The command refuses an existing binding, including a disabled one, or an observation that expired, was superseded or has already been retired. It appends a `NODE_RETIRE` under that source, records `retired_assertion_id` and `retirement_reason` and keeps the original evidence. An exact retry rechecks access, binding absence and the current retirement before returning the saved acknowledgement.
+
+Check the remaining sources, including any later effective dates. Supply replacement evidence if needed, then rerun [GetBlastRadius](#getblastradius) and review the full service set and approval requirements. A cancelled action requires a fresh proposal.
+
 ## ListNodeAssertions
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
@@ -68,7 +82,7 @@ Pass `target_sid_uris` as an array of up to 128 strings, each at most 512 UTF-8 
 
 Matching preserves spaces and case. OpenMSP resolves aliases, counts each distinct unresolved URI once and sorts the matched URIs. It traces up to six reverse dependency and realization hops. Check `authorized_impacted_services`, `matched_target_sid_uris`, `target_is_stale` and `redacted_summary.unresolved_target_count` alongside the subgraph. An unresolved target can leave affected services unknown.
 
-The graph includes all edges between reached URIs, even when the predicate did not extend the search. If the complete graph exceeds the JSON nesting limit, expect 400. OpenMSP can still derive a ticket's `impacted_cfs_uris` from the service IDs reached by the same search.
+The graph includes all edges between reached URIs, even when the predicate did not extend the search. If the complete graph exceeds the JSON nesting limit, expect 400. A mutation requires that complete preview through dispatch, including properties outside the policy. OpenMSP can still derive a ticket's `impacted_cfs_uris` from the service IDs reached by the same search.
 
 ## CorrelateRecentChanges
 
