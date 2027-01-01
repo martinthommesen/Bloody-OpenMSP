@@ -2,6 +2,8 @@
 
 The workspace, local CLI and RPC gateway read the same articles. Search looks for exact words and overlapping spellings. Intent uses those results for citations and a separate, stricter test to suggest one catalog offering. Both commands are read-only. Neither requires an account at a model provider, an index build or an outbound connection.
 
+Administrators can separately [limit offline questions](model-policy.md) to selected article types and a fixed company budget. The opt-in simulation quotes passages; it never runs a live model. Search and intent remain available when it is off.
+
 ## Try a search
 
 In the workspace, open **Knowledge**, choose a **Type** and select **Search**. Leave the search box empty to browse 25 articles at a time. Enter words to rank up to 50 matches. Choose **All types** to remove the filter. You can only find articles you have permission to read.

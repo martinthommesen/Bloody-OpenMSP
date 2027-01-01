@@ -10,7 +10,7 @@ If you return to the role list after choosing a role, open **Back here after cho
 
 Requesters and client staff start in [Overview](overview.md). Use **My requests** or **Work queue** to follow individual work. Provider staff can open **Overview** from the same navigation after choosing a company.
 
-[Provider operators](administration.md#assign-a-provider-operator) start at **Assigned companies**. Search for a company by name or ID. Each approved company shows the shift end in UTC. A separate read shows the number of active sites, services and open support cases when company policy permits it. An unavailable summary means the workspace could not read those records. Use the company name in the sidebar to switch companies.
+[Provider operators](administration.md#assign-a-provider-operator) start at **Assigned companies**. Search for a company by name or ID, or choose [Service operations](provider-operations.md) under **Shift** to see the most urgent work first. Each approved company in **Assigned companies** shows the shift end in UTC. A separate read shows the number of active sites, services and open support cases when company policy permits it. An unavailable summary means the workspace could not read those records. Use the company name in the sidebar to switch companies.
 
 When company policy requires a support ticket, select **Check ticket access**. Local operators opening a protected queue arrive at the same [ticket access screen](actions.md#temporary-support-access). Have the active ticket reference ready. Access can cover your usual role throughout this company. Choose **End access** as soon as the work is done.
 
@@ -62,7 +62,9 @@ Start with a fresh demo. For a live incident, staff can [investigate the evidenc
 4. Sign in as **Casey Liu**. In **My requests**, open **INC-1**. Check that the reason and the reply appear and the provider note stays private. Under **Service catalog**, choose **New starter setup → Submit request**. Find the new service request in **My requests**. Sign out.
 5. Return as **Alex**. Open **Audit** and choose **Seal entries**. Under **Sealed batches**, choose the **Verify** link for the last entry in the batch. Look for **Proof verified**. See [Review audit history and monthly usage](evidence.md) to check the journal, issue a statement or compare signed revisions.
 
-Try the same work in two tabs. Assign an unassigned item in one and submit an edit from the older tab. If the work has changed, choose **Review draft**. Compare the current owner, priority and state with the draft, then save the values you want to keep. **Open latest version** discards the draft. You need continued access to see either version.
+On a ticket, **Updated** is the time used for the status, deadlines, visible activity and files on that page. If someone saves a change while it loads, refresh to see the change. Each activity or file page takes a new reading. A download checks your access again, even if you still have the link.
+
+Try the same work in two tabs. Assign an unassigned item in one and submit an edit from the older tab. If the work has changed, choose **Review draft**. Compare the current owner, priority and state with the draft, then save the values you want to keep. **Open latest version** discards the draft. The conflict page reads the latest ticket, visible activity and files together and keeps your draft values in the edit form. You need continued access to see either version.
 
 Choose a suggested assignee or confirm the exact ID if it falls outside the list. If you enter a reason, also choose a new state. Check who can read the reason before saving. A retry of the identical successful form returns its original result. Changing inputs while reusing that form's action key produces a conflict.
 
