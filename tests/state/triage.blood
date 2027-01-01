@@ -1,0 +1,103 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TriageEvent { Current, Changed, Withdrawn }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TriagePair {
+    priv first: TriageEvent = .Current
+    priv second: TriageEvent = .Current
+    priv reverse: bool = false
+    priv retry: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TriageStep { First(TriageEvent), Second(TriageEvent), Reverse, Retry }
+
+priv fn triage_pair(s: TriagePair) -> bool needs { ReviewSeals } fails { Fault } {
+    let t = trial_tx()
+    let reader = Principal { tenant:"acme",role:.Client,actor:"dispatcher" }
+    let c = form_context(reader,"acme",.Submit)
+    let forms: Vec<Doc> = []
+    for title in ["Access","Printing"] {
+        let input = field("kind","TROUBLE_TICKET")
+        input.set("title",title)
+        input.set("visibility","PUBLIC_REQUESTER")
+        let w = commit_test(mut t,.CreateWorkItem,input)?.child("work_item")
+        let offer = triage_row(c,w)?.child("offer")
+        forms.push(triage_prepare(c,offer,reader.actor)?)
+    }
+    let changes = [s.first,s.second]
+    for i in 0..2 {
+        if changes[i] == .Current { continue }
+        let edit = field("work_item_id","INC-${i+1}")
+        edit.number("expected_version",1)
+        if changes[i] == .Withdrawn { edit.set("visibility","MSP_INTERNAL") }
+        else { edit.set("title","Changed") }
+        let _ = commit_test(mut t,.UpdateWorkItem,edit)?
+    }
+    let urgent = parse(r#"{"title":"Urgent","kind":"TROUBLE_TICKET","priority":1}"#)?
+    let _ = commit_test(mut t,.CreateWorkItem,urgent)?
+    t.who = reader
+    for index in 0..2 {
+        let i = if s.reverse { 1-index } else { index }
+        c.query = forms[i].clone()
+        let op = Operation.UpdateWorkItem
+        let q = page_change(c,op,reviewed_form(c,.Triage,"triage_assign","",false)?)?
+        if changes[i] != .Current {
+            let status = if changes[i] == .Changed { 409u64 } else { 404u64 }
+            if !refused_command(mut t,op,q,status) { return false }
+            continue
+        }
+        let result = commit_test(mut t,op,q)?
+        let row = result.child("work_item")
+        if row.text("display_key") != "INC-${i+1}" || row.text("assignee_pseudonym_id") != "dispatcher" || row.num("version") != 2 { return false }
+        if s.retry {
+            let saved = std.json.encode(t.data)
+            if commit_test(mut t,op,q)?.ordered() != result.ordered() || std.json.encode(t.data) != saved { return false }
+        }
+    }
+    let untouched = resolve_work(t.data,"INC-3")?
+    untouched.num("version") == 1 && untouched.text("assignee_pseudonym_id").is_empty()
+}
+
+@derive(Copy)
+priv struct TriageModel {}
+
+impl verify.Named<TriageStep> for TriageModel {
+    fn action_name(_m: Self,a: TriageStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<TriagePair,TriageStep> for TriageModel {
+    fn init(_m: Self,mut out: Vec<TriagePair>) { out.push(TriagePair {}) }
+    fn actions(_m: Self,_s: TriagePair,mut out: Vec<TriageStep>) {
+        for event in TriageEvent.values() {
+            out.push(.First(event))
+            out.push(.Second(event))
+        }
+        out.push(.Reverse)
+        out.push(.Retry)
+    }
+    fn step(_m: Self,s: TriagePair,a: TriageStep) -> Option<TriagePair> {
+        let next = s
+        match a {
+            .First(e) => next.first = e
+            .Second(e) => next.second = e
+            .Reverse => next.reverse = !s.reverse
+            .Retry => next.retry = !s.retry
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TriagePair,mut errors: Vec<verify.FailureId>) {
+        provide { SessionSeals(STORE_TEST_KEY) } {
+            if !(triage_pair(s) ?? false) { errors.push(verify.FailureId.invariant("LiveTriage",.Custom(std.text.show(s)))) }
+        }
+    }
+}
+
+test "model: a live assignment commits only the visible selected versions once, in either order" {
+    let spec = verify.spec<TriageModel,TriagePair,TriageStep>(TriageModel {})
+    let run = spec.try_explore(.{ name:"LiveTriage",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 36 && run.space.generated_edges() == 288
+}

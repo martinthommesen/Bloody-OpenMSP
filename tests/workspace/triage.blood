@@ -1,0 +1,183 @@
+namespace openmsp
+
+priv const TRIAGE_PATH: str = "/app/queue?tenant=acme&tab=live"
+
+priv fn triage_request(cookie: str,csrf: str,body: str,tenant: str = "acme") -> http.TestRes needs { http.App } {
+    office_post(cookie,"tenant=$tenant&csrf=$csrf&$body","/app/queue")
+}
+
+priv fn triage_selection(offer: Doc) -> str fails { Fault } {
+    let fields = "action=triage_assign"
+    for name in ["action_key","proof","review"] { append_query(mut fields,name,offer.require(name)?) }
+    fields
+}
+
+test "keyboard queue holds canonical IDs across arrival, assignment, conflict, withdrawal and replay" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(559)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = office_server()?
+        s.keys.insert("liaison",Principal { role:.Client,tenant:"acme",actor:"liaison" })
+        for title in ["Switch offline","Mailbox offline"] {
+            let q = field("kind","TROUBLE_TICKET")
+            q.set("title",title)
+            q.number("priority",3)
+            q.set("visibility","TENANT_INTERNAL")
+            let _ = test_owner(s,.CreateWorkItem,q)?
+        }
+        provide { Web(s.clone()) } {
+            let cookie = office_login("liaison")?
+            let before = inspect_store(s.path,s.secret,"")?
+            let page = visit(TRIAGE_PATH,cookie)
+            let html = page.body_text()?
+            let csrf = rendered_attribute(html,"data-csrf")?
+            assert page.status == 200 && page.header("Cache-Control") == .Some("no-store")
+            let csp = page.header("Content-Security-Policy") ?? ""
+            assert csp.contains("script-src 'sha256-") && csp.contains("connect-src 'self'") && !csp.contains("unsafe-inline")
+            assert html.contains(TRIAGE_SCRIPT) && html.contains("aria-keyshortcuts=")
+            let standard = visit("/app/queue",cookie)
+            assert !(standard.header("Content-Security-Policy") ?? "").contains("script-src")
+            assert !standard.body_text()?.contains("<script") && standard.body_text()?.contains("Live triage")
+            let poll = "action=triage_poll&find=offline"
+            let first = parse(triage_request(cookie,csrf,poll).body_text()?)?
+            let rows = first.items("rows")
+            assert rows.len() == 2 && first.items("matches").len() == 2
+            let offers: Vec<Doc> = [rows[0].child("offer"),rows[1].child("offer")]
+            let preview = "action=triage_preview&assignee=liaison"
+            append_query(mut preview,"offers",std.json.encode(offers))
+            let assignments = parse(triage_request(cookie,csrf,preview).body_text()?)?.items("assignments")
+            let a = triage_selection(assignments[0])?
+            let b = triage_selection(assignments[1])?
+            assert triage_request(cookie,csrf,"$a&assignee=another").status == 400
+            assert triage_request(cookie,csrf,preview.replace("assignee=liaison","assignee=unknown")).status == 409
+            assert triage_request(cookie,csrf,triage_selection(offers[0])?).status == 403
+            assert triage_request(cookie,"wrong",a).status == 403
+            assert triage_request(cookie,csrf,a.replace("proof=","proof=x")).status == 403
+            assert triage_request(cookie,csrf,a,"west").status == 403
+            let other = office_login("liaison")?
+            let other_csrf = rendered_attribute(visit(TRIAGE_PATH,other).body_text()?,"data-csrf")?
+            assert triage_request(other,other_csrf,a).status == 403
+            assert triage_request(cookie,csrf,"action=triage_poll&keep=invalid").status == 400
+            assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+            let edit = field("work_item_id",rows[1].require("id")?)
+            edit.number("expected_version",1)
+            edit.set("title","Changed offline")
+            let _ = test_owner(s,.UpdateWorkItem,edit)?
+            let _ = test_owner(s,.CreateWorkItem,parse(r#"{"title":"New urgent","kind":"TROUBLE_TICKET","priority":1}"#)?)?
+            let id = rows[0].require("id")?
+            let held = "$poll&id=$id&keep="
+            std.url.encode_component(mut held,std.json.encode<Vec<str>>([id.clone(),rows[1].require("id")?]))
+            let second = parse(triage_request(cookie,csrf,held).body_text()?)?
+            assert second.items("rows")[0].text("display_key") == "INC-3"
+            assert second.child("detail").has("reply_key") && second.child("totals").num("open") == 3
+            let changed = inspect_store(s.path,s.secret,"")?
+            assert parse(triage_request(cookie,csrf,b).body_text()?)?.text("result") == "conflict"
+            assert inspect_store(s.path,s.secret,changed.snapshot_id)? == changed
+            assert parse(triage_request(cookie,csrf,a).body_text()?)?.text("result") == "assigned"
+            let assigned = inspect_store(s.path,s.secret,"")?
+            let again = parse(triage_request(cookie,csrf,preview).body_text()?)?.items("assignments")
+            assert triage_selection(again[0])? == a
+            assert parse(triage_request(cookie,csrf,a).body_text()?)?.text("result") == "assigned"
+            assert inspect_store(s.path,s.secret,assigned.snapshot_id)? == assigned
+            let current = test_owner(s,.GetWorkItem,field("id_or_display_key",id))?.child("work_item")
+            assert current.text("assignee_pseudonym_id") == "liaison" && current.num("version") == 2
+            let reply = "action=triage_reply&work_item_id=$id&body_md=Checking&visibility=TENANT_INTERNAL&action_key=${second.child("detail").require("reply_key")?}"
+            assert triage_request(cookie,csrf,reply).status == 200
+            assert triage_request(cookie,csrf,reply).status == 200
+            let fresh = parse(triage_request(cookie,csrf,held).body_text()?)?
+            assert fresh.child("detail").items("entries").len() == 1
+            let hide = field("work_item_id",id)
+            hide.number("expected_version",2)
+            hide.set("visibility","MSP_INTERNAL")
+            let _ = test_owner(s,.UpdateWorkItem,hide)?
+            let withdrawn = inspect_store(s.path,s.secret,"")?
+            assert parse(triage_request(cookie,csrf,a).body_text()?)?.text("result") == "unavailable"
+            let reduced = parse(triage_request(cookie,csrf,held).body_text()?)?
+            assert !reduced.has("detail") && reduced.items("matches").len() == 1
+            assert reduced.items("rows").len() == 2 && reduced.child("totals").num("mine") == 0
+            assert !reduced.ordered().contains(id)
+            assert inspect_store(s.path,s.secret,withdrawn.snapshot_id)? == withdrawn
+        }
+    }
+}
+
+test "live triage isolates restored filters and rejects expired, requester and signed-out sessions" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(1559)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = office_server()?
+        s.workspace.ttl = 60
+        provide { Web(s.clone()) } {
+            let requester = office_login(TEST_CLIENT)?
+            assert visit(TRIAGE_PATH,requester).status == 403
+            let cookie = office_login(TEST_OWNER)?
+            let page = visit(TRIAGE_PATH,cookie).body_text()?
+            let csrf = rendered_attribute(page,"data-csrf")?
+            let scope = rendered_attribute(page,"data-scope")?
+            assert rendered_attribute(page,"data-ttl")? == "60"
+            let west = visit("/app/queue?tenant=west&tab=live",cookie).body_text()?
+            assert rendered_attribute(west,"data-scope")? != scope
+            let admin = visit(TRIAGE_PATH,office_login("admin")?).body_text()?
+            assert rendered_attribute(admin,"data-scope")? != scope
+            let other = office_login(TEST_OWNER)?
+            assert rendered_attribute(visit(TRIAGE_PATH,other).body_text()?,"data-scope")? == scope
+            assert http.call_req(form_request("/logout","csrf=$csrf",cookie)).status == 303
+            assert triage_request(cookie,csrf,"action=triage_poll").body_text()?.contains("Sign in")
+            std.sim.ClockCtrl.advance(60000000000)
+            assert visit(TRIAGE_PATH,other).body_text()?.contains("Sign in")
+        }
+    }
+}
+
+test "withdrawing ticket access between preview and confirmation refuses the pending assignment" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(3559)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = rotation_server()?
+        let _ = test_owner(s,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Station six"}"#)?)?
+        edit_support_rules(s,.SelfServiceTicketVerified)?
+        provide { Web(s.clone()) } {
+            let cookie = office_login("staff")?
+            assert office_post(cookie,ticket_application(cookie)?,"/app/support-access").status == 303
+            let csrf = rendered_attribute(visit(TRIAGE_PATH,cookie).body_text()?,"data-csrf")?
+            let poll = parse(triage_request(cookie,csrf,"action=triage_poll").body_text()?)?
+            let preview = "action=triage_preview&assignee=dispatcher"
+            let offer = poll.items("rows")[0].child("offer")
+            append_query(mut preview,"offers",std.json.encode<Vec<Doc>>([offer]))
+            let result = parse(triage_request(cookie,csrf,preview).body_text()?)?
+            let submit = triage_selection(result.items("assignments")[0])?
+            let end = operator_form(visit(ACCESS_DESK,cookie).body_text()?,"end_ticket_access")?
+            assert office_post(cookie,"$end&confirm=on","/app/support-access").status == 303
+            let before = inspect_store(s.path,s.secret,"")?
+            assert triage_request(cookie,csrf,submit).status == 403
+            assert triage_request(cookie,csrf,"action=triage_poll").status == 403
+            assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+        }
+    }
+}
+
+test "live palette searches company services and visible work using the demo login" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(2559)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = Server { path:"/demo/triage.db",secret:STORE_TEST_KEY,keys:Map.new(),workspace:demo_options(3000) }
+        seed_training_workspace(s)?
+        provide { Web(s.clone()) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","persona=operator")))?
+            let csrf = rendered_attribute(visit("/app/queue?tenant=northstar&tab=live",cookie).body_text()?,"data-csrf")?
+            let services = triage_request(cookie,csrf,"action=triage_poll&find=Resilient","northstar")
+            let found = parse(services.body_text()?)?.items("matches")
+            assert found.len() == 1 && found[0].text("name") == "Resilient internet"
+            assert found[0].text("url").starts_with("/app/services?tenant=northstar&site=")
+            let work = triage_request(cookie,csrf,"action=triage_poll&priority=1&find=VPN","northstar")
+            let data = parse(work.body_text()?)?
+            assert data.items("rows").len() == 2 && data.items("matches")[0].text("display_key") == "INC-1"
+            let manager = form_cookie(http.call_req(form_request("/login","persona=manager")))?
+            let scope = rendered_attribute(visit("/app/queue?tenant=frostline&tab=live",manager).body_text()?,"data-csrf")?
+            let permitted = triage_request(manager,scope,"action=triage_poll&find=refrigeration","frostline")
+            let hits = parse(permitted.body_text()?)?.items("matches")
+            assert hits.len() == 1 && hits[0].text("name") == "Chilled storage"
+            assert !permitted.body_text()?.contains("Cold room power")
+        }
+    }
+}
