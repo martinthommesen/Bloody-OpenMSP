@@ -48,9 +48,12 @@ def clients(build, db, keys):
                     return
                 result = json.loads(response.read())
             if status != 200:
-                code = {403: "permission_denied", 404: "not_found", 409: "aborted"}
-                lab.need(set(result) == {"status", "code", "message"} and
-                         result["status"] == status and result["code"] == code[status], TRACE)
+                code, message = {
+                    403: ("permission_denied", "access denied"),
+                    404: ("not_found", "execution not found"),
+                    409: ("aborted", "idempotency key reused with different input"),
+                }[status]
+                lab.need(result == dict(status=status, code=code, message=message), TRACE)
             return result
         finally:
             conn.close()

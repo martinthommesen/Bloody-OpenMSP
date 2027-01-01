@@ -106,7 +106,7 @@ python3 -I -B evidence/private-install/traces.py "$lab" \
 ```
 
 1. The worker discards the success body after appending 35 Acme observations. The first reader processes 16 steps and three from the second page. Save **19** for that company and execution. Using the page end (32) or the current head (35) would skip work.
-2. The desk restricts the ticket before backup. After a verified restore, the same worker retries with a fresh local binding. An identical request must return step 35. A changed request with the same key must fail. The former reader, requester and West client must lose or lack access. West can still read its own step 1 with the same frame ID.
+2. The desk restricts the ticket before backup. After a verified restore, the same worker retries with a fresh local binding. An identical request must return step 35. A changed request with the same key must fail. The former reader and West client both receive 404 with `execution not found`. The requester receives 403 with `access denied`. West can still read its own step 1 with the same frame ID.
 3. The local owner resumes [StreamAgentTrace](reference/automation.md#streamagenttrace) from step 19. Expect steps 20–35 once, then an empty page and unchanged store bytes. Only the restored desk takes step 36. Check its arrival from step 35.
 4. Compare January 2026 [usage revisions](usage.md#export-verified-usage) with two prompt tokens and one completion token per synthetic Acme step. Expect 70/35 then 72/36, each verified against its own signed statement and CSV row. Never add revisions together.
 
