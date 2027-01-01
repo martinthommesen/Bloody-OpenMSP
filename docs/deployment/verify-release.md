@@ -39,6 +39,8 @@ This [exercise](../../tests/installed_linux.sh) uses a local build digest, not p
 
 The full Linux [workflow](../../.github/workflows/blood.yml) also compares development and optimized executable hashes and calls both versions of the [standalone PostgreSQL preflight](../verification/postgres-preflight.md) against a private peer. That transaction does not make PostgreSQL the application store.
 
+See the [27-case lab record](qualification.md) for observed results, build identities, image checks and remaining limits.
+
 ```sh
 blood test tests/release_check.blood tests/state/release_check.blood tests/runtime_check.blood tests/state/runtime_check.blood --engine native
 ```
