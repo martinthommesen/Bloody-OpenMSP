@@ -48,6 +48,8 @@ Require exit zero and the terminal `PostgreSQL updates passed` marker for each p
 
 Two development pilots showed a tail spike at pair 23 and about 16 MiB more WAL written than inserted. To isolate the cost of creating a 16 MiB WAL segment, both profiles enable `track_wal_io_timing` and measure the `wal/init` rows of `pg_stat_io`. `updates` uses normal zero-fill; `updates-sparse` changes **only** `wal_init_zero` to `off`. [PostgreSQL writes the last byte instead of the whole segment and still syncs it](https://github.com/postgres/postgres/blob/REL_18_7/src/backend/access/transam/xlog.c#L3242-L3305). That can defer space allocation and failure on a full disk. This is not advice to change a live server.
 
+Both profiles must observe **positive `wal/init` bytes in the measured batch**. If no segment was initialized, the runner rejects the entire attempt at `Fresh / Live` and withholds timings. Count that as a rejected run, not a zero-cost initialization. Do not force an extra write or replace a pair. The pinned runs above recorded 16,777,216 and 1 byte respectively.
+
 ## What is paired
 
 The [native fixture](../../tests/postgres/update_live.blood) uses 42 companies with one version-one disk alarm (13,000-byte cause), a linked work item and a TMF642 subscription each, plus an empty directory entry. One import establishes identical logical data. At fixed business time (1,800,000,000 Unix seconds), an operator with the same tenant, actor, expected version and new key on both sides acknowledges each alarm once. No timed command is a replay. Encryption randomness is not seeded.
