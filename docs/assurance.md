@@ -2,6 +2,8 @@
 
 A failed carrier takes a payment terminal offline. Another site still has a working path. The terminal may need a case, a customer notice or both. The second site needs a review of its remaining protection. Decide separately for each delivery, even when the two sites share a supplier and a technician.
 
+Before changing a rule, [compare responses to a past outage](response-comparison.md). The comparison is read-only. It cannot replace a configuration preview or authorize a change.
+
 ## Choose what can happen
 
 1. Review the [service map](service-map.md), complete [site sign-off](readiness.md) and [enroll the delivery](impacts.md#enroll-a-delivery). Check that every local signal belongs to the signed handover. A dependency at another company site needs a current handover there too.

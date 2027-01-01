@@ -1,5 +1,43 @@
 namespace openmsp
 
+priv layer DelayedOperations(s: Server,who: Principal,seconds: u64): WorkspaceQueries
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } {
+    fn get(tenant: str,method: Operation,input: Doc) -> Doc fails { Fault } {
+        let result = run_command(s.path,s.secret,who,method,page_query(tenant,method,input)?)?
+        if method == .GetCompanyOperationsSummary { std.sim.ClockCtrl.advance(seconds*1000000000) }
+        result
+    }
+}
+
+priv fn delayed_operations_page(s: Server,who: Principal,seconds: u64) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault } {
+    let c = ViewContext { person:who.clone(),tenant:who.tenant.clone(),organization:"Provider",page:.Organizations,
+        query:field("tab","operations"),now:wall_seconds(),csrf:"form",action_key:"key" }
+    let groups = ReportingOptions { rows:[],total:0,next_page:"",layer:.Group }
+    provide { DelayedOperations(s,who,seconds) } { operations_page(c,groups)?.into_str() }
+}
+
+test "the final directory snapshot ages reports and withholds the page if access changes during collection" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/operations/delay.db")?
+        let fresh = delayed_operations_page(s,agreement_owner(),300)?
+        assert fresh.contains("1 checked · 0 stale") && !fresh.contains("Stale observation")
+        assert fresh.contains(utc_label(1800000000)) && fresh.contains(utc_label(1800000300))
+        let stale = delayed_operations_page(s,agreement_owner(),301)?
+        assert stale.contains("0 checked · 1 stale") && stale.contains("Stale observation")
+        assert stale.contains("Incomplete coverage") && stale.contains(utc_label(1800000300))
+        assert stale.contains(utc_label(1800000601))
+        operations_shift(s,"acme",10)?
+        let snapshot = stored_text(s.path,"acme")?
+        let expired = try delayed_operations_page(s,assigned_responder(),10)
+        assert expired is .Err(e) && e.status == 409
+        assert stored_text(s.path,"acme")? == snapshot
+        let current = delayed_operations_page(s,assigned_responder(),0)?
+        assert current.contains("0 of 0 companies") && !current.contains("Acme")
+    }
+}
+
 test "operations distinguishes measured failure from missing measurements and recorded alerts" {
     let t = trial_tx()
     let item = response_setup(mut t)?
@@ -49,29 +87,50 @@ test "operations in the browser lists only active companies and keeps directory 
             assert page.contains("West") && page.contains("Acme") && page.contains("1 site")
             assert page.contains("/app/overview?tenant=acme") && page.contains("/app/queue?tenant=west")
             assert !page.contains("Suspend organization")
-            assert page.contains("2 of 2 companies · 2 checked")
+            assert page.contains("2 of 2 companies") && page.contains("All matches</strong> · 2 checked")
+            assert page.contains("0 stale · 0 unavailable · 0 still unchecked")
+            assert !page.contains("Incomplete coverage")
             for name in ["alpha","bravo","charlie","delta","echo","foxtrot","golf"] {
                 let input = field("slug",name)
                 input.set("display_name",name)
                 let _ = test_owner(s,.CreateTenant,input)?
             }
             let batch = visit(path,owner).body_text()?
-            assert batch.contains("8 of 9 companies · 8 checked") && batch.contains("Next companies")
-            assert batch.contains("0 reports unavailable · 1 matching company outside this page")
-            assert batch.find("Other pages may contain urgent work")? < batch.find("ops-filter")?
+            assert batch.contains("8 of 9 companies") && batch.contains("Next companies")
+            assert batch.contains("9 checked · 0 stale · 0 unavailable · 0 still unchecked")
+            assert batch.find("1 company outside this page")? < batch.find("ops-filter")?
             assert !batch.contains("/app/queue?tenant=west")
-            let last = visit("$path&offset=8",owner).body_text()?
-            assert last.contains("1 of 9 companies · 1 checked") && last.contains("/app/queue?tenant=west")
-            assert last.contains("8 matching companies outside this page") && !last.contains("Next companies")
-            assert last.contains("Other pages may contain urgent work")
+            let next = activity_link(batch,"next")?
+            let last = visit(next,owner).body_text()?
+            assert last.contains("1 of 9 companies") && last.contains("/app/queue?tenant=west")
+            assert last.contains("8 companies outside this page") && !last.contains("Next companies")
+            assert last.contains("9 checked · 0 stale · 0 unavailable · 0 still unchecked")
+            let missing_token = visit("$path&offset=8",owner).body_text()?
+            assert missing_token.contains("Selection changed") && missing_token.contains("8 of 9 companies")
+            let finder = visit("$next&target=desk",owner).body_text()?
+            let options = (std.text.split_once(finder,"reporting-options") ?? fail missing("picker")).after
+            let filter = query_params((std.text.split_once(next,"?") ?? fail missing("query")).after)?
+            assert hidden_value(options,"selection")? == filter.require("selection")?
+            assert hidden_value(options,"offset")? == "8" && !finder.contains("Selection changed")
+            for offset in ["-1","7","wrong"] {
+                let invalid = visit("$path&offset=$offset&selection=${filter.text("selection")}",owner).body_text()?
+                assert invalid.contains("Selection changed") && invalid.contains("8 of 9 companies")
+            }
+            let no_matches = "$path&q=nowhere&target=desk"
+            let none = visit(no_matches,owner).body_text()?
+            assert none.contains("0 of 0 companies") && !none.contains("Selection changed")
+            let empty_token = hidden_value(none,"selection")?
+            let again = visit("$no_matches&selection=$empty_token",owner).body_text()?
+            assert !again.contains("Selection changed") && again.contains("No active companies found")
             let narrowed = visit("$path&q=wEs&window=15&window_unit=minutes",owner).body_text()?
-            assert narrowed.contains("0 reports unavailable · 0 matching companies outside this page")
+            assert narrowed.contains("1 checked · 0 stale · 0 unavailable · 0 still unchecked")
+            assert narrowed.contains("0 companies outside this page")
             assert !narrowed.contains("Other pages may contain urgent work")
             assert narrowed.contains("aria-current='page'") || narrowed.contains("aria-current=\"page\"")
             assert narrowed.contains("Company groups") && narrowed.contains("Service operations")
             assert narrowed.contains("name=\"window\" value=\"15\"") || narrowed.contains("name='window' value='15'")
             let token = hidden_value(narrowed,"csrf")?
-            let filters = "tab=operations&q=wEs&group=north&window=15&window_unit=minutes&offset=8"
+            let filters = "tab=operations&q=wEs&group=north&window=15&window_unit=minutes&offset=8&selection=${filter.text("selection")}"
             let settings = "tenant=%2A&screen=organizations&csrf=$token&density=compact&theme=dark"
             let response = office_post(owner,"$settings&$filters","/preferences")
             assert response.status == 303
@@ -85,14 +144,21 @@ test "operations in the browser lists only active companies and keeps directory 
             assert visit(path,admin).status == 403
             edit_support_rules(s,.MspPeerDualControl)?
             let restricted = visit(path,owner).body_text()?
-            assert restricted.contains("8 of 9 companies · 7 checked")
-            assert restricted.contains("1 report unavailable · 1 matching company outside this page")
+            assert restricted.contains("8 of 9 companies") && restricted.contains("Incomplete coverage")
+            assert restricted.contains("8 checked · 0 stale · 1 unavailable · 0 still unchecked")
+            assert restricted.contains("1 company outside this page")
             assert restricted.contains("Check ticket access") && !restricted.contains("/app/queue?tenant=acme")
+            assert visit(next,owner).body_text()?.contains("Selection changed")
             let suspend = office_form(visit(PROVIDER_URI,owner).body_text()?,"suspend","acme")?
+            assert office_post(owner,"$suspend&confirmation=acme&tab=operations","/app/organizations").status == 403
+            assert office_tenant(s)?.text("status") == "ACTIVE"
             assert office_post(owner,"$suspend&confirmation=acme","/app/organizations").status == 303
             let current = visit(path,owner).body_text()?
             assert current.contains("West") && !current.contains("/app/queue?tenant=acme")
-            assert current.contains("8 of 8 companies · 8 checked") && !current.contains("Other pages may contain urgent work")
+            assert current.contains("8 of 8 companies") && !current.contains("Other pages may contain urgent work")
+            assert current.contains("8 checked · 0 stale · 0 unavailable · 0 still unchecked")
+            assert !current.contains("Acme") && !current.contains("Incomplete coverage")
+            assert visit("/app/overview?tenant=acme",owner).status == 403
         }
     }
 }

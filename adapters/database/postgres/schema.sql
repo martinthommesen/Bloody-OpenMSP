@@ -22,7 +22,11 @@ CREATE TABLE work.records (
     sealed text NOT NULL CHECK (octet_length(sealed) BETWEEN 1 AND 4194304),
     source boolean NOT NULL DEFAULT true REFERENCES work.source_snapshot (singleton),
     PRIMARY KEY (tenant, family, row_id)
+\if :{?openmsp_incident}
+) PARTITION BY HASH (tenant);
+\else
 );
+\endif
 
 -- An acknowledgement does not change membership or order in any alarm list.
 -- Store ordinal positions so an offset near the end is still an index range.
