@@ -93,6 +93,52 @@ For the application workspace and gateway, `GET /livez` returns 200 while the pr
 
 The probe creates no files or directories. After initialization or recovery the next successful probe returns 200 without a restart. Changing process settings requires a restart. Readiness does not reserve disk space, test future write access or verify every tenant.
 
+## Stop a private Linux listener
+
+For a configured Linux `serve` process with no `OPENMSP_RUNTIME_PROFILE`,
+stop routing new traffic before sending `SIGTERM` or pressing Ctrl+C.
+The listener uses the HTTP package’s signal-aware polling loop. When
+it observes the signal it stops accepting connections and releases idle
+keep-alives. It allows up to five seconds for pending network activity,
+including a first request on a connection it already accepted. A client
+can still connect to the listening socket’s backlog until shutdown.
+
+Give the process enough time to finish any synchronous handler and close
+the store. The five seconds cover the network drain and cannot interrupt
+a running database call. A clean exit does not prove that every client
+received a reply. Reconcile any uncertain command using [its retry
+policy](commands.md#retry-a-command). Check the original key and
+[checkpoint](store-recovery.md#record-a-checkpoint) before restarting.
+This procedure excludes `demo`, paired runtime metrics, `gateway`,
+workers and other operating systems.
+
+### Verify shutdown on a disposable installation
+
+Use a new isolated [Linux lab](deployment/single-server.md#1-receive-two-selected-builds)
+with one separately [staged build](deployment/native.md#stage-on-the-build-host),
+a private memory-backed `/dev/shm`, an unused loopback port 3000 and no
+inherited OpenMSP settings. Set `volume` to a canonical absolute directory
+with at least 64 MiB free. Use the independently recorded build selection.
+Keep the [exercise](../evidence/private-install/drain.py) beside its
+[installation helper](../evidence/private-install/rehearse.py).
+
+```bash
+set -euo pipefail
+umask 077
+lab=$(mktemp -d "${volume:?select the lab volume}/drain.XXXXXXXX")
+printf 'Private lab %s\n' "$lab"
+python3 -I -B evidence/private-install/drain.py "$lab" \
+  --stage "${STAGE:?}" "${REVISION:?}" "${EXE_SHA:?}" "${MANIFEST_SHA:?}"
+```
+
+The exercise signals only its own child. It starts a readiness request
+and waits for a response on another connection before each signal. Require
+the idle connection to close and the pending request to return 200 and
+close for both signals. In the final trial the unfinished request must
+end at the drain deadline. Require exit zero, three matching checkpoints
+and unchanged database bytes. On failure retain the lab and keys privately
+and investigate before returning to service.
+
 ## Read the result
 
 - `call` and `request` print a JSON object on success. A command fault normally exits with status 1 and writes a JSON error to standard error. Inspect `code` and `message`. A version conflict needs a fresh read before editing. A [gateway error](transport.md#recover-from-capacity-limits) with `unexpected gateway response` can leave a write’s outcome uncertain.
