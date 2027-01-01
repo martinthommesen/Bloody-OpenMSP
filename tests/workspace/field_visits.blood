@@ -1,0 +1,154 @@
+namespace openmsp
+
+priv fn field_server() -> (Server,str) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = rotation_server()?
+    s.workspace.device_port = 3000
+    s.keys.insert("field-customer",field_reviewer())
+    let admin = s.keys.get("admin") ?? fail denied()
+    let accept = shift_vote(s,admin)?
+    let _ = run_command(s.path,s.secret,admin,.DecideOperatorAssignment,accept)?
+    let depot = site_input("","dock")
+    depot.set("idempotency_key","field-site")
+    let site = test_owner(s,.RegisterSite,depot)?.child("site").require("id")?
+    let pair = office_stock(s,site)?
+    let unit = office_install(s,pair[0])?
+    let q = parse(r#"{"kind":"TROUBLE_TICKET","title":"Check port","assignee_pseudonym_id":"rowan","visibility":"TENANT_INTERNAL"}"#)?
+    let id = test_owner(s,.CreateWorkItem,q)?.child("work_item").require("id")?
+    let plan = dispatch_visit(unit,id,accept.require("assignment_id")?,0)?
+    plan.set("idempotency_key","dispatch")
+    let _ = test_owner(s,.AssignFieldVisit,plan)?
+    let clock = trial_tx()
+    clock.now = wall_seconds()
+    let grant = site_permission(clock,"erin","site_id",site,["VIEW","SIGN_OFF"])
+    grant.set("subject_role","client")
+    grant.set("idempotency_key","field-review")
+    let _ = test_owner(s,.GrantSiteAccess,grant)?
+    (s,id)
+}
+
+priv fn stage_photo(cookie: str,page: str,tag: str = "B-12",origin: str = LOCAL_SITE)
+    -> http.TestRes needs { http.App } fails { Fault } {
+    let body = std.bytes.Bytes.new()
+    for key in ["tenant","csrf","action_key","action","review","proof"] {
+        body.push_str("--$TEST_BOUNDARY\r\nContent-Disposition: form-data; name=\"$key\"\r\n\r\n${hidden_value(page,key)?}\r\n")
+    }
+    for (key,value) in [("identifier",tag.clone()),("summary","Checked line card")] {
+        body.push_str("--$TEST_BOUNDARY\r\nContent-Disposition: form-data; name=\"$key\"\r\n\r\n$value\r\n")
+    }
+    body.push_str("--$TEST_BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"card.png\"\r\nContent-Type: image/png\r\n\r\n")
+    body.push_bytes(std.enc.base64_decode_vec(VISIT_PNG,.Standard) ?? fail invalid("test photo"))
+    body.push_str("\r\n--$TEST_BOUNDARY--\r\n")
+    http.call_req(http.TestReq.post("/files/visit").header("Cookie",cookie).header("Origin",origin)
+        .header("Content-Type","multipart/form-data; boundary=$TEST_BOUNDARY").body_bytes(body.into_vec()))
+}
+
+test "the local form seals one photo and rechecks the current session, assignment and signed decision" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(561)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let (s,id) = field_server()?
+        let path = "/app/item?tenant=acme&id=$id&tab=visit"
+        let before = stored_text(s.path,"acme")?
+        let plain = s.clone()
+        plain.workspace.device_port = 0
+        provide { Web(plain) } {
+            let tech = office_login("desk")?
+            let fallback = visit(path,tech).body_text()?
+            assert fallback.contains("Offline capture is off") && !fallback.contains("type=\"file\"")
+        }
+        provide { Web(s.clone()) } {
+            let tech = office_login("desk")?
+            let client = office_login("field-customer")?
+            let form = visit(path,tech).body_text()?
+            assert form.contains("keyboard scanner") && form.contains("B-12") && form.contains("Save on this device")
+            assert visit(path,client).status == 403
+            assert stage_photo(tech,form,"B-13")?.status == 400
+            assert stage_photo(tech,form,"B-12","http://127.0.0.1:3001")?.status == 403
+            assert stage_photo(tech,form)?.status == 303
+            assert stage_photo(tech,form)?.status == 409
+            let pending = visit(path,tech)
+            assert pending.header("Cache-Control") == .Some("no-store")
+            assert pending.body_text()?.contains("Pending locally") && !pending.body_text()?.contains("Checked line card")
+            let stale = office_form(pending.body_text()?,"sync_visit")?
+            let discard = office_form(pending.body_text()?,"discard_visit")?
+            assert office_post(tech,discard,"/app/item").status == 303
+            let disconnected = "${s.path}-disconnected"
+            std.sys.Fs.rename(s.path,disconnected)?
+            assert stage_photo(tech,form)?.status == 303
+            assert office_post(tech,stale,"/app/item").status == 409
+            let upload = office_form(visit(path,tech).body_text()?,"sync_visit")?
+            let retry = office_post(tech,upload,"/app/item")
+            assert retry.status == 503 && retry.body_text()?.contains("Pending locally")
+            assert office_form(retry.body_text()?,"sync_visit")? == upload
+            std.sys.Fs.rename(disconnected,s.path)?
+            let other = office_login("desk")?
+            assert office_post(other,upload,"/app/item").status == 403
+            assert stage_photo(other,form)?.status == 403
+            assert before == stored_text(s.path,"acme")?
+            assert office_post(tech,upload,"/app/item").status == 303
+            assert office_post(tech,upload,"/app/item").status == 409
+            let review = visit(path,client).body_text()?
+            assert review.contains("Checked line card") && review.contains("Download photo: card.png")
+            let choose = operator_form(review,"decide_visit")?
+            assert office_post(client,"$choose&decision=ACCEPT","/app/item").status == 400
+            let accept = "$choose&decision=ACCEPT&confirm=on"
+            assert office_post(client,accept,"/app/item").status == 303
+            let saved = stored_text(s.path,"acme")?
+            assert office_post(client,accept,"/app/item").status == 303
+            assert visit(path,tech).body_text()?.contains("Customer accepted revision 2")
+            assert saved == stored_text(s.path,"acme")? && !saved.contains("Checked line card")
+        }
+    }
+}
+
+test "the device rejects imprecise origins and clears authenticated copies on expiry, sign-out and account switch" {
+    let s = Server { path:"/fixture",secret:STORE_TEST_KEY,keys:Map.new() }
+    s.workspace.device_port = 3000
+    assert visit_device(s)
+    for origin in ["http://127.0.0.1:3000.example","http://127.0.0.1:3000@other","https://127.0.0.1:3000","http://127.0.0.1:3001"] {
+        s.workspace.origin = origin.clone()
+        assert !visit_device(s)
+    }
+    s.workspace.origin = LOCAL_SITE
+    s.workspace.demo = true
+    assert !visit_device(s)
+    s.workspace.demo = false
+    let book = SessionBook {}
+    let tech = assigned_responder()
+    let handle = issue_session(mut book,s.workspace,1,tech,[4u8;64],"")?
+    let session = digest(handle)
+    let row = find_session(book,handle,10) ?? fail denied()
+    let c = ViewContext { person:tech,tenant:"acme",organization:"Acme",now:10,page:.Detail,
+        csrf:row.csrf,query:Doc {},action_key:"screen" }
+    let terms = field("work_item_id","work")
+    terms.set("label","B-12")
+    terms.number("capture_until",60)
+    provide { SessionSeals(s.secret) } {
+        let signed = sign_form(c,.FieldVisit,"capture_visit",terms)
+        c.query = parse(r#"{"action":"capture_visit","identifier":"B-12","summary":"Test visit","filename":"dock.png","content_type":"image/png"}"#)?
+        c.query.set("data",VISIT_PNG)
+        c.query.set("action_key",signed.key)
+        c.query.set("proof",signed.proof)
+        c.query.set("review",signed.review)
+        assert (try seal_visit(s,c,50,[8u8;43])).is_err()
+        let (draft,_) = seal_visit(s,c,50,[8u8;44])?
+        assert draft.until == 50 && !std.json.encode(draft.sealed).contains("Test visit")
+        c.query.set("id","work")
+        assert (try open_visit(s,c,draft,49)).is_err()
+        c.query.set("action_key",draft.key)
+        assert open_visit(s,c,draft,49)?.text("data") == VISIT_PNG
+        assert (try open_visit(s,c,draft,50)).is_err()
+        let altered = draft.clone()
+        altered.until = 51
+        assert (try open_visit(s,c,altered,49)).is_err()
+        store_visit(mut book,session,10,draft)?
+        let switched = book.clone()
+        let _ = issue_session(mut switched,s.workspace,11,field_reviewer(),[5u8;64],handle)?
+        assert switched.visits.is_empty()
+        let signed_out = book.clone()
+        withdraw_session(mut signed_out,handle)
+        assert signed_out.visits.is_empty()
+        expire_visits(mut book,50)
+        assert book.visits.is_empty()
+    }
+}
