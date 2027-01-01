@@ -211,6 +211,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 - **Build isolation.** Each CI job selects its own Blood launcher to avoid races during installation. (2026-12-26: [#343](https://github.com/martinthommesen/Bloody-OpenMSP/pull/343))
 - **Polling.** Slow collection no longer shifts later scheduled intervals. (2026-12-26: [#340](https://github.com/martinthommesen/Bloody-OpenMSP/pull/340))
 - **Forecasts.** Loss estimates count all active paths using the same physical supply. (2026-12-26: [#310](https://github.com/martinthommesen/Bloody-OpenMSP/pull/310))
+- **Independent review.** Shared offers and credit adjustments compare the exact saved actor ID, including surrounding spaces. A change of role cannot turn the sender into a second reviewer. ([#642](https://github.com/martinthommesen/Bloody-OpenMSP/issues/642))
 - **Monthly billing.** Close history checks the site, statements and activity behind skipped months. Usage revisions require a current comparison when supplied. [Review a monthly close](docs/monthly-close.md). ([#606](https://github.com/martinthommesen/Bloody-OpenMSP/issues/606))
 - **Billing.** A proposed change must leave every affected month billable. (2026-12-26: [#282](https://github.com/martinthommesen/Bloody-OpenMSP/pull/282))
 - **Active journal.** Commands stop before extending an inconsistent journal. Startup and worker checks validate key text without decoding a temporary copy. ([#598](https://github.com/martinthommesen/Bloody-OpenMSP/issues/598))
