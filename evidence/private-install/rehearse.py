@@ -217,11 +217,24 @@ def copy(source, name, expected):
     return target
 
 
-def confirm(pauses, step, message):
+def confirm(pauses, step, message, old, new):
     if pauses is not None:
         start = monotonic()
         need(input(message + " Type go to proceed: ") == "go", "Hold here for operator review.")
         pauses[step] = round(monotonic() - start, 3)
+        # An attended decision can outlast either staging mount.
+        old.check()
+        new.check()
+
+
+def empty_lab(parent, processes):
+    private(parent, 0o700, directory=True)
+    need(not any(parent.iterdir()), "Preserve this directory. Select a fresh, empty private lab parent.")
+    space = 128 if processes else 64
+    need(shutil.disk_usage(parent).free >= space * 1024**2, f"Check the local mount and allow {space} MiB free.")
+    need(any(line.split()[1:3] == ["/dev/shm", "tmpfs"] for line in Path("/proc/mounts").read_text().splitlines()),
+         "Provide a private memory-backed /dev/shm for the temporary keys.")
+    return parent.stat()
 
 
 def preflight(parent, old, new, pauses, processes):
@@ -230,15 +243,11 @@ def preflight(parent, old, new, pauses, processes):
     need(not any(name.startswith("OPENMSP_") for name in os.environ), "Start a clean shell without OpenMSP settings.")
     need(old.revision != new.revision and old.executable != new.executable, "Select two different builds.")
     need(all(os.access("/proc/self/net/" + table, os.R_OK) for table in ["tcp", "tcp6"]), LISTENER)
-    private(parent, 0o700, directory=True)
-    need(not any(parent.iterdir()), "Preserve this directory. Select a fresh, empty private lab parent.")
-    space = 128 if processes else 64
-    need(shutil.disk_usage(parent).free >= space * 1024**2, f"Check the local mount and allow {space} MiB free.")
-    need(any(line.split()[1:3] == ["/dev/shm", "tmpfs"] for line in Path("/proc/mounts").read_text().splitlines()),
-         "Provide a private memory-backed /dev/shm for the temporary keys.")
+    before = empty_lab(parent, processes)
     old.check()
     new.check()
-    confirm(pauses, "install", "Confirm the new volume, separate key storage and isolated listener.")
+    confirm(pauses, "install", "Confirm the new volume, separate key storage and isolated listener.", old, new)
+    need(os.path.samestat(before, empty_lab(parent, processes)), "Preserve both directories. Check the intended volume.")
     for address in [ADDRESS, STANDBY] if processes else [ADDRESS]:
         with socket.socket() as probe:
             try:
@@ -455,7 +464,7 @@ def rehearse(parent, old, new, pauses, processes):
         installed = read_incident(keys, ticket)
         print("Restart verified: INC-1", ticket, "revision 2", flush=True)
         new.check()
-        confirm(pauses, "upgrade", "Record this incident. Confirm no other clients or workers.")
+        confirm(pauses, "upgrade", "Record this incident. Confirm no other clients or workers.", old, new)
         original_read = read_incident(keys, ticket)
     image = closed(live)
     checkpoint = old.store(live, keys, "verify-store")["snapshot_id"]
@@ -470,7 +479,7 @@ def rehearse(parent, old, new, pauses, processes):
         upgraded_read = read_incident(keys, ticket)
         print("Upgrade verified: INC-1 revision 2", flush=True)
         old.check()
-        confirm(pauses, "recovery", "Confirm original selection and no later writes before return.")
+        confirm(pauses, "recovery", "Confirm original selection and no later writes before return.", old, new)
         last_read = read_incident(keys, ticket)
     need(all(closed(db) == image for db in [live, backup, upgraded]), STORE)
     old.verify(backup, keys, checkpoint)
