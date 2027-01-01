@@ -1,0 +1,246 @@
+namespace openmsp
+
+@derive(Eq)
+priv struct DetailRead {
+    priv version: u64 = 0
+    priv activity: Vec<str> = []
+    priv files: Vec<str> = []
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DetailChange { AddFile, RemoveFile, Revoke }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DetailRace {
+    priv staff: bool = false
+    priv older: bool = false
+    priv after: Operation = .GetWorkItem
+    priv change: DetailChange = .AddFile
+}
+
+priv fn change_detail(s: Server,race: DetailRace,file: str) needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let update = field("work_item_id","INC-1")
+    update.number("expected_version",1)
+    update.set("target_lifecycle_state","IN_PROGRESS")
+    update.set("status_change_reason","Repair started")
+    if race.change == .Revoke && !race.staff { update.set("visibility","MSP_INTERNAL") }
+    let _ = test_owner(s,.TransitionWorkItem,update)?
+    match race.change {
+        .RemoveFile => {
+            let q = field("attachment_id",file)
+            q.set("idempotency_key","remove-file")
+            let _ = test_owner(s,.DeleteAttachment,q)?
+        }
+        .AddFile => {
+            let q = projection_upload("INC-1","new-file")
+            q.set("filename","added.log")
+            let _ = test_owner(s,.UploadAttachment,q)?
+        }
+        .Revoke => if race.staff { edit_support_rules(s,.SelfServiceTicketVerified)? }
+    }
+}
+
+priv layer ObserveDetail(s: Server,move writer: Option<DetailRace>,file: str,log: std.sync.Mutex<DetailRead>): WorkspaceQueries
+    needs { WorkspaceQueries,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sim.ClockCtrl } {
+    fn get(tenant: str,method: Operation,input: Doc) -> Doc fails { Fault } {
+        let reply = WorkspaceQueries.get(tenant,method,input)?
+        std.sync.Mutex.with<DetailRead,()>(log,|mut r: DetailRead| {
+            if method == .GetWorkItem { r.version = reply.child("work_item").num("version") }
+            if method == .ListTimelineEntries { for e in reply.items("entries") { r.activity.push(e.text("id")) } }
+            if method == .ListAttachments { for a in reply.items("attachments") { r.files.push(a.text("id")) } }
+        })
+        if writer is .Some(race) && method == race.after {
+            std.sim.ClockCtrl.advance(65000000000)
+            change_detail(s,race,file)?
+        }
+        reply
+    }
+}
+
+priv fn detail_markup(s: Server,c: ViewContext,writer: Option<DetailRace>,file: str,log: std.sync.Mutex<DetailRead>,reference: bool)
+    -> str needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.sim.ClockCtrl } fails { Fault } {
+    let view = c.clone()
+    if reference {
+        view.now = wall_seconds()
+        provide { SessionQueries(s,c.person),ObserveDetail(s,.None,file,log) } {
+            load_organization(mut view)?
+            return work_detail(view)?.as_str().to_owned()
+        }
+    }
+    let snapshot = open_ticket_snapshot(s.path,s.secret,c.person,c.tenant)?
+    view.now = snapshot.now
+    provide { TicketQueries(move snapshot),ObserveDetail(s,writer,file,log) } {
+        load_organization(mut view)?
+        work_detail(view)?.as_str().to_owned()
+    }
+}
+
+priv fn observe_detail(s: Server,c: ViewContext,writer: Option<DetailRace> = .None,file: str = "",reference: bool = false)
+    -> (DetailRead,str) needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.sim.ClockCtrl } fails { Fault } {
+    let log = std.sync.Mutex.new<DetailRead>(DetailRead {})
+    errdefer { let _ = std.sync.Mutex.into_inner(move log) }
+    let page = detail_markup(s,c,writer,file,log,reference)?
+    (std.sync.Mutex.into_inner(move log),page)
+}
+
+priv fn detail_race(race: DetailRace) -> bool fails { Fault } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = file_server()?
+        let who = s.keys.get(if race.staff { "staff-account" } else { TEST_CLIENT }) ?? fail denied()
+        let c = form_context(who,"acme",.Read)
+        c.page = .Detail
+        c.query.set("id","INC-1")
+        let _ = test_owner(s,.AppendTimelineEntry,note_request("Initial report"))?
+        let _ = test_owner(s,.AppendTimelineEntry,note_request("Private note","MSP_INTERNAL"))?
+        if race.older {
+            for i in 0..26 { let _ = test_owner(s,.AppendTimelineEntry,note_request("Follow-up $i"))? }
+            c.query.set("offset","25")
+        }
+        let initial = projection_upload("INC-1","initial")
+        initial.set("filename","first.log")
+        let file = test_owner(s,.UploadAttachment,initial)?.require("attachment_id")?
+        let private = principal_upload("INC-1","MSP_INTERNAL","restricted")
+        private.set("filename","private.log")
+        let hidden = test_owner(s,.UploadAttachment,private)?.require("attachment_id")?
+        let _ = test_owner(s,.CreateAttachmentUploadUrl,projection_stage("INC-1","other-binding"))?
+        let pending = principal_stage("INC-1","PUBLIC_REQUESTER","my-pending")
+        pending.set("filename","pending.log")
+        let mine = run_command(s.path,s.secret,who,.CreateAttachmentUploadUrl,pending)?.require("attachment_id")?
+        let (before,first) = observe_detail(s,c,.None,"",true)?
+        let visible: Vec<str> = [file.clone()]
+        if race.staff { visible.push(hidden.clone()) }
+        visible.push(mine)
+        if before.version != 1 || before.files != visible || first.contains("Private note") != race.staff ||
+            !first.contains("Initial report") || first.contains("private.log") != race.staff ||
+            first.contains("projection.log") || !first.contains("pending.log") || !first.contains("first.log") ||
+            !first.contains("Updated 2027-01-15 08:00:00 UTC") ||
+            first.contains("Repair started") || first.contains("rel='prev'") != race.older { return false }
+        let grant = projection_file_request(file_href(first)?.replace("/files/","/"))?
+        if run_command(s.path,s.secret,who,.ReadAttachment,grant)?.text("data") != "YWJj" { return false }
+        let (during,page) = observe_detail(s,c,.Some(race),file)?
+        if during != before || page != first { return false }
+        let saved = inspect_store(s.path,s.secret,"")?
+        let download = try run_command(s.path,s.secret,who,.ReadAttachment,grant)
+        let refresh = try observe_detail(s,c)
+        let reference = try observe_detail(s,c,.None,"",true)
+        if inspect_store(s.path,s.secret,"")? != saved { return false }
+        if race.change == .Revoke {
+            let status = if race.staff { 403u64 } else { 404u64 }
+            return download is .Err(f) && f.status == status && refresh is .Err(e) && e.status == status &&
+                reference is .Err(r) && r.status == status
+        }
+        let (latest,fresh) = reference?
+        let (actual,body) = refresh?
+        if actual != latest || body != fresh || latest.version != 2 || latest.activity == before.activity ||
+            latest.files == before.files || fresh.contains("Repair started") == race.older ||
+            !fresh.contains("Updated 2027-01-15 08:01:05 UTC") { return false }
+        if race.change == .RemoveFile {
+            return download is .Err(f) && f.status == 404 && !fresh.contains("first.log") && !latest.files.contains(file)
+        }
+        download.is_ok() && fresh.contains("added.log") && fresh.contains("first.log")
+    }
+}
+
+test "a stale ticket edit keeps its draft while a fresh page and downloads reflect a changed file or permission" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = file_server()?
+        provide { Web(s.clone()) } {
+            let cookie = desk_login("staff-account")?
+            let first = visit(FILE_DETAIL,cookie).body_text()?
+            let edit = office_form(first,"edit","INC-1")?
+            let draft = "$edit&assignee=operator&priority=3&state=HELD&reason=Wait+for+parts"
+            change_detail(s,DetailRace {},"")?
+            let saved = inspect_store(s.path,s.secret,"")?
+            let lost = office_post(cookie,draft,"/app/item")
+            let page = lost.body_text()?
+            assert lost.status == 409 && page.contains("Compare your draft") && page.contains("Open latest version")
+            assert page.contains("Repair started") && page.contains("added.log") && page.contains("Wait for parts")
+            assert office_form(page,"edit","INC-1")?.contains("version=2")
+            assert inspect_store(s.path,s.secret,"")? == saved
+            let link = file_href(page)?
+            assert visit(link,cookie).body_text()? == "abc"
+            let retry = office_form(page,"edit","INC-1")?
+            edit_support_rules(s,.SelfServiceTicketVerified)?
+            let restricted = inspect_store(s.path,s.secret,"")?
+            let blocked = office_post(cookie,"$retry&assignee=operator&priority=3&state=HELD&reason=Wait+for+parts","/app/item")
+            assert blocked.status == 403 && !blocked.body_text()?.contains("Wait for parts")
+            assert !blocked.body_text()?.contains("Repair started") && !blocked.body_text()?.contains("added.log")
+            let next = visit(FILE_DETAIL,cookie)
+            assert next.status == 303 && next.header("Location") == .Some(ACCESS_DESK)
+            assert visit(link,cookie).status == 403
+            assert inspect_store(s.path,s.secret,"")? == restricted
+        }
+    }
+}
+
+test "ticket snapshot queries stay within the selected company and only perform read operations" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = file_server()?
+        let who = s.keys.get(TEST_CLIENT) ?? fail denied()
+        let saved = inspect_store(s.path,s.secret,"")?
+        let snapshot = open_ticket_snapshot(s.path,s.secret,who,"acme")?
+        provide { TicketQueries(move snapshot) } {
+            for method in [Operation.GetTenant,Operation.GetWorkItem,Operation.ListAttachments] {
+                let wrong = try WorkspaceQueries.get("other",method,Doc {})
+                assert wrong is .Err(e) && e.status == 403
+            }
+            for method in [Operation.ListTeams,Operation.ReadAttachment] {
+                let denied_read = try WorkspaceQueries.get("acme",method,Doc {})
+                assert denied_read is .Err(e) && e.status == 403
+            }
+            let write = try WorkspaceQueries.get("acme",.AppendTimelineEntry,note_request("Never saved"))
+            assert write is .Err(e) && e.status == 400
+            let hidden = try WorkspaceQueries.get("acme",.GetWorkItem,field("id_or_display_key","INC-2"))
+            assert hidden is .Err(e) && e.status == 404
+            let item = WorkspaceQueries.get("acme",.GetWorkItem,field("id_or_display_key","INC-1"))?
+            assert item.child("work_item").text("title") == "Printer jam"
+        }
+        assert inspect_store(s.path,s.secret,"")? == saved
+    }
+}
+
+priv fn seal_ticket_snapshot_company(s: Server) needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(s.path)?
+    defer bsqlite.Database.close(move db)
+    let box = encrypt(s.secret,"west",.Partition,empty_partition(),[9u8;44])?
+    let _ = db.exec_params("UPDATE tenants SET state=? WHERE id='acme'",[bsqlite.OwnedVal.text(std.json.encode(box))])?
+}
+
+test "a suspended company is denied before its unreadable company partition is opened" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = file_server()?
+        let suspend = field("expected_version",office_tenant(s)?.num("version"))
+        suspend.set("status","SUSPENDED")
+        let _ = test_owner(s,.UpdateTenant,suspend)?
+        seal_ticket_snapshot_company(s)?
+        provide { Web(s.clone()) } {
+            let requester = desk_login(TEST_CLIENT)?
+            let staff = desk_login("staff-account")?
+            let queue = visit("/app/queue?tenant=acme",requester)
+            let detail = visit(FILE_DETAIL,requester)
+            assert queue.status == 403 && detail.status == 403
+            assert !detail.body_text()?.contains("unsupported store format")
+            assert visit(FILE_DETAIL,staff).status == 403
+        }
+    }
+}
+
+test "an operator without temporary access still sees a missing or blank ticket id as invalid" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = file_server()?
+        edit_support_rules(s,.SelfServiceTicketVerified)?
+        provide { Web(s.clone()) } {
+            let staff = desk_login("staff-account")?
+            for path in ["/app/item?tenant=acme","/app/item?tenant=acme&id=%20"] {
+                let broken = visit(path,staff)
+                assert broken.status == 400 && broken.body_text()?.contains("missing or invalid id")
+            }
+            let valid = visit(FILE_DETAIL,staff)
+            assert valid.status == 303 && valid.header("Location") == .Some(ACCESS_DESK)
+        }
+    }
+}

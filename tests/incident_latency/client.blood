@@ -1,0 +1,157 @@
+namespace openmsp
+
+priv const INCIDENT_ROUNDS: u64 = 100
+priv const INCIDENT_WARMUP: u64 = 5
+priv const INCIDENT_BURST: u64 = 2
+priv const INCIDENT_SEED: u64 = 554
+priv const INCIDENT_A_CLIENTS: u64 = 48
+priv const INCIDENT_B_CLIENTS: u64 = 32
+
+priv struct IncidentForm {
+    priv key: str
+    priv body: str
+}
+
+priv struct IncidentClient {
+    priv port: u16
+    priv cookie: str
+    priv forms: Vec<IncidentForm> = []
+}
+
+priv struct IncidentTrial {
+    priv start: u64
+    priv period: u64
+    priv neighboring: bool
+    priv samples: Vec<IncidentSample>
+    priv acme: IncidentClient
+    priv west: IncidentClient
+}
+
+priv fn incident_marker(tenant: str,index: u64) -> str {
+    let suffix = digest("$INCIDENT_SEED/$tenant/$index")
+    "$tenant-$INCIDENT_SEED-$index-${suffix[0..12]}"
+}
+
+priv fn incident_form_headers(port: u16,cookie: str = "") -> str {
+    let headers = "Origin: http://127.0.0.1:$port\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+    if !cookie.is_empty() { headers.push("Cookie: $cookie\r\n") }
+    headers
+}
+
+priv fn incident_prepare(s: Server,port: u16,tenant: str,count: u64) -> IncidentClient
+    needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Fault } {
+    let token = incident_account(s,tenant)?
+    let login = listener_loopback_reply(port,.Post,"/login",incident_form_headers(port),"key=$token")?
+    if login.status != 303 { fail denied() }
+    let client = IncidentClient { port,cookie:listener_cookie_from_reply(login)? }
+    for i in 0..count {
+        let page = listener_loopback_reply(port,.Get,incident_detail(tenant),listener_cookie_headers(client.cookie),"")?
+        if page.status != 200 { fail conflict("incident setup page") }
+        let (csrf,key) = incident_comment_form(http.body_text(page) ?? fail invalid("workspace page"),tenant)?
+        let body = incident_post(tenant,csrf,key,incident_marker(tenant,i))
+        client.forms.push(IncidentForm { key,body })
+    }
+    client
+}
+
+priv fn incident_expected(kind: IncidentRequest,answer: http.Reply) -> bool {
+    let page = http.body_text(answer) ?? return false
+    if incident_write(kind) {
+        let tenant = if kind == .Neighbor { INCIDENT_B } else { INCIDENT_A }
+        return answer.status == 303 && (http.reply_header(answer,"Location") ?? "") == incident_detail(tenant) &&
+            page == "See Other\n"
+    }
+    if answer.status != 200 || page.contains("Incident $INCIDENT_SEED west") || page.contains("west-$INCIDENT_SEED-") ||
+        page.contains("responder-west") { return false }
+    if kind == .Queue {
+        return page.contains("aria-label=\"Work items\"") &&
+            page.contains("<code>INC-1 · Incident</code><strong>Incident $INCIDENT_SEED acme</strong>")
+    }
+    page.contains("<h1>Incident $INCIDENT_SEED acme</h1>") && page.contains("INC-1") &&
+        page.contains("Reply to requester") && page.contains("Add an update")
+}
+
+priv fn incident_offer(client: IncidentClient,kind: IncidentRequest,index: u64,due: u64) -> IncidentSample
+    needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    let sample = IncidentSample { kind,index,due }
+    let writing = incident_write(kind)
+    let method = if writing { http.Method.Post } else { http.Method.Get }
+    let path = if writing { "/app/item" } else if kind == .Queue { INCIDENT_QUEUE } else { incident_detail(INCIDENT_A) }
+    let headers = if writing { incident_form_headers(client.port,client.cookie) } else { listener_cookie_headers(client.cookie) }
+    let body = if writing { client.forms[index].body.clone() } else { "" }
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= due { break }
+        std.sys.Clock.sleep(std.time.nanos(due-now))
+    }
+    sample.sent = std.sys.Clock.now()
+    let result = try listener_loopback_reply(client.port,method,path,headers,body)
+    sample.ended = std.sys.Clock.now()
+    if result is .Ok(answer) {
+        sample.status = answer.status
+        sample.body_bytes = answer.body.len()
+        sample.expected = incident_expected(kind,answer)
+        let meter = http.reply_header(answer,"X-Incident-Sample") ?? ""
+        sample.cost = std.json.decode<IncidentCost>(meter) ?? IncidentCost {}
+    }
+    sample
+}
+
+priv fn incident_clients(s: Server,port: u16,period: u64,neighboring: bool) -> IncidentTrial
+    needs { std.sys.Net,std.sys.Poll,std.sys.Clock,std.tasks.Tasks } fails { Fault } {
+    let acme = incident_prepare(s,port,INCIDENT_A,INCIDENT_ROUNDS+INCIDENT_WARMUP)?
+    let west = incident_prepare(s,port,INCIDENT_B,INCIDENT_ROUNDS*INCIDENT_BURST)?
+    let samples: Vec<IncidentSample> = []
+    for round in 0..INCIDENT_WARMUP {
+        for kind in [IncidentRequest.Queue,.Detail,.Reply] {
+            let warm = incident_offer(acme,kind,round,std.sys.Clock.now())
+            if !warm.expected { fail conflict("incident warm-up") }
+            samples.push(warm)
+        }
+    }
+    let start = std.sys.Clock.now()+100000000
+    let (foreground,background) = scope {
+        let burst = fork {
+            let count = if neighboring { INCIDENT_ROUNDS*INCIDENT_BURST } else { 0u64 }
+            std.tasks.for_n_bounded<IncidentSample>(count,INCIDENT_B_CLIENTS,|i: u64| {
+                let round = i/INCIDENT_BURST
+                let due = start+round*period+(round%3)*period/3
+                incident_offer(west,.Neighbor,i,due)
+            })
+        }
+        let requests = std.tasks.for_n_bounded<IncidentSample>(INCIDENT_ROUNDS*3,INCIDENT_A_CLIENTS,|i: u64| {
+            let kind = match i%3 { 0 => IncidentRequest.Queue, 1 => IncidentRequest.Detail, _ => IncidentRequest.Reply }
+            incident_offer(acme,kind,INCIDENT_WARMUP+i/3,start+i*period/3)
+        })
+        (requests,std.tasks.Task.join_ok<Vec<IncidentSample>>(move burst))
+    }
+    for sample in move foreground { samples.push(move sample) }
+    for sample in move background { samples.push(move sample) }
+    IncidentTrial { start,period,neighboring,samples,acme,west }
+}
+
+priv fn incident_trial(s: Server,period: u64,neighboring: bool) -> IncidentTrial
+    needs { std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Fs,std.tasks.Tasks } fails { Fault } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0") ?? fail invalid("loopback"),
+        std.sys.ListenOptions {}) ?? fail conflict("incident listener")
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? fail conflict("listener port")
+    let server = s.clone()
+    server.workspace.origin = "http://127.0.0.1:$port"
+    let done = std.sync.Atomic.new(false)
+    defer { let _ = std.sync.Atomic.into_inner(move done) }
+    let book = std.sync.Shared.new_mutex<IncidentWindows>(IncidentWindows {})
+    defer book.release_mutex()
+    let (served,trial) = scope {
+        let client = fork {
+            defer done.store(true,.Release)
+            try incident_clients(s,port,period,neighboring)
+        }
+        let ok = provide { IncidentStoreWindows(s.path,book),Web(server),IncidentHandler(book) } {
+            listener_loopback_server(listener,done)
+        }
+        (ok,std.tasks.Task.join_ok<Result<IncidentTrial,Fault>>(move client))
+    }
+    if !served { fail conflict("incident loopback stopped") }
+    trial?
+}

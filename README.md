@@ -36,13 +36,13 @@ Open [127.0.0.1:3000](http://127.0.0.1:3000/) and try the [four sample accounts]
 
 To check a build before selecting a store, run the [disposable runtime check](docs/deployment/verify-runtime.md). You can [stage a Linux release](docs/deployment/native.md) for a host without a compiler, [build a disconnected container](docs/deployment/oci.md) and [check it on Kubernetes](docs/deployment/kubernetes.md).
 
-To keep a workspace across restarts on Linux, [set up a private store, exchange a ticket and restore a separate copy](docs/private-install.md).
+On Linux, [keep a private workspace across restarts](docs/private-install.md) or [time a single-server installation, compatible upgrade and rollback](docs/deployment/single-server.md) with two staged builds.
 
 In Bash, start in the checkout root with a fresh shell. On Windows, follow the [same exercise in PowerShell](docs/development.md#try-a-private-store-in-powershell). Both examples create a disposable encrypted database for Acme and submit the same ticket twice. For a guide that needs an empty tenant, stop after `CreateTenant`.
 
 **Existing installation?** Use the [matching build](docs/store-formats.md#check-an-existing-installation) with the original absolute `OPENMSP_DB` filename and `OPENMSP_SECRET`. If the file is missing, check the mount and path before resuming traffic. Never initialize a replacement to clear a failed check.
 
-This build uses **v25**. There is no migration from v24. Keep the v24 database and executable together and protect its key separately. To try v25, use a new path and key as shown below.
+This build uses **v25** with [indexed execution traces](docs/architecture.md#execution-trace-records). There is no migration from v24 or from earlier v25 layouts. Keep the original database and matching executable together and protect the key separately. To try this build, use a new path and key as shown below.
 
 ```sh
 set -e

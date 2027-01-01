@@ -1,0 +1,94 @@
+namespace openmsp
+
+priv fn trial_handoff(who: Principal,source: str,target: str,packet: TrialPacket) -> StoreInspection
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,bsqlite.Error } {
+    trial_owner(who)?
+    if !store_exists(source)? { fail missing("trial source") }
+    let c = packet.incident
+    let fence = bsqlite.Database.open_rw(source)?
+    defer bsqlite.Database.close(move fence)
+    begin_partition_access(mut fence,true)?
+    let origin = trial_head(mut fence)?
+    if origin != packet.snapshot { fail conflict("trial source changed") }
+    trial_blocked(source,c)?
+    let partial = "$target.partial"
+    let stopped = try { trial_stage(partial,packet,true)?; false } catch {
+        Fault { message,.. } => message == "trial interrupted after directory"
+        _ => ?
+    }
+    assert stopped
+    let empty = inspect_store(partial,STORE_TEST_KEY,"")?
+    assert empty.partitions == 1 && empty.rows == 0 && empty.receipts == 0 && empty.journal_entries == 0
+    assert (try trial_reconcile(partial,packet)).is_err()
+    assert (try require_unused_store(partial)).is_err()
+    trial_stage(target,packet,false)?
+    let reconciled = trial_reconcile(target,packet)?
+    {
+        let gate = bsqlite.Database.open_rw(target)?
+        defer bsqlite.Database.close(move gate)
+        begin_partition_access(mut gate,true)?
+        trial_blocked(target,c)?
+        trial_switch(who,packet.snapshot,reconciled,trial_head(mut fence)?,trial_head(mut gate)?)?
+    }
+    let replay = trial_command(target,.AuthorizeDecisionExport,c.authorization)?
+    assert replay.ordered() == c.reply.ordered()
+    let staged = inspect_store(target,STORE_TEST_KEY,reconciled)?
+    let edit = trial_edit(c.work,true)
+    let accepted = trial_command(target,.UpdateWorkItem,edit)?
+    assert accepted.child("work_item").text("title") == TRIAL_EDIT
+    let later = inspect_store(target,STORE_TEST_KEY,"")?
+    assert later.snapshot_id != staged.snapshot_id && later.receipts == staged.receipts+1
+    trial_blocked(source,c)?
+    let prior = trial_command(target,.UpdateWorkItem,trial_edit(c.work,false))?.child("work_item")
+    assert prior.num("version") == 2 && prior.text("title") == SOURCE_EDIT
+    assert trial_command(target,.UpdateWorkItem,edit)?.ordered() == accepted.ordered()
+    edit.set("title","Replace the accepted work")
+    assert (try trial_command(target,.UpdateWorkItem,edit)) is .Err(e) && e.status == 409
+    check_trial_case(target,c,true)?
+    assert inspect_store(target,STORE_TEST_KEY,later.snapshot_id)? == later
+    let hold = bsqlite.Database.open_rw(target)?
+    defer bsqlite.Database.close(move hold)
+    begin_partition_access(mut hold,true)?
+    let current = trial_head(mut hold)?
+    assert current == later.snapshot_id
+    let source_now = trial_head(mut fence)?
+    let back = try trial_switch(who,packet.snapshot,reconciled,source_now,current)
+    assert back is .Err(e) && e.message == "hold switch: reconcile later destination work"
+    trial_blocked(source,c)?
+    trial_blocked(target,c)?
+    assert trial_head(mut hold)? == current && trial_head(mut fence)? == origin
+    staged
+}
+
+test "transfer a reserved service credit and an incident only to a fresh reconciled destination" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("incident-format")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base((period_april()?+30*86400).to_i64()*1000000000)
+            let source = dir.join("source.db")?
+            try {
+                let incident = trial_incident(source)?
+                let before = inspect_store(source,STORE_TEST_KEY,"")?
+                let original = std.sys.Fs.read(source)?
+                let who = agreement_owner()
+                let (approval,wire) = trial_export(who,source,before.snapshot_id,incident,"local","local")?
+                let packet = trial_open(who,approval,wire,"local","local")?
+                let target = dir.join("target.db")?
+                let staged = trial_handoff(who,source,target,packet)?
+                assert staged.rows == before.rows && staged.journal_entries == before.journal_entries && staged.receipts == before.receipts
+                check_trial_case(target,incident,true)?
+                assert inspect_store(source,STORE_TEST_KEY,before.snapshot_id)? == before
+                assert std.sys.Fs.read(source)? == original
+                check_trial_case(source,incident,false)?
+            } catch {
+                Fault { status,code,message } => {
+                    std.sys.Stdio.eprintln("Transfer stopped: $status $code $message")
+                    fail Fault { status,code,message }
+                }
+                _ => ?
+            }
+        }
+    }
+}

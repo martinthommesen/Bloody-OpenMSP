@@ -1,0 +1,164 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ScimOrderCredential { Active, Expired, Revoked, Foreign }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ScimOrderRequest { Valid, Duplicate, Unsupported }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ScimOrderResource { User, Group }
+
+priv fn scim_order_owner() -> Principal {
+    Principal { role:.Owner,tenant:"*",actor:"operator" }
+}
+
+priv fn scim_order_company(s: Server,slug: str,label: str) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let q = field("slug",slug)
+    q.set("display_name",label)
+    run_command(s.path,s.secret,scim_order_owner(),Operation.CreateTenant,q)?.child("tenant")
+}
+
+priv fn scim_order_token(s: Server,tenant: str,ttl: u64) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let q = field("ttl_seconds",ttl)
+    q.set("tenant_id",tenant)
+    run_command(s.path,s.secret,scim_order_owner(),Operation.CreateScimToken,q)?
+}
+
+priv fn scim_order_body(resource: ScimOrderResource,kind: ScimOrderRequest) -> str {
+    if resource == .User {
+        match kind {
+            .Valid => r#"{"userName":"Mapped"}"#
+            .Duplicate => r#"{"userName":"Denied","USERNAME":"Denied"}"#
+            .Unsupported => r#"{"userName":"Denied","unsupported":1}"#
+        }
+    } else {
+        match kind {
+            .Valid => r#"{"displayName":"Team"}"#
+            .Duplicate => r#"{"displayName":"Team","DISPLAYNAME":"Other"}"#
+            .Unsupported => r#"{"displayName":"Team","unsupported":1}"#
+        }
+    }
+}
+
+priv fn scim_order_case(credential: ScimOrderCredential,resource: ScimOrderResource,kind: ScimOrderRequest) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault,std.json.Bad,std.Malformed } {
+    let s = transport_fixture("/scim/order-model")?
+    let _ = scim_order_company(s,"west","West")?
+    let active = scim_order_token(s,"acme",60)?
+    let foreign = scim_order_token(s,"west",60)?
+    let selected = match credential {
+        .Active => active.require("plaintext_bearer_token")?
+        .Expired => {
+            let expiring = scim_order_token(s,"acme",1)?
+            std.sim.ClockCtrl.advance(1000000000)
+            expiring.require("plaintext_bearer_token")?
+        }
+        .Revoked => {
+            let revoking = scim_order_token(s,"acme",60)?
+            let _ = test_owner(s,.RevokeScimToken,field("token_id",revoking.require("token_id")?))?
+            revoking.require("plaintext_bearer_token")?
+        }
+        .Foreign => foreign.require("plaintext_bearer_token")?
+    }
+    let collection = if resource == .User { "Users" } else { "Groups" }
+    let path = "/scim/v2/$collection?tenant_id=acme"
+    let before = std.json.encode(inspect_store(s.path,s.secret,"")?)
+    let request = http.TestReq.post(path).header("Content-Type","application/json").body_text(scim_order_body(resource,kind))
+    let response = provide { Web(s) } { http.call_req(request.bearer(selected)) }
+    let after = std.json.encode(inspect_store(s.path,s.secret,"")?)
+    let expected: u16 = if credential == .Active {
+        if kind == .Valid { 201 } else { 400 }
+    } else { 403 }
+    if response.status != expected { return false }
+    if kind == .Valid && credential == .Active {
+        let field_name = if resource == .User { "userName" } else { "displayName" }
+        let expected_value = if resource == .User { "Mapped" } else { "Team" }
+        let body = response.json<Doc>()?
+        return after != before && body.text(field_name) == expected_value
+    }
+    if after != before { return false }
+    if expected == 400 {
+        let body = response.json<Doc>()?
+        return body.text("scimType") == "invalidValue" && !body.has("Resources")
+    }
+    let body = response.json<Doc>()?
+    body.text("status") == "403" && !body.has("Resources")
+}
+
+test "SCIM authenticates the active credential and tenant before mapping or malformed body work" {
+    for credential in ScimOrderCredential.values() {
+        for resource in ScimOrderResource.values() {
+            for kind in ScimOrderRequest.values() {
+                provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+                    assert scim_order_case(credential,resource,kind)?
+                }
+            }
+        }
+    }
+}
+
+test "RPC SCIM credentials authenticate before body preflight" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/scim/order-rpc-auth")?
+        let active = scim_order_token(s,"acme",60)?.require("plaintext_bearer_token")?
+        let expiring = scim_order_token(s,"acme",1)?
+        std.sim.ClockCtrl.advance(1000000000)
+        let expired = expiring.require("plaintext_bearer_token")?
+        let revoking = scim_order_token(s,"acme",60)?
+        let _ = test_owner(s,.RevokeScimToken,field("token_id",revoking.require("token_id")?))?
+        let revoked = revoking.require("plaintext_bearer_token")?
+        let before = std.json.encode(inspect_store(s.path,s.secret,"")?)
+        provide { Web(s) } {
+            for token in [expired,revoked] {
+                let malformed = http.TestReq.post("/rpc/ProvisionUser")
+                    .body_text(r#"{"tenant_id":"acme","userName":"A","USERNAME":"B"}"#)
+                let response = http.call_req(malformed.bearer(token))
+                assert response.status == 403
+            }
+            let active_request = http.TestReq.post("/rpc/ProvisionUser")
+                .body_text(r#"{"tenant_id":"acme","userName":"A","USERNAME":"B"}"#)
+            let active_fault = exchange(active_request,400,active).json<Fault>()?
+            assert active_fault.code == "invalid_argument"
+        }
+        assert std.json.encode(inspect_store(s.path,s.secret,"")?) == before
+    }
+}
+
+test "RPC and SCIM validate the same attribute mapping, filters and unmatched target" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/scim/order-rpc")?
+        let token = scim_order_token(s,"acme",60)?.require("plaintext_bearer_token")?
+        let before = std.json.encode(inspect_store(s.path,s.secret,"")?)
+        provide { Web(s) } {
+            let duplicate = http.TestReq.post("/rpc/ProvisionUser").body_text(r#"{"tenant_id":"acme","userName":"A","USERNAME":"B"}"#)
+            let fault = exchange(duplicate,400,token).json<Fault>()?
+            assert fault.code == "invalid_argument"
+            let unsupported = http.TestReq.post("/rpc/ProvisionGroup").body_text(r#"{"tenant_id":"acme","displayName":"Desk","unknown":1}"#)
+            assert exchange(unsupported,400,token).json<Fault>()?.code == "invalid_argument"
+            let selection = field("tenant_id","acme")
+            selection.set("attributes","missing")
+            assert exchange(http.TestReq.post("/rpc/ListUsers").json(selection),400,token).json<Fault>()?.code == "invalid_argument"
+            let broken = field("tenant_id","acme")
+            broken.set("filter","(userName pr")
+            assert exchange(http.TestReq.post("/rpc/ListGroups").json(broken),400,token).json<Fault>()?.code == "invalid_filter"
+            assert std.json.encode(inspect_store(s.path,s.secret,"")?) == before
+            let mapped = http.TestReq.post("/rpc/ProvisionUser").body_text(r#"{"tenant_id":"acme","username":"Mapped"}"#)
+            let user = exchange(mapped,200,token).json<Doc>()?
+            assert user.text("userName") == "Mapped"
+            let unmatched = user_patch(user.require("id")?,[selected_edit("replace","emails.value","new@example.invalid")])
+            unmatched.set("tenant_id","acme")
+            let target = http.TestReq.post("/rpc/ProvisionUser").json(unmatched)
+            let target_fault = exchange(target,400,token).json<Fault>()?
+            assert target_fault.code == "no_target"
+            let after = std.json.encode(inspect_store(s.path,s.secret,"")?)
+            let http_target = http.TestReq.patch("/scim/v2/Users/${user.require("id")?}?tenant_id=acme")
+                .body_text(r#"{"Operations":[{"op":"replace","path":"emails.value","value":"new@example.invalid"}]}"#)
+            let body = exchange(http_target,400,token).json<Doc>()?
+            assert body.text("scimType") == "noTarget"
+            assert std.json.encode(inspect_store(s.path,s.secret,"")?) == after
+        }
+    }
+}

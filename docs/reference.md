@@ -25,8 +25,9 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Close a company month, compare statements and record transfer receipts | [Billing controls and external receipts](reference/finance.md) |
 | Provision and deprovision users or groups | [Directory provisioning](reference/directory.md) |
 | Inspect an execution, review a proposal or confirm recovery | [Agent execution, approval and dispatch](reference/automation.md) |
+| Limit a company's offline questions or ask for cited passages | [Local model policy](reference/model-policy.md) |
 | Bind a destination, subscribe to events or retry delivery | [Connectors and event delivery](reference/delivery.md) |
-| Map a delivery, explain a failure or check recovery evidence | [Service inventory and impact](reference/service-map.md) |
+| Map a delivery, reconstruct an incident, explain a failure or check recovery evidence | [Service inventory and impact](reference/service-map.md) |
 | Resolve identifiers or explain which services a change affects | [Service context and impact](reference/context.md) |
 | Refresh a view, inspect a journal or verify monthly usage | [Discovery, synchronization and evidence](reference/evidence.md) |
 | Find, edit or share a runbook or suggest a service | [Knowledge and intent](reference/knowledge.md) |
@@ -72,7 +73,7 @@ A [provider operator](administration.md#assign-a-provider-operator) needs a curr
 - **[Timestamp inputs](reference/timestamps.md)** — When a command accepts Unix seconds, supply a positive integer. Omit an optional field to use its default. Check the command for stricter date formats.
 - **Consistency** — Set `consistency.min_jetstream_seq` to the minimum committed position you need, an unsigned 64-bit JSON integer including zero. To require the same epoch, copy `consistency.store_epoch_id` from a prior reply into `consistency.expected_store_epoch_id` exactly. Both fields are optional and are the only accepted members of `consistency`. A non-object `consistency`, an unknown member, an invalid minimum such as a quoted number or a non-string epoch returns 400. A position below the minimum or any different epoch string returns 409. Malformed supplied controls and consistency members are validated before consistency comparisons and receipt lookup, so a malformed control returns 400 even with a stale consistency guard.
 
-Protocol adapters normalize their own member spellings before the shared command boundary. Core commands accept only the snake_case control names above; aliases such as `tenantId`, `pageSize` or `maxBatchEntries` return 400. TMF creation body `tenantId` and CloudEvents `data.tenantId` are typed and trimmed before comparison with another identity.
+Protocol adapters normalize their own member spellings before the shared command boundary. Core commands accept only the snake_case control names above; aliases such as `tenantId`, `pageSize` or `maxBatchEntries` return 400. A TMF query `tenantId` must be exact; surrounding whitespace returns 400. TMF creation body `tenantId` and CloudEvents `data.tenantId` are typed and trimmed before comparison with another identity.
 
 An epoch belongs to one scope. Use a provider response for directory commands and a company response for that company's commands. The provider directory's first journal entry supplies the epoch seed. Reopening the store and subsequent edits keep it stable. A replacement with a different first entry invalidates the old guard before receipt lookup. Empty directories and copies with the same first entry and key can share an epoch. The first write changes the empty directory's epoch; [inspect its result](verification/directory-epoch.md) before making a subsequent change.
 

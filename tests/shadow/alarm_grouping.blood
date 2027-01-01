@@ -1,0 +1,230 @@
+namespace openmsp
+
+priv fn grouping_query(start: u64,end: u64,labels: Vec<openmsp.shadow.ExpectedImpact>,window: u64 = 30,depth: u64 = 2) -> Doc {
+    let q = field("started_at",start)
+    q.number("ends_at",end)
+    q.put("policy",openmsp.shadow.GroupingPolicy { grouping_window_secs:window,max_depth:depth })
+    q.put("impacts",labels)
+    q
+}
+
+priv fn grouping_label(key: str,start: u64,alarms: Vec<str>) -> openmsp.shadow.ExpectedImpact {
+    openmsp.shadow.ExpectedImpact { key:key.clone(),started_at:start,evidence_class:.ConfirmedOutage,alarm_ids:alarms.clone() }
+}
+
+priv fn read_grouping(mut t: Tx,q: Doc) -> openmsp.shadow.GroupingReport fails { Fault } {
+    let data = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let seq = t.seq()
+    let reply = scoped_call(mut t,"CompareAlarmGroupingShadow",q)?
+    if std.json.encode(t.data) != data || std.json.encode(t.directory) != directory || t.seq() != seq || reply.has("audit_seal") {
+        fail conflict("a shadow comparison changed state")
+    }
+    reply.read<openmsp.shadow.GroupingReport>("report")?
+}
+
+priv fn grouping_impact(report: openmsp.shadow.GroupingReport,key: str) -> openmsp.shadow.ImpactComparison fails { Fault } {
+    for row in report.impacts {
+        if row.expected.key == key { return row.clone() }
+    }
+    fail missing("impact $key")
+}
+
+priv fn grouping_member(report: openmsp.shadow.GroupingReport,uri: str) -> openmsp.shadow.GroupMember fails { Fault } {
+    for group in report.groups {
+        for member in group.members {
+            if member.resource_uri == uri { return member.clone() }
+        }
+    }
+    fail missing("member $uri")
+}
+
+priv fn carrier_paging_labels(plan: Doc) -> Vec<openmsp.shadow.ExpectedImpact> needs { std.sys.Fs,std.test.Asserts } fails { Fault } {
+    let network = carrier_input("carrier_network")?
+    let expected = carrier_input("expected_answers")?
+    let provider = carrier_input("operator_stream")?
+    let witness = carrier_input("witness_stream")?
+    let start = plan.time("started_at")?
+    assert start == network.child("carrier_resource").time("failure_starts_at")?
+    assert start == expected.child("recovery_notice_timing").time("failure_at")?
+    assert plan.items("signals")[0].text("resource") == network.child("carrier_resource").require("resource_id")?
+    let labels: Vec<openmsp.shadow.ExpectedImpact> = []
+    for row in plan.read<Vec<Doc>>("impacts")? {
+        let key = row.require("key")?
+        let kind = row.read<openmsp.shadow.ImpactEvidence>("evidence_class")?
+        labels.push(openmsp.shadow.ExpectedImpact { key,started_at:start+row.read<u64>("offset")?,evidence_class:kind,alarm_ids:[] })
+    }
+    let sites = network.read<Vec<Doc>>("sites")?
+    assert sites.len() == 4 && labels.len() == 6
+    for site in sites {
+        let code = site.require("code")?
+        let answer = expected.child("expected_by_site").read<Doc>(code)?
+        let matches = labels.filter { label => label.key == code }
+        assert matches.len() == 1 && matches[0].evidence_class == answer.read<openmsp.shadow.ImpactEvidence>("evidence_class")?
+        if code == "clinic" {
+            for stream in [provider.clone(),witness.clone()] {
+                assert stream.items("missing_observations")[0].text("site") == code
+            }
+            continue
+        }
+        let a = carrier_message(provider,code)?
+        let b = carrier_message(witness,code)?
+        assert (a.require("causal_source_id")? != b.require("causal_source_id")?) == answer.read<bool>("independent_confirmation")?
+        assert a.strings("losses") == b.strings("losses")
+        if code == "warehouse" { assert site.child("backup").flag("protects_service") && a.strings("losses").is_empty() }
+        if code == "store" { assert a.strings("losses")[0] == expected.child("recovery_notice_timing").require("store_loss_interval")? }
+    }
+    labels
+}
+
+priv fn replay_paging_exercise(mut t: Tx,plan: Doc) -> Doc needs { std.sys.Fs,std.test.Asserts } fails { Fault } {
+    let labels = carrier_paging_labels(plan)?
+    let start = plan.time("started_at")?
+    let events = plan.read<Vec<Doc>>("signals")?
+    t.now = start-60
+    let service = supported_delivery(mut t)?
+    let _ = apply_reviewed_policy(mut t,action_configuration(service.item))?
+    response_sample(mut t,service.item,false)?
+    assert t.all("service_case").len() == 1 && service_notices(mut t,service.item)?.len() == 1
+    t.who = trial_tx().who
+    let team = pager_team(mut t)?
+    let _ = pager_policy(mut t,team.require("id")?,true)?
+    t.now = start
+    let topology: Vec<Doc> = []
+    for event in events {
+        if event.flag("repeat") { continue }
+        let node = evidence_node("sid:${event.require("resource")?}","RESOURCE",event.optional<u64>("ttl_seconds")? ?? 600)
+        topology.push(node.clone())
+        if event.has("upstream") {
+            let parent = evidence_node("sid:${event.require("upstream")?}","RESOURCE")
+            topology.push(evidence_edge(node,"DEPENDS_ON",parent))
+        }
+    }
+    record_incident_context(mut t,topology)?
+    let repair = plan.read<Doc>("maintenance")?
+    let window = storage_window(start,"sid:${repair.require("resource")?}")
+    window.number("ends_at",start+repair.read<u64>("ends_after_secs")?)
+    let _ = book_repair(mut t,window)?
+    for event in events {
+        let key = event.require("resource")?
+        let at = start+event.read<u64>("offset")?
+        assert at >= t.now
+        t.now = at
+        let input = disk_issue("sid:$key",key)
+        input.set("specific_problem",key)
+        input.set("idempotency_key","$key-$at")
+        let result = commit_test(mut t,.IngestAlarm,input)?
+        assert commit_test(mut t,.IngestAlarm,input)?.ordered() == result.ordered()
+        assert result.flag("deduplicated") == event.flag("repeat")
+        let id = result.child("alarm").require("id")?
+        let index = for i in 0..labels.len() {
+            if labels[i].key == event.require("impact")? { break i }
+        } else { fail missing("predeclared impact") }
+        if event.flag("repeat") {
+            assert labels[index].alarm_ids.contains(id) && !result.flag("suppressed_by_maintenance")
+        } else { labels[index].alarm_ids.push(id) }
+    }
+    t.now = start+plan.read<u64>("duration_secs")?
+    let q = grouping_query(start,t.now,labels)
+    q.put("policy",plan.read<Doc>("policy")?)
+    q.set("idempotency_key","never-a-write")
+    q
+}
+
+test "the labeled carrier exercise reduces unnecessary pages from ten to three without dropping the second fault" {
+    provide { std.sys.Host } {
+        let plan = parse(std.sys.Fs.read_text("tests/shadow/fixtures/alarm_exercise.json")?)?
+        let expected = plan.read<Doc>("expected")?
+        let t = trial_tx()
+        let q = replay_paging_exercise(mut t,plan)?
+        t.who.role = .Operator
+        let report = read_grouping(mut t,q)?
+        assert report.groups.len() == 7 && report.impacts.len() == 6
+        assert report.suppressed_duplicates == expected.read<u64>("suppressed_duplicates")?
+        assert report.baseline.pages == 14 && report.proposed.pages == 7
+        assert report.baseline.unnecessary_pages == 10 && report.proposed.unnecessary_pages == 3
+        for name in ["baseline","proposed"] {
+            let lane = if name == "baseline" { report.baseline } else { report.proposed }
+            let answer = expected.read<Doc>(name)?
+            assert lane.pages == answer.read<u64>("pages")? && lane.unnecessary_pages == answer.read<u64>("unnecessary_pages")?
+            assert lane.confirmed_impacts == answer.read<u64>("confirmed_impacts")? && lane.missed_impacts == answer.read<u64>("missed_impacts")?
+            assert lane.unresolved_pages == answer.read<u64>("unresolved_pages")? && lane.delayed_impacts == 0 && lane.first_detection_secs == .Some(0)
+        }
+        let second = grouping_impact(report,"second-fault")?
+        let detection = expected.read<u64>("second_fault_detection_secs")?
+        assert second.baseline.detection_secs == .Some(detection) && second.proposed.detection_secs == .Some(detection)
+        assert second.proposed.first_page_at == .Some(report.started_at+16) && second.outcome == .Detected
+        assert report.reduction.observed_bps == .Some(expected.read<u64>("reduction_bps")?) && report.reduction.meets_hypothesis == .Some(true)
+        assert grouping_impact(report,"warehouse")?.outcome == .NoImpact
+        for key in ["clinic","depot"] { assert grouping_impact(report,key)?.outcome == .Unresolved }
+        assert grouping_member(report,"sid:clinic")?.reason == .StaleSource
+        let late = grouping_member(report,"sid:store-late")?
+        assert late.reason == .OutsideGroupingWindow && late.pages[0].retained
+        assert (late.dependency ?? fail missing("expired group")).window_ends_at == late.raised_at
+        let repair = grouping_member(report,"sid:repair")?
+        let maintenance = repair.maintenance ?? fail missing("expired maintenance")
+        assert repair.version == 2 && repair.reason == .MaintenanceExpired && maintenance.expired
+        assert repair.pages.len() == 1 && repair.pages[0].retained && repair.pages[0].triggered_at == maintenance.ends_at
+        let alarms = Set.new<str>()
+        let pages = Set.new<str>()
+        let duplicates = grouping_impact(report,"store")?.suppressed_duplicate_page_ids
+        assert duplicates.len() == 7 && second.suppressed_duplicate_page_ids.is_empty()
+        for group in report.groups {
+            assert group.root_alarm_id == group.members[0].alarm_id && group.window_ends_at == group.members[0].raised_at+30
+            for member in group.members {
+                let original = t.get("alarm",member.alarm_id)?
+                assert alarms.insert(member.alarm_id.clone()) && original.num("version") == member.version
+                assert original.text("work_item_id") == member.work_item_id && original.text("affected_resource_uri") == member.resource_uri
+                assert member.pages.len() == 1
+                let p = member.pages[0]
+                let stored = t.get("page",p.page_id)?
+                assert pages.insert(p.page_id.clone()) && p.version == stored.num("version") && p.triggered_at == stored.time("triggered_at")?
+                assert stored.text("alarm_id") == member.alarm_id && p.retained == (group.root_alarm_id == member.alarm_id)
+                assert duplicates.contains(p.page_id) == !p.retained
+                if !p.retained {
+                    let evidence = member.dependency ?? fail missing("shared dependency")
+                    assert group.reason == .SharedDependency && evidence.depth == 1 && evidence.resource_uri == "sid:carrier-circuit-14"
+                    assert evidence.alarm_id == group.root_alarm_id && evidence.window_ends_at == group.window_ends_at
+                }
+            }
+        }
+        assert alarms.len() == 14 && pages.len() == 14 && t.all("service_case").len() == 1 && verify_journal(t).flag("chain_intact")
+        let labels = q.read<Vec<openmsp.shadow.ExpectedImpact>>("impacts")?
+        labels.reverse()
+        for i in 0..labels.len() { labels[i].alarm_ids.reverse() }
+        q.put("impacts",labels)
+        assert read_grouping(mut t,q)? == report
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+            let dir = std.r#test.TempDir.with_prefix("alarm-shadow")?
+            defer dir.close_quiet()
+            let server = transport_fixture(dir.join("replay.db")?)?
+            flush_segment_fixture(server.path,t.data)?
+            let bytes = std.sys.Fs.read(server.path)?
+            let replay = test_owner(server,.CompareAlarmGroupingShadow,q)?
+            assert replay.read<openmsp.shadow.GroupingReport>("report")? == report
+            let bad = q.clone()
+            bad.put("impacts",Vec.new<Doc>())
+            assert (try test_owner(server,.CompareAlarmGroupingShadow,bad)) is .Err(e) && e.status == 400
+            server.keys.insert("staff",Principal { tenant:"acme",role:.Operator,actor:"staff" })
+            provide { Web(server.clone()) } {
+                let reply = comparison_rpc("CompareAlarmGroupingShadow",q,"staff")?
+                assert reply.read<openmsp.shadow.GroupingReport>("report")? == report
+                let _ = comparison_rpc("CompareAlarmGroupingShadow",q,TEST_CLIENT,403)?
+            }
+            assert std.sys.Fs.read(server.path)? == bytes
+        }
+        std.sys.Stdio.eprintln("Alarm replay: ${std.json.encode(report.baseline)} -> ${std.json.encode(report.proposed)}; ${std.json.encode(report.reduction)}; second fault ${std.json.encode(second)}")
+        t.who.role = .Admin
+        let wrong = evidence_edge(evidence_node("sid:independent-cooling","RESOURCE"),"DEPENDS_ON",evidence_node("sid:carrier-circuit-14","RESOURCE"))
+        record_incident_context(mut t,[wrong])?
+        let unsafe = read_grouping(mut t,q)?
+        let lost = grouping_impact(unsafe,"second-fault")?
+        assert lost.outcome == .Missed && lost.baseline.detection_secs == .Some(detection) && lost.proposed.detection_secs.is_none()
+        assert lost.suppressed_duplicate_page_ids.is_empty()
+        assert unsafe.proposed.missed_impacts == 1 && unsafe.proposed.confirmed_impacts == 1 && unsafe.suppressed_duplicates == 7
+        assert unsafe.proposed.unnecessary_pages == 3 && unsafe.reduction.reason == .MissedImpact
+        assert unsafe.reduction.observed_bps.is_none() && unsafe.reduction.meets_hypothesis.is_none()
+        assert grouping_member(unsafe,"sid:independent-cooling")?.alarm_id == second.expected.alarm_ids[0]
+    }
+}

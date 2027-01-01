@@ -4,6 +4,8 @@
 
 For standard SCIM 2.0 paths, attribute names, filter operators and PATCH examples use [the integration guide](../protocols.md#provision-people-and-groups). These commands use SCIM casing for resources and list results. A persisted [subject](organization.md#upsertsubject) and a directory login have different lifetimes. For a detail or list read, send either `attributes` (include) or `excludedAttributes` (omit) as comma-separated paths. The server retains `id` and `schemas` and applies any filter before selecting fields. Omit `filter` for an unrestricted list. An empty expression is invalid.
 
+Spell RPC controls such as `tenant_id`, `consistency` and `replace` exactly. They are not SCIM attributes. For a user or group lookup, edit or deletion, copy the saved `id` without trimming it. An empty or non-string ID returns 400. An unknown string, including a padded copy of a saved ID, returns 404.
+
 ## GetScimServiceProviderConfig
 
 Read · Access `scim` · Scope `tenant` · Retry `read_only`

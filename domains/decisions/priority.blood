@@ -1,0 +1,614 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum DecisionActionState { ActionRequired, Held, Waiting, ReadOnly }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DecisionOwner { Customer, Subscriber, Provider, Witness, Reviewer, Alternate, CorrectionOwner, Finance, Nobody }
+
+@derive(Eq,Show,std.Json)
+@std.Json(rename_all:"snake_case")
+priv struct DecisionReview {
+    priv state: DecisionActionState
+    priv action_required: bool
+    priv action: str = ""
+    priv operation: str = ""
+    priv variant: str = ""
+    priv role: str = ""
+    priv deadline: str = ""
+    priv deadline_at: u64 = 0
+    priv overdue: bool = false
+    priv due_now: bool = false
+    priv priority: u64 = 0
+    priv reason: str = ""
+    priv held_reason: str = ""
+}
+
+priv fn decision_owner_label(owner: DecisionOwner) -> str {
+    match owner {
+        .Customer => "Customer reviewer"
+        .Subscriber => "Customer subscription reviewer"
+        .Provider => "Provider operator"
+        .Witness => "Independent witness"
+        .Reviewer => "Independent reviewer"
+        .Alternate => "Named alternate"
+        .CorrectionOwner => "Corrective action owner"
+        .Finance => "Finance owner"
+        .Nobody => "No action owner"
+    }
+}
+
+/// Actionable work sorts before waiting, held and read-only records. An
+/// overdue action leads due-now, future-dated and undated actions. Waiting
+/// work owned by another role is promoted only once its deadline arrives.
+/// Held and read-only records share a bucket so their previous update order
+/// remains unchanged.
+priv fn decision_review_priority(state: DecisionActionState, overdue: bool, due_now: bool, dated: bool) -> u64 {
+    match state {
+        .ActionRequired => if overdue { 0 } else if due_now { 1 } else if dated { 2 } else { 3 }
+        .Waiting => if overdue { 4 } else if due_now { 5 } else { 6 }
+        .Held => 7
+        .ReadOnly => 7
+    }
+}
+
+priv fn review_at(state: DecisionActionState, action: str, owner: DecisionOwner, deadline_at: u64, now: u64, reason: str, held_reason: str = "") -> DecisionReview {
+    let overdue = deadline_at != 0 && now > deadline_at
+    let due_now = deadline_at != 0 && now == deadline_at
+    DecisionReview {
+        state, action_required: state == .ActionRequired, action: action.clone(), role: decision_owner_label(owner),
+        deadline: if deadline_at == 0 { "" } else { stamp(deadline_at) }, deadline_at,
+        overdue, due_now, priority: decision_review_priority(state, overdue, due_now, deadline_at != 0),
+        reason: reason.clone(), held_reason: held_reason.clone()
+    }
+}
+
+/// A display label can change independently of the command. Identify the
+/// exact form, including the proposal when more than one is visible.
+priv fn review_action(op: Operation,action: str,owner: DecisionOwner,deadline_at: u64,now: u64,reason: str,
+    held_reason: str = "",variant: str = "") -> DecisionReview {
+    let review = review_at(.ActionRequired,action,owner,deadline_at,now,reason,held_reason)
+    review.operation = op.wire()
+    review.variant = variant.clone()
+    review
+}
+
+priv fn review_waiting(action: str, owner: DecisionOwner, deadline_at: u64, now: u64, reason: str) -> DecisionReview {
+    review_at(.Waiting, action, owner, deadline_at, now, reason)
+}
+
+priv fn review_held(action: str, owner: DecisionOwner, deadline_at: u64, now: u64, reason: str, held_reason: str) -> DecisionReview {
+    review_at(.Held, action, owner, deadline_at, now, reason, held_reason)
+}
+
+priv fn review_read_only(reason: str) -> DecisionReview {
+    review_at(.ReadOnly, "", .Nobody, 0, 0, reason)
+}
+
+/// Deterministic queue order: action priority, nearest deadline for
+/// actionable or due work, newest update, then stable ID.
+priv fn decision_order(priority: u64, deadline_at: u64, updated_at: str, id: str,
+    other_priority: u64, other_deadline: u64, other_updated: str, other_id: str) -> std.Ordering {
+    if priority != other_priority { return priority.cmp(other_priority) }
+    if priority <= 5 && deadline_at != other_deadline {
+        if deadline_at == 0 { return .Greater }
+        if other_deadline == 0 { return .Less }
+        return deadline_at.cmp(other_deadline)
+    }
+    if updated_at != other_updated { return other_updated.cmp(updated_at) }
+    id.cmp(other_id)
+}
+
+priv fn decision_time(raw: str) -> u64 fails { Fault } {
+    if raw.is_empty() { return 0 }
+    exact_second(raw)?
+}
+
+priv fn finance_review(t: Tx,record: ServiceDecision,a: DecisionAudience,current: bool) -> Option<DecisionReview> fails { Fault } {
+    for item in decision_finance_view(t,record,a,current) {
+        let state = item.read<DecisionMoneyState>("status")?
+        if a.finance {
+            if state == .Proposed && item.text("proposed_by") != t.who.actor &&
+                decision_revision_available(record.version,.AuthorizeDecisionExport) {
+                let allowed = item.flag("can_authorize")
+                let action = if allowed { "Authorize financial export" } else { "Review the financial proposal" }
+                let reason = if allowed { "Separate financial approval is required for this proposal" }
+                    else { "Export is not currently available; decline the proposal or recheck the source." }
+                return .Some(review_action(.AuthorizeDecisionExport,action,.Finance,0,t.now,reason,"",item.text("id")))
+            }
+            if state is .Authorized | .Uncertain | .Accepted {
+                let action = if state == .Accepted { "Record settlement" } else { "Record accounting response" }
+                let op = if state == .Accepted { Operation.RecordDecisionSettlement } else { Operation.RecordDecisionReceipt }
+                return .Some(review_action(op,action,.Finance,0,t.now,
+                    "Financial proposal awaits an accounting response","",item.text("id")))
+            }
+        }
+        if a.billing && a.approval && a.sign_off && state == .AwaitingBuyer {
+            return .Some(review_action(.DecideDecisionAdjustment,"Review the adjustment",.Customer,0,t.now,
+                "A proposed financial adjustment awaits buyer review","",item.text("id")))
+        }
+    }
+    .None
+}
+
+priv fn period_review(t: Tx,record: ServiceDecision,a: DecisionAudience) -> DecisionReview fails { Fault } {
+    let period = decision_payload<PeriodCase>(record.body)?
+    let detail = period_details(t,record,a)?
+    let current = decision_scope_current(t,record.scope) ?? false
+    let state = record.status
+    if state == "DECLINED" { return review_read_only("Measurement schedule was declined.") }
+    if state == "AWAITING_APPROVAL" {
+        if a.sign_off && detail.flag("can_approve") {
+            if !current || t.now > period.start {
+                let reason = if !current { "Service terms changed; only declining the schedule remains available" }
+                    else { "The reporting period has started; decline or replace the schedule" }
+                let held = if !current { "Service terms or readiness have changed. Approval is no longer available on these terms." }
+                    else { "Approval is no longer permitted after the start boundary." }
+                return review_action(.DecideMeasurementSchedule, "Decline the measurement schedule", .Customer, period.start, t.now, reason, held)
+            }
+            return review_action(.DecideMeasurementSchedule, "Review the measurement schedule", .Customer, period.start, t.now,
+                "Measurement schedule awaits customer approval", "")
+        }
+        if !current {
+            return review_held("Review the measurement schedule", .Customer, period.start, t.now,
+                "Measurement schedule cannot be approved on changed terms",
+                "Service terms or readiness have changed. Recheck the source before taking further action.")
+        }
+        let action = if t.now > period.start { "Decline the measurement schedule" } else { "Review the measurement schedule" }
+        let reason = if t.now > period.start { "The reporting period has started; waiting for the customer to decline or replace the schedule." }
+            else { "Waiting for an eligible customer reviewer to decide the schedule." }
+        return review_waiting(action, .Customer, period.start, t.now, reason)
+    }
+    let approval = period.approval ?? return review_read_only("Measurement schedule has no approved customer decision.")
+    if approval.note.decision != .Approve { return review_read_only("Measurement schedule was declined.") }
+    if t.now < period.end {
+        if !current {
+            return review_held("Record the scheduled measurements", .Provider, period.end, t.now,
+                "Measurement period cannot proceed on changed terms",
+                "Service terms or readiness have changed. Recheck the source before taking further action.")
+        }
+        return review_waiting("Record the scheduled measurements", .Provider, period.end, t.now,
+            "Measurement period has not ended; no review is due yet.")
+    }
+    let response_due = measurement_due(period,t.now)
+    let response = if !response_due { "" }
+        else if t.now > period.challenge_by { "Customer response is overdue. " }
+        else { "Customer response is due now. " }
+    // An available correction form is not a pending first observation.
+    if a.sign_off && detail.flag("named_witness") && period.witness.is_none() {
+        return review_action(.SubmitPeriodWitness, "Submit independent evidence", .Witness, period.challenge_by, t.now,
+            "${response}Independent witness evidence is required", "")
+    }
+    if a.sign_off && detail.flag("can_review") && !detail.has("review") && state != "REPAIR_REQUIRED" {
+        return review_action(.ReviewServicePeriod, "Review this period", .Customer, period.challenge_by, t.now,
+            "${response}Period evidence awaits customer review", "")
+    }
+    if a.provider && detail.flag("can_record") && period.provider.is_none() {
+        return review_action(.RecordPeriodEvidence, "Record provider evidence", .Provider, period.challenge_by, t.now,
+            "${response}Provider evidence is required for this period", "")
+    }
+    if detail.flag("reviewer") {
+        if state == "REPAIR_REQUIRED" || detail.flag("repair_changed") {
+            if !detail.flag("can_verify_repair") {
+                return review_waiting("Complete the corrective work", .Provider, 0, t.now,
+                    "The provider must complete the linked repair before the reviewer can verify it.")
+            }
+            return review_action(.VerifyPeriodRepair, "Verify the corrective work", .Reviewer, period.challenge_by, t.now,
+                "Corrective work awaits independent verification", "")
+        }
+        if state != "REPAIR_REQUIRED" && !detail.has("selected") {
+            return review_action(.ResolveServicePeriod, "Resolve the evidence", .Reviewer, period.challenge_by, t.now,
+                "${response}Independent finding is required for this period", "")
+        }
+    }
+    if !current {
+        return review_held("Review changed service terms", .Nobody, 0, t.now,
+            "No current action is available because the service scope changed.",
+            "Service terms or readiness have changed. Recheck the source before taking further action.")
+    }
+    if a.provider {
+        if state == "REMEDY_REVIEW" && detail.flag("ready_for_finding") {
+            return review_action(.ProposePeriodRemedy, "Propose the calculated credit", .Provider, 0, t.now,
+                "Reviewed finding needs a separate financial proposal", "", "credit")
+        }
+        if detail.has("standing") && !detail.has("claim") {
+            let permission = detail.read<Doc>("standing")?
+            let deadline = decision_time(permission.text("file_before"))?
+            if !detail.flag("filing_ended") {
+                return review_action(.ProposePeriodRemedy, "Propose a supplier claim", .Provider, deadline, t.now,
+                    "Supplier filing window is open", "", "claim")
+            }
+            return review_held("Propose a supplier claim", .Provider, deadline, t.now,
+                "The filing window closed before a claim was recorded.",
+                "The supplier filing deadline has passed.")
+        }
+    }
+    if state == "CLOSED_NO_REMEDY" {
+        return review_read_only("Decision closed without further action.")
+    }
+    if state == "REPAIR_REQUIRED" {
+        return review_waiting("Verify the corrective work", .Reviewer, period.challenge_by, t.now,
+            "Waiting for the independent reviewer to verify the corrective work.")
+    }
+    if detail.has("selected") || state == "CREDIT_PROPOSED" {
+        return review_read_only("The period finding is recorded; financial review is separate.")
+    }
+    if period.provider.is_none() {
+        return review_waiting("Record provider evidence", .Provider, period.challenge_by, t.now,
+            "${response}Waiting for the assigned provider operator to record evidence.")
+    }
+    if period.witness.is_none() {
+        return review_waiting("Submit independent evidence", .Witness, period.challenge_by, t.now,
+            "${response}Waiting for the named independent witness to submit evidence.")
+    }
+    if period.review.is_none() {
+        return review_waiting("Review this period", .Customer, period.challenge_by, t.now,
+            "${response}Waiting for an eligible customer reviewer to review the period.")
+    }
+    review_waiting("Resolve the evidence", .Reviewer, period.challenge_by, t.now,
+        "${response}Waiting for the independent reviewer to record a finding.")
+}
+
+priv fn change_review(t: Tx,record: ServiceDecision,a: DecisionAudience) -> DecisionReview fails { Fault } {
+    let detail = change_details(t,record,a)?
+    let current = decision_scope_current(t,record.scope) ?? false
+    let state = record.status
+    if state == "DECLINED" { return review_read_only("Change line was declined.") }
+    if among(state,"PROPOSED AUTHORIZED EXERCISED") && (!current || !detail.flag("mapping_current")) {
+        return review_held("Review the change scope", .Provider, 0, t.now,
+            "The change depends on a service or responder that has changed.",
+            "Recheck the terms, responder and access before continuing.")
+    }
+    if state == "PROPOSED" {
+        if a.sign_off && detail.flag("can_sign") {
+            return review_action(.AuthorizeServiceChange, "Authorize the change scope", .Customer, 0, t.now,
+                "Change scope needs customer authorization", "")
+        }
+        return review_waiting("Authorize the change scope", .Customer, 0, t.now,
+            "Waiting for an eligible customer reviewer to authorize the change scope.")
+    }
+    if state == "AUTHORIZED" || state == "EXERCISED" {
+        if a.provider && detail.flag("can_exercise") {
+            return review_action(.ExerciseServiceChange, "Exercise support routing", .Provider, 0, t.now,
+                "Support exercise is required before customer acceptance", "")
+        }
+        if a.sign_off && detail.flag("can_sign") {
+            return review_action(.DecideServiceChange, "Decide this line", .Customer, 0, t.now,
+                "Customer line decision is required", "")
+        }
+        if state == "AUTHORIZED" {
+            return review_waiting("Exercise support routing", .Provider, 0, t.now,
+                "Waiting for the incoming responder to exercise support.")
+        }
+        return review_waiting("Decide this line", .Customer, 0, t.now,
+            "Waiting for the customer line decision.")
+    }
+    if state == "ACCEPTED" || state == "CONTINGENCY" {
+        if a.finance && detail.flag("can_compare") && !detail.has("bill_review") {
+            return review_action(.ReviewServiceChangeBill, "Review bill comparison", .Finance, 0, t.now,
+                "Separate finance review of the bill comparison is required", "")
+        }
+        if a.provider || a.billing {
+            if detail.has("bill_review") {
+                return review_read_only("The change line is complete and the bill comparison is reviewed.")
+            }
+            return review_waiting("Review bill comparison", .Finance, 0, t.now,
+                "Waiting for an independent finance owner to review the bill comparison.")
+        }
+        return review_waiting("Review bill comparison", .Finance, 0, t.now,
+            "The change line is accepted; finance reviews the bill comparison separately.")
+    }
+    review_read_only("No action is available for this change.")
+}
+
+priv fn exit_review(t: Tx,record: ServiceDecision,a: DecisionAudience) -> DecisionReview fails { Fault } {
+    let detail = exit_details(t,record,a)?
+    let state = record.status
+    if state == "DECLINED" { return review_read_only("Exit exercise was declined.") }
+    if state == "DEMONSTRATED" { return review_read_only("Exit exercise demonstrated the required steps.") }
+    if !detail.flag("source_current") {
+        return review_held("Review the source and permission", .Provider, 0, t.now,
+            "The exit exercise cannot continue from its current source or permission.",
+            "Review the source and permission before starting another exercise.")
+    }
+    let permission = decision_time(detail.text("permission_until"))?
+    if state == "PROPOSED" {
+        if a.sign_off && detail.flag("can_sign") {
+            return review_action(.AuthorizeServiceExit, "Authorize the exercise", .Customer, permission, t.now,
+                "Exit exercise needs customer authorization", "")
+        }
+        return review_waiting("Authorize the exercise", .Customer, permission, t.now,
+            "Waiting for the customer to authorize the exit exercise.")
+    }
+    if state == "READY" {
+        if a.provider && detail.flag("is_alternate") {
+            return review_action(.StartServiceExit, "Start the timed exercise", .Alternate, permission, t.now,
+                "Approved exit exercise awaits the named alternate", "")
+        }
+        return review_waiting("Start the timed exercise", .Alternate, permission, t.now,
+            "Waiting for the named alternate to start the exercise.")
+    }
+    if state == "RUNNING" {
+        if a.provider && detail.flag("is_alternate") {
+            return review_action(.ReconstructServiceExit, "Record the reconstruction", .Alternate, permission, t.now,
+                "Timed exercise is running; reconstruction is required", "")
+        }
+        return review_waiting("Record the reconstruction", .Alternate, permission, t.now,
+            "Waiting for the named alternate to reconstruct the service.")
+    }
+    if state == "SUBMITTED" {
+        if a.provider && detail.flag("is_reviewer") {
+            return review_action(.ReviewServiceExit, "Review the demonstration", .Reviewer, permission, t.now,
+                "Exit demonstration awaits independent review", "")
+        }
+        return review_waiting("Review the demonstration", .Reviewer, permission, t.now,
+            "Waiting for the independent reviewer to assess the demonstration.")
+    }
+    if state == "GAPS" {
+        let due = if detail.has("action_due_at") { decision_time(detail.text("action_due_at"))? } else { permission }
+        if a.provider && detail.flag("is_owner") {
+            return review_action(.RetestServiceExit, "Record the correction", .CorrectionOwner, due, t.now,
+                "Corrective action is required before retest", "")
+        }
+        return review_waiting("Record the correction", .CorrectionOwner, due, t.now,
+            "Waiting for the assigned corrective owner to record the correction.")
+    }
+    review_read_only("No action is available for this exit exercise.")
+}
+
+priv fn renewal_next_action(t: Tx,record: ServiceDecision,a: DecisionAudience) -> DecisionReview fails { Fault } {
+    let detail = renewals_details(t,record,a)?
+    let current = decision_scope_current(t,record.scope) ?? false
+    // Keep the customer projection independent of private supplier activity,
+    // including its priority and whether the record appears to be held.
+    let state = service_decision_status(record,a)?
+    let approve = decision_time(detail.text("approve_before"))?
+    if !a.provider {
+        if state == "DECLINED" { return review_read_only("Customer declined the offer.") }
+        if state == "OFFERED" {
+            if detail.flag("can_decide") && current {
+                return review_action(.DecideSupplierRenewal, "Decide the customer offer", .Subscriber, approve, t.now,
+                    "Customer offer awaits approval", "")
+            }
+            if t.now >= approve {
+                return review_held("Decide the customer offer", .Subscriber, approve, t.now,
+                    "Customer offer requires an explicit decision before the deadline.",
+                    "The customer approval deadline has passed; request a fresh offer.")
+            }
+            if !current {
+                return review_held("Decide the customer offer", .Subscriber, approve, t.now,
+                    "The renewal cannot proceed on changed terms",
+                    "Service terms or readiness have changed. Recheck the source before taking further action.")
+            }
+            return review_waiting("Decide the customer offer", .Subscriber, approve, t.now,
+                "Waiting for an eligible customer reviewer to decide the offer.")
+        }
+        return review_read_only("The customer approved this offer. No further customer decision is due.")
+    }
+    let supplier = detail.child("supplier")
+    let notice = decision_time(supplier.text("notice_by"))?
+    let effective = decision_time(supplier.text("effective_at"))?
+    let refreshable = detail.flag("can_operate") && current && effective > t.now
+    if state == "DECLINED" {
+        if refreshable {
+            return review_action(.RefreshSupplierRenewal, "Refresh or replace the offer", .Provider, effective, t.now,
+                "Customer declined the offer; replace it before the effective date", "")
+        }
+        return review_read_only("Customer declined the offer.")
+    }
+    if state == "OFFERED" {
+        if t.now >= approve {
+            if refreshable {
+                return review_action(.RefreshSupplierRenewal, "Refresh or replace the offer", .Provider, effective, t.now,
+                    "The customer approval deadline passed; refresh or replace the offer", "")
+            }
+            let held = if !current { "Service terms or readiness have changed. Recheck the source before taking further action." }
+                else if effective <= t.now { "The renewal effective date has passed; a fresh offer is required." }
+                else if !detail.flag("can_operate") { "Another independent provider operator must refresh or replace the offer." }
+                else { "The customer approval deadline has passed; request a fresh offer." }
+            return review_held("Decide the customer offer", .Subscriber, approve, t.now,
+                "Customer offer requires an explicit decision before the deadline.", held)
+        }
+        if !current {
+            return review_held("Decide the customer offer", .Subscriber, approve, t.now,
+                "The renewal cannot proceed on changed terms",
+                "Service terms or readiness have changed. Recheck the source before taking further action.")
+        }
+        return review_waiting("Decide the customer offer", .Subscriber, approve, t.now,
+            "Waiting for the customer offer decision.")
+    }
+    if state == "HELD" {
+        if !current {
+            return review_held("Refresh or replace the offer", .Provider, notice, t.now,
+                "The renewal cannot proceed on changed terms",
+                "Service terms or readiness have changed. Recheck the source before taking further action.")
+        }
+        if refreshable {
+            return review_action(.RefreshSupplierRenewal, "Refresh or replace the offer", .Provider, effective, t.now,
+                "Renewal is held pending fresh terms or supplier evidence", "")
+        }
+        let held = if effective <= t.now { "The renewal effective date has passed; a fresh offer is required." }
+            else if !detail.flag("can_operate") { "Another independent provider operator must refresh or replace the offer." }
+            else { "Service terms or readiness have changed. Recheck the source before taking further action." }
+        return review_held("Refresh or replace the offer", .Provider, notice, t.now,
+            "The held renewal needs an independent operator or fresh terms.", held)
+    }
+    if state == "CUSTOMER_APPROVED" {
+        if !current {
+            return review_held("Review supplier eligibility", .Provider, notice, t.now,
+                "The renewal cannot proceed on changed terms",
+                "Service terms or readiness have changed. Recheck the source before taking further action.")
+        }
+        if detail.flag("can_operate") {
+            return review_action(.ReviewSupplierRenewal, "Review supplier eligibility", .Provider, std.num.min(approve,notice), t.now,
+                "Customer approved; supplier eligibility review is required", "")
+        }
+        return review_held("Review supplier eligibility", .Provider, notice, t.now,
+            "Another independent provider operator must review eligibility.",
+            "The proposing or approving operator cannot review or plan the same renewal.")
+    }
+    if state == "ELIGIBLE" {
+        if !current {
+            return review_held("Plan supplier action", .Provider, notice, t.now,
+                "The renewal cannot proceed on changed terms",
+                "Service terms or readiness have changed. Recheck the source before taking further action.")
+        }
+        if detail.flag("can_operate") && renewal_reviewed_quantity(detail)?.is_some() {
+            return review_action(.PlanSupplierRenewal, "Plan supplier action", .Provider, std.num.min(approve,notice), t.now,
+                "Reviewed option awaits a supplier action plan", "")
+        }
+        if refreshable {
+            return review_action(.RefreshSupplierRenewal,"Refresh or replace the offer",.Provider,effective,t.now,
+                "The reviewed option is no longer available. Check the terms and supplier evidence.")
+        }
+        if effective <= t.now {
+            return review_held("Plan supplier action",.Provider,effective,t.now,
+                "The reviewed option has expired.","A new offer is required after the effective date.")
+        }
+        return review_held("Plan supplier action", .Provider, notice, t.now,
+            "Another independent provider operator must plan the renewal.",
+            "The proposing or approving operator cannot review or plan the same renewal.")
+    }
+    if state == "PLANNED" {
+        if detail.flag("can_operate") {
+            return review_action(.RecordRenewalReceipt, "Record synthetic supplier result", .Provider, 0, t.now,
+                "Planned supplier action awaits one recorded result", "")
+        }
+        return review_held("Record synthetic supplier result", .Provider, 0, t.now,
+            "Another independent provider operator must record the result.",
+            "The proposing or approving operator cannot record the same renewal result.")
+    }
+    if state == "VERIFIED" { return review_read_only("Supplier renewal is verified.") }
+    if state == "RECEIPT_RECORDED" || state == "RECONCILE" {
+        if detail.flag("can_verify") {
+            return review_action(.VerifySupplierRenewal, "Verify effective quantity and charge", .Provider, 0, t.now,
+                "Independent verification is required before relying on the supplier result", "")
+        }
+        return review_waiting("Verify effective quantity and charge", .Provider, 0, t.now,
+            "Waiting for a second independent operator to verify the supplier result.")
+    }
+    review_read_only("No action is available for this renewal.")
+}
+
+priv fn outcome_review(t: Tx,record: ServiceDecision,a: DecisionAudience,current: bool) -> DecisionReview fails { Fault } {
+    let detail = outcome_details(t,record,a,current)?
+    let state = record.status
+    let gate = detail.read<OutcomeGate>("assessment")?
+    let actions = detail.strings("actions")
+    if !current {
+        return review_held("Review changed service terms", .Nobody, 0, t.now,
+            "No current action is available because the service scope changed.",
+            "Service terms or readiness have changed. Recheck the source before taking further action.")
+    }
+    // The form list includes optional corrections, even after all checks pass.
+    // Only promote an action that advances the current assessment.
+    let rework = gate != .Ready && (among(state,"ACCEPTED CHARGE_PROPOSED") ||
+        (gate == .ApprovalRequired && !among(state,"PENDING_SCOPE WITHHELD REWORK")))
+    if rework {
+        if actions.contains("REWORK") {
+            return review_action(.DecideServiceOutcome, "Request rework", .Customer, 0, t.now,
+                "The approval or evidence is no longer current. Reopen this unit for review.", "")
+        }
+        return review_held("Review the outcome again", .Customer, 0, t.now,
+            "The approval or evidence is no longer current.",
+            "Check the customer's authority and any existing fee before requesting rework.")
+    }
+    if a.provider {
+        if (gate is .Missing | .Unknown | .Stale) && actions.contains("PROVE") {
+            return review_action(.RecordOutcomeProof, "Verify a required effect", .Provider, 0, t.now,
+                "Independent proof is required for the outcome", "")
+        }
+        if (gate is .CompletionRequired | .Contradicted | .WorkChanged) && actions.contains("ATTEMPT") &&
+            detail.read<WorkStatus>("work_state")? is .Resolved | .Closed {
+            return review_action(.RecordOutcomeAttempt, "Record an attempt", .Provider, 0, t.now,
+                "Record a manual or workflow completion for independent review", "")
+        }
+        if actions.contains("PROPOSE") {
+            return review_action(.ProposeOutcomeCharge, "Propose the approved fee", .Provider, 0, t.now,
+                "The accepted outcome awaits a separate fee proposal", "")
+        }
+    } else {
+        if gate == .ApprovalRequired && actions.contains("APPROVE") {
+            return review_action(.DecideOutcomeScope, "Review the unit and fee", .Customer, 0, t.now,
+                "Customer approval is required for the outcome scope", "")
+        }
+        if actions.contains("ACCEPT") && actions.contains("REWORK") {
+            return review_action(.DecideServiceOutcome, "Review the delivered outcome", .Customer, 0, t.now,
+                "The delivered outcome awaits customer acceptance or rework", "")
+        }
+        if actions.contains("ACCEPT") {
+            return review_action(.DecideServiceOutcome, "Accept the outcome", .Customer, 0, t.now,
+                "The delivered outcome passed the independent checks", "")
+        }
+    }
+    let final = if detail.has("final_at") { decision_time(detail.text("final_at"))? } else { 0 }
+    if gate == .Finality {
+        return review_waiting("Accept or request rework", .Customer, final, t.now,
+            "The rework window is still open; acceptance requires an explicit decision once the window closes.")
+    }
+    if gate == .ApprovalRequired {
+        return review_waiting("Review the unit and fee", .Customer, 0, t.now,
+            "The customer must approve the effects, fee and timing before work can count toward the outcome.")
+    }
+    if gate == .CompletionRequired {
+        return review_waiting("Record a completion attempt", .Provider, 0, t.now,
+            if a.provider { "Resolve the incident and record a manual or workflow completion for independent review." }
+            else { "Waiting for completed work and independent checks." })
+    }
+    if gate == .WorkChanged {
+        return review_held("Review the work again", .Provider, 0, t.now,
+            "The incident revision changed before earlier observations could be used.",
+            "Review the current work before relying on earlier observations.")
+    }
+    if gate == .Missing || gate == .Unknown || gate == .Contradicted || gate == .Stale {
+        let action = if gate == .Contradicted { "Record a new completion attempt" } else { "Verify the required effects" }
+        let reason = match gate {
+            .Missing => "Each required effect needs independent proof."
+            .Unknown => "An observation is inconclusive; check the evidence again."
+            .Contradicted => "An observation conflicts with completion; rework is needed on this same unit."
+            .Stale => "An observation has expired; refresh the proof before accepting a charge."
+            _ => ""
+        }
+        return review_waiting(action, .Provider, 0, t.now, reason)
+    }
+    if state == "CHARGE_PROPOSED" {
+        return review_waiting("Follow the financial record", .Finance, 0, t.now,
+            "The fee proposal is under separate financial review for export and receipts.")
+    }
+    if state == "ACCEPTED" {
+        return review_waiting("Propose the approved fee", .Provider, 0, t.now,
+            "The customer accepted this unit. The provider can propose the approved fee.")
+    }
+    if state == "REVIEWING" {
+        return review_waiting("Accept the outcome or request rework", .Customer, 0, t.now,
+            "The checks are complete. The customer can accept the outcome or request rework.")
+    }
+    review_read_only("No action is available for this outcome.")
+}
+
+priv fn decision_review(t: Tx,record: ServiceDecision,a: DecisionAudience) -> DecisionReview fails { Fault } {
+    let current = decision_scope_current(t,record.scope) ?? false
+    let core = match record.kind {
+        .Period => period_review(t,record,a)?
+        .Change => change_review(t,record,a)?
+        .Exit => exit_review(t,record,a)?
+        .Renewal => renewal_next_action(t,record,a)?
+        .Outcome => outcome_review(t,record,a,current)?
+    }
+    let review = if core.action_required && !a.finance { core } else { finance_review(t,record,a,current)? ?? core }
+    if review.action_required {
+        let op = operation(review.operation)?
+        if !decision_revision_available(record.version,op) {
+            return review_held(review.action,.Nobody,0,t.now,
+                "This decision cannot accept another ordinary edit.",
+                "The revision limit has been reached. Only outstanding reconciliation can continue.")
+        }
+        if !decision_allowed(op,a,record.kind) || (!current && !historical_decision_action(op)) {
+            return review_held(review.action,.Nobody,0,t.now,
+                "This action is unavailable for the current service or role.",
+                "Recheck the service terms and access before continuing.")
+        }
+    }
+    review
+}
