@@ -1,0 +1,734 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PatchReplayKind { Merge, Json }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PatchReplayScenario {
+    Retry, Conflict, Stale, Corrected, Withdrawn, OptionalNull, Noop, Validator, Alias,
+    FutureList, Competing, ValidatorList, StaleBody, RpcControls,
+    RaceUpdateFirst, RaceTransitionFirst, DuplicateAlternate, DuplicateIdentical,
+    VisibilityConflict, OldFingerprint
+}
+
+priv struct TmfPatchRequest {
+    priv op: Operation
+    priv input: Doc
+    priv media: str
+    priv body: str
+    priv binding: TmfPatchReceiptBinding
+    priv context: CommandContext
+}
+
+priv fn tmf_patch_owner() -> Principal {
+    Principal { role:.Owner, tenant:"*", actor:"tester" }
+}
+
+priv fn tmf_race_token(shared: bool) -> str fails { Fault } {
+    let binding = TmfPatchReceiptBinding {
+        work_item_id:"work-race", method:"PATCH", media:MERGE_JSON, validator:"\"1\"",
+        body_fingerprint:digest("race-body")
+    }
+    let tx = Tx {
+        tenant:"acme", who:tmf_patch_owner(), op:.UpdateWorkItem, secret:STORE_TEST_KEY, now:1000,
+        context:CommandContext { tmf_patch:.Some(binding) }
+    }
+    for i in 0..4096 {
+        let token = "race-$i"
+        let q = field("idempotency_key",token)
+        let update = receipt_identity_for_op(tx,q.clone(),"",.UpdateWorkItem)? ?? fail conflict("missing update identity")
+        let transition = receipt_identity_for_op(tx,q,"",.TransitionWorkItem)? ?? fail conflict("missing transition identity")
+        let same = receipt_slot(update.key)? == receipt_slot(transition.key)?
+        if same == shared { return token }
+    }
+    fail conflict("no matching race token")
+}
+
+priv fn tmf_patch_request(kind: PatchReplayKind,ticket_id: str,token: str,transition: bool) -> TmfPatchRequest fails { Fault } {
+    let media = if kind == .Merge { MERGE_JSON } else { PATCH_JSON }
+    let body = if transition {
+        if kind == .Merge { r#"{"status":"inProgress","statusChangeReason":"Working"}"# }
+        else { r#"[{"op":"add","path":"/statusChangeReason","value":"Working"},{"op":"replace","path":"/status","value":"inProgress"}]"# }
+    } else {
+        if kind == .Merge { r#"{"name":"Race update"}"# }
+        else { r#"[{"op":"replace","path":"/name","value":"Race update"}]"# }
+    }
+    let patch = if transition {
+        let p = field("status","inProgress")
+        p.set("statusChangeReason","Working")
+        p
+    } else { field("name","Race update") }
+    let q = field("tenant_id","acme")
+    q.set("idempotency_key",token)
+    let (op,input) = tmf_edit_command(.TroubleTicket,q,patch,ticket_id.clone(),1)?
+    let binding = TmfPatchReceiptBinding {
+        work_item_id:ticket_id.clone(), method:"PATCH", media:media.clone(), validator:"\"1\"",
+        body_fingerprint:digest(body)
+    }
+    let context = CommandContext { tmf_patch:.Some(binding.clone()) }
+    TmfPatchRequest { op, input, media, body, binding, context }
+}
+
+priv fn tmf_probe_query(ticket_id: str,token: str) -> Doc {
+    let q = field("tenant_id","acme")
+    q.set("id_or_display_key",ticket_id)
+    q.set("idempotency_key",token)
+    q
+}
+
+priv fn tmf_patch_identity(secret: str,who: Principal,request: TmfPatchRequest,op: Operation) -> RequestIdentity fails { Fault } {
+    let tx = Tx {
+        tenant:"acme", who:who.clone(), op, secret:secret.clone(), now:1000, context:request.context.clone()
+    }
+    receipt_identity_for_op(tx,request.input.clone(),"",op)? ?? fail conflict("missing receipt identity")
+}
+
+priv fn tmf_run_patch_command(s: Server,who: Principal,request: TmfPatchRequest) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    run_command(s.path,s.secret,who,request.op,request.input,StoreBudget {},.None,request.context)?
+}
+
+priv fn replay_exchange(move request: http.TestReq,status: u16) -> http.TestRes needs { http.App } fails { Fault } {
+    let reply = http.call_req(request.bearer(TEST_OWNER))
+    if reply.error.is_some() || reply.status != status { fail conflict("unexpected ticket response ${reply.status}") }
+    reply
+}
+
+priv fn patch_replay_ticket_pair() -> (str,str)
+    needs { http.App } fails { Fault } {
+    let created = replay_exchange(http.TestReq.post("$TICKET_API?tenantId=acme").json(field("name","Initial")),201)?
+    let row = created.json<Doc>() ?? fail invalid("ticket response")
+    (row.require("id")?,"${row.text("href")}?tenantId=acme")
+}
+
+priv fn tmf_seed_receipt(s: Server,key: str,receipt: Receipt)
+    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
+    let db = bsqlite.Database.open_rw(s.path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let data = read_partition(mut db,s.secret,"acme",.Complete)?
+    for slot in data.receipt_pages.keys() {
+        let revision = data.receipt_pages.remove(slot) ?? fail conflict("missing receipt revision")
+        let pin = ReceiptPin { slot:slot.clone(), revision }
+        let page = read_closed_page(mut db,s.secret,"acme",pin)?
+        for page_key in page.keys() {
+            let saved = page.remove(page_key) ?? fail conflict("missing receipt")
+            data.receipts.insert(page_key.clone(),saved)
+        }
+    }
+    data.receipts.insert(key.clone(),receipt.clone())
+    write_partition(mut db,s.secret,"acme",data)?
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn tmf_read_receipt(s: Server,key: str) -> Receipt
+    needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
+    let db = bsqlite.Database.open(s.path)?
+    defer bsqlite.Database.close(move db)
+    let data = read_partition(mut db,s.secret,"acme",.Complete)?
+    let slot = receipt_slot(key)?
+    let revision = data.receipt_pages.get_view(slot.clone()) ?? fail conflict("missing receipt page")
+    let pin = ReceiptPin { slot:slot.clone(), revision:revision.to_owned() }
+    let page = read_closed_page(mut db,s.secret,"acme",pin)?
+    let .Some(receipt) = page.get_view(key) else { fail conflict("missing receipt") }
+    receipt.to_owned()
+}
+
+priv fn patch_replay_body(kind: PatchReplayKind,changed: bool) -> str {
+    if kind == .Merge {
+        if changed { r#"{"name":"Conflicting"}"# } else { r#"{"name":"After"}"# }
+    } else if changed {
+        r#"[{"op":"replace","path":"/name","value":"Conflicting"}]"#
+    } else {
+        r#"[{"op":"replace","path":"/name","value":"After"}]"#
+    }
+}
+
+priv fn patch_replay_invalid(kind: PatchReplayKind) -> str {
+    if kind == .Merge { r#"{"name":42}"# } else { r#"[{"op":"replace","path":"/name","value":42}]"# }
+}
+
+priv fn keyed_patch(path: str,key: str,version: u64,media: str,body: str) -> http.TestReq {
+    http.TestReq.patch(path)
+        .header("If-Match","\"$version\"")
+        .header("Content-Type",media)
+        .header("Idempotency-Key",key)
+        .body_text(body)
+}
+
+priv fn patch_replay_store(s: Server) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    std.json.encode(inspect_store(s.path,s.secret,"")?)
+}
+
+priv fn patch_replay_ticket_without_description() -> str
+    needs { http.App } fails { Fault } {
+    let (_,path) = patch_replay_ticket_pair()?
+    path
+}
+
+priv fn patch_replay_optional_null(kind: PatchReplayKind) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let s = transport_fixture("/tmf/patch-replay-null")?
+    let path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+    let media = if kind == .Merge { MERGE_JSON } else { PATCH_JSON }
+    let body = if kind == .Merge { r#"{"name":"After","description":null}"# }
+        else { r#"[{"op":"replace","path":"/name","value":"After"}]"# }
+    let saved = provide { Web(s) } { http.call_req(keyed_patch(path,"optional-null",1,media,body).bearer(TEST_OWNER)) }
+    if saved.status != 200 { return false }
+    let after = patch_replay_store(s)?
+    let reply = provide { Web(s) } { http.call_req(keyed_patch(path,"optional-null",1,media,body).bearer(TEST_OWNER)) }
+    reply.status == 200 && reply.body_text()? == saved.body_text()? &&
+        reply.header("etag") == saved.header("etag") && patch_replay_store(s)? == after
+}
+
+priv fn patch_replay_noop(kind: PatchReplayKind) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let s = transport_fixture("/tmf/patch-replay-noop")?
+    let path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+    let media = if kind == .Merge { MERGE_JSON } else { PATCH_JSON }
+    let body = if kind == .Merge { r#"{"description":null}"# }
+        else { r#"[{"op":"test","path":"/name","value":"Initial"}]"# }
+    let saved = provide { Web(s) } { http.call_req(keyed_patch(path,"noop",1,media,body).bearer(TEST_OWNER)) }
+    if saved.status != 200 || saved.header("etag") != .Some("\"1\"") { return false }
+    let after_saved = patch_replay_store(s)?
+    let current_replay = provide { Web(s) } { http.call_req(keyed_patch(path,"noop",1,media,body).bearer(TEST_OWNER)) }
+    if current_replay.status != 200 || current_replay.body_text()? != saved.body_text()? ||
+        current_replay.header("etag") != saved.header("etag") || patch_replay_store(s)? != after_saved { return false }
+    let advance = provide { Web(s) } { http.call_req(keyed_patch(path,"noop-advance",1,MERGE_JSON,r#"{"name":"Advanced"}"#).bearer(TEST_OWNER)) }
+    if advance.status != 200 { return false }
+    let after_advance = patch_replay_store(s)?
+    let missing = provide { Web(s) } { http.call_req(keyed_patch(path,"noop-missing",1,media,body).bearer(TEST_OWNER)) }
+    if missing.status != 412 || patch_replay_store(s)? != after_advance { return false }
+    let stale_replay = provide { Web(s) } { http.call_req(keyed_patch(path,"noop",1,media,body).bearer(TEST_OWNER)) }
+    if stale_replay.status != 200 || stale_replay.body_text()? != saved.body_text()? ||
+        stale_replay.header("etag") != saved.header("etag") || patch_replay_store(s)? != after_advance { return false }
+    let changed = if kind == .Merge { r#"{"description":null,"name":"Other"}"# }
+        else { r#"[{"op":"test","path":"/name","value":"Advanced"}]"# }
+    let conflict = provide { Web(s) } { http.call_req(keyed_patch(path,"noop",2,media,changed).bearer(TEST_OWNER)) }
+    conflict.status == 409 && patch_replay_store(s)? == after_advance
+}
+
+priv fn patch_replay_validator(kind: PatchReplayKind) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let s = transport_fixture("/tmf/patch-replay-validator")?
+    let path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+    let media = if kind == .Merge { MERGE_JSON } else { PATCH_JSON }
+    let body = patch_replay_body(kind,false)
+    let saved = provide { Web(s) } { http.call_req(keyed_patch(path,"validator",1,media,body).bearer(TEST_OWNER)) }
+    if saved.status != 200 { return false }
+    let after = patch_replay_store(s)?
+    let malformed = http.TestReq.patch(path)
+        .header("If-Match","\"01\"")
+        .header("Content-Type",media)
+        .header("Idempotency-Key","validator")
+        .body_text(body)
+    let refused = provide { Web(s) } { http.call_req(malformed.bearer(TEST_OWNER)) }
+    if refused.status != 412 || patch_replay_store(s)? != after { return false }
+    let replay = provide { Web(s) } { http.call_req(keyed_patch(path,"validator",1,media,body).bearer(TEST_OWNER)) }
+    replay.status == 200 && replay.body_text()? == saved.body_text()? &&
+        replay.header("etag") == saved.header("etag") && patch_replay_store(s)? == after
+}
+
+priv fn patch_replay_alias(kind: PatchReplayKind) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let s = transport_fixture("/tmf/patch-replay-alias")?
+    let path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+    let media = if kind == .Merge { MERGE_JSON } else { PATCH_JSON }
+    let body = patch_replay_body(kind,false)
+    let saved = provide { Web(s) } { http.call_req(keyed_patch(path,"alias",1,media,body).bearer(TEST_OWNER)) }
+    if saved.status != 200 { return false }
+    let after = patch_replay_store(s)?
+    let current = provide { Web(s) } { http.call_req(http.TestReq.get(path).bearer(TEST_OWNER)) }
+    if current.status != 200 { return false }
+    let display = current.json<Doc>()?.require("externalId")?
+    let alias = "/tmf-api/troubleTicket/v5/troubleTicket/$display?tenantId=acme"
+    let replay = provide { Web(s) } { http.call_req(keyed_patch(alias,"alias",1,media,body).bearer(TEST_OWNER)) }
+    replay.status == 200 && replay.body_text()? == saved.body_text()? &&
+        replay.header("etag") == saved.header("etag") && patch_replay_store(s)? == after
+}
+
+priv fn patch_replay_future_list(kind: PatchReplayKind) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let s = transport_fixture("/tmf/patch-future-list")?
+    let path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+    let media = if kind == .Merge { MERGE_JSON } else { PATCH_JSON }
+    let body = patch_replay_body(kind,false)
+    let tags = "W/\"1\", \"opaque,tag\", \"1\", \"2\""
+    let first = http.TestReq.patch(path).header("If-Match",tags).header("Content-Type",media)
+        .header("Idempotency-Key","future-list").body_text(body)
+    let saved = provide { Web(s) } { http.call_req(first.bearer(TEST_OWNER)) }
+    if saved.status != 200 || saved.header("etag") != .Some("\"2\"") { return false }
+    let after_first = patch_replay_store(s)?
+    let retry_one = http.TestReq.patch(path).header("If-Match",tags).header("Content-Type",media)
+        .header("Idempotency-Key","future-list").body_text(body)
+    let n1 = provide { Web(s) } { http.call_req(retry_one.bearer(TEST_OWNER)) }
+    if n1.status != 200 || n1.body_text()? != saved.body_text()? || n1.header("etag") != saved.header("etag") ||
+        patch_replay_store(s)? != after_first { return false }
+    let compete = keyed_patch(path,"future-compete",2,media,patch_replay_body(kind,true))
+    let moved = provide { Web(s) } { http.call_req(compete.bearer(TEST_OWNER)) }
+    if moved.status != 200 { return false }
+    let after_compete = patch_replay_store(s)?
+    if after_compete == after_first { return false }
+    let retry_two = http.TestReq.patch(path).header("If-Match",tags).header("Content-Type",media)
+        .header("Idempotency-Key","future-list").body_text(body)
+    let n2 = provide { Web(s) } { http.call_req(retry_two.bearer(TEST_OWNER)) }
+    n2.status == 200 && n2.body_text()? == saved.body_text()? && n2.header("etag") == saved.header("etag") &&
+        patch_replay_store(s)? == after_compete
+}
+
+priv fn patch_replay_competing(kind: PatchReplayKind) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let s = transport_fixture("/tmf/patch-competing")?
+    let path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+    let media = if kind == .Merge { MERGE_JSON } else { PATCH_JSON }
+    let body = patch_replay_body(kind,false)
+    let saved = provide { Web(s) } { replay_exchange(keyed_patch(path,"competing",1,media,body),200)? }
+    let after_first = patch_replay_store(s)?
+    let compete = keyed_patch(path,"competing-other",2,media,patch_replay_body(kind,true))
+    let moved = provide { Web(s) } { http.call_req(compete.bearer(TEST_OWNER)) }
+    if moved.status != 200 { return false }
+    let after_compete = patch_replay_store(s)?
+    if after_compete == after_first { return false }
+    let retry = keyed_patch(path,"competing",1,media,body)
+    let replay = provide { Web(s) } { http.call_req(retry.bearer(TEST_OWNER)) }
+    replay.status == 200 && replay.body_text()? == saved.body_text()? && replay.header("etag") == saved.header("etag") &&
+        patch_replay_store(s)? == after_compete
+}
+
+priv fn patch_replay_validator_list(kind: PatchReplayKind) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let s = transport_fixture("/tmf/patch-validator-list")?
+    let path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+    let media = if kind == .Merge { MERGE_JSON } else { PATCH_JSON }
+    let body = patch_replay_body(kind,false)
+    let tags = "W/\"1\", \"opaque,tag\", \"1\""
+    let first = http.TestReq.patch(path).header("If-Match",tags).header("Content-Type",media)
+        .header("Idempotency-Key","validator-list").body_text(body)
+    let saved = provide { Web(s) } { http.call_req(first.bearer(TEST_OWNER)) }
+    if saved.status != 200 || saved.header("etag") != .Some("\"2\"") { return false }
+    let after = patch_replay_store(s)?
+    let exact = http.TestReq.patch(path).header("If-Match",tags).header("Content-Type",media)
+        .header("Idempotency-Key","validator-list").body_text(body)
+    let replay = provide { Web(s) } { http.call_req(exact.bearer(TEST_OWNER)) }
+    if replay.status != 200 || replay.body_text()? != saved.body_text()? || replay.header("etag") != saved.header("etag") ||
+        patch_replay_store(s)? != after { return false }
+    provide { Web(s) } {
+        for tag in ["\"1\"","\"2\"","\"99\""] {
+            let changed = http.TestReq.patch(path).header("If-Match",tag).header("Content-Type",media)
+                .header("Idempotency-Key","validator-list").body_text(body)
+            let response = http.call_req(changed.bearer(TEST_OWNER))
+            if response.status != 409 || patch_replay_store(s)? != after { return false }
+        }
+        for tag in ["W/\"1\"","*","\"1\", malformed","\"01\"","\"opaque,tag\""] {
+            let rejected = http.TestReq.patch(path).header("If-Match",tag).header("Content-Type",media)
+                .header("Idempotency-Key","validator-list").body_text(body)
+            let response = http.call_req(rejected.bearer(TEST_OWNER))
+            if response.status != 412 || patch_replay_store(s)? != after { return false }
+        }
+    }
+    let final = http.TestReq.patch(path).header("If-Match",tags).header("Content-Type",media)
+        .header("Idempotency-Key","validator-list").body_text(body)
+    let again = provide { Web(s) } { http.call_req(final.bearer(TEST_OWNER)) }
+    again.status == 200 && again.body_text()? == saved.body_text()? && again.header("etag") == saved.header("etag") &&
+        patch_replay_store(s)? == after
+}
+
+priv fn patch_replay_stale_body(kind: PatchReplayKind) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let s = transport_fixture("/tmf/patch-stale-body")?
+    let path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+    let media = if kind == .Merge { MERGE_JSON } else { PATCH_JSON }
+    let body = patch_replay_body(kind,false)
+    let malformed = if kind == .Merge { r#"{"name":"# } else { r#"[{"op":"replace""# }
+    let saved = provide { Web(s) } { replay_exchange(keyed_patch(path,"stale-body",1,media,body),200)? }
+    if saved.header("etag") != .Some("\"2\"") { return false }
+    let after = patch_replay_store(s)?
+    let fresh = http.TestReq.patch(path).header("If-Match","\"1\"").header("Content-Type",media)
+        .header("Idempotency-Key","fresh-malformed").body_text(malformed)
+    let refused = provide { Web(s) } { http.call_req(fresh.bearer(TEST_OWNER)) }
+    if refused.status != 412 || patch_replay_store(s)? != after { return false }
+    provide { Web(s) } {
+        for tag in ["W/\"1\"","*","\"1\", malformed","\"01\""] {
+            let invalid = http.TestReq.patch(path).header("If-Match",tag).header("Content-Type",media)
+                .header("Idempotency-Key","fresh-validator").body_text(body)
+            let response = http.call_req(invalid.bearer(TEST_OWNER))
+            if response.status != 412 || patch_replay_store(s)? != after { return false }
+        }
+    }
+    let fresh_media = http.TestReq.patch(path).header("If-Match","\"1\"").header("Content-Type","text/plain")
+        .header("Idempotency-Key","fresh-media").body_text("not-json")
+    let media_refused = provide { Web(s) } { http.call_req(fresh_media.bearer(TEST_OWNER)) }
+    if media_refused.status != 412 || patch_replay_store(s)? != after { return false }
+    let existing_media = http.TestReq.patch(path).header("If-Match","\"1\"").header("Content-Type","text/plain")
+        .header("Idempotency-Key","stale-body").body_text(body)
+    let media_conflict = provide { Web(s) } { http.call_req(existing_media.bearer(TEST_OWNER)) }
+    if media_conflict.status != 409 || patch_replay_store(s)? != after { return false }
+    let existing_body = http.TestReq.patch(path).header("If-Match","\"1\"").header("Content-Type",media)
+        .header("Idempotency-Key","stale-body").body_text(malformed)
+    let body_conflict = provide { Web(s) } { http.call_req(existing_body.bearer(TEST_OWNER)) }
+    if body_conflict.status != 409 || patch_replay_store(s)? != after { return false }
+    let absent = http.TestReq.patch(path).header("If-Match","\"1\"").header("Content-Type",media).body_text(malformed)
+    let absent_refused = provide { Web(s) } { http.call_req(absent.bearer(TEST_OWNER)) }
+    absent_refused.status == 412 && patch_replay_store(s)? == after
+}
+
+priv fn patch_replay_rpc_controls(kind: PatchReplayKind) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let s = transport_fixture("/tmf/patch-rpc-controls")?
+    let created = provide { Web(s) } {
+        http.call_req(http.TestReq.post("/tmf-api/troubleTicket/v5/troubleTicket?tenantId=acme")
+            .json(field("name","Initial")).bearer(TEST_OWNER))
+    }
+    if created.status != 201 { return false }
+    let row = created.json<Doc>()?
+    let id = row.require("id")?
+    let href = row.require("href")?
+    let path = "$href?tenantId=acme"
+    let media = if kind == .Merge { MERGE_JSON } else { PATCH_JSON }
+    let body = patch_replay_body(kind,false)
+    let before = patch_replay_store(s)?
+    provide { Web(s) } {
+        for key in ["tmf_verified_only","tmf_patch_method","tmf_patch_media","tmf_patch_validator","tmf_request_fingerprint"] {
+            let q = field("work_item_id",id)
+            q.set("tenant_id","acme")
+            q.number("expected_version",1)
+            q.set("title","Injected")
+            q.set("idempotency_key","injected-control")
+            if key == "tmf_verified_only" { q.toggle(key,true) } else { q.set(key,"PATCH") }
+            let request = http.TestReq.post("/rpc/UpdateWorkItem").json(q)
+            let response = http.call_req(request.bearer(TEST_OWNER))
+            if response.status != 400 || patch_replay_store(s)? != before { return false }
+        }
+    }
+    let tmf_first = http.TestReq.patch(path).header("If-Match","\"1\"").header("Content-Type",media.clone())
+        .header("Idempotency-Key","cross-method").body_text(body.clone())
+    let tmf_saved = provide { Web(s) } { http.call_req(tmf_first.bearer(TEST_OWNER)) }
+    if tmf_saved.status != 200 { return false }
+    let after_tmf = patch_replay_store(s)?
+    let rpc_conflict = field("work_item_id",id)
+    rpc_conflict.set("tenant_id","acme")
+    rpc_conflict.number("expected_version",2)
+    rpc_conflict.set("title","RPC Conflict")
+    rpc_conflict.set("idempotency_key","cross-method")
+    let rpc_attempt = http.TestReq.post("/rpc/UpdateWorkItem").json(rpc_conflict)
+    let rpc_refused = provide { Web(s) } { http.call_req(rpc_attempt.bearer(TEST_OWNER)) }
+    if rpc_refused.status != 409 || patch_replay_store(s)? != after_tmf { return false }
+    let rpc_first = field("work_item_id",id)
+    rpc_first.set("tenant_id","acme")
+    rpc_first.number("expected_version",2)
+    rpc_first.set("title","RPC First")
+    rpc_first.set("idempotency_key","rpc-first")
+    let rpc_saved = provide { Web(s) } { replay_exchange(http.TestReq.post("/rpc/UpdateWorkItem").json(rpc_first),200)? }.json<Doc>()?
+    let after_rpc = patch_replay_store(s)?
+    if rpc_saved.child("work_item").text("title") != "RPC First" { return false }
+    let tmf_conflict = http.TestReq.patch(path).header("If-Match","\"2\"").header("Content-Type",media)
+        .header("Idempotency-Key","rpc-first").body_text(body)
+    let tmf_refused = provide { Web(s) } { http.call_req(tmf_conflict.bearer(TEST_OWNER)) }
+    tmf_refused.status == 409 && patch_replay_store(s)? == after_rpc
+}
+
+
+priv fn patch_replay_race_one(kind: PatchReplayKind,update_first: bool,shared: bool) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let order = if update_first { "update" } else { "transition" }
+    let slot = if shared { "shared" } else { "split" }
+    let s = transport_fixture("/tmf/patch-race-$order-$slot")?
+    let (id_a,_) = provide { Web(s) } { patch_replay_ticket_pair()? }
+    let (id_b,_) = provide { Web(s) } { patch_replay_ticket_pair()? }
+    let token = tmf_race_token(shared)?
+    let update_request = tmf_patch_request(kind,id_a.clone(),token.clone(),false)?
+    let transition_request = tmf_patch_request(kind,id_b.clone(),token.clone(),true)?
+    let owner = tmf_patch_owner()
+    let before_probe = patch_replay_store(s)?
+    let probe_update = probe_tmf_patch_receipt(s.path,s.secret,owner.clone(),
+        tmf_probe_query(id_a,token.clone()),update_request.context.clone())?
+    let probe_transition = probe_tmf_patch_receipt(s.path,s.secret,owner.clone(),
+        tmf_probe_query(id_b,token),transition_request.context.clone())?
+    let both_missing = (probe_update is .Missing) && (probe_transition is .Missing)
+    if !both_missing || patch_replay_store(s)? != before_probe { return false }
+    let first = if update_first { update_request.clone() } else { transition_request.clone() }
+    let second = if update_first { transition_request.clone() } else { update_request.clone() }
+    let _ = tmf_run_patch_command(s,owner.clone(),first)?
+    let after_first = patch_replay_store(s)?
+    let denied = try tmf_run_patch_command(s,owner,second)
+    denied is .Err(e) && e.status == 409 && e.code == "aborted" &&
+        e.message == "idempotency key reused with different input" &&
+        patch_replay_store(s)? == after_first
+}
+
+priv fn patch_replay_race(kind: PatchReplayKind,update_first: bool) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    patch_replay_race_one(kind,update_first,true)? && patch_replay_race_one(kind,update_first,false)?
+}
+
+priv fn patch_replay_duplicate(kind: PatchReplayKind,identical: bool) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed,bsqlite.Error } {
+    let suffix = if identical { "identical" } else { "ambiguous" }
+    let s = transport_fixture("/tmf/patch-duplicate-$suffix")?
+    let (id_a,path_a) = provide { Web(s) } { patch_replay_ticket_pair()? }
+    let token = tmf_race_token(true)?
+    let request_a = tmf_patch_request(kind,id_a.clone(),token.clone(),false)?
+    let first = provide { Web(s) } {
+        http.call_req(keyed_patch(path_a.clone(),token.clone(),1,request_a.media.clone(),request_a.body.clone()).bearer(TEST_OWNER))
+    }
+    if first.status != 200 { return false }
+    let after_first = patch_replay_store(s)?
+    let owner = tmf_patch_owner()
+    let update_identity = tmf_patch_identity(s.secret,owner.clone(),request_a.clone(),.UpdateWorkItem)?
+    let saved = tmf_read_receipt(s,update_identity.key.clone())?
+    if identical {
+        let transition_identity = tmf_patch_identity(s.secret,owner.clone(),request_a.clone(),.TransitionWorkItem)?
+        tmf_seed_receipt(s,transition_identity.key.clone(),
+            Receipt { fingerprint:transition_identity.fingerprint, result:saved.result.clone() })?
+    } else {
+        let (id_b,_) = provide { Web(s) } { patch_replay_ticket_pair()? }
+        let request_b = tmf_patch_request(kind,id_b.clone(),token.clone(),true)?
+        let transition_b = tmf_patch_identity(s.secret,owner.clone(),request_b,.TransitionWorkItem)?
+        tmf_seed_receipt(s,transition_b.key.clone(),
+            Receipt { fingerprint:transition_b.fingerprint, result:saved.result.clone() })?
+    }
+    let after_seed = patch_replay_store(s)?
+    if after_seed == after_first { return false }
+    let retry = provide { Web(s) } {
+        http.call_req(keyed_patch(path_a,token,1,request_a.media,request_a.body).bearer(TEST_OWNER))
+    }
+    if identical {
+        retry.status == 200 && retry.body_text()? == first.body_text()? &&
+            retry.header("etag") == first.header("etag") && patch_replay_store(s)? == after_seed
+    } else {
+        if retry.status != 409 { return false }
+        let fault = retry.json<Fault>() ?? return false
+        fault.code == "aborted" && fault.message == "ambiguous alternate receipts for idempotency key" &&
+            patch_replay_store(s)? == after_seed
+    }
+}
+
+priv fn patch_replay_visibility_conflict(kind: PatchReplayKind) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let s = transport_fixture("/tmf/patch-visibility-conflict")?
+    let client = Principal { role:.Client, tenant:"acme", actor:"client" }
+    s.keys.insert("client-staff",client.clone())
+    let (id,path) = provide { Web(s) } { patch_replay_ticket_pair()? }
+    let token = tmf_race_token(true)?
+    let media = if kind == .Merge { MERGE_JSON } else { PATCH_JSON }
+    let body = patch_replay_body(kind,false)
+    let first = provide { Web(s) } {
+        http.call_req(keyed_patch(path,token.clone(),1,media.clone(),body).bearer("client-staff"))
+    }
+    if first.status != 200 { return false }
+    let hide = field("work_item_id",id.clone())
+    hide.set("tenant_id","acme")
+    hide.number("expected_version",2)
+    hide.set("visibility","MSP_INTERNAL")
+    hide.set("idempotency_key","hide-conflict")
+    let _ = run_command(s.path,s.secret,tmf_patch_owner(),Operation.UpdateWorkItem,hide)?
+    let hidden_store = patch_replay_store(s)?
+    let conflict_body = patch_replay_body(kind,true)
+    let patch = field("name","Conflicting")
+    let q = field("tenant_id","acme")
+    q.set("idempotency_key",token.clone())
+    let (op,input) = tmf_edit_command(.TroubleTicket,q,patch,id.clone(),2)?
+    let binding = TmfPatchReceiptBinding {
+        work_item_id:id.clone(), method:"PATCH", media:media.clone(), validator:"\"1\"",
+        body_fingerprint:digest(conflict_body)
+    }
+    let context = CommandContext { tmf_patch:.Some(binding) }
+    let probe = try probe_tmf_patch_receipt(s.path,s.secret,client.clone(),
+        tmf_probe_query(id.clone(),token.clone()),context.clone())
+    let probe_denied = probe is .Err(e) && e.status == 404 && patch_replay_store(s)? == hidden_store
+    let command = try run_command(s.path,s.secret,client,op,input,StoreBudget {},.None,context)
+    probe_denied && command is .Err(e) && e.status == 404 && patch_replay_store(s)? == hidden_store
+}
+
+priv fn patch_replay_old_fingerprint(kind: PatchReplayKind) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed,bsqlite.Error } {
+    let s = transport_fixture("/tmf/patch-old-fingerprint")?
+    let (id,path) = provide { Web(s) } { patch_replay_ticket_pair()? }
+    let token = tmf_race_token(true)?
+    let request = tmf_patch_request(kind,id.clone(),token.clone(),false)?
+    let identity = tmf_patch_identity(s.secret,tmf_patch_owner(),request.clone(),.UpdateWorkItem)?
+    tmf_seed_receipt(s,identity.key.clone(),
+        Receipt { fingerprint:digest("old-command-document-fingerprint"), result:field("work_item",field("id",id)) })?
+    let before = patch_replay_store(s)?
+    let retry = provide { Web(s) } {
+        http.call_req(keyed_patch(path,token,1,request.media,request.body).bearer(TEST_OWNER))
+    }
+    if retry.status != 409 { return false }
+    let fault = retry.json<Fault>() ?? return false
+    fault.code == "aborted" && fault.message == "idempotency key reused with different input" &&
+        patch_replay_store(s)? == before
+}
+
+priv fn patch_replay_case(kind: PatchReplayKind,scenario: PatchReplayScenario) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed,bsqlite.Error } {
+    if scenario == .OptionalNull { return patch_replay_optional_null(kind)? }
+    if scenario == .Noop { return patch_replay_noop(kind)? }
+    if scenario == .Validator { return patch_replay_validator(kind)? }
+    if scenario == .Alias { return patch_replay_alias(kind)? }
+    if scenario == .FutureList { return patch_replay_future_list(kind)? }
+    if scenario == .Competing { return patch_replay_competing(kind)? }
+    if scenario == .ValidatorList { return patch_replay_validator_list(kind)? }
+    if scenario == .StaleBody { return patch_replay_stale_body(kind)? }
+    if scenario == .RpcControls { return patch_replay_rpc_controls(kind)? }
+    if scenario == .RaceUpdateFirst { return patch_replay_race(kind,true)? }
+    if scenario == .RaceTransitionFirst { return patch_replay_race(kind,false)? }
+    if scenario == .DuplicateAlternate { return patch_replay_duplicate(kind,false)? }
+    if scenario == .DuplicateIdentical { return patch_replay_duplicate(kind,true)? }
+    if scenario == .VisibilityConflict { return patch_replay_visibility_conflict(kind)? }
+    if scenario == .OldFingerprint { return patch_replay_old_fingerprint(kind)? }
+    let s = transport_fixture("/tmf/patch-replay")?
+    let path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+    let media = if kind == .Merge { MERGE_JSON } else { PATCH_JSON }
+    let token = TEST_OWNER.clone()
+    let first = keyed_patch(path,"lost",1,media,patch_replay_body(kind,false))
+    let saved = provide { Web(s) } { http.call_req(first.bearer(token)) }
+    if saved.status != 200 { return false }
+    let after_first = patch_replay_store(s)?
+    let retry = keyed_patch(path,"lost",1,media,patch_replay_body(kind,false))
+    let reply = provide { Web(s) } { http.call_req(retry.bearer(token)) }
+    if reply.status != 200 || reply.body_text()? != saved.body_text()? || reply.header("etag") != saved.header("etag") {
+        return false
+    }
+    if patch_replay_store(s)? != after_first { return false }
+    let read = provide { Web(s) } { http.call_req(http.TestReq.get(path).bearer(token)) }
+    if read.status != 200 || read.body_text()? != saved.body_text()? { return false }
+    match scenario {
+        .Retry => true
+        .Conflict => {
+            let conflict = keyed_patch(path,"lost",1,media,patch_replay_body(kind,true))
+            let response = provide { Web(s) } { http.call_req(conflict.bearer(token)) }
+            response.status == 409 && patch_replay_store(s)? == after_first
+        }
+        .Stale => {
+            let stale = keyed_patch(path,"fresh",1,media,patch_replay_body(kind,false))
+            let response = provide { Web(s) } { http.call_req(stale.bearer(token)) }
+            response.status == 412 && patch_replay_store(s)? == after_first
+        }
+        .Corrected => {
+            let corrected_path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+            let before_correction = patch_replay_store(s)?
+            let invalid = keyed_patch(corrected_path,"correct",1,media,patch_replay_invalid(kind))
+            let rejected = provide { Web(s) } { http.call_req(invalid.bearer(token)) }
+            if rejected.status != 400 || patch_replay_store(s)? != before_correction { return false }
+            let corrected = keyed_patch(corrected_path,"correct",1,media,patch_replay_body(kind,false))
+            let response = provide { Web(s) } { http.call_req(corrected.bearer(token)) }
+            if response.status != 200 { return false }
+            let after_correction = patch_replay_store(s)?
+            let repeat = keyed_patch(corrected_path,"correct",1,media,patch_replay_body(kind,false))
+            let replay = provide { Web(s) } { http.call_req(repeat.bearer(token)) }
+            replay.status == 200 && replay.body_text()? == response.body_text()? &&
+                patch_replay_store(s)? == after_correction
+        }
+        .Withdrawn => {
+            let grant = organization_assignment(s,"acme")?
+            s.keys.insert("withdrawn-provider",assigned_responder())
+            let provider_first = keyed_patch(path,"withdrawn",2,media,patch_replay_body(kind,false))
+            let provider_saved = provide { Web(s) } { http.call_req(provider_first.bearer("withdrawn-provider")) }
+            if provider_saved.status != 200 { return false }
+            let after_provider = patch_replay_store(s)?
+            if after_provider == after_first { return false }
+            let revoke = field("tenant_id","acme")
+            revoke.set("assignment_id",grant.require("id")?)
+            revoke.number("expected_version",grant.read<u64>("version")?)
+            revoke.set("reason","Shift withdrawn")
+            revoke.set("idempotency_key","withdrawn-revoke")
+            let _ = run_command(s.path,s.secret,Principal { role:.Owner,tenant:"*",actor:"operator" },Operation.RevokeOperatorAssignment,revoke)?
+            let after_revoke = patch_replay_store(s)?
+            let provider_retry = keyed_patch(path,"withdrawn",2,media,patch_replay_body(kind,false))
+            let refused = provide { Web(s) } { http.call_req(provider_retry.bearer("withdrawn-provider")) }
+            refused.status == 403 && patch_replay_store(s)? == after_revoke
+        }
+        .OptionalNull | .Noop | .Validator | .Alias | .FutureList | .Competing | .ValidatorList | .StaleBody | .RpcControls |
+        .RaceUpdateFirst | .RaceTransitionFirst | .DuplicateAlternate | .DuplicateIdentical |
+        .VisibilityConflict | .OldFingerprint => false
+    }
+}
+
+test "a keyed TMF PATCH replay recovers the saved result without another revision or event" {
+    for kind in PatchReplayKind.values() {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            assert patch_replay_case(kind,.Retry)?
+        }
+    }
+}
+
+test "a changed JSON Patch test value cannot reuse a keyed result" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/tmf/patch-test-binding")?
+        let path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+        let original = r#"[{"op":"test","path":"/name","value":"Initial"},{"op":"replace","path":"/name","value":"After"}]"#
+        let saved = provide { Web(s) } { replay_exchange(keyed_patch(path,"test-binding",1,PATCH_JSON,original),200)? }
+        assert saved.header("etag") == .Some("\"2\"")
+        let before = patch_replay_store(s)?
+        let changed = r#"[{"op":"test","path":"/name","value":"Wrong"},{"op":"replace","path":"/name","value":"After"}]"#
+        let conflict = provide { Web(s) } { replay_exchange(keyed_patch(path,"test-binding",1,PATCH_JSON,changed),409)? }
+        assert conflict.json<Fault>()?.code == "aborted"
+        assert patch_replay_store(s)? == before
+    }
+}
+
+test "keyed merge PATCH identity binds the normalized media type" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/tmf/patch-media")?
+        let path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+        let body = r#"{"name":"After"}"#
+        let saved = provide { Web(s) } { replay_exchange(keyed_patch(path,"media",1,MERGE_JSON,body),200)? }
+        assert saved.header("etag") == .Some("\"2\"")
+        let before = patch_replay_store(s)?
+        let changed = keyed_patch(path,"media",1,"application/json",body)
+        let response = provide { Web(s) } { http.call_req(changed.bearer(TEST_OWNER)) }
+        assert response.status == 409 && patch_replay_store(s)? == before
+        let replay = keyed_patch(path,"media",1,MERGE_JSON,body)
+        let ok = provide { Web(s) } { http.call_req(replay.bearer(TEST_OWNER)) }
+        assert ok.status == 200 && ok.body_text()? == saved.body_text()? && patch_replay_store(s)? == before
+    }
+}
+
+test "keyed PATCH identity does not cross actor scope" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/tmf/patch-actor-scope")?
+        s.keys.insert("other-admin", Principal { role:.Admin, tenant:"acme", actor:"other" })
+        let path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+        let body = r#"{"name":"After"}"#
+        let saved = provide { Web(s) } { replay_exchange(keyed_patch(path,"actor",1,MERGE_JSON,body),200)? }
+        assert saved.header("etag") == .Some("\"2\"")
+        let before = patch_replay_store(s)?
+        let other = keyed_patch(path,"actor",1,MERGE_JSON,body)
+        let response = provide { Web(s) } { http.call_req(other.bearer("other-admin")) }
+        assert response.status == 412 && patch_replay_store(s)? == before
+    }
+}
+
+test "keyed PATCH replay rejects noncanonical numeric validators" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/tmf/patch-canonical-validator")?
+        let path = provide { Web(s) } { patch_replay_ticket_without_description()? }
+        let body = r#"{"name":"After"}"#
+        let saved = provide { Web(s) } { replay_exchange(keyed_patch(path,"canonical",1,MERGE_JSON,body),200)? }
+        assert saved.header("etag") == .Some("\"2\"")
+        let before = patch_replay_store(s)?
+        provide { Web(s) } {
+            for tag in ["\"01\"", "\"+1\"", "\"0001\""] {
+                let request = http.TestReq.patch(path)
+                    .header("If-Match",tag)
+                    .header("Content-Type",MERGE_JSON)
+                    .header("Idempotency-Key","canonical")
+                    .body_text(body)
+                let response = http.call_req(request.bearer(TEST_OWNER))
+                assert response.status == 412 && patch_replay_store(s)? == before
+            }
+        }
+    }
+}
+
+test "keyed TMF PATCH corrections, conflicts, stale edits and withdrawn authority change nothing extra" {
+    for kind in PatchReplayKind.values() {
+        for scenario in PatchReplayScenario.values() {
+            if scenario == .Retry { continue }
+            provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+                assert patch_replay_case(kind,scenario)?
+            }
+        }
+    }
+}

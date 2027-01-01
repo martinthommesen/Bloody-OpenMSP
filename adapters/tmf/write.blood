@@ -74,6 +74,26 @@ priv fn tmf_create(s: Server,who: Principal,a: TmfResource,req: http.Request,mov
     tmf_entity(a,saved.child("work_item"),201)
 }
 
+priv fn tmf_patch_fingerprint(req: http.Request) -> str {
+    std.enc.hex_32(std.crypto.sha256(req.body_bytes()))
+}
+
+priv fn tmf_edit_command(kind: WorkKind,q: Doc,patch: Doc,id: str,version: u64) -> (Operation,Doc) fails { Fault } {
+    let input = tmf_input(kind,patch)?
+    input.merge(q, "tenant_id idempotency_key")
+    input.number("expected_version", version)
+    input.set("work_item_id", id)
+    if patch.has("statusChangeReason") {
+        if !patch.has("status") { fail invalid("a status change reason requires a new status") }
+        input.set("status_change_reason",patch.require("statusChangeReason")?)
+    }
+    if patch.has("status") {
+        input.set("target_lifecycle_state", tmf_transition(kind,patch.require("status")?))
+    }
+    let op = if patch.has("status") { Operation.TransitionWorkItem } else { Operation.UpdateWorkItem }
+    (op,input)
+}
+
 priv fn tmf_edit(s: Server,who: Principal,a: TmfResource,req: http.Request,move q: Doc,id: str) -> http.Response
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
     if !who.allows(Operation.UpdateWorkItem.route().access) { fail denied() }
@@ -83,23 +103,39 @@ priv fn tmf_edit(s: Server,who: Principal,a: TmfResource,req: http.Request,move 
     if a.collection != .Work(kind) { fail missing(a.entity) }
     let tag = req.header("if-match") ?? fail Fault { status: 428, code: "failed_precondition", message: "If-Match required" }
     let version = w.num("version")
+    let work_id = w.text("id")
+    let media = tmf_patch_media(req)
+    let binding = TmfPatchReceiptBinding {
+        work_item_id: work_id.clone(),
+        method: "PATCH",
+        media: media.clone(),
+        validator: tag.clone(),
+        body_fingerprint: tmf_patch_fingerprint(req),
+    }
+    if q.has("idempotency_key") {
+        if !matches_entity_tag(tag,"",.AnyStrongRevision) {
+            fail Fault { status:412, code:"failed_precondition", message:"stale ETag" }
+        }
+        let probe_context = CommandContext { tmf_patch:.Some(binding.clone()) }
+        let probe = probe_tmf_patch_receipt(s.path,s.secret,who,q,probe_context)?
+        match probe {
+            .Replay(result) => { return tmf_entity(a,result.child("work_item"),200) }
+            .Missing => {}
+        }
+    }
     if !matches_entity_tag(tag,"\"$version\"",.Strong) {
-        fail Fault { status: 412, code: "failed_precondition", message: "stale ETag" }
+        fail Fault { status:412, code:"failed_precondition", message:"stale ETag" }
     }
     let plan = tmf_patch(req,tmf_view(a,w),s.document_limits)?
-    let .Edit(patch) = move plan else { return tmf_entity(a,w,200) }
-    let input = tmf_input(kind,patch)?
-    input.merge(q, "tenant_id idempotency_key")
-    input.number("expected_version", version)
-    input.set("work_item_id", w.text("id"))
-    if patch.has("statusChangeReason") {
-        if !patch.has("status") { fail invalid("a status change reason requires a new status") }
-        input.set("status_change_reason",patch.require("statusChangeReason")?)
+    let .Edit(patch) = move plan else {
+        if !q.has("idempotency_key") { return tmf_entity(a,w,200) }
+        let (op,input) = tmf_edit_command(kind,q,Doc {},work_id,version)?
+        let context = CommandContext { tmf_patch:.Some(binding), verified_only:true }
+        let result = run_command(s.path,s.secret,who,op,input,StoreBudget {},.None,context)?
+        return tmf_entity(a,result.child("work_item"),200)
     }
-    if patch.has("status") {
-        input.set("target_lifecycle_state", tmf_transition(kind,patch.require("status")?))
-    }
-    let op = if patch.has("status") { Operation.TransitionWorkItem } else { Operation.UpdateWorkItem }
-    let result = run_command(s.path,s.secret,who,op,input)?
+    let (op,input) = tmf_edit_command(kind,q,patch,work_id,version)?
+    let context = CommandContext { tmf_patch:.Some(binding), verified_only:false }
+    let result = run_command(s.path,s.secret,who,op,input,StoreBudget {},.None,context)?
     tmf_entity(a,result.child("work_item"),200)
 }

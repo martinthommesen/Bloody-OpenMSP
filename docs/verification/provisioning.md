@@ -17,10 +17,12 @@ To check what survives [login withdrawal](../reference/directory.md#deleteuser),
 ```sh
 blood test tests/scim/subject_profile.blood tests/state/scim/subject_profile.blood --engine native
 blood test tests/scim/retained_login.blood tests/state/scim/retained_login.blood --engine native
+blood test tests/scim/provisioning_order.blood tests/state/scim/provisioning_order.blood --engine native
 ```
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
+| [Provisioning order](../../tests/state/scim/provisioning_order.blood) | Require `Proved` at 24 states and 216 edges. Cross active, expired, revoked and foreign credentials with User and Group writes and valid, duplicate and unsupported fields. Check both companies on refusal. [RPC and adapter tests](../../tests/scim/provisioning_order.blood) cover mapping, filters and unmatched edits. | External identity providers, arbitrary attribute combinations and physical restarts |
 | [Retained subjects](../../tests/state/scim/retained_login.blood) | Two models: 32 states / 288 transitions for linked, withdrawn and erased people; 20 states / 220 transitions for renames, restoration, authority and uniqueness. Check existing references and unchanged partitions on refusal. [Command and SCIM scenarios](../../tests/scim/retained_login.blood) reopen disposable stores and exercise two companies. | External directories, independent verification of identity and concurrent writers |
 | [Subject profiles](../../tests/state/scim/subject_profile.blood) | Require `Proved`. Cover linked, withdrawn and erased profiles across updates, retries and refusals before and after partition reload. An edit keeps all five sealed directory fields on a surviving profile; erasure leaves the old marker intact and refusals preserve both partitions. [Command scenarios](../../tests/scim/subject_profile.blood) also cover privileged retention, unreadable profiles and provisioning a new login. | One synthetic directory identity, selected contact fields and a local partition reload. No external identity provider or concurrent writes. |
 | [Provisioning credentials](../../tests/state/scim/credentials.blood) | Vary user and group writes across credential rotation, revocation, expiry, company and administrator changes and reopening. [Journal tests](../../tests/scim/attribution.blood) verify archived ranges, derived grants, one-time issuance and the original inclusion proof for older evidence. | External directory and rotation records |

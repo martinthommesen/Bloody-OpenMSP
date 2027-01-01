@@ -28,6 +28,10 @@ A matching `tenant.id` in the [company result](reference/organization.md#gettena
 
 A matching company ID cannot identify a backup. [Verify the restored copy](store-recovery.md#record-a-checkpoint) against the trusted snapshot ID before any writes. Store readiness cannot tell you whether workers are making progress. After [reconciliation](store-recovery.md#before-resuming-work), check [worker cycle counters](worker.md#read-cycle-counters) separately. Running a worker even once can change records and contact configured peers.
 
+## Keyed TMF PATCH receipt upgrade
+
+The store format remains `openmsp/v25/aes-256-gcm`, but the keyed TM Forum PATCH receipt fingerprint changed from the old command document (including internal adapter fields and the derived revision) to the stable external request binding. An existing v25 receipt written by an older build under the same key therefore does not match this build's fingerprint and may return 409 instead of replaying. This is a closed fingerprint conflict, not store corruption; no old-fingerprint compatibility shim, historical-version guess or automatic migration is provided. Reconcile the original request against the matching build/store before taking further action. Never repeat an old keyed TMF PATCH under a new key without reconciliation, because doing so can create a second revision or event. Keep the matching build and store available to read the original saved result.
+
 ## What changed in each format
 
 This history explains why each change required a fresh store. There is no migration command.
