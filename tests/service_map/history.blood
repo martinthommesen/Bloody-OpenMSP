@@ -1,0 +1,244 @@
+namespace openmsp
+
+priv fn incident_query(node: Doc,at: u64) -> Doc {
+    let input = field("node_id",node.text("id"))
+    input.set("site_id",node.text("site_id"))
+    input.number("at",at)
+    input
+}
+
+priv fn incident_history(mut t: Tx,node: Doc,at: u64) -> Doc fails { Fault } {
+    let before = std.json.encode(t.data)
+    let provider = std.json.encode(t.directory)
+    let result = scoped_call(mut t,"ReconstructServiceMap",incident_query(node,at))?
+    if before != std.json.encode(t.data) || provider != std.json.encode(t.directory) { fail conflict("history changed state") }
+    result
+}
+
+priv fn incident_sensor(mut t: Tx,site: str,code: str) -> str fails { Fault } {
+    let input = monitor_definition(site,code,"DECLARED")?
+    input.set("resource_uri","sid:device:$code")
+    let profile = input.child("profile")
+    let measures = profile.items("measures")
+    let policy = measures[0].child("policy")
+    policy.number("stale_after_secs",900)
+    policy.put("threshold",parse(r#"{"direction":"LOW","trigger":0,"clear":1}"#)?)
+    measures[0].put("policy",policy)
+    profile.put("measures",measures)
+    input.put("profile",profile)
+    scoped_call(mut t,"RegisterMonitor",input)?.child("monitor").require("id")?
+}
+
+test "one incident has a proven backup, a confirmed interruption and a missing reading" {
+    let t = trial_tx()
+    let core = site_fixture(mut t,"","exchange")?
+    let carrier = map_monitor(mut t,core,"carrier")?
+    let resource = map_resource(mut t,core,"fibre",carrier)?
+    let circuit = map_branch(mut t,core,"leased-line",resource)?
+    let branches: Vec<Doc> = []
+    let reserves: Vec<str> = []
+    for name in ["north","south","west"] {
+        let site = site_fixture(mut t,"",name)?
+        let query = map_input(site,"branch-$name")
+        let paths: Vec<Doc> = [circuit.clone()]
+        if name != "south" {
+            let monitor = map_monitor(mut t,site,"radio-$name")?
+            paths.push(map_resource(mut t,site,"reserve-$name",monitor)?)
+            reserves.push(monitor)
+        }
+        map_links(mut query,paths,1,"uplinks")?
+        branches.push(scoped_call(mut t,"RegisterServiceDelivery",query)?.child("delivery"))
+    }
+    t.now += 1
+    let _ = monitor_sample(mut t,carrier,"DECLARED",false)?
+    let _ = monitor_sample(mut t,reserves[0],"DECLARED",true)?
+    t.now += 6
+    let at = t.now
+    t.now += 1
+    let _ = monitor_sample(mut t,carrier,"DECLARED",true)?
+    let expected = ["REDUNDANCY_LOST","FAILED","UNKNOWN"]
+    for i in 0..branches.len() {
+        let report = incident_history(mut t,branches[i],at)?
+        let original = report.child("known")
+        assert original.text("status") == expected[i] && original.ordered() == report.child("revised").ordered()
+        let nodes = original.items("nodes")
+        let failed = nodes[nodes.len()-1]
+        let evidence = failed.child("evidence")
+        assert failed.text("node_id") == resource.text("id") && failed.text("monitor_id") == carrier
+        assert evidence.text("source_actor") == "source-1" && evidence.num("age_secs") == 6 && evidence.text("signal") == "FAILED"
+        assert nodes[1].text("node_id") == circuit.text("id") && nodes[1].text("status") == "FAILED"
+        if i == 0 {
+            assert nodes[2].text("monitor_id") == reserves[0] && nodes[2].child("evidence").num("age_secs") == 6
+            assert nodes[0].items("requirements")[0].child("guaranteed").strings("supporting") == [nodes[2].text("node_id")]
+        }
+        if i == 2 {
+            assert nodes[2].text("monitor_id") == reserves[1] && nodes[2].child("evidence").text("gap") == "NO_SAMPLE"
+            assert !nodes[2].child("evidence").has("age_secs") && original.flag("incomplete")
+        }
+        assert report.child("current").text("status") == map_status(mut t,branches[i],0)?.text("status")
+    }
+}
+
+test "at 10:00, the 09:59 reading received at 10:05 revises the old device, not the 10:10 replacement" {
+    let t = trial_tx()
+    let at = field("at","2027-01-15T10:00:00Z").time("at")?
+    t.now = at-120
+    let site = site_fixture(mut t,"","branch")?
+    let pair = stock_pair(mut t,site)?
+    let original = working_fixture(mut t,pair[0])?
+    let id = incident_sensor(mut t,site,"standby")?
+    let sensor = incident_sensor(mut t,site,"replacement")?
+    let first = map_standby_supply(mut t,PRIMARY_SUPPLY)?
+    let q = map_input(site,"old-radio")
+    map_binding(mut q,id)
+    map_asset(mut q,original)?
+    let radio = scoped_call(mut t,"RegisterServiceResource",q)?.child("resource")
+    let transit = map_resource(mut t,site,"retired-link")?
+    let request = map_input(site,"internet")
+    map_links(mut request,[radio.clone(),transit.clone()],1,"original paths")?
+    let branch = scoped_call(mut t,"RegisterServiceDelivery",request)?.child("delivery")
+    t.now = at-60
+    let sample = sample_input(t,id,"DECLARED",true)?
+    t.now = at
+    let captured = incident_history(mut t,branch,at)?.child("known")
+    assert captured.text("status") == "UNKNOWN"
+    t.now += 300
+    let _ = attributed_sample(mut t,sample)?
+    let revised = incident_history(mut t,branch,at)?.child("revised")
+    assert revised.text("status") == "REDUNDANCY_LOST" && revised.flag("late")
+    t.now += 300
+    let next = map_standby_supply(mut t,AUXILIARY_SUPPLY,first)?
+    let last = map_standby_supply(mut t,AUXILIARY_SUPPLY,next)?
+    let delete = field("alias_uri",STANDBY_SUPPLY)
+    delete.set("expected_revision",last)
+    let _ = scoped_call(mut t,"DeleteEntityAlias",delete)?
+    let detach = map_edit(radio)?
+    detach.toggle("detach_monitor",true)
+    detach.toggle("detach_asset",true)
+    let bare = scoped_call(mut t,"UpdateServiceResource",detach)?.child("resource")
+    assert unchanged_map_error(mut t,"UpdateServiceResource",detach,409)
+    let change = scoped_call(mut t,"SwapAssets",swap_fixture(original,pair[1])?)?
+    let replacement = change.child("new_asset")
+    let bind = map_edit(bare)?
+    map_asset(mut bind,replacement)?
+    map_binding(mut bind,sensor)
+    bind.set("name","New radio")
+    let live = scoped_call(mut t,"UpdateServiceResource",bind)?.child("resource")
+    let edit = map_edit(branch)?
+    map_links(mut edit,[live.clone()],1,"new path")?
+    let _ = scoped_call(mut t,"UpdateServiceDelivery",edit)?
+    assert unchanged_map_error(mut t,"UpdateServiceDelivery",edit,409)
+    t.now += 1
+    let _ = monitor_sample(mut t,sensor,"DECLARED",false)?
+    let result = incident_history(mut t,branch,at)?
+    assert captured.ordered() == result.child("known").ordered() && revised.ordered() == result.child("revised").ordered()
+    let old = revised.items("nodes")[1]
+    let source = old.child("evidence")
+    assert old.num("version") == 1 && old.text("asset_id") == original.text("id") && old.text("monitor_id") == id
+    assert source.num("installed_version") == original.num("version") && source.text("canonical_sid_uri") == PRIMARY_SUPPLY
+    assert source.text("alias_revision") == first && source.flag("late") && source.num("age_secs") == 60
+    assert source.num("received_at") == at+300 && source.num("observed_at") == at-60
+    let current = result.child("current")
+    assert current.items("nodes").len() == 2 && current.text("status") == "FAILED"
+    assert current.items("nodes")[1].text("asset_id") == replacement.text("id") && !current.ordered().contains(transit.text("id"))
+    assert current.items("nodes")[0].child("dependency_versions").num(radio.text("id")) == 3
+    assert revised.items("nodes")[0].child("dependency_versions").num(radio.text("id")) == 1
+    assert revised.items("nodes")[0].items("requirements")[0].text("name") == "original paths"
+}
+
+test "historical shared observations require live consent and never expose the supplier map" {
+    let s = connected_supply()?
+    let service = map_branch(mut s.customer,s.site,"access",s.inlet)?
+    service_feed(mut s,false)?
+    let at = s.customer.now
+    service_feed(mut s,true)?
+    let report = incident_history(mut s.customer,service,at)?
+    assert report.child("known").text("status") == "FAILED" && report.child("current").text("status") == "UNAFFECTED"
+    let evidence = report.child("known").items("nodes")[1].child("evidence")
+    assert evidence.num("received_at") == at && evidence.num("inlet_version") == 1 && evidence.num("age_secs") == 0
+    for private in ["acme","private-grid","transformer",s.monitor.clone(),s.resource.text("id")] {
+        assert !report.ordered().contains(private)
+    }
+    let _ = scoped_call(mut s.customer,"RevokeSharedOffer",connection_revoke(s.offer))?
+    let withdrawn = incident_history(mut s.customer,service,at)?
+    assert withdrawn.child("known").text("status") == "UNKNOWN" && !withdrawn.ordered().contains("evidence_id")
+    assert !withdrawn.ordered().contains("\"signal\"") && !withdrawn.ordered().contains("received_at")
+}
+
+test "repair boundaries, monitor revisions and incomplete histories are not filled from live evidence" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","old-site")?
+    let monitor = map_monitor(mut t,site,"standby")?
+    let radio = map_resource(mut t,site,"radio",monitor)?
+    let before = t.now-1
+    assert incident_history(mut t,radio,before)?.child("known").text("gap") == "NOT_YET_DEFINED"
+    t.now += 1
+    let _ = monitor_sample(mut t,monitor,"DECLARED",true)?
+    let healthy = t.now
+    t.now += 1
+    let window = map_window(mut t,"standby")?
+    let repair = t.now
+    t.now += 1
+    let cancel = field("maintenance_window_id",window)
+    cancel.number("expected_version",1)
+    cancel.set("reason","Early completion")
+    let _ = scoped_call(mut t,"CancelMaintenanceWindow",cancel)?
+    let closed = t.now
+    t.now += 1
+    let revision = field("monitor_id",monitor)
+    revision.number("expected_version",1)
+    revision.toggle("enabled",false)
+    revision.set("reason","Remove source")
+    let _ = scoped_call(mut t,"UpdateMonitor",revision)?
+    let disabled = t.now
+    t.now += 1
+    assert incident_history(mut t,radio,healthy)?.child("known").text("status") == "UNAFFECTED"
+    for (at,basis) in [(repair,"SUPPRESSED"),(closed,"BEFORE_MAINTENANCE_END"),(disabled,"MONITOR_UNAVAILABLE")] {
+        let view = incident_history(mut t,radio,at)?.child("known")
+        assert view.text("status") == "UNKNOWN" && view.flag("incomplete")
+        assert view.items("nodes")[0].text("basis") == basis
+    }
+    let old = t.all("monitor_revision")[0]
+    t.delete("monitor_revision",old.require("id")?)?
+    let missing = incident_history(mut t,radio,healthy)?.child("known").items("nodes")[0].child("evidence")
+    assert missing.text("gap") == "MONITOR" && !missing.has("profile_version")
+    let site_edit = field("site_id",site)
+    site_edit.number("expected_version",1)
+    site_edit.set("name","New location")
+    let _ = scoped_call(mut t,"UpdateSite",site_edit)?
+    let changed = incident_history(mut t,radio,healthy)?.child("known").items("nodes")[0].child("evidence")
+    assert changed.text("gap") == "SITE_HISTORY"
+}
+
+test "malformed selectors and absent prior alias or service evidence cannot disclose current facts" {
+    let t = trial_tx()
+    let pair = parallel_supplies(mut t)?
+    let first = map_standby_supply(mut t,PRIMARY_SUPPLY)?
+    let at = t.now
+    let request = incident_query(pair.delivery,at)
+    for when in [0u64,at+1] {
+        let invalid = request.clone()
+        invalid.number("at",when)
+        assert refused_command(mut t,.ReconstructServiceMap,invalid,400)
+    }
+    let invalid = request.clone()
+    invalid.set("node_id"," ${pair.delivery.text("id")}")
+    assert refused_command(mut t,.ReconstructServiceMap,invalid,400)
+    invalid = request.clone()
+    invalid.toggle("include_private",true)
+    assert refused_command(mut t,.ReconstructServiceMap,invalid,400)
+    t.now += 1
+    let _ = map_standby_supply(mut t,AUXILIARY_SUPPLY,first)?
+    let old_alias = t.all("alias_revision")[0]
+    t.delete("alias_revision",old_alias.require("id")?)?
+    let alias_gap = incident_history(mut t,pair.standby,at)?.child("known")
+    assert alias_gap.items("nodes")[0].child("evidence").text("gap") == "ALIAS"
+    assert !alias_gap.ordered().contains(AUXILIARY_SUPPLY)
+    let edit = map_edit(pair.delivery)?
+    edit.set("name","Do not substitute this name")
+    let _ = scoped_call(mut t,"UpdateServiceDelivery",edit)?
+    let old_node = t.all("service_revision")[0]
+    t.delete("service_revision",old_node.require("id")?)?
+    let node_gap = incident_history(mut t,pair.delivery,at)?.child("known")
+    assert node_gap.text("gap") == "DEFINITION" && !node_gap.has("name") && !node_gap.has("version")
+}

@@ -1,0 +1,115 @@
+namespace openmsp
+
+priv struct IncidentGraph {
+    priv graph: openmsp.topology.Graph
+    priv observations: Vec<openmsp.topology.Observation> = []
+    priv rows: Vec<Doc> = []
+    priv incomplete: bool = false
+    priv late: bool = false
+}
+
+priv fn incident_definition(t: Tx,id: str,history: MapRevisions) -> (Doc,str) fails { Fault } {
+    let current = service_node(t,id) ?? return (Doc {},"DEFINITION")
+    if current.text("tenant_id") != t.tenant || !service_site_active(t,current.text("site_id"))? {
+        return (Doc {},"UNAVAILABLE")
+    }
+    if current.time("created_at")? > history.at { return (Doc {},"NOT_YET_DEFINED") }
+    let .Some(row) = map_version(current,history.definitions,history.at)? else { return (Doc {},"DEFINITION") }
+    (row,"")
+}
+
+priv fn incident_node(t: Tx,id: str,history: MapRevisions,through: u64,mut plan: IncidentGraph)
+    -> openmsp.topology.Node fails { Fault } {
+    let (row,gap) = incident_definition(t,id,history)?
+    let node = openmsp.topology.Node { company_id:t.tenant.clone(),id:id.clone(),kind:.Resource }
+    let item = field("node_id",id)
+    if !gap.is_empty() {
+        plan.incomplete = true
+        item.set("gap",gap)
+        plan.observations.push(openmsp.topology.Observation {
+            company_id:t.tenant.clone(),node_id:id.clone(),signal:.Unknown,
+            observed_at:history.at,valid_until:history.at+1,evidence_id:"missing/$id"
+        })
+    } else {
+        let record = service_record(row)?
+        node.kind = record.kind
+        node.requirements = record.requirements.clone()
+        item.merge(row,"site_id kind name code category version updated_at dependency_versions bound_since monitor_id monitor_profile_version asset_id asset_version")
+        let evidence = incident_observation(t,record,history,through)?
+        item.put("basis",evidence.proof.basis)
+        if evidence.source.has("gap") { plan.incomplete = true }
+        if evidence.source.flag("late") { plan.late = true }
+        let source = evidence.source.clone()
+        if evidence.proof.observation is .Some(sample) {
+            if evidence.proof.basis is .Snapshot | .Stale | .Unconfirmed | .Shared {
+                source.set("evidence_id",sample.evidence_id)
+                source.number("valid_until",sample.valid_until)
+                source.put("signal",sample.signal)
+            }
+            plan.observations.push(sample.clone())
+        }
+        item.put("evidence",source)
+    }
+    plan.rows.push(item)
+    node
+}
+
+priv fn incident_view(t: Tx,root: str,history: MapRevisions,through: u64) -> Doc fails { Fault } {
+    let plan = IncidentGraph { graph:openmsp.topology.Graph { company_id:t.tenant.clone(),nodes:[] } }
+    let ids: Vec<str> = [root.clone()]
+    let seen = Set.new<str>()
+    let _ = seen.insert(root.clone())
+    let i = 0u64
+    while i < ids.len() {
+        let node = incident_node(t,ids[i],history,through,mut plan)?
+        for group in node.requirements {
+            for id in group.members {
+                if !seen.insert(id.clone()) { continue }
+                if ids.len() >= 256 { fail conflict("review incident dependency limits") }
+                ids.push(id.clone())
+            }
+        }
+        plan.graph.nodes.push(node)
+        i += 1
+    }
+    let report = openmsp.topology.evaluate(plan.graph,plan.observations,history.at) ?? fail conflict("review incident topology")
+    let out = field("at",history.at)
+    out.toggle("incomplete",plan.incomplete)
+    out.toggle("late",plan.late)
+    for index in 0..plan.rows.len() {
+        let result = report.nodes.get_view(ids[index]) ?? fail conflict("missing incident result")
+        plan.rows[index].put("status",result.status)
+        if !site_staff(t) { break }
+        plan.rows[index].put("requirements",result.requirements)
+        plan.rows[index].put("root_candidates",result.root_candidates)
+        plan.rows[index].put("shared_dependencies",result.shared_dependencies)
+        plan.rows[index].put("best",result.best)
+        plan.rows[index].put("worst",result.worst)
+    }
+    out.merge(plan.rows[0],"node_id name code version status gap")
+    if site_staff(t) { out.put("nodes",plan.rows) }
+    out
+}
+
+priv fn reconstruct_service_map(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id node_id at")?
+    let scope = service_scope(t,q)?
+    let id = service_id_field(q,"node_id")?
+    let row = service_node(t,id) ?? fail denied()
+    if !site_staff(t) && (!(t.who.role is .Requester | .Client) || row.text("kind") != "SERVICE") { fail denied() }
+    if !scope.is_empty() && scope != row.text("site_id") { fail denied() }
+    require_service_site(t,row)?
+    let at = q.read<u64>("at")?
+    if at == 0 || at > t.now { fail invalid("choose a positive incident second no later than now") }
+    let history = map_revisions(t,at)?
+    let known = incident_view(t,id,history,at)?
+    let out = field("known",known)
+    if at == t.now {
+        out.put("revised",known)
+        out.put("current",known)
+    } else {
+        out.put("revised",incident_view(t,id,history,t.now)?)
+        out.put("current",incident_view(t,id,map_revisions(t,t.now)?,t.now)?)
+    }
+    out
+}
