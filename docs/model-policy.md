@@ -49,7 +49,7 @@ history or command-line arguments.
 
 ```sh
 ./openmsp call SetLocalModelPolicy '{"tenant_id":"acme","expected_version":0,"enabled":true,"settings":{"model_id":"local-passage","model_version":"1","evidence_types":["runbook"],"usage_ceiling":1},"preview_token":"<reviewed-token>","idempotency_key":"enable-1"}'
-./openmsp call UpsertKnowledgeEntry '{"tenant_id":"acme","entry_kind":"runbook","visibility":"PUBLIC_REQUESTER","title":"Router indicators","body_markdown":"Check the power indicator first."}'
+./openmsp call UpsertKnowledgeEntry '{"tenant_id":"acme","entry_kind":"runbook","visibility":"PUBLIC_REQUESTER","title":"Router indicators","body_markdown":"Check the router indicators before calling."}'
 ./openmsp call AskLocalKnowledgeQuestion '{"tenant_id":"acme","question":"Router indicators","idempotency_key":"question-1"}'
 ./openmsp call SetLocalModelPolicy '{"tenant_id":"acme","expected_version":1,"enabled":false,"idempotency_key":"stop-1"}'
 ```
@@ -83,7 +83,10 @@ charge or receipt. These units are **not** tokens or charges on a
 
 The [local model](../domains/model_policy/passage.blood) sees only authorized
 search results. If more than eight have readable excerpts, narrow the question.
-The ranker considers each title and its cited 320-character window. It counts
+The ranker considers each title and its cited window of up to 320 Unicode
+scalars. Only whole words from the source count. If the window cuts
+`portal` down to `port`, that fragment cannot support an answer about `port`.
+The citation still shows the exact window and UTF-8 byte offsets. The ranker counts
 distinct question terms in the title and excerpt, capped at three each, then
 counts terms missing from both, capped at four. It uses the knowledge
 tokenizer and ignores a short list of common English question words.
