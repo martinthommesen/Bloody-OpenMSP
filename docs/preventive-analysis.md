@@ -100,7 +100,11 @@ denominator for both methods. Report `days`, `no_forecast`, `pending` and
 | --- | --- |
 | `PENDING` | The day has yet to end. No partial outcome enters the totals. |
 | `INCOMPLETE` | The objective ended early, monitoring missed an interval, an interval is unknown or an outage lacks a classified report. Investigate those gaps separately. |
-| `SCORED` | The objective covers the day, every interval has a known result and the outage interval count agrees with classified opening assessments. |
+| `SCORED` | The objective covers the day, every interval has a known result, each monitored outage has a classified case and the outage interval count agrees with classified opening assessments. |
+
+Two outages in the same interval each need their own case opened that day.
+An outage without a report counts once in `unclassified`, even if monitoring
+revised that episode several times. A missed report excludes both methods.
 
 For each method, `hits` plus `missed_recurrences` counts positive days.
 `false_positives` plus `correct_negatives` counts the remaining scored days.
@@ -122,14 +126,17 @@ alternatives for the same service, each with one forecast day.
 | --- | --- | ---: | --- | --- |
 | Chiller twice | Chiller in hour five | 1 | Hit | Hit |
 | Chiller twice | Pump only | 1 | False positive | False positive |
+| Chiller twice | Pump then chiller in hour five, both reported | 1 | Hit | Hit |
+| Chiller twice | Pump then chiller in hour five, only pump reported | 0 | Incomplete | Incomplete |
 | Chiller twice | All healthy | 1 | False positive | False positive |
 | Chiller twice | One hour missing or both inputs fail together | 0 | Incomplete | Incomplete |
 | Pump then chiller | Chiller in hour five | 1 | Miss | Hit |
 | Pump then chiller | All healthy | 1 | Correct negative | False positive |
 
-The paired fixture cuts off at 08:00:10 UTC on 15 January 2027. Its first
-held-out failure is at 04:00:02 UTC the next day, a 71,992-second lead for
-each hit. Misses contribute no warning time.
+The paired fixture cuts off at 08:00:10 UTC on 15 January 2027. A repeat at
+04:00:02 UTC the next day gives 71,992 seconds of warning. When the pump
+fails and recovers first, the chiller repeats at 04:00:06 UTC, giving
+71,996 seconds. Misses contribute no warning time.
 
 The [forecast test](../tests/recurrence/forecast.blood) adds a late report
 about an observation before the cutoff and reloads the prediction. The
