@@ -1,0 +1,115 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ResponseReplayModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReplaySignal { Missing, Backup, Late }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReplayRule { Same, Case, CaseAndNotice }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReplayAccess { Owner, Downgraded, Suspended, OtherCompany }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ResponseReplay {
+    priv signal: ReplaySignal = .Missing
+    priv rule: ReplayRule = .Same
+    priv access: ReplayAccess = .Owner
+    priv priced: bool = true
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ResponseReplayStep { Signal(ReplaySignal), Rule(ReplayRule), Access(ReplayAccess), Price }
+
+impl verify.Named<ResponseReplayStep> for ResponseReplayModel {
+    fn action_name(_m: Self,a: ResponseReplayStep) -> str { std.text.show(a) }
+}
+
+priv fn response_replay_case(s: ResponseReplay) -> bool fails { Fault } {
+    let t = agreement_tx()
+    let site = site_fixture(mut t,"","warehouse")?
+    let primary = map_monitor(mut t,site,"fibre")?
+    let secondary = map_monitor(mut t,site,"radio")?
+    let cable = map_resource(mut t,site,"line",primary)?
+    let radio = map_resource(mut t,site,"reserve",secondary)?
+    let request = map_input(site,"access")
+    map_links(mut request,[cable,radio],1)?
+    let service = scoped_call(mut t,"RegisterServiceDelivery",request)?.child("delivery")
+    t.now += 1
+    let _ = monitor_sample(mut t,primary,"DECLARED",false)?
+    let sample = sample_input(t,secondary,"DECLARED",true)?
+    if s.signal == .Backup { let _ = attributed_sample(mut t,sample)? }
+    let q = policy_comparison_query(t,[service],t.now)
+    let rule = match s.rule { .Same => "REVIEW_ONLY", .Case => "REQUEST_CASE", .CaseAndNotice => "REQUEST_CASE_AND_NOTICE" }
+    q.put("proposal",field("unknown_site",rule))
+    if !s.priced { q.put("rates",field("currency","GBP")) }
+    t.now += 1
+    let original = comparison_report(mut t,q)?
+    let retry = q.clone()
+    retry.set("expected_comparison",original.require("comparison_id")?)
+    if s.signal == .Late { let _ = attributed_sample(mut t,sample)? }
+    match s.access {
+        .Owner => {}
+        .Downgraded => t.who = site_principal("lee")
+        .Suspended => map_suspend(mut t,site,true)?
+        .OtherCompany => retry.set("tenant_id","east")
+    }
+    if s.access != .Owner { return refused_command(mut t,.CompareServiceActionPolicies,retry,403) }
+    let report = if s.signal == .Late {
+        if !refused_command(mut t,.CompareServiceActionPolicies,retry,409) { return false }
+        comparison_report(mut t,q)?
+    } else { comparison_report(mut t,retry)? }
+    let rows = report.items("assessments")
+    if rows.len() != 1 || (report.ordered() == original.ordered()) != (s.signal != .Late) { return false }
+    let row = rows[0]
+    let backup = s.signal == .Backup
+    let request_case = !backup && s.rule != .Same
+    let request_notice = request_case && s.rule == .CaseAndNotice
+    let cost = if request_notice { 1600u64 } else if request_case { 1375 } else { 0 }
+    if row.text("status") != (if backup { "REDUNDANCY_LOST" } else { "UNKNOWN" }) ||
+        row.flag("incomplete") == backup || row.flag("late") != (s.signal == .Late) ||
+        row.child("current").flag("affected") || row.flag("changed") != request_case ||
+        report.items("differences").len() != (if request_case { 1u64 } else { 0 }) { return false }
+    if s.signal == .Late && row.child("revised").text("status") != "REDUNDANCY_LOST" { return false }
+    let proposed = row.read<Doc>("proposed")?
+    let approvals: Vec<str> = []
+    if request_case { approvals.push("PROVIDER_OWNER") }
+    if request_notice { approvals.push("SITE_APPROVER") }
+    if proposed.flag("affected") != request_case || proposed.strings("required_approvals") != approvals ||
+        (proposed.text("case_action") == "REQUEST") != request_case ||
+        (proposed.strings("notification_audiences") == ["SITE_VIEWERS"]) != request_notice { return false }
+    if !s.priced && request_case { return !proposed.has("estimated_minor") && !row.has("cost_change_minor") }
+    proposed.read<u64>("estimated_minor")? == cost && row.read<u64>("cost_change_minor")? == cost
+}
+
+impl verify.Model<ResponseReplay,ResponseReplayStep> for ResponseReplayModel {
+    fn init(_m: Self,mut out: Vec<ResponseReplay>) { out.push(ResponseReplay {}) }
+    fn actions(_m: Self,_s: ResponseReplay,mut out: Vec<ResponseReplayStep>) {
+        for signal in ReplaySignal.values() { out.push(.Signal(signal)) }
+        for rule in ReplayRule.values() { out.push(.Rule(rule)) }
+        for access in ReplayAccess.values() { out.push(.Access(access)) }
+        out.push(.Price)
+    }
+    fn step(_m: Self,s: ResponseReplay,a: ResponseReplayStep) -> Option<ResponseReplay> {
+        let next = s
+        match a {
+            .Signal(signal) => next.signal = signal
+            .Rule(rule) => next.rule = rule
+            .Access(access) => next.access = access
+            .Price => next.priced = !s.priced
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ResponseReplay,mut errors: Vec<verify.FailureId>) {
+        if !(response_replay_case(s) ?? false) { errors.push(verify.FailureId.invariant("ResponseReplay",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: pinned response replay distinguishes a backup, a missing reading and a late receipt under current access" {
+    let spec = verify.spec<ResponseReplayModel,ResponseReplay,ResponseReplayStep>(ResponseReplayModel {})
+    let run = spec.try_explore(.{ name:"ResponseReplay",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 72 && run.space.generated_edges() == 792
+}
