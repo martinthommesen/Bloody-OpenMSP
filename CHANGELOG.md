@@ -10,6 +10,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Added
 
+- **Trial controls.** The [nine-company exercise](docs/verification/queue-trial.md) distinguishes the input order from the expected service ranking. The scoring tests avoid adding blank rows when a text pipe expands line endings. ([#624](https://github.com/martinthommesen/Bloody-OpenMSP/issues/624))
 - **One-queue trial.** Service leads can [prepare paired synthetic exercises](docs/verification/queue-trial.md) and compare correct cases per staff hour, missed impacts and interventions for each provider. The offline scorecard withholds rates on a safety stop. ([#544](https://github.com/martinthommesen/Bloody-OpenMSP/issues/544), [#624](https://github.com/martinthommesen/Bloody-OpenMSP/issues/624))
 - **Trial costs.** A finance reviewer can [compare a rehearsal's costs](docs/verification/queue-trial.md#compare-costs-for-one-provider) with the recorded effort. The scorer keeps outstanding losses separate by party and excludes proposed credits and claims. ([#624](https://github.com/martinthommesen/Bloody-OpenMSP/issues/624))
 - **Recovery verification.** Contributors can check alarms, acknowledgement retries and pending deliveries on disposable PostgreSQL 17.12→18.7 and 18.7→18.7. The runner identifies failed control stages without printing database output. The application keeps store format v25. ([#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550), [#643](https://github.com/martinthommesen/Bloody-OpenMSP/issues/643))

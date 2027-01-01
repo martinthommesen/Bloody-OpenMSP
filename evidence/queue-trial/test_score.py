@@ -24,7 +24,8 @@ def rows(provider="A", mode="--example"):
 
 def send(records, expected=0):
     stream = io.StringIO()
-    writer = csv.DictWriter(stream, fieldnames=records[0])
+    # The text-mode pipe supplies the platform line ending.
+    writer = csv.DictWriter(stream, fieldnames=records[0], lineterminator="\n")
     writer.writeheader()
     writer.writerows(records)
     return invoke(data=stream.getvalue(), expected=expected)
