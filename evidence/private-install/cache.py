@@ -46,6 +46,7 @@ def apply(state, batch, expected):
     lab.need(epoch == batch["store_epoch_id"] and batch["work_timer_updates"] == [], CHECK)
     updated = batch["updated_cursors"]
     changes = batch["deltas"]
+    lab.need(isinstance(changes, list), CHECK)
     if not changes:
         lab.need(cursors == updated, CHECK)
         return saved(rows, epoch, updated, expected)
@@ -92,10 +93,12 @@ class Client:
             lab.need((item["tenant_id"], item["id"], item["version"], item["title"]) ==
                      ("acme", key, version, title), CHECK)
             rows[key] = item
-        for filters in [{}, {"search_query": "reception"}]:
-            found = self.call("ListWorkItems", filters)
-            lab.need(found["page"] == {"total_count": len(rows)} and len(found["work_items"]) == len(rows) and
-                     {item["id"]: item for item in found["work_items"]} == rows, CHECK)
+        for term in ("", "reception", "annex", "open"):
+            matches = {key: row for key, row in rows.items() if term in row["title"].lower()}
+            found = self.call("ListWorkItems", {"search_query": term} if term else {})
+            items = found["work_items"]
+            lab.need(found["page"] == {"total_count": len(matches)} and isinstance(items, list) and
+                     len(items) == len(matches) and {item["id"]: item for item in items} == matches, CHECK)
         return rows
 
     def absent(self, *keys):
@@ -113,7 +116,7 @@ class Client:
 
 WEST = "Reception in West"
 STAFF = "Reception for staff"
-RESTRICTED = "Reception restricted"
+RESTRICTED = "Reception annex restricted"
 LATEST = "Reception open"
 
 
@@ -182,6 +185,10 @@ def run(parent, build):
     image = lab.closed(live)
     checkpoint = build.store(live, keys, "verify-store")["snapshot_id"]
     lab.need(lab.hex64(checkpoint), lab.STORE)
+    with (parent / "checkpoint").open("x") as handle:
+        handle.write(checkpoint + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
     backup = lab.copy(live, "backup", image)
     build.verify(backup, keys, checkpoint)
     restored = lab.copy(backup, "restore", image)

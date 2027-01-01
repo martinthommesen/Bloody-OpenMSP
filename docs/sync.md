@@ -62,8 +62,10 @@ python3 -IB evidence/private-install/cache.py "$lab" \
 Require exit zero and one JSON report. On a refusal, preserve all files and the separate lab keys, discard client state and verify the selected build, backup and current access before retrying in a new directory.
 
 1. River can see two Acme tickets that match `reception`. A staff ticket and West's separate `INC-1` with the same requester name also match. Neither belongs in River's results. Compare the in-memory snapshot with direct reads and both list counts.
-2. Ada edits the first ticket twice, restricts the second between edits and updates the staff ticket. The harness checks a successful poll but discards its result. It stops the service and verifies a backup and a fresh restore.
+2. Ada edits the first ticket twice, restricts the second between edits and updates the staff ticket. The harness checks a successful poll but discards its result. It stops the service, saves the verified snapshot ID in `checkpoint` under the lab directory and checks a backup and a fresh restore against it.
 3. Retry the original cursor against the restore. Only the second ticket's removal and first ticket's revision 4 may appear, in that order. Check that the next poll is empty. A new client sends no cursors and must obtain the same single row and position. Compare search, list and direct reads again. The restricted tickets and West's ticket must read like an absent ticket for River. Verify staff and owner reads separately and require the three closed files to match.
+
+River's `annex` search must drop from one match to zero even though the restricted title still contains that word. The `open` search must rise from zero to one. Check both counts and the returned rows before and after the restore.
 
 `retry_seconds` and `bootstrap_seconds` measure one request and its local checks each, after startup. This exercise uses tickets without SLA timers and one `WORK_ITEMS` subscription through the installed HTTP service. It does not measure the browser, a shared cache service, an external search index or failover between live writers.
 
