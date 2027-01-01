@@ -1,0 +1,160 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum IntakeCaller { Owner, Admin, Operator, Worker, EdgeOwner, Collector }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum IntakeInput {
+    Omitted, VersionOnly, NullId, NumericId, EmptyId, PaddedId, IdOnly, NullVersion,
+    Quoted, Negative, Fraction, Overflow, Zero, Stale, Maximum, Unknown, Disabled, Control, West, East
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AssertionIntakeCase {
+    priv caller: IntakeCaller
+    priv input: IntakeInput = .Omitted
+}
+
+@derive(Copy)
+priv struct AssertionIntakeModel {}
+
+impl verify.Named<IntakeInput> for AssertionIntakeModel {
+    fn action_name(_m: Self,a: IntakeInput) -> str { std.text.show(a) }
+}
+
+priv fn intake_source_binding(mut t: Tx,zone: str,enabled: bool = true) -> Doc fails { Fault } {
+    let setup = field("name","Monitor")
+    setup.toggle("enabled",enabled)
+    if zone.is_empty() {
+        setup.set("connector_type","topology")
+        setup.set("execution_plane","CONTROL_PLANE")
+    } else {
+        setup.set("connector_type","topology")
+        setup.set("execution_plane","EDGE_MTLS")
+        setup.set("edge_zone",zone)
+    }
+    let binding = commit_test(mut t,.RegisterConnectorBinding,setup)?.read<Doc>("binding")?
+    if enabled { return binding }
+    let change = field("connector_binding_id",binding.require("id")?)
+    change.number("expected_version",binding.num("version"))
+    change.toggle("enabled",false)
+    commit_test(mut t,.UpdateConnectorBinding,change)?.read<Doc>("binding")?
+}
+
+priv fn intake_refused_unstaged(t: Tx,op: Operation,q: Doc,status: u64) -> bool {
+    let before_data = std.json.encode(t.data)
+    let before_directory = std.json.encode(t.directory)
+    let trial = t.clone()
+    trial.op = op
+    let attempt = try execute(mut trial,q)
+    attempt is .Err(e) && e.status == status &&
+        before_data == std.json.encode(trial.data) && before_directory == std.json.encode(trial.directory)
+}
+
+priv fn intake_source_status(s: AssertionIntakeCase) -> u64 {
+    let restricted = s.caller is .Worker | .Collector
+    let edge = s.caller is .EdgeOwner | .Collector
+    match s.input {
+        .Omitted => if restricted { 403 } else if edge { 400 } else { 200 }
+        .VersionOnly | .NullId | .NumericId | .EmptyId => if restricted { 403 } else { 400 }
+        .NullVersion | .Quoted | .Negative | .Fraction | .Overflow => 400
+        .PaddedId | .Unknown => 404
+        .IdOnly | .Zero | .Stale | .Maximum | .Disabled => 409
+        .Control | .East => if edge { 403 } else { 200 }
+        .West => 200
+    }
+}
+
+priv fn intake_case_holds(s: AssertionIntakeCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let admin = t.who.clone()
+    let west = intake_source_binding(mut t,"west")?
+    let binding = match s.input {
+        .Control => intake_source_binding(mut t,"")?
+        .East => intake_source_binding(mut t,"east")?
+        .Disabled => intake_source_binding(mut t,"west",false)?
+        _ => west.clone()
+    }
+    let role = match s.caller {
+        .Owner | .EdgeOwner => Role.Owner
+        .Admin => Role.Admin
+        .Operator => Role.Operator
+        .Worker => Role.Worker
+        .Collector => Role.Edge
+    }
+    t.who = Principal { role,actor:"west",tenant:if role == .Owner { "*" } else { "acme" } }
+    let q = field("tenant_id","acme")
+    let op = if s.caller is .Collector | .EdgeOwner {
+        q.set("zone","west")
+        q.number("chunk_index",7)
+        Operation.StreamEdgeAssertions
+    } else { Operation.IngestAssertions }
+    q.set("idempotency_key","observation")
+    q.put<Vec<Doc>>("assertions",[evidence_node("sid:pump","RESOURCE")])
+    let id = binding.require("id")?
+    q.set("connector_binding_id",id)
+    q.number("connector_binding_version",binding.num("version"))
+    match s.input {
+        .Omitted => { q.remove("connector_binding_id"); q.remove("connector_binding_version") }
+        .VersionOnly => q.remove("connector_binding_id")
+        .NullId => { let _ = q.fields.insert("connector_binding_id",.Null) }
+        .NumericId => q.number("connector_binding_id",1)
+        .EmptyId => q.set("connector_binding_id","")
+        .PaddedId => q.set("connector_binding_id"," $id")
+        .IdOnly => q.remove("connector_binding_version")
+        .NullVersion => { let _ = q.fields.insert("connector_binding_version",.Null) }
+        .Quoted => q.set("connector_binding_version","1")
+        .Negative => q.put<i64>("connector_binding_version",-1)
+        .Fraction => q.put<f64>("connector_binding_version",1.5)
+        .Overflow => q.merge(parse(r#"{"connector_binding_version":18446744073709551616}"#)?,"connector_binding_version")
+        .Zero => q.number("connector_binding_version",0)
+        .Stale => q.number("connector_binding_version",2)
+        .Maximum => q.number("connector_binding_version",std.u64.MAX)
+        .Unknown => q.set("connector_binding_id","missing")
+        .Disabled | .Control | .West | .East => {}
+    }
+
+    let seq = t.seq()
+    let status = intake_source_status(s)
+    if status != 200 {
+        if !intake_refused_unstaged(t,op,q,status) { return false }
+        q.set("connector_binding_id",west.require("id")?)
+        q.number("connector_binding_version",1)
+    }
+    let ack = commit_test(mut t,op,q)?
+    if ack.read<u64>("accepted_count")? != 1 || t.seq() != seq+1 || t.data.receipts.len() != 1 { return false }
+    let saved = std.json.encode(t.data)
+    if commit_test(mut t,op,q)?.ordered() != ack.ordered() || std.json.encode(t.data) != saved { return false }
+    t.who = admin
+    let history = commit_test(mut t,.ListNodeAssertions,field("subject_uri","sid:pump"))?.read<Vec<Doc>>("assertions")?
+    if history.len() != 1 { return false }
+    let row = history[0]
+    let manual = s.input == .Omitted && status == 200
+    let connector = if manual { "manual" } else { "topology" }
+    row.read<str>("source_binding_id")? == q.text("connector_binding_id") &&
+        row.require("source_connector")? == connector && row.read<u64>("source_priority")? == (if manual { 70 } else { 50 })
+}
+
+impl verify.Model<AssertionIntakeCase,IntakeInput> for AssertionIntakeModel {
+    fn init(_m: Self,mut out: Vec<AssertionIntakeCase>) {
+        for caller in IntakeCaller.values() { out.push(AssertionIntakeCase { caller }) }
+    }
+    fn actions(_m: Self,_s: AssertionIntakeCase,mut out: Vec<IntakeInput>) {
+        for input in IntakeInput.values() { out.push(input) }
+    }
+    fn step(_m: Self,s: AssertionIntakeCase,input: IntakeInput) -> Option<AssertionIntakeCase> {
+        .Some(AssertionIntakeCase { caller:s.caller,input })
+    }
+    fn check(_m: Self,s: AssertionIntakeCase,mut errors: Vec<verify.FailureId>) {
+        if !(intake_case_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("AssertionIntake",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: assertion intake applies the shared source authority across rejection, correction and retry" {
+    let spec = verify.spec<AssertionIntakeModel,AssertionIntakeCase,IntakeInput>(AssertionIntakeModel {})
+    let run = spec.try_explore(.{ name:"AssertionIntake",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 120 && run.space.generated_edges() == 2400
+}

@@ -178,7 +178,7 @@ Send a chunk of `assertions` with `connector_binding_id`, `connector_binding_ver
 
 A retry rechecks the enabled binding, its company and exact revision, the `EDGE_MTLS` execution plane and the authenticated zone. A disabled or reassigned binding cannot return saved progress. A successful retry leaves progress and observation times unchanged.
 
-An invalid `valid_to` rejects the whole chunk. If you supplied an `idempotency_key`, you can correct the interval and retry with that key.
+Supply `chunk_index` as an unsigned 64-bit JSON integer. Zero is valid. An invalid index or `valid_to` rejects the whole chunk without acknowledging progress. If you supplied an `idempotency_key`, you can correct the chunk and retry with that key.
 
 ## ListSupplierOptions
 

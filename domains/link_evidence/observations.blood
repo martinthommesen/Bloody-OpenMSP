@@ -1,8 +1,25 @@
 namespace openmsp
 
 priv const LINK_HISTORY: u64 = 8
+priv const LINK_SAMPLE_FIELDS: str = "site_version observed_at snapshot_json"
 
 priv fn link_slot(source: str,sequence: u64) -> str { "$source/${sequence%LINK_HISTORY}" }
+
+/// A capture belongs to the site revision that was current when it was taken.
+/// Registration may share its second with the first sample; later site edits
+/// and every resumption require a strictly later capture. A clock rollback
+/// cannot lower the resumption boundary.
+priv fn link_site_current(site: Doc,site_version: u64,at: u64) -> bool fails { Fault } {
+    if site_version != site.read<u64>("version")? { return false }
+    let changed = site.time("updated_at")?
+    if at < changed || (site_version > 1 && at == changed) { return false }
+    if site.has("resumed_at") && at <= site.time("resumed_at")? { return false }
+    true
+}
+
+priv fn link_source_current(source: Doc,at: u64) -> bool fails { Fault } {
+    at >= source.time("updated_at")? && (!source.has("resumed_at") || at > source.time("resumed_at")?)
+}
 
 priv fn link_header(row: Doc) -> Doc {
     row.only("source_id source_version site_id site_version sequence observed_at received_at payload_hash reported_by reading_count")
@@ -55,7 +72,7 @@ priv fn link_read_ack(row: Doc,repeated: bool) -> Doc {
 }
 
 priv fn record_connections(mut t: Tx,q: Doc) -> Doc fails { Fault } {
-    service_input(q,"source_id expected_version observed_at snapshot_json")?
+    service_input(q,"source_id expected_version $LINK_SAMPLE_FIELDS")?
     if t.who.role != .Worker { fail denied() }
     let id = service_id_field(q,"source_id")?
     // A collector may submit only to its enrolled source. It has no right
@@ -66,15 +83,24 @@ priv fn record_connections(mut t: Tx,q: Doc) -> Doc fails { Fault } {
     if t.op == .RecordLinkSnapshot && snapshot_interval(source)? != 0 { fail denied() }
     service_revision(source,q)?
     let version = source.read<u64>("version")?
+    let observed_site_version = q.read<u64>("site_version")?
+    if observed_site_version == 0 { fail invalid("site_version is required") }
     let at = q.read<u64>("observed_at")?
     let raw = q.read<str>("snapshot_json")?
-    let hash = digest(raw)
-    let before = t.get("link_latest",id) ?? Doc {}
-    if at > t.now || at < source.time("updated_at")? || t.now-at >= source.num("stale_after_secs") {
+    if at > t.now || !link_source_current(source,at)? || t.now-at >= source.num("stale_after_secs") {
         fail conflict("submit a current connection snapshot after enrollment")
     }
+    let site_id = source.require("site_id")?
+    let site = t.get("site",site_id)?
+    let site_version = site.read<u64>("version")?
+    if !link_site_current(site,observed_site_version,at)? {
+        fail conflict("collect a new connection snapshot after the site change")
+    }
+    let hash = digest(raw)
+    let before = t.get("link_latest",id) ?? Doc {}
     if at <= before.num("observed_at") {
-        if at == before.num("observed_at") && version == before.num("source_version") && before.text("payload_hash") == hash {
+        if at == before.num("observed_at") && version == before.num("source_version") &&
+            site_version == before.num("site_version") && before.text("payload_hash") == hash {
             return link_read_ack(before,true)
         }
         fail conflict("a newer or different observation was already recorded")
@@ -86,8 +112,8 @@ priv fn record_connections(mut t: Tx,q: Doc) -> Doc fails { Fault } {
     reserve_link_reports(t,id,readings.len())?
     let sequence = before.num("sequence")+1
     let row = field("source_id",id)
-    row.set("site_id",source.require("site_id")?)
-    row.number("site_version",t.get("site",source.require("site_id")?)?.read<u64>("version")?)
+    row.set("site_id",site_id)
+    row.number("site_version",site_version)
     row.number("source_version",version)
     row.number("sequence",sequence)
     row.number("observed_at",at)
