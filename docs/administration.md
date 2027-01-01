@@ -18,7 +18,7 @@ Search by name or ID and choose **Open queue** or **Settings** on the matching r
 
 A [provider operator](#assign-a-provider-operator) starts at **Assigned companies** and can open any company with an active shift. Other interactive users have one assigned organization. Trying a different slug fails without selecting a substitute.
 
-Only owners can change the provider name or suspend and restore a tenant. Expand **Suspend**, enter the exact organization ID and confirm. The tenant stays in the list with its status and a restore control. Access to its work pages stops. **Restore access** reopens the same tenant. Suspension does not sign members out. A session still within its lifetime can use the portal after restoration. Offboarding is a separate administrative command and cannot be undone from this view.
+Only owners can change the provider name or suspend and restore a tenant. Expand **Suspend**, enter the exact organization ID and confirm. The tenant stays in the list with its status and a restore control. Access to its work pages stops. **Restore access** reopens the same tenant. Ordinary local sessions still within their lifetime can use the portal after restoration. [Company sign-in grants](#review-company-sign-in) and [provider shifts](#assign-a-provider-operator) need fresh approvals. Offboarding is a separate administrative command and cannot be undone from this view.
 
 ## Explore a reporting line
 
@@ -48,6 +48,10 @@ The [portal settings](../workspace/administration/branding.blood) and [automatio
 - Leave **Portal name** blank to inherit the provider name. The optional display domain uses at least two lowercase [DNS labels](../transport/policy/profile.blood) and cannot be a numeric address. It appears as text and does not configure a hostname, a link or a certificate.
 - Choose **Teal**, **Indigo**, **Plum** or **Forest**. The [stylesheet](../workspace/components/styles/token.blood) defines the palette. [Branding validation](../domains/directory/branding.blood) rejects additional properties such as styles and image URLs.
 - Set autonomy, approval, access and spending rules under **Directory → Automation policy**. Choose an [incident recovery](recovery.md) mode. Disabled blocks recovery plans, supervised requires human review and automatic applies the tenant’s approval rules and spending limits. Time values are seconds. Use the exact [tool identifiers](../domains/actions/tools.blood) and one protected resource URI per line. Read the [action policy](actions.md) before changing automatic dispatch or temporary access. Requiring just-in-time access means owners and operators need a current grant for tenant work.
+
+## Review company sign-in
+
+For a company-bound test responder, open **Directory → Company sign-in** on the [offline fixture](company-sign-in.md). Bind the issuer and subject to one operator, choose the MFA requirement and set the review interval. Record a reason to retain or revoke access. A review that reaches its deadline pauses access. This is distinct from provisioning a user or assigning a shared provider shift.
 
 ## Assign a provider operator
 

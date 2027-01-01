@@ -187,6 +187,8 @@ Set up the database in [Bash](../README.md#try-a-private-local-database) or [Pow
 
 [Runtime settings](runtime.md#settings) cover the listener, database key, access bindings, session duration and capacity. The demo ignores private store settings.
 
+When the [offline company provider](company-sign-in.md) is configured, enter your organization ID and provider code. Open your account menu to check the verified identity and second factor. Other accounts can choose **Use an access key instead**.
+
 Each login gets a fresh handle, a separate submission token and a fixed expiry. Sign-out invalidates the handle. A restart ends all sessions. Browser writes require both a valid form token and the configured origin, except sign-in which verifies origin before a session exists. The browser never needs to read the session cookie. Command API callers still use bearer credentials.
 
 A private process admits up to 512 sessions by default, with up to eight for one tenant, actor and role across all devices. The same actor name at another company has a separate allowance. Set [both limits](runtime.md#settings) for your deployment. A process with one slot can serve just one signed-in user at a time.
@@ -208,7 +210,9 @@ Sign in again from the same active session to replace it without using another s
 
 If a local sign-in returns you to the form, open the exact `http://127.0.0.1` address and port the server prints. Keep that origin for the entire visit. The workspace uses a secure, HTTP-only session cookie. Your browser must accept it on loopback. For a script, use the [documented API](../README.md#try-a-private-local-database) with its own bearer key.
 
-If you see **Sign-in failed** (401), check your access key. Ask your administrator for help if it still fails. A 429 with `Retry-After` tells you how many seconds to wait, rounded up. Trying early never extends the wait. You can retry as soon as the wait ends. Your open sessions keep working.
+If you see **Sign-in failed** (401), check your access key or your organization and provider code. Ask your administrator for help if it still fails. A 429 with `Retry-After` tells you how many seconds to wait, rounded up. Trying early never extends the wait. You can retry as soon as the wait ends. Your open sessions keep working.
+
+If the company directory is unavailable (503), try again later. This does not count as a failed sign-in or use up a provider code. The code must still be valid when you retry.
 
 Each private server process counts failed sign-ins across all browsers. By default, five failures pause sign-ins for 30 seconds, even if you change browsers or clear cookies. The server also counts failures for each browser with a recognized retry cookie. Reaching either limit starts the same pause. Everyone using that process can experience the pause.
 
