@@ -176,6 +176,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Fixed
 
+- **Private case replies.** Reporters can correct a missing or stale case revision and retry the same simulated delivery. Staff see a single review item for an ambiguous reply. ([#560](https://github.com/martinthommesen/Bloody-OpenMSP/issues/560))
 - **Service impact checks.** The stored evidence test now initializes the required file index, restoring the full build and test run after the attachment and service impact changes landed together.
 - **Monitored cases.** Customers and staff now see a confirmed outage on a case opened for impairment. Staff can review priority while the original notice and opening reason stay on record. ([#621](https://github.com/martinthommesen/Bloody-OpenMSP/issues/621))
 - **Ticket details.** Requesters and staff now see the ticket, visible activity and files as of one instant, even when another responder saves a change while the page loads. A conflicting edit opens a fresh view with the permitted draft intact. ([#628](https://github.com/martinthommesen/Bloody-OpenMSP/issues/628))
