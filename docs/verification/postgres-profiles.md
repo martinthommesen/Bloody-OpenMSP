@@ -10,7 +10,7 @@ Apply the [same thresholds](#what-would-change-the-decision) to every row. **Una
 | --- | --- | --- | --- | --- |
 | Embedded v25, `bsqlite` 0.1.0 at `f3fc22cb` | MSP installs the matching Blood build on a private volume; holds the key separately | Same incident, reply, alarm and delivery comparisons; [closed-copy verification](../store-recovery.md), not a standby | No server process; one writer. Keep matching binary, key and checkpoint, not just the format number | Application baseline, not a production endorsement. Preserve until [complete transfer and return](https://github.com/martinthommesen/Bloody-OpenMSP/issues/648) qualify |
 | Runner-managed local PostgreSQL 17.12 | Unprivileged tester builds the private prefix; automatic cluster lifecycle, fixture key | [Local results](#local-results): incident, directory, alarm restore to 17.12 and 18.7, same-version standby | Build 87.27 s; two local clusters during promotion. No in-place upgrade | Lab only. Need packaged installation, matched cost and all release gates |
-| Runner-managed local PostgreSQL 18.7 | Same tester and credential boundary | Incident, directory, alarm restore to 18.7 and same-version standby | Build 109.24 s; two local clusters. Restore to 17.12 refused | Lab only. Need the same gates; no downgrade path |
+| Runner-managed local PostgreSQL 18.7 | Same tester and credential boundary | Incident, directory, alarm restore to 18.7 and same-version standby | Build 109.24 s; two local clusters. [Matched alarm costs](#matched-alarm-writes) depend on order. Restore to 17.12 refused | Lab only. Need the same gates; no downgrade path |
 | Bundled, automatically maintained PostgreSQL 17.12 | Intended MSP supervision, installer manages server; MSP would retain keys | Bundle unavailable; the runner creates and removes a test fixture, not a supervised service | Packaging, updates, restore, failover and operating cost unmeasured | Closed. Need an installed offline bundle, resource enforcement, monitored restart and failed-update recovery |
 | Bundled, automatically maintained PostgreSQL 18.7 | Same intended split | Bundle unavailable | No installed upgrade, restore, failover or cost result | Closed. Repeat the bundle trial on this exact pair |
 | Customer PostgreSQL 17.12 | Customer DBA supplies server, backups and change window; MSP would hold application keys | Independent installation unavailable. Same-UID peer lab is not DBA separation | No validated upgrade window, restore, failover or labor cost | Closed. Need a restricted DBA provision, independent custody and tested grant, patch and restore procedures |
@@ -76,18 +76,27 @@ Restore times are for the **whole runner**, including native tests, not upgrade 
 
 ### Cross-checks with the other trials
 
-A second disposable integration, tree `9de4d039aa77adea00292c2bcf81ca18df771619`, included the [application and worker interruption](https://github.com/martinthommesen/Bloody-OpenMSP/issues/551) and [wider transaction](https://github.com/martinthommesen/Bloody-OpenMSP/issues/646) candidates. These results describe **separate fixtures** on an experimental tree, not commands available on one installed schema. They must be rerun on the integrated delivery revision.
+A disposable integration of the [application and worker interruption candidate](https://github.com/martinthommesen/Bloody-OpenMSP/commit/47b4c4f4f735edd102228876d7280d45c6378741) and this runner on `20572585` produced tree `070090adcb2fb7fb25b36d49b3d7c521db74a9c8`. These are **separate failures** on one host. Rerun the trials on the integrated delivery revision.
 
 | Stop to verified recovery, seconds | Application before / after commit | Worker before send / after peer accepted | Database primary |
 | --- | ---: | ---: | ---: |
-| 17.12 | 0.180 / 0.213 | 60.132 / 59.918 | 8.974 |
-| 18.7 | 0.216 / 0.264 | 60.238 / 59.961 | 9.645 |
+| 17.12 | 0.184 / 0.274 | 59.934 / 59.762 | 7.304 |
+| 18.7 | 0.221 / 0.248 | 59.648 / 60.086 | 8.346 |
 
 The process exercise recovered both receipts and four distinct synthetic receiver entries on each version, with zero observed lost commits or duplicates. Both late worker results were rejected; one possible send stayed held after restart. This measures safe review handoff, not human resolution. No database was promoted during the worker exercise.
 
-On each version the 64-extra-team credit trial preserved the £100 reservation and £1,900 available balance. The separate business trial ran 39 Acme calls (19 writes, 10 successful reads and 10 expected refusals), retained access withdrawal and recovered a USD 28.01 bill. A selection bound of 64 current company dependencies plus eight read-only blueprints does not bound full import or open. The business copy refused a subscription with a pending job and a directory with company sign-in. These exercises do not qualify a mixed-store cutover.
+On an earlier [wider transaction](https://github.com/martinthommesen/Bloody-OpenMSP/issues/646) combination (`9de4d039aa77adea00292c2bcf81ca18df771619`), the 64-extra-team credit trial preserved the £100 reservation and £1,900 available balance on both versions. The separate business trial ran 39 Acme calls (19 writes, 10 successful reads and 10 expected refusals), retained access withdrawal and recovered a USD 28.01 bill. A selection bound of 64 current company dependencies plus eight read-only blueprints does not bound full import or open. The business copy refused a subscription with a pending job and a directory with company sign-in. A [separate held copy](https://github.com/martinthommesen/Bloody-OpenMSP/blob/e0939ca3396796fa8faf49ece5b83917f2b890b4/docs/verification/record-held.md) is not a writable destination.
 
-**Matched operating cost remains open.** No [controlled alarm series](https://github.com/martinthommesen/Bloody-OpenMSP/issues/645) was available on these trees. Do not rank the backends using these single observations, the old contended sample or runner wall time.
+### Matched alarm writes
+
+The [controlled alarm series](https://github.com/martinthommesen/Bloody-OpenMSP/blob/f454e54f7de2022457c4bbc9cebdab050cb8ec01/docs/verification/alarm-updates.md) compared new durable acknowledgements on v25 and PostgreSQL **18.7 only**, on a different build and host from the standby trial. Each run reconciled six warm-ups and 36 measured pairs through restart and restore with no timed refusals, timeouts or failures. Recalculating PostgreSQL minus v25 from the [original rows](https://github.com/martinthommesen/Bloody-OpenMSP/blob/f454e54f7de2022457c4bbc9cebdab050cb8ec01/evidence/alarm-updates/pairs.csv), excluding warm-ups:
+
+| WAL initialization | PostgreSQL slower | Median difference | v25 first (18 pairs) | PostgreSQL first (18 pairs) |
+| --- | ---: | ---: | ---: | ---: |
+| Normal zero-fill | 21/36 | +1.562 ms | +3.021 ms | −0.526 ms |
+| Sparse | 16/36 | −0.821 ms | −2.119 ms | +0.168 ms |
+
+Reported WAL initialization write and sync time fell from 78.052 to 0.682 ms per measured batch. Sparse allocation can defer a full-disk failure. Neither run supports a deployment change: the median difference reverses with order, and neither trial covers concurrency, a busy neighbor, replica cost or an installed service. Require a repeat on the integrated build. Do not substitute the old contended sample or runner wall time for matched writes.
 
 ### Expected refusals
 
