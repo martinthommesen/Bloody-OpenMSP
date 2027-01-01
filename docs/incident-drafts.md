@@ -37,11 +37,13 @@ article scope is required or used.
 
 The original author can withdraw a report from this exercise with a newer
 comment `Withdraw recovery check: <timeline-id>` on the same ticket under the
-same role and visibility. This does not delete history. The window for checks
+same role and visibility. The withdrawal takes effect in posting order and
+survives clock corrections. This does not delete history. The window for checks
 and draft review is **under 15 minutes** from each record's creation. The
-fixture refuses more than 64 candidate reports and withdrawal keys in the
-window, or more than two active reports: the three citations must fit the ticket
-and every eligible check. Read the timeline manually on refusal.
+fixture counts current reports and their first matching withdrawals together.
+It refuses more than 64 of these entries or more than two active reports.
+The three citations must cover the ticket and every eligible check. Read the
+timeline manually on refusal.
 
 ## Try the disagreement
 
