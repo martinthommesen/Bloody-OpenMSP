@@ -2,7 +2,7 @@
 set +x
 set -euo pipefail
 umask 077
-unset OPENMSP_DB OPENMSP_SECRET OPENMSP_KEYS
+unset OPENMSP_DB OPENMSP_SECRET OPENMSP_SECRET_FILE OPENMSP_KEYS
 [[ $# == 3 && $1 == /* && $2 =~ ^[0-9a-f]{64}$ && $3 == /* && $EUID != 0 ]] || {
     echo 'Supply an absolute stager path, selected executable SHA-256 and unused absolute lab path as a non-root user.' >&2
     exit 2
@@ -65,6 +65,33 @@ unchanged() {
     cmp "$lab/backup" "$db"
     [[ $(ls -A "$lab/live") == openmsp.db ]]
 }
+# Switch custody for the same store. Keep the fixture outside the release and data directories.
+keys=$(mktemp -d /tmp/openmsp-key.XXXXXXXX)
+clear_key_fixture() {
+    [[ -d $keys && ! -L $keys ]] || return 1
+    if [[ -f $keys/database && ! -L $keys/database ]]; then unlink "$keys/database"; fi
+    rmdir "$keys"
+}
+trap clear_key_fixture EXIT
+printf '%s\n' "$key" > "$keys/database"
+mounted() { OPENMSP_DB=$db OPENMSP_SECRET_FILE=$keys/database timeout 30s "$release/openmsp" "$@"; }
+mounted verify-store --expect "$checkpoint" | jq -e --arg id "$checkpoint" '.snapshot_id == $id' >/dev/null
+mounted worker "$lab/worker.json" --once | jq -e '.order_changes == 0' >/dev/null
+unchanged
+status=0
+OPENMSP_SECRET=$key mounted status > "$lab/out" 2> "$lab/err" || status=$?
+[[ $status == 1 && ! -s $lab/out ]]
+jq -e '.status == 400 and (.message | contains("exactly one"))' "$lab/err" >/dev/null
+unchanged
+unlink "$keys/database"
+status=0
+mounted status > "$lab/out" 2> "$lab/err" || status=$?
+[[ $status == 1 && ! -s $lab/out ]]
+jq -e '.status == 409 and (.message | contains("OPENMSP_SECRET_FILE"))' "$lab/err" >/dev/null
+clear_key_fixture
+trap - EXIT
+app verify-store --expect "$checkpoint" | jq -e --arg id "$checkpoint" '.snapshot_id == $id' >/dev/null
+unchanged
 ready() {
     app verify-runtime > "$lab/out" 2> "$lab/err"
     [[ ! -s $lab/err ]]

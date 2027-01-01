@@ -16,7 +16,7 @@ Confirm that your private home directory is on the intended persistent volume. T
 set +x
 set -euo pipefail
 umask 077
-unset OPENMSP_SECRET OPENMSP_KEYS
+unset OPENMSP_SECRET OPENMSP_SECRET_FILE OPENMSP_KEYS
 [[ $HOME == /* ]]
 lab="$HOME/openmsp-lab"
 mkdir "$lab"
@@ -47,7 +47,7 @@ Open a new Bash terminal as the same user. Run this block before every start and
 set +x
 set -euo pipefail
 umask 077
-unset OPENMSP_SECRET OPENMSP_KEYS
+unset OPENMSP_SECRET OPENMSP_SECRET_FILE OPENMSP_KEYS
 lab="$HOME/openmsp-lab"
 cd "$lab/app"
 unset OPENMSP_RUNTIME_PROFILE OPENMSP_RUNTIME_TOKEN OPENMSP_LOGIN_POLICY
