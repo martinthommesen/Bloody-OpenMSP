@@ -1,0 +1,387 @@
+namespace openmsp
+
+// Start with the two deliveries from the recovered, released revision (v3).
+// Drain those first. Each subsequent change enqueues one new event, which is
+// claimed and completed on both stores before the next pair.
+priv const UPDATE_PAIRS: u64 = 42
+priv const UPDATE_WARMUPS: u64 = 6
+priv const UPDATE_SEED: u64 = 6450187
+
+@derive(Copy,Eq,std.Json)
+priv enum UpdateOutcome { Committed, Refused, TimedOut, Unresolved, Failed }
+
+@derive(Copy,std.Json)
+priv struct UpdateTime {
+    priv elapsed_ns: u64
+    priv setup_ns: u64
+    priv allocated: u64
+    priv status: u64
+    priv outcome: UpdateOutcome
+}
+
+@derive(Copy,std.Json)
+priv struct UpdatePair {
+    priv trial: u64
+    priv seed: u64
+    priv warmup: bool
+    priv record_first: bool
+    priv acknowledged: bool
+    priv v25: UpdateTime
+    priv record: UpdateTime
+    priv difference_ns: i64
+    priv matched: bool
+}
+
+@derive(std.Json)
+priv struct UpdateReport {
+    priv pairs: Vec<UpdatePair> = []
+    priv source_digest: str = ""
+    priv offered: u64 = 0
+    priv committed: u64 = 0
+    priv refused: u64 = 0
+    priv timed_out: u64 = 0
+    priv unresolved: u64 = 0
+    priv failed: u64 = 0
+    priv receipts: u64 = 0
+    priv entries: u64 = 0
+    priv delivered: u64 = 0
+    priv sessions: u64 = 0
+    priv commits: u64 = 0
+    priv rollbacks: u64 = 0
+    priv inserts: u64 = 0
+    priv updates: u64 = 0
+    priv wal_bytes: u64 = 0
+    priv blocks_hit: u64 = 0
+    priv blocks_read: u64 = 0
+    priv wal_writes: u64 = 0
+    priv wal_syncs: u64 = 0
+    priv host_before: HostSnapshot = HostSnapshot {}
+    priv host_after: HostSnapshot = HostSnapshot {}
+    priv collector: CollectorEvidence
+    priv setup_ns: u64 = 0
+    priv interval_ns: u64 = 0
+    priv reconciliation_ns: u64 = 0
+    priv accounting_ok: bool = false
+    priv environment_ok: bool = false
+    priv uncontended: bool = false
+    priv valid: bool = false
+}
+
+priv struct UpdateResult {
+    priv answer: Result<Doc,Fault>
+    priv time: UpdateTime
+}
+
+// The first business clock sample follows acquisition in v25 and follows
+// the qualified connection, BEGIN and company selection in the record path.
+// Keep simulated business time separate from the monotonic timing clock.
+priv layer UpdateClock(first: std.sync.Atomic<u64>): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp {
+        if first.load(.Relaxed) == 0 { first.store(std.perf.now_ns(),.Relaxed) }
+        std.sys.Clock.wall()
+    }
+    ..
+}
+
+priv fn update_result(result: Result<Doc,Fault>) -> UpdateOutcome {
+    let .Err(e) = result else { return .Committed }
+    if e.code == "commit_unknown" || e.code == "reply_unknown" { return .Unresolved }
+    if e.status == 408 || e.status == 504 || e.code == "timeout" { return .TimedOut }
+    if e.status >= 400 && e.status < 500 || e.code == "store_busy" { return .Refused }
+    .Failed
+}
+
+priv fn time_update(stores: AlarmSessions,who: Principal,q: Doc,record: bool,first: std.sync.Atomic<u64>)
+    -> UpdateResult needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Random } {
+    first.store(0,.Relaxed)
+    let s = stores.local
+    provide { UpdateClock(first) } {
+        let heap = std.perf.heap_bytes()
+        let start = std.perf.now_ns()
+        let answer = if record { try run_record_alarm(stores.config,s.secret,who,.AcknowledgeAlarm,q) }
+            else { try run_command(s.path,s.secret,who,.AcknowledgeAlarm,q) }
+        let end = std.perf.now_ns()
+        let allocated = std.perf.heap_bytes()-heap
+        let at = first.load(.Relaxed)
+        let time = UpdateTime {
+            elapsed_ns:std.u64.saturating_sub(end,start),setup_ns:std.u64.saturating_sub(at,start),allocated,
+            status:if answer is .Err(e) { e.status } else { 0 },outcome:update_result(answer)
+        }
+        UpdateResult { answer,time }
+    }
+}
+
+// ABBA balances order within the 36 observations and separately within
+// the 18 claims and the 18 releases. The preceding six warmups split 3:3.
+priv fn update_record_first(i: u64) -> bool { i%4 == 1 || i%4 == 2 }
+
+priv fn update_input(id: str,i: u64) -> Doc {
+    let q = alarm_ack(id,3+i,i%2 == 0)
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","durable-${UPDATE_SEED+i}")
+    q
+}
+
+priv fn update_answer(row: Doc,id: str,actor: str,i: u64,seq: u64) -> bool {
+    let alarm = row.child("alarm")
+    if alarm.text("id") != id || alarm.text("tenant_id") != "acme" || alarm.num("version") != 4+i ||
+        row.child("audit_seal").num("tenant_seq") != seq ||
+        row.child("consistency").num("jetstream_seq") != seq { return false }
+    if i%2 == 0 {
+        return alarm.text("ack_state") == "ACKNOWLEDGED" && alarm.text("ack_actor_pseudonym_id") == actor &&
+            !alarm.text("ack_at").is_empty() && alarm.text("ack_at") == alarm.text("updated_at")
+    }
+    alarm.text("ack_state") == "UNACKNOWLEDGED" && !alarm.has("ack_actor_pseudonym_id") && !alarm.has("ack_at")
+}
+
+priv fn update_time_valid(t: UpdateTime) -> bool {
+    t.outcome == .Committed && t.status == 0 && t.setup_ns > 0 && t.setup_ns < t.elapsed_ns &&
+        t.elapsed_ns <= 480000000000 && t.allocated > 0
+}
+
+priv fn update_pair_valid(pair: UpdatePair,i: u64) -> bool {
+    i < UPDATE_PAIRS && pair.trial == i && pair.seed == UPDATE_SEED+i && pair.warmup == (i < UPDATE_WARMUPS) &&
+        pair.record_first == update_record_first(i) && pair.acknowledged == (i%2 == 0) &&
+        pair.matched && update_time_valid(pair.v25) && update_time_valid(pair.record) &&
+        pair.difference_ns == pair.record.elapsed_ns.to_i64()-pair.v25.elapsed_ns.to_i64()
+}
+
+priv fn count_update(mut report: UpdateReport,time: UpdateTime) {
+    report.offered += 1
+    match time.outcome {
+        .Committed => report.committed += 1
+        .Refused => report.refused += 1
+        .TimedOut => report.timed_out += 1
+        .Unresolved => report.unresolved += 1
+        .Failed => report.failed += 1
+    }
+}
+
+priv fn paired_updates(stores: AlarmSessions,who: Principal,id: str,ask: Doc,head: u64,
+    mut report: UpdateReport,mut receipts: Vec<Doc>)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,
+        std.sim.ClockCtrl,std.test.Asserts } fails { Fault } {
+    let first = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move first) }
+    let worker = record_worker("day")
+    for i in 0..UPDATE_PAIRS {
+        std.sim.ClockCtrl.advance(1000000000)
+        let q = update_input(id,i)
+        let record_first = update_record_first(i)
+        let a = time_update(stores,who,q,record_first,first)
+        let b = time_update(stores,who,q,!record_first,first)
+        let matched = a.answer is .Ok(one) && b.answer is .Ok(two) && one.ordered() == two.ordered() &&
+            update_answer(one,id,who.actor,i,head+4*i+2)
+        let v25 = if record_first { b.time } else { a.time }
+        let record = if record_first { a.time } else { b.time }
+        let difference_ns = record.elapsed_ns.to_i64()-v25.elapsed_ns.to_i64()
+        let pair = UpdatePair { trial:i,seed:UPDATE_SEED+i,warmup:i < UPDATE_WARMUPS,
+            record_first,acknowledged:i%2 == 0,v25,record,difference_ns,matched }
+        count_update(mut report,v25)
+        count_update(mut report,record)
+        report.pairs.push(pair)
+        if !update_pair_valid(pair,i) { fail conflict("durable acknowledgement pair did not match") }
+        let .Ok(answer) = a.answer else { fail conflict("missing acknowledgement") }
+        let lease = paired_alarm(stores,worker,.ClaimDelivery,ask)?.read<Doc>("delivery")?
+        if lease.num("attempt_count") != 1 || lease.num("jetstream_seq") != head+4*i+1 ||
+            parse(lease.require("payload")?)?.child("event").ordered() != answer.child("alarm").ordered() {
+            fail conflict("wrong alarm delivery")
+        }
+        let done = paired_alarm(stores,worker,.CompleteDelivery,delivery_report(lease,202))?
+        if done.read<DeliveryStatus>("status")? != .Delivered { fail conflict("alarm delivery did not complete") }
+        receipts.push(answer.clone())
+    }
+}
+
+// Reopen the v25 receipt pages, journal and outbox, then require the independently
+// restored PostgreSQL rows, order, hashes, receipts and memberships to agree.
+priv fn reconcile_updates(stores: AlarmSessions,who: Principal,id: str,initial: StoreInspection,
+    head: u64,results: Vec<Doc>,mut report: UpdateReport)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = stores.local
+    let after = inspect_store(s.path,s.secret,"")?
+    if results.len() != UPDATE_PAIRS || after.rows != initial.rows+UPDATE_PAIRS ||
+        after.receipts != initial.receipts+UPDATE_PAIRS || after.journal_entries != initial.journal_entries+4*UPDATE_PAIRS {
+        fail conflict("incomplete alarm effects")
+    }
+    compare_alarm_readback(stores,after.snapshot_id)?
+    let source = open_verified_source(s.path,s.secret,after.snapshot_id)?
+    defer close_verified_source(move source)
+    let _ = next_source_partition(mut source)? ?? fail missing("directory")
+    let company = next_source_partition(mut source)? ?? fail missing("company")
+    let data = company.data
+    if company.owner != "acme" || data.journal.len() != head+4*UPDATE_PAIRS ||
+        !delivery_index(data)?.is_empty() || data.all("delivery").len() != 2+UPDATE_PAIRS {
+        fail conflict("incomplete durable alarm history")
+    }
+    let tx = Tx { tenant:"acme",secret:s.secret.clone(),op:.AcknowledgeAlarm,who:who.clone(),now:wall_seconds() }
+    defer std.text.zeroize(mut tx.secret)
+    let ids = Set.new<str>()
+    for i in 0..UPDATE_PAIRS {
+        let q = update_input(id,i)
+        let identity = request_identity(tx,q,"")? ?? fail missing("retry identity")
+        let receipt = data.receipts.get_view(identity.key) ?? fail missing("retry receipt")
+        let at = head+4*i
+        let alarm = results[i].child("alarm")
+        if receipt.fingerprint != identity.fingerprint || receipt.result.ordered() != results[i].ordered() ||
+            !update_answer(results[i],id,who.actor,i,at+2) ||
+            data.journal[at+1].hash != results[i].child("audit_seal").text("entry_hash_sha256") ||
+            !matches_recorded_change("acme",data.journal[at].change,alarm) { fail conflict("incorrect alarm receipt") }
+        let job = data.journal[at+1].change.entity_id
+        if !ids.insert(job.clone()) { fail conflict("reused alarm delivery") }
+        let ops = [Operation.AcknowledgeAlarm,.AcknowledgeAlarm,.ClaimDelivery,.CompleteDelivery]
+        for offset in 0..4 {
+            let c = data.journal[at+offset].change
+            if c.deleted || c.operation != ops[offset].wire() ||
+                c.actor != (if offset < 2 { who.actor } else { "day" }) ||
+                c.collection != (if offset == 0 { "alarm" } else { "delivery" }) ||
+                c.entity_id != (if offset == 0 { id } else { job }) { fail conflict("incorrect update journal") }
+        }
+        let row = data.get("delivery",job)?
+        let payload = parse(row.require("payload")?)?
+        if row.read<DeliveryStatus>("status")? != .Delivered || row.num("last_http_status") != 202 ||
+            row.num("attempt_count") != 1 || row.num("version") != 3 || row.num("jetstream_seq") != at+1 ||
+            payload.text("eventId") != data.journal[at].hash || payload.child("event").ordered() != alarm.ordered() ||
+            !matches_recorded_change("acme",data.journal[at+3].change,row) { fail conflict("incorrect delivered event") }
+        report.receipts += 1
+        report.entries += 4
+        report.delivered += 1
+    }
+    if data.get("alarm",id)?.ordered() != results[UPDATE_PAIRS-1].child("alarm").ordered() {
+        fail conflict("incorrect final alarm")
+    }
+}
+
+// These connections bracket the collectors. They are outside the database
+// transaction delta. WAL is cluster-wide, including background activity.
+priv fn update_wal(config: openmsp.postgres.Config) -> u64
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT wal_bytes::text,pg_catalog.current_setting('autovacuum') FROM pg_catalog.pg_stat_wal",[],2,1)?
+    openmsp.postgres.commit(mut db)?
+    if rows.len() != 1 || rows[0].len() != 2 || rows[0][1] != "off" {
+        fail conflict("expected WAL counters on the isolated update cluster")
+    }
+    std.num.parse_u64(rows[0][0]) ?? fail conflict("invalid WAL counters")
+}
+
+priv fn update_io(io: IoSnapshot) -> (u64,u64) fails { Fault } {
+    let writes = 0u64
+    let syncs = 0u64
+    for row in io.rows {
+        if row.object == "wal" {
+            writes = std.u64.checked_add(writes,row.writes ?? 0) ?? fail conflict("WAL write overflow")
+            syncs = std.u64.checked_add(syncs,row.fsyncs ?? 0) ?? fail conflict("WAL sync overflow")
+        }
+    }
+    (writes,syncs)
+}
+
+priv fn update_delta(a: u64,b: u64) -> u64 fails { Fault } {
+    if b < a { fail conflict("comparison counter decreased") }
+    b-a
+}
+
+priv fn update_counters(mut report: UpdateReport,a: PostgresSnapshot,b: PostgresSnapshot,
+    first: SnapshotBarrier,last: SnapshotBarrier) fails { Fault } {
+    if !a.complete || !b.complete || !evidence_barrier_valid(first) || !evidence_barrier_valid(last) ||
+        !evidence_io_complete(a.io.clone()) || !evidence_io_complete(b.io.clone()) ||
+        a.tables.rows.len() != 3 || b.tables.rows.len() != 3 { fail conflict("incomplete update counters") }
+    // The rebuilt local fixture has fresh randomized seals. Compare the
+    // original transfer seal against the owner's restored inventory instead.
+    report.source_digest = a.header.sealed_digest.clone()
+    report.environment_ok = a.settings.clone() == b.settings.clone() &&
+        evidence_settings_expected(a.settings.clone(),b.settings.clone()) &&
+        a.header.clone() == b.header.clone() && digest_text(report.source_digest.clone()) &&
+        a.activity.database_sessions == 1 && b.activity.database_sessions == 1 &&
+        a.activity.other_sessions == 0 && b.activity.other_sessions == 0 &&
+        a.database.deadlocks == b.database.deadlocks && a.database.conflicts == b.database.conflicts &&
+        a.database.temp_files == b.database.temp_files && a.database.temp_bytes == b.database.temp_bytes &&
+        evidence_host_stable(report.host_before,report.host_after)
+    report.uncontended = evidence_host_uncontended(report.host_before,report.host_after)
+    report.sessions = update_delta(a.database.sessions,b.database.sessions)?
+    report.commits = update_delta(a.database.xact_commit,b.database.xact_commit)?
+    report.rollbacks = update_delta(a.database.xact_rollback,b.database.xact_rollback)?
+    report.blocks_hit = update_delta(a.database.blks_hit,b.database.blks_hit)?
+    report.blocks_read = update_delta(a.database.blks_read,b.database.blks_read)?
+    let (writes,syncs) = update_io(a.io)?
+    let (written,synced) = update_io(b.io)?
+    report.wal_writes = update_delta(writes,written)?
+    report.wal_syncs = update_delta(syncs,synced)?
+    for i in 0..3 {
+        let before = a.tables.rows[i]
+        let after = b.tables.rows[i]
+        if before.table != after.table || before.n_tup_del != after.n_tup_del { fail conflict("unexpected table change") }
+        let inserts = update_delta(before.n_tup_ins,after.n_tup_ins)?
+        let updates = update_delta(before.n_tup_upd,after.n_tup_upd)?
+        if before.table == "records" {
+            report.inserts = inserts
+            report.updates = updates
+        } else if inserts != 0 || updates != 0 { fail conflict("unrelated write in alarm trial") }
+    }
+    // Three record commands per pair, each with a startup, identity and
+    // explicit commit. Four audit rows, one delivery, one row ordinal and
+    // two receipt rows are new. The three checkpoints, alarm and two
+    // revisions of the delivery update existing rows.
+    report.accounting_ok = evidence_collector_valid(report.collector) &&
+        report.sessions == UPDATE_PAIRS*3+1 && report.commits == UPDATE_PAIRS*9+3 && report.rollbacks == 0 &&
+        report.inserts == UPDATE_PAIRS*8 && report.updates == UPDATE_PAIRS*6 &&
+        report.wal_bytes > 0 && report.wal_writes > 0 && report.wal_syncs > 0
+}
+
+priv fn update_complete(report: UpdateReport) -> bool {
+    if report.pairs.len() != UPDATE_PAIRS || report.offered != 2*UPDATE_PAIRS || report.committed != report.offered ||
+        report.refused != 0 || report.timed_out != 0 || report.failed != 0 || report.unresolved != 0 ||
+        report.entries != UPDATE_PAIRS*4 || report.receipts != UPDATE_PAIRS || report.delivered != UPDATE_PAIRS ||
+        !report.environment_ok || !report.uncontended || !report.accounting_ok ||
+        report.setup_ns == 0 || report.reconciliation_ns == 0 || report.interval_ns == 0 { return false }
+    for i in 0..UPDATE_PAIRS {
+        if !update_pair_valid(report.pairs[i],i) { return false }
+    }
+    true
+}
+
+priv fn run_updates(path: str,config: openmsp.postgres.Config,mut report: UpdateReport)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,
+        std.sim.ClockCtrl,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let start = std.perf.now_ns()
+    let AlarmFixture { s,responder,imported,prior,.. } = alarm_fixture(path)?
+    let stores = AlarmSessions { local:s,config:config.clone() }
+    std.sim.ClockCtrl.advance(2000000000)
+    let first = verify_reopened_alarms(stores,responder,imported,prior)?
+    let day = record_worker("day")
+    let ask = first_alarm_route(stores.local)?
+    let done = paired_alarm(stores,day,.CompleteDelivery,delivery_report(first,202))?
+    assert done.read<DeliveryStatus>("status")? == .Delivered
+    let second = paired_alarm(stores,day,.ClaimDelivery,ask)?.read<Doc>("delivery")?
+    assert second.require("id")? != first.require("id")?
+    let drained = paired_alarm(stores,day,.CompleteDelivery,delivery_report(second,202))?
+    assert drained.read<DeliveryStatus>("status")? == .Delivered
+    let head = drained.child("audit_seal").read<u64>("tenant_seq")?
+    let id = imported.require("alarm_id")?
+    let initial = inspect_store(path,stores.local.secret,"")?
+    compare_alarm_readback(stores,initial.snapshot_id)?
+    let results: Vec<Doc> = []
+    let wal = update_wal(config)?
+    report.host_before = evidence_host_snapshot(config)
+    let (a,barrier_a,work_a) = capture_postgres_snapshot(config,stores.local.secret)
+    let begin = std.perf.now_ns()
+    report.setup_ns = begin-start
+    paired_updates(stores,responder,id,ask,head,mut report,mut results)?
+    let end = std.perf.now_ns()
+    report.interval_ns = end-begin
+    let (b,barrier_b,work_b) = capture_postgres_snapshot(config,stores.local.secret)
+    report.host_after = evidence_host_snapshot(config)
+    report.wal_bytes = update_delta(wal,update_wal(config)?)?
+    report.collector = evidence_collector(work_a,work_b,barrier_a,barrier_b)
+    update_counters(mut report,a,b,barrier_a,barrier_b)?
+    reconcile_updates(stores,responder,id,initial,head,results,mut report)?
+    report.reconciliation_ns = std.perf.now_ns()-end
+    report.valid = update_complete(report)
+}

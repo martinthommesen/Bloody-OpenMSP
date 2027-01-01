@@ -15,11 +15,23 @@ priv const READY_POLLS: u64 = 600
 priv const STOP_WAIT_NS: u64 = 60_000_000_000
 priv const OUTER_TIMEOUT_NS: u64 = 2_700_000_000_000
 priv const TRIAL_BUDGET_NS: u64 = 2_400_000_000_000
+priv const EVIDENCE_TRIAL_BUDGET_NS: u64 = 960_000_000_000
+priv const EVIDENCE_OUTER_TIMEOUT_NS: u64 = 1_185_000_000_000
+priv const EVIDENCE_KILL_GRACE_NS: u64 = 15_000_000_000
+priv const EVIDENCE_TOTAL_CAP_NS: u64 = 1_200_000_000_000
 priv const CLEANUP_MARGIN_NS: u64 = 120_000_000_000
 priv const SIGNAL_POLL_NS: u64 = 20_000_000
 
+priv fn trial_budget(evidence: bool) -> u64 {
+    if evidence { EVIDENCE_TRIAL_BUDGET_NS } else { TRIAL_BUDGET_NS }
+}
+
+priv fn fresh_deadline_for(evidence: bool) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_add(trial_budget(evidence))
+}
+
 priv fn fresh_deadline() -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now().saturating_add(TRIAL_BUDGET_NS)
+    fresh_deadline_for(false)
 }
 
 priv fn remaining_ns(deadline: u64) -> u64 needs { std.sys.Clock } {
@@ -233,12 +245,29 @@ priv struct Trial {
     priv schema: str
     priv measure: bool = false
     priv directory: bool = false
+    priv evidence: bool = false
+    priv updates: bool = false
 }
 
 priv fn requested_measurement() -> Option<bool> needs { std.sys.Env } {
     let raw = std.sys.Env.var_bytes("OPENMSP_TEST_MEASURE") ?? return .Some(false)
     if !std.bytes.eq(raw.view_of(),['1']) { return .None }
     .Some(true)
+}
+
+priv fn requested_evidence() -> Option<bool> needs { std.sys.Env } {
+    let raw = std.sys.Env.var_bytes("OPENMSP_TEST_EVIDENCE") ?? return .Some(false)
+    if !std.bytes.eq(raw.view_of(),['1']) { return .None }
+    .Some(true)
+}
+
+priv fn evidence_mode_valid(measure: bool,evidence: bool) -> bool {
+    !evidence || measure
+}
+
+priv fn evidence_prefix_allowed(evidence: bool,measure: bool,source_version: str,target_version: str,
+    same_prefix: bool) -> bool {
+    !evidence || (measure && source_version == "18.7" && target_version == "18.7" && same_prefix)
 }
 
 priv fn valid_user(user: str) -> bool {
@@ -311,8 +340,9 @@ priv fn ambient_library_path() -> bool needs { std.sys.Env } {
 }
 
 // The sealed validator rejects ambient OPENMSP_* variables. Hide only the
-// runner's valid measurement selector; every other variable stays visible so
-// ambient loader, PG and OPENMSP data still refuse.
+// runner's exact permitted measurement selector and, only when measurement is
+// also permitted, the exact evidence selector. Every other variable stays
+// visible so ambient loader, PG and OPENMSP data still refuse.
 priv fn verify_prefix(prefix: str,user: str,host: HostEvidence,deadline: u64,
     stop: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> Option<postgres_toolchain.Toolchain>
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
@@ -320,7 +350,13 @@ priv fn verify_prefix(prefix: str,user: str,host: HostEvidence,deadline: u64,
         .Some(raw) => std.bytes.eq(raw.view_of(),['1']),
         .None => false
     }
-    let patch: std.sys.EnvPatch = if measured {
+    let evidencing = match std.sys.Env.var_bytes("OPENMSP_TEST_EVIDENCE") {
+        .Some(raw) => std.bytes.eq(raw.view_of(),['1']) && measured,
+        .None => false
+    }
+    let patch: std.sys.EnvPatch = if measured && evidencing {
+        std.sys.EnvPatch.new().unset("OPENMSP_TEST_MEASURE").unset("OPENMSP_TEST_EVIDENCE")
+    } else if measured {
         std.sys.EnvPatch.new().unset("OPENMSP_TEST_MEASURE")
     } else {
         std.sys.EnvPatch.new()
@@ -335,10 +371,23 @@ priv fn verify_prefix(prefix: str,user: str,host: HostEvidence,deadline: u64,
     }
 }
 
+// Evidence admission must run the same bounded trusted prefix/user validator
+// before the runner creates any temporary directory. Preflight still rechecks
+// the full pair and all setup gates after the directories are created.
+priv fn evidence_prefix_admitted(bin: str,user: str,host: HostEvidence,deadline: u64,
+    stop: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> bool
+    needs { std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Signals } {
+    let source_prefix = prefix_for(bin) ?? return false
+    let source = verify_prefix(source_prefix,user,host,deadline,stop,watch) ?? return false
+    source.version == "18.7"
+}
+
 priv fn preflight(mut t: Trial,host: HostEvidence,deadline: u64,stop: std.sync.Atomic<u64>,
     watch: Option<std.sys.SignalWatcher>) -> bool
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
     if trial_stopped(deadline,stop,watch) { return false }
+    if !evidence_mode_valid(t.measure,t.evidence) { return false }
+    if t.updates && (t.measure || t.evidence || t.directory) { return false }
     if !valid_host(host.os,host.arch,host.uid) || ambient_library_path() { return false }
     let source_prefix = prefix_for(t.source.bin) ?? return false
     let source = verify_prefix(source_prefix,t.user,host,deadline,stop,watch) ?? return false
@@ -359,11 +408,14 @@ priv fn preflight(mut t: Trial,host: HostEvidence,deadline: u64,stop: std.sync.A
         version
     }
     if trial_stopped(deadline,stop,watch) { return false }
-    supported_pair(source.version,target_version)
+    let same_prefix = t.source.bin == t.target.bin && t.source.lib == t.target.lib
+    if t.updates && (!same_prefix || source.version != "18.7" || target_version != "18.7") { return false }
+    supported_pair(source.version,target_version) &&
+        evidence_prefix_allowed(t.evidence,t.measure,source.version,target_version,same_prefix)
 }
 
 priv fn initialize(t: Cluster,user: str,deadline: u64,stop: std.sync.Atomic<u64>,
-    watch: Option<std.sys.SignalWatcher>) -> bool
+    watch: Option<std.sys.SignalWatcher>,isolated_updates: bool = false) -> bool
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
     let data = "${t.root}/data"
     let init = pg_command(t,"initdb",["-D",data.clone(),"--username",user.clone(),"--encoding=UTF8",
@@ -373,6 +425,9 @@ priv fn initialize(t: Cluster,user: str,deadline: u64,stop: std.sync.Atomic<u64>
     let config = "listen_addresses = ''\nunix_socket_directories = '${t.root}'\nunix_socket_permissions = 0700\nport = $PORT\n"
     config.push("jit = off\nshared_buffers = '32MB'\nmax_connections = 20\n")
     config.push("fsync = on\nfull_page_writes = on\nsynchronous_commit = on\n")
+    // Keep autoanalyze and vacuum transactions out of the exact commit
+    // count on the short-lived, restored comparison target only.
+    if isolated_updates { config.push("autovacuum = off\n") }
     config.push("log_statement = 'none'\nlog_min_error_statement = 'panic'\n")
     config.push("log_parameter_max_length = 0\nlog_parameter_max_length_on_error = 0\n")
     let rules = "local qualification openmsp peer map=application\nlocal all \"$user\" peer\nlocal all all reject\nhost all all all reject\n"
@@ -551,23 +606,26 @@ priv fn native_timeout(stage: Stage) -> u64 {
     }
 }
 
-priv fn native_check(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command needs { std.sys.Env } {
+priv fn native_check(t: Trial,phase: Phase,stage: Stage,updates: bool = false) -> std.sys.Command needs { std.sys.Env } {
     let c = cluster(t,phase)
     let cmd = std.sys.command(t.compiler)
-    let selection = if stage == .Controls { TEMPORARY }
+    let changing = updates && update_stage(t,phase,stage)
+    let selection = if changing { UPDATE_TEST }
+        else if stage == .Controls { TEMPORARY }
         else if stage == .Control { QUALIFICATION }
         else if stage == .Rollback { ROLLBACK }
         else if t.directory { DIRECTORY_LIVE }
         else { LIVE }
-    cmd.args = ["test",selection,"--engine","native","--show-output"]
     cmd.timeout_ns = native_timeout(stage)
     cmd.stderr = .MergeStdout
     let env: Vec<str> = ["BLOOD_NO_VERDICT_CACHE=1","BLOOD_TOOLCHAIN_AUTO=0",
         "OPENMSP_TEST_SOCKET=${c.root}","OPENMSP_TEST_USER=${t.user}"]
     if phase != .Fresh { env.push("OPENMSP_TEST_RECOVERY=reopen") }
+    if changing { env.push("OPENMSP_TEST_UPDATES=1") }
     if t.directory && stage == .Live { env.push("OPENMSP_TEST_DIRECTORY=1") }
     let measuring = stage == .Live && phase == .Fresh && t.measure
     if measuring { env.push("OPENMSP_TEST_MEASURE=1") }
+    if measuring && t.evidence { env.push("OPENMSP_TEST_EVIDENCE=1") }
     if stage == .Control && phase == .Fresh { env.push("OPENMSP_TEST_QUALIFICATION=1") }
     if library_path(c) is .Some(path) {
         env.push("LD_LIBRARY_PATH=$path")
@@ -575,8 +633,15 @@ priv fn native_check(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command need
     }
     for name in ["PATH","HOME","BLOOD_JOBS","BLOOD_JOBSERVER_SLOTS","XDG_CACHE_HOME","BLOOD_OFFLINE","BLOOD_CACHE_DIR","BLOOD_PKG_CACHE"] {
         let value = std.os.env(name) ?? continue
-        env.push("$name=$value")
+        // Switching native test files replaces the compiler's last checked
+        // program. Separate explicitly provisioned comparison caches by test
+        // so rebuilding the preceding program does not load the measured host.
+        if name == "BLOOD_CACHE_DIR" && !value.is_empty() && (t.evidence || t.updates) {
+            let slot = selection.replace("tests/postgres/","").replace(".blood","")
+            env.push("$name=$value/$slot")
+        } else { env.push("$name=$value") }
     }
+    cmd.args = ["test",selection,"--engine","native","--show-output"]
     cmd.env = .Some(env)
     cmd
 }
@@ -754,10 +819,8 @@ priv struct Measurements {
     priv mismatched_pairs: u64
 }
 
-priv fn measurement(raw: str) -> Option<str> {
-    let lines = raw.trim().split("\n")
-    if lines.len() != 6 || passed_tests(lines[5]) != .Some(1u64) || !marked_pass(raw,LIVE_NAME,lines[3]) { return .None }
-    let json = lines[3].strip_prefix("OPENMSP_MEASURE=") ?? return .None
+priv fn measurement_line(line: str) -> Option<str> {
+    let json = line.strip_prefix("OPENMSP_MEASURE=") ?? return .None
     let m = std.json.decode<Measurements>(json) ?? return .None
     if !m.valid || !m.unchanged || m.warmup_pairs != 6 || m.measured_pairs != 36 || m.refused_calls != 14 ||
         m.unexpected_calls != 0 || m.invalid_clocks != 0 || m.mismatched_pairs != 0 || m.trials.len() != 42 { return .None }
@@ -777,6 +840,24 @@ priv fn measurement(raw: str) -> Option<str> {
     .Some("OPENMSP_MEASURE=$canonical")
 }
 
+priv fn measurement(raw: str) -> Option<str> {
+    let lines = raw.trim().split("\n")
+    if lines.len() != 6 || passed_tests(lines[5]) != .Some(1u64) || !marked_pass(raw,LIVE_NAME,lines[3]) { return .None }
+    measurement_line(lines[3])
+}
+
+priv fn evidence_receipt(raw: str) -> Option<(str,str)> {
+    let lines = raw.trim().split("\n")
+    if lines.len() != 7 || !lines[5].is_empty() || passed_tests(lines[6]) != .Some(1u64) { return .None }
+    let header = "query-v2 test scope=reaching\nopenmsp.$LIVE_NAME (depth 0, Direct) native\n  pass cases=1\n"
+    let summary = "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0"
+    let expected = "${header}${lines[3]}\n${lines[4]}\n\n$summary"
+    if raw != expected && raw != "$expected\n" { return .None }
+    let measure = measurement_line(lines[3]) ?? return .None
+    let evidence = evidence_line(lines[4]) ?? return .None
+    .Some((measure,evidence))
+}
+
 @derive(Eq)
 priv struct Inventory {
     priv source_digest: str
@@ -789,6 +870,7 @@ priv struct Inventory {
 priv struct Progress {
     priv baseline: Option<Inventory> = .None
     priv report: str = ""
+    priv evidence: str = ""
     priv control_failure: Option<ControlResultClass> = .None
 }
 
@@ -801,6 +883,18 @@ priv fn inventory(raw: str,identity: str,tests: u64) -> Option<Inventory> {
     let members = std.num.parse_u64(parts[3]) ?? return .None
     if records == 0 || replies == 0 || members == 0 || values != "${parts[0]}|$records|$replies|$members" { return .None }
     .Some(Inventory {source_digest:parts[0].clone(),tests,records,replies,members})
+}
+
+priv fn evidence_publishable(progress: Progress,deadline: u64,stop: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>) -> bool
+    needs { std.sys.Clock,std.sys.Signals } {
+    !trial_stopped(deadline,stop,watch) && !progress.report.is_empty() && !progress.evidence.is_empty()
+}
+
+priv fn evidence_final_result(result: Option<u64>,deadline: u64,stop: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>) -> Option<u64>
+    needs { std.sys.Clock,std.sys.Signals } {
+    if result.is_some() && trial_stopped(deadline,stop,watch) { .None } else { result }
 }
 
 priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64,
@@ -844,7 +938,13 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64
                 if t.directory {
                     report = directory_report(raw,phase) ?? fail stage
                 } else if phase == .Fresh && t.measure {
-                    report = measurement(raw) ?? fail stage
+                    if t.evidence {
+                        let (measure,evidence) = evidence_receipt(raw) ?? fail stage
+                        report = measure
+                        progress.evidence = evidence
+                    } else {
+                        report = measurement(raw) ?? fail stage
+                    }
                 } else {
                     let marker = if phase == .Fresh { "PostgreSQL fresh alarms verified." } else { "PostgreSQL recovered alarms verified." }
                     if !marked_pass(raw,LIVE_NAME,marker) { fail stage }
@@ -873,6 +973,14 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64
             }
         }
         if raw != expected { fail stage }
+    }
+    // The restored inventory must still match both earlier phases. Only
+    // then may the opt-in comparison change the disposable restore.
+    if t.updates && phase == .Restored {
+        if !update_stage(t,phase,.Live) || count != 1 { fail Stage.Records }
+        let baseline = progress.baseline ?? fail Stage.Records
+        let raw = output(native_check(t,phase,.Live,true),deadline,stop,watch,false) ?? fail Stage.Live
+        progress.report = update_receipt(raw,baseline.source_digest) ?? fail Stage.Live
     }
     count
 }
@@ -997,7 +1105,7 @@ priv fn exercise(t: Trial,mut progress: Progress,deadline: u64,stop: std.sync.At
             std.sys.Stdio.eprintln("Cannot verify the private archive.")
             return .Some(0)
         }
-        if phase != .Reopen && !initialize(c,t.user,deadline,stop,watch) {
+        if phase != .Reopen && !initialize(c,t.user,deadline,stop,watch,update_stage(t,phase,.Live)) {
             if trial_stopped(deadline,stop,watch) { return .None }
             std.sys.Stdio.eprintln("Cannot initialize the private PostgreSQL cluster.")
             return after_shutdown(c,.Some(0))
@@ -1068,7 +1176,7 @@ priv fn finish_pair(move source: std.r#test.TempDir,source_id: Option<std.sys.St
 pub fn main() -> u8 needs { std.sys.Host } {
     // std.os.args() excludes argv[0]; this executable takes its two or three
     // positional arguments directly. Never insert a "--" separator.
-    let deadline = fresh_deadline()
+    let started = std.sys.Clock.now()
     let args = std.os.args()
     let host = HostEvidence { os:std.os.target(), arch:std.os.host_arch_raw(), uid:std.os.current_euid() }
     if !valid_host(host.os,host.arch,host.uid) {
@@ -1076,12 +1184,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
         return 2
     }
     let directory = args.len() == 3 && args[2] == "directory"
+    let updates = args.len() == 3 && args[2] == "updates"
     if (args.len() != 2 && args.len() != 3) || !std.path.is_abs(args[0]) || !valid_user(args[1]) ||
-        (args.len() == 3 && !directory && !std.path.is_abs(args[2])) || !(std.sys.Fs.exists(LIVE) ?? false) ||
+        (args.len() == 3 && !directory && !updates && !std.path.is_abs(args[2])) || !(std.sys.Fs.exists(LIVE) ?? false) ||
+        (updates && !(std.sys.Fs.exists(UPDATE_TEST) ?? false)) ||
         (directory && !(std.sys.Fs.exists(DIRECTORY_LIVE) ?? false)) ||
         !(std.sys.Fs.exists(TEMPORARY) ?? false) || !(std.sys.Fs.exists(ROLLBACK) ?? false) ||
         !(std.sys.Fs.exists(QUALIFICATION) ?? false) {
-        std.sys.Stdio.eprintln("Build in .agents/skills with blood pkg fetch and blood build pgcheck.main --dev -o bin/pgcheck, then from the checkout root run .agents/skills/bin/pgcheck ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN] under a clean environment.")
+        std.sys.Stdio.eprintln("Build in .agents/skills with blood pkg fetch and blood build pgcheck.main --dev -o bin/pgcheck, then from the checkout root run .agents/skills/bin/pgcheck ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN|directory|updates] under a clean environment.")
         return 2
     }
     let watch = open_watch()
@@ -1102,9 +1212,31 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln("Run the directory trial separately from alarm measurements.")
         return 2
     }
-    let target = if args.len() == 3 && !directory { std.sys.Fs.resolve(args[2]) ?? return 2 } else { bin.clone() }
+    if updates && measure {
+        std.sys.Stdio.eprintln("Run updates separately from the read comparison.")
+        return 2
+    }
+    let evidence = requested_evidence() ?? {
+        std.sys.Stdio.eprintln("Set OPENMSP_TEST_EVIDENCE=1 only with OPENMSP_TEST_MEASURE=1.")
+        return 2
+    }
+    if !evidence_mode_valid(measure,evidence) {
+        std.sys.Stdio.eprintln("Set OPENMSP_TEST_EVIDENCE=1 only with OPENMSP_TEST_MEASURE=1.")
+        return 2
+    }
+    if evidence && args.len() != 2 {
+        std.sys.Stdio.eprintln("Run paired evidence only with one matched PostgreSQL 18.7 prefix argument.")
+        return 2
+    }
+    let deadline = started.saturating_add(trial_budget(evidence))
+    let target = if args.len() == 3 && !directory && !updates { std.sys.Fs.resolve(args[2]) ?? return 2 } else { bin.clone() }
     let compiler = std.sys.which("blood",.BinaryOnly) ?? return 2
     let schema = std.sys.Fs.resolve(SCHEMA) ?? return 2
+    if (evidence || updates) && !evidence_prefix_admitted(bin.clone(),args[1].clone(),host,deadline,halt,watch) {
+        if trial_stopped(deadline,halt,watch) { return 1 }
+        std.sys.Stdio.eprintln("Run paired evidence only with one validated private PostgreSQL 18.7 prefix and OS username.")
+        return 2
+    }
     if trial_stopped(deadline,halt,watch) { return 1 }
     let source_dir = std.r#test.TempDir.new_in("/tmp","openmsp-pg") ?? {
         std.sys.Stdio.eprintln("Cannot create a private PostgreSQL directory.")
@@ -1121,7 +1253,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let t = Trial {
         source:Cluster {root:source_dir.path(),bin,lib:""}
         target:Cluster {root:target_dir.path(),bin:target,lib:""}
-        user:args[1].clone(),compiler,schema,measure,directory
+        user:args[1].clone(),compiler,schema,measure,directory,evidence,updates
     }
     let progress = Progress {}
     let result = if source_id.is_some() && target_id.is_some() {
@@ -1130,22 +1262,21 @@ pub fn main() -> u8 needs { std.sys.Host } {
         } else if trial_stopped(deadline,halt,watch) {
             Option<u64>.None
         } else {
-            std.sys.Stdio.eprintln("Check private directories, OS username, a clean environment without ambient PG*, OPENMSP_* (except OPENMSP_TEST_MEASURE=1), LD_*, DYLD_* or LIBRARY_PATH, and validated PostgreSQL 17.12 or 18.7 prefixes. Transfers from 18 to 17 are unsupported.")
+            std.sys.Stdio.eprintln("Check private directories, OS username, a clean environment without ambient PG*, OPENMSP_* (except OPENMSP_TEST_MEASURE=1 and permitted OPENMSP_TEST_EVIDENCE=1), LD_*, DYLD_* or LIBRARY_PATH, and validated PostgreSQL 17.12 or 18.7 prefixes; evidence requires one matched 18.7 prefix. Transfers from 18 to 17 are unsupported.")
             Option<u64>.Some(0)
         }
     } else {
-        std.sys.Stdio.eprintln("Check private directories, OS username, a clean environment without ambient PG*, OPENMSP_* (except OPENMSP_TEST_MEASURE=1), LD_*, DYLD_* or LIBRARY_PATH, and validated PostgreSQL 17.12 or 18.7 prefixes. Transfers from 18 to 17 are unsupported.")
+        std.sys.Stdio.eprintln("Check private directories, OS username, a clean environment without ambient PG*, OPENMSP_* (except OPENMSP_TEST_MEASURE=1 and permitted OPENMSP_TEST_EVIDENCE=1), LD_*, DYLD_* or LIBRARY_PATH, and validated PostgreSQL 17.12 or 18.7 prefixes; evidence requires one matched 18.7 prefix. Transfers from 18 to 17 are unsupported.")
         Option<u64>.Some(0)
     }
-    let final_result = if result.is_some() && trial_stopped(deadline,halt,watch) {
-        Option<u64>.None
-    } else {
-        result
-    }
+    let final_result = evidence_final_result(result,deadline,halt,watch)
     if !finish_pair(move source_dir,source_id,move target_dir,target_id,final_result) { return 1 }
     let count = final_result ?? return 1
     if count == 0 { return 1 }
-    if t.measure || t.directory {
+    if t.evidence {
+        if !evidence_publishable(progress,deadline,halt,watch) { return 1 }
+        std.sys.Stdio.write_out("${progress.report}\n${progress.evidence}\n") ?? return 1
+    } else if t.measure || t.directory || t.updates {
         if trial_stopped(deadline,halt,watch) { return 1 }
         if progress.report.is_empty() { return 1 }
         std.sys.Stdio.write_out("${progress.report}\n") ?? return 1

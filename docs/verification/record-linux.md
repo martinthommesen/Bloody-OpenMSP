@@ -38,7 +38,7 @@ env -i PATH="$(dirname "$(command -v blood)"):/usr/bin:/bin" HOME="$HOME" \
   .agents/skills/bin/pgcheck /opt/pgsql17/bin "$(id -un)" /opt/pgsql18/bin
 ```
 
-Keep unsupported measurement paths closed. Ordinary qualification runs must not set `OPENMSP_TEST_MEASURE`; the only supported measurement path is the fresh-only runner invocation in [Collect paired timings](#collect-paired-timings). Do not combine measurement with recovery or qualification selectors, and do not use any other measurement value.
+Leave `OPENMSP_TEST_MEASURE` unset for ordinary qualification. Run the [fresh comparison](#collect-paired-timings) and the [restored update comparison](durable-updates.md) separately. Do not combine measurement with recovery or qualification selectors.
 
 ### Reopen, rollback and restore
 
@@ -68,7 +68,7 @@ Use the separate [directory trial](record-directory.md) to check populated query
 
 ## Collect paired timings
 
-Only the staged runner's fresh measurement path is supported. After building the runner as above with the same exported private `BLOOD_PKG_CACHE`, set `OPENMSP_TEST_MEASURE=1` on the built runner and leave it unset for every ordinary qualification run:
+For the fresh fixture, use the same exported private `BLOOD_PKG_CACHE` and set `OPENMSP_TEST_MEASURE=1` on the built runner. To include [host and database evidence](record-measure-evidence.md), also set `OPENMSP_TEST_EVIDENCE=1` and supply the PostgreSQL 18.7 prefix. For committed changes use the separate [`updates` mode](durable-updates.md).
 
 ```sh
 env -i PATH="$(dirname "$(command -v blood)"):/usr/bin:/bin" HOME="$HOME" \

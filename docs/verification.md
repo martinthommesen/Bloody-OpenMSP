@@ -58,6 +58,8 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Delivery leases](verification/record-deliveries.md) | Check the active queue, stale destinations, lease replacement and exact completion retries. |
 | [Lease recovery](verification/record-lease-recovery.md) | Check the first committed grant after restart, then test acknowledgement replay and lease replacement at expiry. |
 | [Paired command measurements](verification/record-measure.md) | Time the same six alarm and delivery requests in both orders and keep refusal evidence. |
+| [Measurement evidence](verification/record-measure-evidence.md) | Check the host, database, session accounting and unchanged fixture on PostgreSQL 18.7. |
+| [Durable alarm updates](verification/durable-updates.md) | Compare acknowledgements and releases after recovery, then reconcile receipts, journal entries and delivery effects. |
 | [Toolchains and connections](verification/setup.md) | Check local setup, portable clocks, native cryptography and process metrics. |
 | [Companies, delegated access and sites](verification/organization.md) | Check company boundaries, temporary access, staffing and site visibility. |
 | [Workspace and self-service](verification/workspace.md) | Verify forms, account changes, attachments, navigation and customer access. |

@@ -11,6 +11,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 ### Added
 
 - **Recovery verification.** Contributors can check alarms, acknowledgement retries and pending deliveries on disposable PostgreSQL 17.12→18.7 and 18.7→18.7. The runner identifies failed control stages without printing database output. The application keeps store format v25. ([#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550), [#643](https://github.com/martinthommesen/Bloody-OpenMSP/issues/643))
+- **Alarm update costs.** Contributors can compare committed acknowledgements and releases on v25 and a disposable PostgreSQL 18.7 restore. The runner checks the host load, receipts, journal and deliveries before reporting timings. ([#645](https://github.com/martinthommesen/Bloody-OpenMSP/issues/645))
 - **Changelog.** Contributors can trace changes back to the first two commits. Pull requests now have a [changelog check](CONTRIBUTING.md#update-the-changelog).
 - **Restore drill.** Operators can rehearse reconciling a lost delivery acknowledgement, a later incident edit and a receipt-only change before restarting a worker. ([#625](https://github.com/martinthommesen/Bloody-OpenMSP/issues/625))
 - **Alarm paging.** Operators can [compare a grouping rule](docs/alarm-grouping-shadow.md) with recorded pages and see missed or delayed customer impacts without changing live paging. ([#566](https://github.com/martinthommesen/Bloody-OpenMSP/issues/566))
