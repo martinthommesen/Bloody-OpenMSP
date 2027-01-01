@@ -65,7 +65,7 @@ blood test tests/incident_storage/v25.blood tests/state/incident_storage.blood t
 blood test tests/state/postgres_incident_workflow.blood tests/state/postgres_recovery_workflow.blood --engine native
 (
   cd .agents/skills
-  blood test guide-setup/postgres_incident.blood guide-setup/postgres_model.blood --engine native
+  blood test guide-setup/postgres_model.blood --engine native
 )
 ```
 
