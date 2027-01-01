@@ -46,29 +46,30 @@ image=$(cat "$trial/image.id")
 
 The empty client configuration and environment prevent a saved context or builder selection from redirecting this build. Install Buildx as a trusted system plugin. The default builder must use the selected local daemon's Docker driver.
 
-The build checks the manifest and all seven files, verifies the package list and installs all eleven pinned packages, and runs the installed binary as UID and GID 10001. Keep the generated image ID with the build record. Check the builder and release evidence before running it. Avoid publishing a development build.
+The build checks the manifest and all seven files, verifies the package list and installs all eleven pinned packages, and runs the installed binary as UID and GID 10001. Keep the generated local image ID with the build record. Check the builder and release evidence before running it. Avoid publishing a development build.
 
 ## Run the checks
 
-With the same shell and local daemon, use the [Blood runner](../../.agents/skills/guide-setup/try_container.blood). It accepts an immutable local image configuration ID of the form `sha256:` plus 64 lowercase hexadecimal digits. Tags and remote endpoints are rejected.
+With the same shell and local daemon, use the [Blood runner](../../.agents/skills/guide-setup/try_container.blood). Supply the immutable local image ID (`sha256:` plus 64 lowercase hexadecimal digits) **and** the independently retained staging digest (64 lowercase hex digits, no prefix). Tags and remote endpoints are rejected. Docker's local ID can identify an index with the containerd image store. Do not assume it is the platform manifest or configuration digest.
 
 ```bash
-blood run .agents/skills/guide-setup/try_container.blood -- "$docker_bin" "$socket" "$image"
+blood run .agents/skills/guide-setup/try_container.blood -- "$docker_bin" "$socket" "$image" "$MANIFEST_SHA256"
 ```
 
 Require exit zero and just the expected ID on standard output. The runner checks the image identity, OS, architecture, user, entry point and default arguments. It checks the Docker driver and controllers before starting any containers. A [rootless daemon](https://docs.docker.com/engine/security/rootless/tips/#limiting-resources) with no cgroup driver can accept resource flags and ignore them. If the engine check fails, inspect `docker info` on the same daemon and confirm that it has all three controllers.
 
-The runner uses three fresh containers. Each has a private cgroup namespace, no external network, no Linux capabilities, a read-only root filesystem and a 64 MiB temporary filesystem at `/tmp`.
+The runner uses four fresh containers. Each has a private cgroup namespace, no external network, no Linux capabilities, a read-only root filesystem and a 64 MiB temporary filesystem at `/tmp`.
 
 1. Read [the cgroup v2 limits](https://docs.kernel.org/admin-guide/cgroup-v2.html) inside the first container with `/usr/bin/cat`. Require `100000 100000` in `cpu.max` for one CPU with the [default Docker period](https://docs.docker.com/engine/containers/resource_constraints/#cpu), `536870912` bytes in `memory.max` and `128` tasks in `pids.max`. A missing file, different value or daemon warning stops the check.
 2. Run the default command and require readiness.
 3. Add an extra argument and require a usage error without a success report.
+4. Run [verify-release](verify-release.md) inside the image. Require the exact receipt for the selected staged files. A healthy image containing a different release must fail this step.
 
 The readback checks the first container’s configuration. Verify actual enforcement and application behavior under load separately on each host.
 
 For a refusal, check the named step and inspect the daemon locally. Check the runtime libraries and time-zone package first if the default command fails. A warning on a child process's error stream can invalidate the observed result. A 240-second client timeout can leave a container running. Identify it by its exact image ID and start time before stopping it. Remove only the disposable context and image from this exercise once no longer needed. Keep the verified release and evidence.
 
-For the [optional Kubernetes exercise](kubernetes.md), record and preload the **platform manifest digest** for the approved image. The local image configuration ID and a multi-platform index digest identify different objects.
+For the [optional Kubernetes exercise](kubernetes.md), record and preload the **platform manifest digest** for the approved image. Check the Linux amd64 descriptor and its referenced configuration and layers. Never substitute the index or the configuration digest. The Job deliberately checks only the disposable runtime; check the release binding here before rendering it.
 
 ## Check the runner
 

@@ -1,0 +1,107 @@
+namespace openmsp
+
+test "one reviewer, question and key get independent evidence and budgets across two encrypted companies" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("company-evidence")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("evidence.db")?)?
+        let owner = Principal { actor:"operator",tenant:"*",role:.Owner }
+        let _ = run_command(s.path,s.secret,owner,.CreateTenant,parse(r#"{"slug":"delta","display_name":"Delta"}"#)?)?
+        let q = fixture_selection()
+        let first = test_owner(s,.PreviewLocalModelPolicy,q)?
+        let other = reviewed_model_selection(q,first)?
+        other.set("tenant_id","delta")
+        let before = inspect_store(s.path,s.secret,"")?
+        let rejected = try run_command(s.path,s.secret,owner,.SetLocalModelPolicy,other)
+        assert rejected is .Err(e) && e.status == 409
+        assert inspect_store(s.path,s.secret,"")? == before
+        for company in ["acme","delta"] {
+            let body = if company == "acme" { "Inspect the amber lamp." } else { "Check the green plug." }
+            let publish = article_input("Router indicators",body)
+            publish.set("tenant_id",company)
+            let id = run_command(s.path,s.secret,owner,.UpsertKnowledgeEntry,publish)?.require("knowledge_entry_id")?
+            q.set("tenant_id",company)
+            let preview = run_command(s.path,s.secret,owner,.PreviewLocalModelPolicy,q)?
+            assert preview.num("units_used") == 0
+            let _ = run_command(s.path,s.secret,owner,.SetLocalModelPolicy,reviewed_model_selection(q,preview)?)?
+            let ask = fixture_question("same-key","Router indicators")
+            ask.set("tenant_id",company)
+            let result = run_command(s.path,s.secret,owner,.AskLocalKnowledgeQuestion,ask)?
+            let citations = result.items("citations")
+            assert result.text("status") == "simulated" && result.text("answer") == body
+            assert citations.len() == 1 && citations[0].text("tenant_id") == company
+            assert citations[0].text("id") == id && citations[0].num("version") == 1
+        }
+        let reader = Principal { actor:"reader",tenant:"acme",role:.Requester }
+        let foreign = fixture_question("another")
+        foreign.set("tenant_id","delta")
+        let after = inspect_store(s.path,s.secret,"")?
+        let denied = try run_command(s.path,s.secret,reader,.AskLocalKnowledgeQuestion,foreign)
+        assert denied is .Err(e) && e.status == 403
+        assert inspect_store(s.path,s.secret,"")? == after
+    }
+}
+
+test "a requester sees only permitted public revisions through RPC, never the administrator context" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("model-rpc")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("rpc.db")?)?
+        let admin = "synthetic-model-admin-credential"
+        s.keys.insert(admin.clone(),Principal { actor:"manager",tenant:"acme",role:.Admin })
+        let _ = test_owner(s,.UpsertKnowledgeEntry,article_input("Router","Visible procedure."))?
+        let _ = test_owner(s,.UpsertKnowledgeEntry,article_input("Router","Restricted procedure.","MSP_INTERNAL"))?
+        let _ = test_owner(s,.UpsertKnowledgeEntry,article_input("Router","Excluded FAQ.","PUBLIC_REQUESTER","faq"))?
+        provide { Web(s.clone()) } {
+            let query = fixture_selection(2)
+            let settings = query.child("settings")
+            settings.set("model_version","2")
+            query.put("settings",settings)
+            query.set("tenant_id","acme")
+            let _ = exchange(http.TestReq.post("/rpc/PreviewLocalModelPolicy").json(query),403,TEST_CLIENT)
+            let review = exchange(http.TestReq.post("/rpc/PreviewLocalModelPolicy").json(query),200,admin).json<Doc>()?
+            assert review.num("max_citations") == 3
+            let enable = reviewed_model_selection(query,review)?
+            let _ = exchange(http.TestReq.post("/rpc/SetLocalModelPolicy").json(enable),200,admin)
+            let ask = fixture_question("same-key")
+            ask.set("tenant_id","acme")
+            let staff = exchange(http.TestReq.post("/rpc/AskLocalKnowledgeQuestion").json(ask),200,admin).json<Doc>()?
+            assert staff.items("citations").len() == 2 && staff.text("answer").contains("Restricted")
+            assert !staff.ordered().contains("Excluded")
+            let reader = exchange(http.TestReq.post("/rpc/AskLocalKnowledgeQuestion").json(ask),200,TEST_CLIENT).json<Doc>()?
+            assert reader.items("citations").len() == 1 && reader.text("answer") == "Visible procedure."
+            assert !reader.ordered().contains("Restricted") && !reader.ordered().contains("Excluded")
+            let usage = exchange(http.TestReq.post("/rpc/GetLocalModelPolicy").json(field("tenant_id","acme")),200,admin).json<Doc>()?
+            assert usage.num("units_used") == 2 && usage.text("status") == "usage_ceiling_reached"
+        }
+    }
+}
+
+test "withdrawal removes shared context from fresh questions and retries without changing the local source" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("withdraw-model-evidence")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("withdrawn.db")?)?
+        let owner = Principal { actor:"operator",tenant:"*",role:.Owner }
+        let source = test_owner(s,.UpsertKnowledgeEntry,article_input("Latency","Private notes."))?.require("knowledge_entry_id")?
+        let publish = promote_article(source)
+        publish.set("idempotency_key","publish")
+        let id = test_owner(s,.PromoteKnowledgeEntry,publish)?.require("knowledge_entry_id")?
+        let q = fixture_selection(2,0,["provider_shared_runbook"])
+        let review = test_owner(s,.PreviewLocalModelPolicy,q)?
+        let _ = test_owner(s,.SetLocalModelPolicy,reviewed_model_selection(q,review)?)?
+        let ask = fixture_question("first","latency")
+        let first = test_owner(s,.AskLocalKnowledgeQuestion,ask)?
+        assert first.text("answer") == "Check latency before restarting a service."
+        assert first.items("citations")[0].text("id") == id && !first.ordered().contains("Private")
+        let _ = run_command(s.path,s.secret,owner,.WithdrawSharedKnowledgeEntry,withdraw_copy(id))?
+        let before = inspect_store(s.path,s.secret,"")?
+        let retry = test_owner(s,.AskLocalKnowledgeQuestion,ask)?
+        assert retry.text("status") == "already_charged" && !retry.has("answer") && !retry.has("citations")
+        let attempt = try test_owner(s,.AskLocalKnowledgeQuestion,fixture_question("fresh","latency"))
+        assert attempt is .Err(e) && e.code == "no_permitted_evidence"
+        assert test_owner(s,.GetLocalModelPolicy,Doc {})?.num("units_used") == 1
+        assert test_owner(s,.GetKnowledgeEntry,field("knowledge_entry_id",source))?.child("entry").num("version") == 1
+        assert inspect_store(s.path,s.secret,"")? == before
+    }
+}

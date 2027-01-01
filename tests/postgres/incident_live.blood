@@ -1,0 +1,180 @@
+namespace openmsp
+
+priv fn incident_reject_source(config: openmsp.postgres.Config,f: IncidentStorageFixture,expected: str,reason: str,staged: bool)
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Poll,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let source = open_verified_source(f.path,f.secret,expected)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    let refused = try {
+        let _ = stage_incident_source(mut db,mut source)?
+        false
+    } catch {
+        Fault { status,message,.. } if status == 409 && message == reason => true
+        _ => ?
+    }
+    assert refused && read_transfer(mut db,f.secret)?.is_some() == staged
+}
+
+priv fn incident_install(config: openmsp.postgres.Config,f: IncidentStorageFixture,enrolled_path: str)
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Poll,std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let expected = inspect_store(f.path,f.secret,"")?.snapshot_id
+    assert empty_directory_trial(config)?
+    assert openmsp.postgres.control_count(config,"SELECT count(*)::text FROM work.incident_layout")? == 1
+    openmsp.postgres.control_sql(config,"CREATE TABLE work.incompatible_incident_probe (unused integer)")?
+    incident_reject_source(config,f,expected,"incompatible incident database",false)?
+    assert empty_directory_trial(config)?
+    openmsp.postgres.control_sql(config,"DROP TABLE work.incompatible_incident_probe")?
+    let enrolled = incident_storage_fixture(enrolled_path)?
+    let _ = run_command(enrolled.path,enrolled.secret,enrolled.owner,.ConfigureCompanySignIn,identity_policy())?
+    let direct = try run_command(enrolled.path,enrolled.secret,enrolled.acme_staff,.TransitionWorkItem,
+        incident_test_request(enrolled.acme_incident,false))
+    assert direct is .Err(e) && e.status == 403
+    let snapshot = inspect_store(enrolled.path,enrolled.secret,"")?.snapshot_id
+    incident_reject_source(config,enrolled,snapshot,"unsupported incident directory",true)?
+    assert empty_directory_trial(config)?
+    let source = open_verified_source(f.path,f.secret,expected)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    assert stage_incident_source(mut db,mut source)? == .Install
+    openmsp.postgres.commit(mut db)?
+    compare_incident_store(config,f,true)?
+    let before = postgres_incident_snapshot(config,f.secret)?
+    assert (try seed_alarm_records(config,f.path,f.secret,expected)) is .Err(e) && e.status == 409
+    assert postgres_incident_snapshot(config,f.secret)? == before
+}
+
+priv fn incident_local_result(f: IncidentStorageFixture,acme: IncidentStorageBaseline,west: IncidentStorageBaseline)
+    -> IncidentComparison needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let resolve = incident_test_request(f.acme_incident,false)
+    let note = incident_storage_reply_request("west",f.west_incident,"reply-once")
+    let resolved = run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,resolve)?
+    let expected = incident_storage_resolved_expectation("acme",f.acme_incident,acme,
+        INCIDENT_STORAGE_RESOLUTION_TIME,INCIDENT_STORAGE_ACTIVE_SECONDS,1)
+    assert incident_storage_observation_matches(incident_storage_observe(f,"acme",f.acme_incident,acme)?,expected)
+    let posted = run_command(f.path,f.secret,f.west_staff,.AppendTimelineEntry,note)?
+    let reply = incident_storage_reply_expectation("west",f.west_incident,west,INCIDENT_STORAGE_ACTIVE_SECONDS,2)
+    assert incident_storage_observation_matches(incident_storage_observe(f,"west",f.west_incident,west)?,reply)
+    IncidentComparison { resolve,note,resolved,posted }
+}
+
+priv fn incident_recovery(config: openmsp.postgres.Config,f: IncidentStorageFixture,pair: IncidentComparison)
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let before = postgres_incident_snapshot(config,f.secret)?
+    let reply = recover_record_incident(config,f.secret,f.acme_staff,.TransitionWorkItem,pair.resolve)?
+    let posted = recover_record_incident(config,f.secret,f.west_staff,.AppendTimelineEntry,pair.note)?
+    assert reply.ordered() == pair.resolved.ordered() && posted.ordered() == pair.posted.ordered()
+    assert run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,pair.resolve)?.ordered() == reply.ordered()
+    assert run_command(f.path,f.secret,f.west_staff,.AppendTimelineEntry,pair.note)?.ordered() == posted.ordered()
+    compare_incident_store(config,f,false)?
+    let changed = pair.resolve.clone()
+    changed.set("status_change_reason","Different resolution")
+    let note = pair.note.clone()
+    note.set("body_md","Different public reply")
+    let stale = pair.resolve.clone()
+    stale.set("idempotency_key","racing-resolution")
+    let wrong = incident_storage_other_staff("acme")
+    let foreign = try recover_record_incident(config,f.secret,f.west_staff,.TransitionWorkItem,pair.resolve)
+    assert foreign is .Err(e) && e.status == 403
+    let absent = try recover_record_incident(config,f.secret,wrong,.TransitionWorkItem,pair.resolve)
+    assert absent is .Err(e) && e.code == "commit_unknown"
+    for intent in [IncidentIntent.Observe,IncidentIntent.Replay,IncidentIntent.Submit] {
+        let a = try run_record_incident(config,f.secret,f.acme_staff,.TransitionWorkItem,changed,intent)
+        assert a is .Err(e) && e.status == 409 && e.message == "idempotency key reused with different input"
+        let b = try run_record_incident(config,f.secret,f.west_staff,.AppendTimelineEntry,note,intent)
+        assert b is .Err(e) && e.status == 409 && e.message == "idempotency key reused with different input"
+        let c = try run_record_incident(config,f.secret,f.acme_staff,.TransitionWorkItem,stale,intent)
+        if intent == .Submit { assert c is .Err(e) && e.status == 409 && e.message == "stale version" }
+        else { assert c is .Err(e) && e.code == "commit_unknown" }
+    }
+    let inconsistent = pair.resolve.clone()
+    inconsistent.put("consistency",field("min_jetstream_seq",std.u64.MAX))
+    let behind = try recover_record_incident(config,f.secret,f.acme_staff,.TransitionWorkItem,inconsistent)
+    assert behind is .Err(e) && e.status == 409 && e.message == "replica behind requested sequence"
+    let key_mismatch = try recover_record_incident(config,OTHER_TEST_KEY,f.acme_staff,.TransitionWorkItem,pair.resolve)
+    assert key_mismatch is .Err(e) && e.status == 409 && e.message == "sealed data authentication failed"
+    assert (try run_record_alarm(config,f.secret,f.acme_staff,.ListAlarms,field("tenant_id","acme"))) is .Err(e) &&
+        e.status == 409 && e.message == "not an alarm checkpoint"
+    assert postgres_incident_snapshot(config,f.secret)? == before
+    compare_incident_store(config,f,false)?
+}
+
+test "incident qualification interrupts commit and reconciles before replay on a private restart" {
+    provide { std.sys.Env.Test } {
+        assert incident_trial_selection()?.is_none()
+        std.sys.Env.Test.set("OPENMSP_TEST_INCIDENT","0")
+        assert (try incident_trial_selection()).is_err()
+        for path in ["/tmp/production","/tmp/.openmsp-pg.blood-tmp-1-2/extra","/tmp/.openmsp-pg.blood-tmp-01-2"] {
+            std.sys.Env.Test.set("OPENMSP_TEST_SOCKET",path)
+            std.sys.Env.Test.set("OPENMSP_TEST_USER","runner")
+            assert (try incident_trial_selection()).is_err()
+        }
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","/tmp/.openmsp-pg.blood-tmp-123-456")
+        std.sys.Env.Test.set("OPENMSP_TEST_USER","runner")
+        assert incident_trial_selection()? is .Some(t) && t.teams == 0 && !t.reopen
+        for extra in ["OPENMSP_TEST_MEASURE","OPENMSP_TEST_DIRECTORY","OPENMSP_TEST_QUALIFICATION"] {
+            std.sys.Env.Test.set(extra,"1")
+            assert (try incident_trial_selection()).is_err()
+            std.sys.Env.Test.unset(extra)
+        }
+        std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","reopen")
+        std.sys.Env.Test.set("OPENMSP_TEST_INCIDENT","64")
+        assert incident_trial_selection()? is .Some(t) && t.teams == 64 && t.reopen
+        for flag in ["","1","00","065","-1","10000"] {
+            std.sys.Env.Test.set("OPENMSP_TEST_INCIDENT",flag)
+            assert (try incident_trial_selection()).is_err()
+        }
+    }
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        if incident_trial_selection()? is .Some(trial) {
+            if std.os.target() is .Linux {
+                assert openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid())
+                let dir = std.r#test.TempDir.with_prefix("incident-qualification")?
+                defer dir.close_quiet()
+                provide { std.sim.SimClockStore,std.sim.SimClock,openmsp.postgres.Pg,openmsp.postgres.CommitResponsePg } {
+                    let config = trial.config
+                    assert openmsp.postgres.control_preflight(config)?
+                    std.sim.ClockCtrl.set_wall_base(INCIDENT_STORAGE_WALL_BASE.to_i64())
+                    let f = incident_storage_fixture(dir.join("incident.db")?)?
+                    let initial = incident_storage_baseline(f,"acme",f.acme_incident)?
+                    let west = incident_storage_baseline(f,"west",f.west_incident)?
+                    assert incident_storage_initial_baseline_holds(initial,"acme",f.acme_incident)
+                    assert incident_storage_initial_baseline_holds(west,"west",f.west_incident)
+                    for i in 0..trial.teams {
+                        let team = field("tenant_id","acme")
+                        team.set("slug","group-$i")
+                        team.set("display_name","Unrelated team $i")
+                        let _ = run_command(f.path,f.secret,f.owner,.UpsertTeam,team)?
+                    }
+                    let acme = incident_storage_baseline(f,"acme",f.acme_incident)?
+                    assert acme.creation_delivery == initial.creation_delivery && acme.journal_seq == 4+trial.teams
+                    if !trial.reopen { incident_install(config,f,dir.join("enrolled.db")?)? }
+                    std.sim.ClockCtrl.advance(7000000000)
+                    let pair = incident_local_result(f,acme,west)?
+                    if trial.reopen {
+                        std.sim.ClockCtrl.advance(60000000000)
+                        incident_recovery(config,f,pair)?
+                        assert output("INCIDENT_REOPEN teams=${trial.teams} observed=2 replayed=2 unchanged=true") == 0
+                    } else {
+                        let before = postgres_incident_snapshot(config,f.secret)?
+                        openmsp.postgres.control_sql(config,"CREATE TABLE work.incompatible_incident_probe (unused integer)")?
+                        let refused = try run_record_incident(config,f.secret,f.acme_staff,.TransitionWorkItem,pair.resolve,.Submit)
+                        assert refused is .Err(e) && e.status == 409 && e.message == "incompatible incident database"
+                        assert postgres_incident_snapshot(config,f.secret)? == before
+                        openmsp.postgres.control_sql(config,"DROP TABLE work.incompatible_incident_probe")?
+                        incident_precommit_failure(config,f,pair)?
+                        let absent = try recover_record_incident(config,f.secret,f.acme_staff,.TransitionWorkItem,pair.resolve)
+                        assert absent is .Err(e) && e.code == "commit_unknown"
+                        assert postgres_incident_snapshot(config,f.secret)? == before
+                        assert output("INCIDENT_FRESH teams=${trial.teams} layout=refused rollback=unchanged missing=unknown") == 0
+                        incident_race(config,f,pair)?
+                    }
+                }
+            } else { fail invalid("the incident trial requires Linux") }
+        }
+    }
+}
