@@ -107,7 +107,8 @@ An outage without a report counts once in `unclassified`, even if monitoring
 revised that episode several times. A missed report excludes both methods.
 An outage still unresolved at midnight also excludes the day, even if
 monitoring repeats the same failure without a new episode. A recovery
-recorded by midnight clears that condition. A later recovery leaves the
+confirmed by midnight clears that condition. During a recovery hold,
+`VERIFYING` keeps the original outage open. A later recovery leaves the
 earlier result intact. An uncertain reading before midnight can become a
 first confirmed failure at midnight. That failure belongs to the new day.
 Reviewing yesterday's continuing outage does not start another case.
@@ -143,6 +144,12 @@ The paired fixture cuts off at 08:00:10 UTC on 15 January 2027. A repeat at
 04:00:02 UTC the next day gives 71,992 seconds of warning. When the pump
 fails and recovers first, the chiller repeats at 04:00:06 UTC, giving
 71,996 seconds. Misses contribute no warning time.
+
+The [midnight tests](../tests/recurrence/boundary.blood) follow one
+interruption across two forecast days with and without a staff review.
+The [recovery tests](../tests/recurrence/recovery.blood) compare a four-second
+hold with immediate recovery, then repeat the same failure two seconds
+after midnight.
 
 The [forecast test](../tests/recurrence/forecast.blood) adds a late report
 about an observation before the cutoff and reloads the prediction. The
