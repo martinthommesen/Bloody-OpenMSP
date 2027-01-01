@@ -74,6 +74,10 @@ The [credit comparison](record-credit.md) uses `credit`, `credit-16` or `credit-
 
 Use `business`, `business-16` or `business-64` for the separate [business transaction comparison](record-business.md). This includes a provider catalog, four concurrent-write checks and an explicit refusal of mixed installations. It never starts a worker or contacts an accounting service.
 
+## Hold a notification without sending it
+
+Use `held` in place of the target argument for the [held evidence comparison](record-held.md). The private database has no update policy. This is a copy and restart check, not an activation or worker exercise.
+
 ## Check provider directory reads
 
 Use the separate [directory trial](record-directory.md) to check populated query plans, the exact settings size boundary, concurrent edits and restart. The `directory` argument selects a fresh disposable database and excludes alarms, paired timing and logical restore.

@@ -46,6 +46,10 @@ The [business comparison](../verification/record-business.md) admits a small pro
 
 Preserve a receipt without promising that it will always be visible. Recheck current access on retry. An ended grant must not restore access and a confirmed accounting transfer must not expose the old preparation action. An active incident hub in this same company or an enrolled sign-in policy in the directory still prevents importing this profile. Refuse the copy rather than omit a job or bypass policy.
 
+## Hold evidence without activating a writer
+
+Use a [separate held profile](../verification/record-held.md) to compare the history of a completed local order with an enrolled responder's pending notification. The mutable business profile still refuses a source with deleted locks, a sign-in policy or event delivery. An order release is a journal fact even when no lock row remains. Bind both the selection of pending jobs and the entire imported owner content to generation one. Recheck released targets, ticket events and sign-in authorization on readback. A retained pending event is not permission to send it. Refuse a sending lease or an unsupported queue without committing the import.
+
 ## Protect records
 
 The [schema](../../adapters/database/postgres/schema.sql) separates records from ordered membership. The application role has no database ownership or schema creation rights. Row policies restrict queries to the transaction's selected scopes. The adapter supplies those scopes, so the policies cannot authenticate an end user or protect against an untrusted application role with arbitrary SQL access.
