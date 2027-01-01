@@ -135,7 +135,7 @@ To acknowledge an active alarm, send `AcknowledgeAlarm` with `alarm_id`, `expect
 
 For a saved platform usage revision or every revision in one UTC month, follow the [TMF635 export guide](usage.md#tmf635). CSV uses a dedicated, verified response. The page and field selectors below apply to JSON.
 
-Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute any code below for `TMF621`. Each [resource](../domains/integrations/resources.blood) supports GET on the collection and a single item. The [write rules](../adapters/tmf/resources.blood) apply to POST on the collection and PATCH on an item. A hub supports subscriptions to that resource’s events. These projections implement part of the TM Forum contracts. They make no certification claim.
+Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute any code below for `TMF621`. `info.version` identifies the OpenMSP profile; `info.x-tmf-reference-version` identifies the **comparison** specification. Neither the route version nor the comparison implies conformance. See the [versioned evidence and gaps](verification/service-standards.md). Each [resource](../domains/integrations/resources.blood) supports GET on the collection and a single item. The [write rules](../adapters/tmf/resources.blood) apply to POST on the collection and PATCH on an item. A hub supports subscriptions to that resource’s events.
 
 | API code | Collection path after `/tmf-api/` | Writes | Hub |
 | --- | --- | --- | --- |
@@ -170,6 +170,14 @@ Creation, hub registration, merge patch and ordered JSON Patch share the [docume
 On creation, the adapter ignores unrecognized fields. An edit to an unknown field returns 400. Each add or replace must supply the field’s expected type even if a later edit overwrites it. Use a priority from 1 through 5. A JSON Patch array takes 1–100 operations. A failed test returns 409. Service characteristics retain array order and exact JSON numbers until the catalog validates the selected schema.
 
 When [creating a ticket](../tests/tmf/creation.blood), use the same company in the `tenantId` query, body and any `relatedParty` with role `customer`. A disagreement returns 403. Retry with the same `Idempotency-Key` header. If you also send `idempotencyKey` in the body, it must match or creation returns 400.
+
+TMF621 reports an **incident**, not a catalog order. Supply `ticketType: "incident"` or omit it. Other classifications return 400 instead of silently creating an incident. For a request to deliver a service, use the [catalog](catalog.md). The customer in a ticket response is now a nested Organization reference. Read `relatedParty[].partyOrPartyRole.id`, not a top-level party ID. Discard cached ticket bodies and validators when changing profiles: the work revision alone does not distinguish representations across builds.
+
+```json
+{"@type":"TroubleTicket","name":"Print & Scan offline","description":"Unable to print","severity":"major","ticketType":"incident","relatedParty":[{"@type":"RelatedPartyRefOrPartyRoleRef","role":"customer","partyOrPartyRole":{"@type":"PartyRef","@referredType":"Organization","id":"acme","href":"/tmf-api/partyManagement/v5/organization/acme"}}]}
+```
+
+For this reference, both `@type` tags and the exact company ID are required. If supplied, `@referredType` and `href` must identify that local Organization. A `PartyRoleRef` does not identify a company. The local input `{"role":"customer","id":"acme"}` is also a company selector; do not mix the two shapes in one entry. Other roles do not select the customer. An assigned provider operator still needs an explicit query `tenantId`. Neither customer nor classification is editable by PATCH.
 
 For an editable ticket, problem or change, include the current strong `ETag` in `If-Match`. A list such as `"prior", "1"` accepts revision 1 in either position. A weak tag such as `W/"1"` can validate a GET but cannot authorize an edit. This API requires a named revision for writes, so `*` is read-only. A missing `If-Match` returns 428. A malformed list or a list without the current strong tag returns 412. A concurrent commit can still fail the command's version check. Refetch before resubmitting. Patches accept top-level merge fields or ordered [JSON Patch](../adapters/tmf/patch.blood) operations. Each operation sees earlier edits in the same array. A successful test-only patch preserves the revision. Testing, replacing or removing a missing field fails with 409 and discards the entire patch. Use `add` for a new field.
 

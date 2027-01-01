@@ -1,0 +1,109 @@
+namespace openmsp
+
+priv fn profile_incident(company: str) -> Doc {
+    let body = field("name","Print & Scan offline")
+    body.set("@type","TroubleTicket")
+    body.set("description","Unable to print")
+    body.set("severity","major")
+    body.set("ticketType","incident")
+    let party = field("@type","RelatedPartyRefOrPartyRoleRef")
+    party.set("role","customer")
+    let ref = field("@type","PartyRef")
+    ref.set("@referredType","Organization")
+    ref.set("id",company)
+    ref.set("href","$TMF_READONLY_API/$company")
+    party.put("partyOrPartyRole",ref)
+    body.put<Vec<Doc>>("relatedParty",[party])
+    body
+}
+
+test "TMF621 projects every accepted incident lifecycle into the eight 5.0.1 status values" {
+    let statuses = "acknowledged rejected pending held inProgress cancelled closed resolved"
+    let seen = Set.new<str>()
+    for state in WorkStatus.values() {
+        if !WorkKind.TroubleTicket.accepts(state) { continue }
+        let ticket = Doc {}
+        project_tmf_work(mut ticket,field("lifecycle_state",state.code()),.TroubleTicket)
+        let status = ticket.text("status")
+        assert among(status,statuses)
+        if state == .WaitingCustomer { assert status == "pending" }
+        if state is .WaitingVendor | .WaitingChange { assert status == "held" }
+        let _ = seen.insert(status)
+    }
+    assert seen.len() == 8
+}
+
+test "TMF621 refuses unsupported classifications instead of booking incidents" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/profile/type")?
+        provide { Web(s) } {
+            let body = field("name","New printer")
+            for label in ["request","complaint","","Incident"] {
+                body.set("ticketType",label)
+                assert tmf_denied_unchanged(s,http.TestReq.post(TICKET_API).json(body),TEST_CLIENT,400,"invalid_argument")?
+            }
+            body.number("ticketType",2)
+            assert tmf_denied_unchanged(s,http.TestReq.post(TICKET_API).json(body),TEST_CLIENT,400,"invalid_argument")?
+            body.remove("ticketType")
+            body.set("@type","ServiceOrder")
+            assert tmf_denied_unchanged(s,http.TestReq.post(TICKET_API).json(body),TEST_CLIENT,400,"invalid_argument")?
+            body.remove("@type")
+            let ticket = exchange(http.TestReq.post(TICKET_API).json(body),201,TEST_CLIENT).json<Doc>()?
+            assert ticket.text("ticketType") == "incident" && ticket.text("externalId") == "INC-1"
+        }
+    }
+}
+
+test "TMF621 customer reference survives a selected page, detail and a corrected keyed request" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ticket-profile")?
+        defer dir.close_quiet()
+        let s = tmf_entry_fixture(dir.join("company.db")?)?
+        let input = hub_input("TMF621")
+        input.set("query_filter","eventType=io.openmsp.v1.work_item.upserted&contains=PRINT%20%26%20SCAN")
+        let _ = test_owner(s,.RegisterHubSubscription,input)?
+        let before = inspect_store(s.path,s.secret,"")?
+        let west = std.json.encode(order_storage(s,"west")?)
+        provide { Web(s) } {
+            let key = "report-printing"
+            let body = profile_incident("acme")
+            let customer = body.items("relatedParty")[0]
+            let invalid = profile_incident("west")
+            let wrong = http.TestReq.post(TICKET_API).header("Idempotency-Key",key).json(invalid)
+            assert tmf_denied_unchanged(s,move wrong,TEST_CLIENT,403,"permission_denied")?
+            let post = http.TestReq.post(TICKET_API).header("Idempotency-Key",key).json(body)
+            let saved = exchange(move post,201,TEST_CLIENT).json<Doc>()?
+            assert saved.text("ticketType") == "incident" && saved.text("status") == "acknowledged"
+            assert saved.items("relatedParty").len() == 1 && saved.items("relatedParty")[0].ordered() == customer.ordered()
+            let retry = http.TestReq.post(TICKET_API).header("Idempotency-Key",key).json(body)
+            assert exchange(move retry,201,TEST_CLIENT).json<Doc>()?.ordered() == saved.ordered()
+            let path = saved.require("href")?
+            let select = "$TICKET_API?fields=ticketType,relatedParty"
+            let page = exchange(http.TestReq.get("$select&limit=1"),200,TEST_CLIENT)
+            assert page.header("X-Total-Count") == .Some("1") && page.header("X-Result-Count") == .Some("1")
+            let rows = page.json<Vec<Doc>>()?
+            assert rows.len() == 1 && rows[0].ordered() == saved.only("id href @type ticketType relatedParty").ordered()
+            for window in ["limit=0","offset=1&limit=1"] {
+                let empty = exchange(http.TestReq.get("$select&$window"),200,TEST_CLIENT)
+                assert empty.header("X-Total-Count") == .Some("1") && empty.header("X-Result-Count") == .Some("0")
+                assert empty.json<Vec<Doc>>()?.is_empty()
+            }
+            let read = exchange(http.TestReq.get(path),200,TEST_CLIENT).json<Doc>()?
+            assert read.ordered() == saved.ordered()
+            let link = read.items("relatedParty")[0].child("partyOrPartyRole").require("href")?
+            let company = exchange(http.TestReq.get("$link?tenantId=acme"),200,TEST_CLIENT).json<Doc>()?
+            assert company.text("id") == "acme" && company.text("@type") == "Organization"
+            let change = edits("$path?tenantId=acme",r#"{"ticketType":"request"}"#,1,MERGE_JSON)
+            assert tmf_denied_unchanged(s,move change,TEST_OWNER,400,"invalid_argument")?
+        }
+        let after = inspect_store(s.path,s.secret,"")?
+        let stored = order_storage(s)?
+        let queue = stored.all("delivery")
+        assert after.receipts == before.receipts+1 && queue.len() == 1 && stored.all("work_item").len() == 1
+        let event = parse(queue[0].require("payload")?)?
+        assert event.text("eventType") == "io.openmsp.v1.work_item.upserted"
+        assert event.child("event").ordered() == stored.all("work_item")[0].ordered()
+        assert event.child("event").text("tenant_id") == "acme" && event.child("event").num("version") == 1
+        assert std.json.encode(order_storage(s,"west")?) == west
+    }
+}
