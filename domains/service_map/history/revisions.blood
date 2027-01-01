@@ -1,0 +1,90 @@
+namespace openmsp
+
+priv struct MapRevisions {
+    priv at: u64
+    priv windows: ServiceMaintenance
+    priv definitions: Map<str,Doc> = Map.new()
+    priv monitors: Map<str,Doc> = Map.new()
+    priv aliases: Map<str,Doc> = Map.new()
+    priv expected_aliases: Set<str> = Set.new()
+    priv assets: Map<str,Doc> = Map.new()
+    priv next_asset: Map<str,u64> = Map.new()
+}
+
+priv fn prior_versions(t: Tx,collection: str,key: str,at: u64) -> Map<str,Doc> fails { Fault } {
+    let versions = Map.new<str,Doc>()
+    t.data.visit(collection) { event =>
+        if event.time("created_at")? > at {
+            let prior = event.read<Doc>(key)?
+            let updated = prior.time("updated_at")?
+            if updated > 0 && updated <= at {
+                let id = prior.require("id")?
+                if versions.contains(id) { fail conflict("ambiguous service history") }
+                versions.insert(id,prior)
+            }
+        }
+    }?
+    versions
+}
+
+priv fn map_revisions(t: Tx,at: u64) -> MapRevisions fails { Fault } {
+    let history = MapRevisions { at,windows:service_windows_at(t,at)? }
+    if at == t.now { return history }
+    history.definitions = prior_versions(t,"service_revision","node",at)?
+    history.monitors = prior_versions(t,"monitor_revision","monitor",at)?
+    history.aliases = prior_versions(t,"alias_revision","alias",at)?
+    for entry in t.data.journal {
+        let change = entry.change
+        if change.collection != "alias" || change.occurred_at > at { continue }
+        if change.deleted { let _ = history.expected_aliases.remove(change.entity_id) }
+        else { let _ = history.expected_aliases.insert(change.entity_id.clone()) }
+    }
+    t.data.visit("asset_event") { event =>
+        let id = event.require("asset_id")?
+        let version = event.read<u64>("asset_version")?
+        if event.time("created_at")? > at {
+            let next = history.next_asset.get(id) ?? std.u64.MAX
+            if version < next { history.next_asset.insert(id,version) }
+        } else {
+            let last = history.assets.get_view(id)
+            if last.is_none() || (last is .Some(previous) && previous.num("asset_version") < version) {
+                history.assets.insert(id,event.clone())
+            }
+        }
+    }?
+    history
+}
+
+priv fn map_version(current: Doc,versions: Map<str,Doc>,at: u64) -> Option<Doc> fails { Fault } {
+    let created = current.time("created_at")?
+    let updated = current.time("updated_at")?
+    if created == 0 || created > at || updated < created { return .None }
+    if updated <= at { return .Some(current.clone()) }
+    let prior = versions.get(current.require("id")?) ?? return .None
+    if prior.num("version") >= current.num("version") || prior.text("tenant_id") != current.text("tenant_id") ||
+        prior.text("site_id") != current.text("site_id") || prior.time("created_at")? != created { return .None }
+    .Some(prior)
+}
+
+priv fn map_alias(t: Tx,history: MapRevisions,uri: str) -> Option<Doc> fails { Fault } {
+    if history.aliases.get_view(uri) is .Some(prior) { return .Some(prior.to_owned()) }
+    if (try t.get("alias",uri)) is .Ok(row) && row.time("created_at")? <= history.at {
+        if row.time("updated_at")? > history.at { return .None }
+        return .Some(row.clone())
+    }
+    if history.expected_aliases.contains(uri) { return .None }
+    .Some(field("canonical_sid_uri",uri))
+}
+
+priv fn map_asset_at(t: Tx,history: MapRevisions,id: str) -> Option<Doc> fails { Fault } {
+    let unit = t.get("asset",id) ?? return .None
+    if unit.text("tenant_id") != t.tenant || unit.time("created_at")? > history.at { return .None }
+    if unit.time("updated_at")? <= history.at { return .Some(unit) }
+    let event = history.assets.get_view(id) ?? return .None
+    let version = event.read<u64>("asset_version")?
+    if version >= unit.num("version") || (history.next_asset.get(id) ?? 0) != version+1 { return .None }
+    let placement = event.read<Doc>("after")?
+    placement.number("version",version)
+    placement.set("updated_at",event.require("created_at")?)
+    .Some(placement)
+}
