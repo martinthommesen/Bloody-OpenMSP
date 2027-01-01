@@ -1,0 +1,102 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum CompanyMfa { Mfa, SecurityKey }
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum CompanyDecision { Retain, Revoke }
+
+priv fn company_audience(company: str) -> str { "openmsp:$company" }
+
+priv fn next_access_review(now: u64,days: u64) -> str fails { Fault } {
+    if days < 1 || days > 365 || now > 9223372036 - days*86400 {
+        fail invalid("Choose a review interval from 1 to 365 days within the supported clock range.")
+    }
+    stamp(now + days*86400)
+}
+
+priv fn company_grant_status(directory: Partition,policy: Doc,now: u64) -> str fails { Fault } {
+    if policy.has("revoked_at") { return "REVOKED" }
+    let company = directory.get("tenant",policy.require("company")?)?
+    if company.text("status") != "ACTIVE" || company.num("operator_epoch") != policy.read<u64>("operator_epoch")? {
+        return "CHANGED"
+    }
+    if now >= policy.time("next_review_at")? { return "DUE" }
+    "ACTIVE"
+}
+
+priv fn company_sign_in_view(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"page")?
+    let company = company_slug(q,"tenant_id")?
+    let reviews = t.select("company_access_review") { row => row.text("company") == company }
+    reviews.sort_by { a,b => b.num("reviewed_version").cmp(a.num("reviewed_version")) }
+    let result = page("reviews",reviews,q)?
+    if t.data.has("company_sign_in",company) {
+        let policy = t.get("company_sign_in",company)?
+        let status = company_grant_status(t.data,policy,t.now)?
+        policy.set("status",status)
+        result.put("policy",policy)
+    }
+    result
+}
+
+priv fn configure_company_sign_in(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"expected_version issuer subject operator_actor required_mfa review_days")?
+    let company = company_slug(q,"tenant_id")?
+    let prior = t.get("company_sign_in",company) ?? Doc {}
+    if q.read<u64>("expected_version")? != prior.num("version") { fail conflict("Review the current sign-in policy.") }
+    let actor = service_slug(q,"operator_actor")?
+    if actor == t.who.actor { fail denied() }
+    if actor == LOCAL_OWNER_ACTOR { fail invalid("The local owner account is reserved for recovery.") }
+    if prior.has("id") {
+        if prior.text("operator_actor") != actor { fail conflict("Keep the enrolled operator account.") }
+        if !prior.has("revoked_at") { fail conflict("Revoke the current grant before replacing it.") }
+    }
+    let days = q.read<u64>("review_days")?
+    let row = field("company",company)
+    row.set("issuer",service_slug(q,"issuer")?)
+    row.set("subject",service_slug(q,"subject")?)
+    row.set("audience",company_audience(company))
+    row.set("operator_actor",actor)
+    row.put("required_mfa",q.read<CompanyMfa>("required_mfa")?)
+    row.number("review_days",days)
+    row.set("next_review_at",next_access_review(t.now,days)?)
+    row.number("operator_epoch",t.get("tenant",company)?.num("operator_epoch"))
+    row.set("grant_id",t.id("company_sign_in"))
+    row.set("granted_by",t.who.actor)
+    row.set("granted_at",stamp(t.now))
+    if prior.has("revoked_at") { row.set("evidence_after",prior.text("revoked_at")) }
+    field("policy",t.save("company_sign_in",company,row))
+}
+
+priv fn review_company_access(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"expected_version decision reason")?
+    let company = company_slug(q,"tenant_id")?
+    let row = t.get("company_sign_in",company)?
+    service_revision(row,q)?
+    if row.text("operator_actor") == t.who.actor || row.text("company") != company { fail denied() }
+    let status = company_grant_status(t.data,row,t.now)?
+    if status == "REVOKED" { fail conflict("This grant has been revoked.") }
+    let decision = q.read<CompanyDecision>("decision")?
+    let review = row.only("company grant_id operator_actor issuer subject required_mfa next_review_at")
+    review.number("reviewed_version",row.read<u64>("version")?)
+    review.set("reviewer",t.who.actor)
+    review.set("decided_at",stamp(t.now))
+    review.set("reason",decision_reason(q)?)
+    review.put("decision",decision)
+    if decision == .Revoke {
+        row.set("revoked_at",stamp(t.now))
+    } else {
+        if status == "CHANGED" { fail conflict("Revoke and replace the grant after a suspension.") }
+        if status == "DUE" {
+            row.set("grant_id",t.id("company_sign_in"))
+            row.set("evidence_after",row.text("next_review_at"))
+        }
+        row.set("next_review_at",next_access_review(t.now,row.read<u64>("review_days")?)?)
+    }
+    let result = field("review",t.add("company_access_review",review))
+    result.put("policy",t.save("company_sign_in",company,row))
+    result
+}

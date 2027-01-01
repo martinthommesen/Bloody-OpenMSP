@@ -1,0 +1,138 @@
+namespace openmsp
+
+test "only loopback serve can accept a bounded, unambiguous provider fixture" {
+    provide { std.sys.Host } {
+        let code = synthetic_code()?
+        let entry = provider_assertion(code,identity_facts(wall_seconds()))
+        let raw = std.json.encode<Vec<OfflineAssertion>>([entry.clone()])
+        assert offline_assertions(raw,true)?.len() == 1
+        assert (try offline_assertions(raw,false)).is_err()
+        assert (try offline_assertions("[]",true)).is_err()
+        assert (try offline_assertions(std.json.encode<Vec<OfflineAssertion>>([entry.clone(),entry.clone()]),true)).is_err()
+        assert (try offline_assertions(raw.replace("SECURITY_KEY","PASSWORD"),true)).is_err()
+        let missing_factor = parse(std.json.encode(entry))?
+        let evidence = missing_factor.child("evidence")
+        evidence.remove("factor")
+        missing_factor.put("evidence",evidence)
+        let absent = offline_assertions(std.json.encode<Vec<Doc>>([missing_factor]),true)?
+        assert absent.get_view(entry.code_sha256) is .Some(facts) && facts.factor == .None
+        let bad = field("code_sha256",code)
+        bad.put("evidence",entry.evidence)
+        bad.set("role","owner")
+        assert (try offline_assertions(std.json.encode<Vec<Doc>>([bad]),true)).is_err()
+        let s = Server { path:"",secret:STORE_TEST_KEY,keys:Map.new(),identity_codes:offline_assertions(raw,true)? }
+        s.workspace.origin = "https://desk.test"
+        assert !local_sign_in(s)
+        provide { Web(s) } {
+            let prompt = http.call_req(http.TestReq.get("/"))
+            assert !prompt.body_text()?.contains("Provider code")
+            let req = form_request("/login",sign_in_form(code),"","https://desk.test")
+            assert http.call_req(req).status == 401
+        }
+    }
+}
+
+test "offline sign-in rejects bad evidence and mixed credentials without consuming the valid code or changing the store" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(552)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = office_server()?
+        s.workspace.login.failures = 20
+        let _ = test_owner(s,.ConfigureCompanySignIn,identity_policy(0,"SECURITY_KEY"))?
+        let facts = identity_facts(wall_seconds())
+        let code = synthetic_code()?
+        let entries: Vec<OfflineAssertion> = [provider_assertion(code,facts)]
+        let attempts: Vec<str> = []
+        for item in ["issuer","subject","audience","expired","missing","weak"] {
+            let trial = facts.clone()
+            if item == "issuer" { trial.issuer = "foreign" }
+            if item == "subject" { trial.subject = "new-id" }
+            if item == "audience" { trial.audience = "openmsp:west" }
+            if item == "expired" { trial.issued_at -= 60; trial.expires_at = wall_seconds() }
+            if item == "missing" { trial.factor = .None }
+            if item == "weak" { trial.factor = .Otp }
+            let credential = synthetic_code()?
+            entries.push(provider_assertion(credential,trial))
+            attempts.push(sign_in_form(credential))
+        }
+        s.identity_codes = offline_assertions(std.json.encode(entries),true)?
+        let credentials = sign_in_form(code)
+        attempts.push("$credentials&key=admin")
+        attempts.push("$credentials&actor=coordinator")
+        attempts.push("$credentials&factor=SECURITY_KEY")
+        attempts.push(sign_in_form(code,"west"))
+        let snapshot = std.json.encode(sign_in_directory(s.path,s.secret)?)
+        provide { Web(s) } {
+            let prior = office_login("admin")?
+            for attempt in attempts {
+                let response = office_post(prior,attempt,"/login")
+                assert response.status == 401 && response.header("Set-Cookie").is_none()
+                assert !response.body_text()?.contains("id-73")
+            }
+            assert visit(SIGN_IN_POLICY_PAGE,prior).status == 200
+            assert http.call_req(form_request("/login",credentials,prior,"https://desk.test")).status == 403
+            let accepted = office_post(prior,credentials,"/login")
+            assert (accepted.header("Set-Cookie") ?? "").contains("Max-Age=600")
+            let active = form_cookie(accepted)?
+            assert visit("/app/queue?tenant=acme",active).status == 200
+            assert visit(SIGN_IN_POLICY_PAGE,prior).body_text()?.contains("Company sign-in")
+            std.sim.ClockCtrl.advance(600000000000)
+            assert !visit("/app/queue?tenant=acme",active).body_text()?.contains("Verified by desk-id")
+        }
+        assert std.json.encode(sign_in_directory(s.path,s.secret)?) == snapshot
+    }
+}
+
+test "redeemed codes and an enrolled operator's access key spend the shared retry budget" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(2552)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = office_server()?
+        s.workspace.login.failures = 2
+        s.workspace.per_principal = .Some(1)
+        s.keys.insert("responder-key",Principal { role:.Operator,tenant:"acme",actor:"responder" })
+        let _ = test_owner(s,.ConfigureCompanySignIn,identity_policy())?
+        let facts = identity_facts(wall_seconds())
+        facts.factor = .Otp
+        let first = synthetic_code()?
+        let fresh = synthetic_code()?
+        let entries: Vec<OfflineAssertion> = [provider_assertion(first,facts),provider_assertion(fresh,facts)]
+        s.identity_codes = offline_assertions(std.json.encode(entries),true)?
+        provide { Web(s) } {
+            let active = form_cookie(office_post("",sign_in_form(first),"/login"))?
+            let denied = office_post("",sign_in_form(fresh),"/login")
+            assert denied.status == 429 && denied.header("Retry-After").is_none()
+            assert office_post("",sign_in_form(first),"/login").status == 401
+            let pause = office_post("","key=responder-key","/login")
+            assert pause.status == 429 && pause.header("Retry-After") == .Some("30")
+            assert office_post(active,sign_in_form(fresh),"/login").status == 429
+            assert visit("/app/queue?tenant=acme",active).body_text()?.contains("MFA: one-time password")
+            std.sim.ClockCtrl.advance(30*LOGIN_SECOND)
+            let replacement = form_cookie(office_post(active,sign_in_form(fresh),"/login"))?
+            assert visit("/",active).status == 200 && visit("/",replacement).status == 303
+            assert office_post("",sign_in_form(fresh),"/login").status == 401
+            assert office_post("","key=staff","/login").status == 303
+        }
+    }
+}
+
+test "one fixture code admits only one of two simultaneous browser sessions" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sign-in-race")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("admission.db")?)?
+        let _ = test_owner(s,.ConfigureCompanySignIn,identity_policy())?
+        let code = synthetic_code()?
+        s.identity_codes.insert(digest(code),identity_facts(wall_seconds()))
+        let credentials = sign_in_form(code)
+        provide { Web(s) } {
+            let attempts = scope {
+                let pending = fork { office_post("",credentials,"/login").status }
+                let here = office_post("",credentials,"/login").status
+                (here,std.tasks.Task.join_ok<u16>(move pending))
+            }
+            let (left,right) = attempts
+            assert (left == 303 && right == 401) || (left == 401 && right == 303)
+        }
+    }
+}

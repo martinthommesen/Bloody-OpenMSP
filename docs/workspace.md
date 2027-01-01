@@ -184,6 +184,8 @@ Set up the database in [Bash](../README.md#try-a-private-local-database) or [Pow
 
 [Runtime settings](runtime.md#settings) cover the listener, database key, access bindings, session duration and capacity. The demo ignores private store settings.
 
+When the [offline company provider](company-sign-in.md) is configured, enter your organization ID and provider code. Open your account menu to check the verified identity and second factor. Other accounts can choose **Use an access key instead**.
+
 Each login gets a fresh handle, a separate submission token and a fixed expiry. Sign-out invalidates the handle. A restart ends all sessions. Browser writes require both a valid form token and the configured origin, except sign-in which verifies origin before a session exists. The browser never needs to read the session cookie. Command API callers still use bearer credentials.
 
 A private process admits up to 512 sessions by default, with up to eight for one tenant, actor and role across all devices. The same actor name at another company has a separate allowance. Set [both limits](runtime.md#settings) for your deployment. A process with one slot can serve just one signed-in user at a time.
