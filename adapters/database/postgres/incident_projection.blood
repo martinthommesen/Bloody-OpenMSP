@@ -1,0 +1,112 @@
+namespace openmsp
+
+priv const INCIDENT_SCHEMA: str = "incident-qualification/1"
+
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct IncidentProjection {
+    priv ticket: str
+    priv policy: str
+    priv hub: str
+    priv content: str
+}
+
+priv fn incident_projection(data: Partition) -> IncidentProjection fails { Fault } {
+    let work = data.all("work_item")
+    let policies = data.all("sla_policy")
+    let routes = data.all("subscription")
+    if work.len() != 1 || policies.len() != 1 || routes.len() != 1 {
+        fail conflict("qualify one ticket, policy and TMF621 hub per company")
+    }
+    let ticket = work[0]
+    let policy = policies[0]
+    let hub = routes[0]
+    if ticket.text("kind") != "TROUBLE_TICKET" ||
+        !((ticket.text("lifecycle_state") == "OPEN" && ticket.num("version") == 1) ||
+          (ticket.text("lifecycle_state") == "RESOLVED" && ticket.num("version") == 2)) ||
+        ticket.require("sla_policy_id")? != policy.require("id")? ||
+        ticket.items("sla_timers").len() != 1 || ticket.items("sla_timers")[0].text("metric_kind") != "resolution" ||
+        policy.has("calendar_id") || policy.has("escalation_policy_id") ||
+        !active_hub(hub,event_topic(.Work(.TroubleTicket))) || !hub.read<Doc>("filter")?.fields.is_empty() {
+        fail conflict("unsupported incident, service clock or event route")
+    }
+    for key in ["service_case_id","site_order_id","assigned_team_id","department_id","primary_resource_uri",
+        "blueprint_id","pinned_spec","impacted_cfs_uris"] {
+        if ticket.has(key) { fail conflict("linked work outside incident qualification") }
+    }
+    IncidentProjection {
+        ticket:ticket.require("id")?,policy:policy.require("id")?,hub:hub.require("id")?,
+        content:digest(encode_parts([ticket.ordered(),policy.ordered(),hub.ordered()]))
+    }
+}
+
+priv fn incident_job(data: Partition,row: Doc,ordinal: u64) -> DeliverySlot fails { Fault } {
+    if row.read<DeliveryStatus>("status")? != .Pending || row.read<u64>("attempt_count")? != 0 ||
+        row.read<u64>("version")? != 1 {
+        fail conflict("incident delivery already attempted")
+    }
+    require_record_capacity(.Delivery,row)?
+    active_delivery_slot(data,row,ordinal,.Work(.TroubleTicket))? ?? fail conflict("missing incident job")
+}
+
+priv fn incident_inventory(data: Partition) -> (IncidentProjection,Vec<DeliverySlot>) fails { Fault } {
+    let scope = incident_projection(data)?
+    let jobs: Vec<DeliverySlot> = []
+    let ordinal = 0u64
+    data.scan { kind,_,row =>
+        match kind {
+            "work_item" | "sla_policy" | "subscription" | "team" => {}
+            "timeline" => {
+                if row.text("work_item_id") != scope.ticket { fail conflict("unrelated timeline entry") }
+            }
+            "delivery" => {
+                let slot = incident_job(data,row,ordinal)?
+                if jobs.len() >= 2 || slot.subscription != scope.hub { fail conflict("unexpected incident job") }
+                let payload = parse(row.require("payload")?)?
+                let event = payload.child("event")
+                let seq = row.read<u64>("jetstream_seq")?
+                if seq == 0 || seq > data.journal.len() || data.journal[seq-1].hash != payload.text("eventId") ||
+                    data.journal[seq-1].change.collection != "work_item" || event.text("id") != scope.ticket ||
+                    event.num("version") != jobs.len()+1 ||
+                    !matches_recorded_change(row.require("tenant_id")?,data.journal[seq-1].change,event) {
+                    fail conflict("incident delivery differs from history")
+                }
+                jobs.push(slot)
+            }
+            _ => fail conflict("unsupported dependency in incident source")
+        }
+        ordinal += 1
+    }?
+    check_delivery_order(jobs,data.rows.len())?
+    if jobs.len() != data.get("work_item",scope.ticket)?.num("version") {
+        fail conflict("incomplete incident delivery inventory")
+    }
+    (scope,jobs)
+}
+
+priv fn verify_incident_jobs(data: Partition,p: RecordPosition,scope: IncidentProjection) fails { Fault } {
+    check_delivery_order(p.jobs,p.rows)?
+    if p.jobs.len() != data.get("work_item",scope.ticket)?.num("version") { fail conflict("missing incident job") }
+    for slot in p.jobs {
+        let row = data.get("delivery",slot.id)?
+        if slot.subscription != scope.hub || incident_job(data,row,slot.ordinal)? != slot {
+            fail conflict("stale incident job")
+        }
+    }
+}
+
+priv fn check_incident_layout(mut db: openmsp.postgres.Session)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let layout = openmsp.postgres.query(mut db,c"SELECT profile FROM work.incident_layout",[],1,1)?
+    if layout.len() != 1 || layout[0][0] != INCIDENT_SCHEMA { fail conflict("incompatible incident database") }
+}
+
+priv fn stage_incident_source(mut db: openmsp.postgres.Session,mut source: VerifiedSource)
+    -> TransferPlan needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    openmsp.postgres.start(mut db)?
+    openmsp.postgres.check_qualification(mut db,false)?
+    check_incident_layout(mut db)?
+    let plan = begin_transfer(mut db,source.secret,source.report,source.owners,.Incident)?
+    transfer_source(mut db,mut source,plan,.Incident)?
+    plan
+}
