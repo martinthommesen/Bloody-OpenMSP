@@ -12,6 +12,36 @@ Rehearse [one synthetic incident queue](../incident-queue.md) with an explicit `
 
 Each entry in `preview.held` gives the one-based data `row`, first `reason` and suggested `action`. It includes `source_id` only for an exact match in the manifest. Repeated IDs and incident numbers hold every copy. Use `row` in the current export to distinguish copies or locate a hold without an ID.
 
+## ReviewIncidentQueueImport
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Check the [synthetic export and content](../incident-queue.md#transfer-a-synthetic-queue) with the preview fields plus `content`. `review` includes current teams, accepted mappings, archived count, holds, exclusions, reconciliation, unmatched content and verified byte count. Only a reconciled selection returns a `selection_digest`. Neither a review nor a preview imports a ticket.
+
+## StageIncidentQueueImport
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Resubmit the complete reviewed input, its `queue_id`, `selection_digest` and `expected_version` (0 for a new queue). Each call stores the next `batch_size` incidents privately (1–16, default 16). Check `queue.stage.staged`, `ready` and `queue.version` before resuming. `restart: true` explicitly replaces pending content after a fresh review, never active work.
+
+## ConfirmIncidentQueueImport
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+After freezing the synthetic source, supply `source_frozen: true`, the complete reviewed input, `queue_id`, `selection_digest` and the ready queue's `expected_version`. The command rechecks the selection, team versions and stored content and publishes the complete batch or nothing. `queue.active` reports applied and repeated incidents, transferred totals, cutover position and actor. [Later exports](../incident-queue.md#apply-a-later-export-or-return-the-queue) use the same review, stage and confirm steps.
+
+## GetIncidentQueueImport
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Supply `tenant_id` and `queue_id` (`source/company/queue`). Read `queue.writer`, `version`, `checkpoint`, any pending `stage`, the `active` or `returned` transfer and `bindings`. Source history is read-only. Match `bindings[].source.files` to `attachment_ids` by position; use [ListAttachments](#listattachments) for authorized local files. Returned bindings are historical, not live file links. Pending bodies are never in the response.
+
+## RollbackIncidentQueueImport
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Supply `tenant_id`, `queue_id`, `expected_version`, the **active** `selection_digest` and `source_ready: true`. Only an unchanged cutover can return to the original service. Removes this queue's local tickets and file bytes, retains the read-only source record and records `returned_by` and `returned_at`. No external writer is contacted or changed.
+
 ## PreviewProblemLink
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
