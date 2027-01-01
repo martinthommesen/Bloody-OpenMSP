@@ -12,6 +12,8 @@ Read `GET /openapi/tmf/{code}.json` before integrating. `info.version` is the lo
 
 ## Two client decisions
 
+**Baseline for these two gaps:** [d3d49115](https://github.com/martinthommesen/Bloody-OpenMSP/commit/d3d49115345f4af1ac9e0ffd3c85b41388bcc806) plus the [test-only repair](https://github.com/martinthommesen/Bloody-OpenMSP/commit/9e009c794aa46db32e7600dc2dd4416ca70b19e6). The probes reopened disposable stores, used both patch media types and discarded the first successful response before retry. They measured the old behavior, not an integration of an unmerged protocol patch.
+
 | Decision | Published clause | OpenMSP rule and observed result | Limit |
 | --- | --- | --- | --- |
 | Can staff recover a lost edit? | TMF621 5.0.1 `patchTroubleTicket`, request body `TroubleTicket_MVO` and `200TroubleTicket_Patch`. The media types include merge and ordered JSON Patch. | `If-Match`, `Idempotency-Key`, the transaction and the queue are local. With one matching subscription registered **after** creation, changing `acknowledged` at `"1"` to `inProgress` committed revision **2**, one timeline entry, one edit receipt and **one** work event. On the baseline the identical retry with `"1"` returned **412**, not the saved reply. | [Issue 610](https://github.com/martinthommesen/Bloody-OpenMSP/issues/610) owns receipt recovery. Until verified on the integrated build, re-read and reconcile rather than issue a fresh edit. No transport failure or delivery to a receiver was simulated. |
@@ -51,6 +53,8 @@ These are comparison editions, not a latest-version inventory. The public direct
 The [event selector](../../tests/state/discovery.blood) checks work kind, excludes site-order and service-case work, separates both inventory layers and maps alarm and usage topics. [Hub tests](../../tests/tmf/subscriptions.blood) compare reads and queue entries; [worker policy](../worker.md#event-contract) governs delivery separately.
 
 ## Reproduce the local evidence
+
+**Run record:** [02964752](https://github.com/martinthommesen/Bloody-OpenMSP/commit/0296475270fc6b7f185f9f378eca793d98785069) plus the test-only repair above and two guide edits (tree `a07d38f6b137468915cc139d9a60874ccebd563f`). On Linux x86-64 with Blood 0.0.23 and verdict caching disabled, **84/84 API checks** below and **74/74 [journey checks](service-practices.md#repeat-the-journey-checks)** passed on the native engine, with no skips or refusals. The two baseline probes are separate. Inspection of the pinned public files confirmed their `info.version` and the 45 operation/schema names in the comparison column. The native checks run offline; they do not download those files.
 
 Use the [pinned toolchain and test instructions](../development.md#build-and-test) with synthetic fixtures. Run the following from the repository root. The [discovery check](../../tests/tmf/profile_routes.blood) requires one linked comparison row per advertised code, reference version and local path. Update the pins, clauses, results and exclusions with the profile; a passing link check does not read a remote schema.
 
