@@ -5,7 +5,12 @@ BEGIN;
 SELECT pg_catalog.format('CREATE TABLE work.incident_%s PARTITION OF work.records FOR VALUES WITH (MODULUS 16, REMAINDER %s)', n, n)
 FROM pg_catalog.generate_series(0, 15) n
 \gexec
-\if :{?openmsp_credit}
+\if :{?openmsp_business}
+ALTER POLICY revise_records ON work.records
+    USING (tenant = current_setting('openmsp.tenant', true) AND family IN ('position','site_grant','site_order','service_delivery','billing_adjustment','bill_delivery','subject'))
+    WITH CHECK (tenant = current_setting('openmsp.tenant', true) AND family IN ('position','site_grant','site_order','service_delivery','billing_adjustment','bill_delivery','subject'));
+\set profile 'business-qualification/1'
+\elif :{?openmsp_credit}
 ALTER POLICY revise_records ON work.records
     USING (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position','service_decision','asset'))
     WITH CHECK (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position','service_decision','asset'));

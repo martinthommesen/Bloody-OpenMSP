@@ -70,6 +70,10 @@ Use the [incident drill](record-incident.md) for a keyed resolution, independent
 
 The [credit comparison](record-credit.md) uses `credit`, `credit-16` or `credit-64` in place of the target argument. Each selection installs a new disposable layout. Run separately from the incident and alarm trials. It performs a restart, not a logical restore.
 
+## Reconcile an order and a closed bill
+
+Use `business`, `business-16` or `business-64` for the separate [business transaction comparison](record-business.md). This includes a provider catalog, four concurrent-write checks and an explicit refusal of mixed installations. It never starts a worker or contacts an accounting service.
+
 ## Check provider directory reads
 
 Use the separate [directory trial](record-directory.md) to check populated query plans, the exact settings size boundary, concurrent edits and restart. The `directory` argument selects a fresh disposable database and excludes alarms, paired timing and logical restore.

@@ -40,6 +40,12 @@ The [credit comparison](../verification/record-credit.md) adds a separate, opt-i
 
 Commit the current record, immutable event, both journal entries, append order, reply and next generation together. Observation and replay must not submit a missing command. Keep the incident and alarm layouts distinct. This is a bounded comparison with trusted synthetic inputs, not a general directory writer, settlement mechanism or migration route.
 
+## Separate access, service, order and billing changes
+
+The [business comparison](../verification/record-business.md) admits a small provider catalog and four groups of company records in a separate private layout. Bind each ordered selection and its content to the encrypted checkpoint. Read live authority with the command, check every resulting journal entry against the affected row, and reconstruct the selections on full readback. Enforce the combined record limit, not a separate allowance per group.
+
+Preserve a receipt without promising that it will always be visible. Recheck current access on retry. An ended grant must not restore access and a confirmed accounting transfer must not expose the old preparation action. An active incident hub in this same company or an enrolled sign-in policy in the directory still prevents importing this profile. Refuse the copy rather than omit a job or bypass policy.
+
 ## Protect records
 
 The [schema](../../adapters/database/postgres/schema.sql) separates records from ordered membership. The application role has no database ownership or schema creation rights. Row policies restrict queries to the transaction's selected scopes. The adapter supplies those scopes, so the policies cannot authenticate an end user or protect against an untrusted application role with arbitrary SQL access.

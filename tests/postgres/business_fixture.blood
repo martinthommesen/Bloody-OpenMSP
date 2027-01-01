@@ -1,0 +1,201 @@
+namespace openmsp
+
+priv struct BusinessFixture {
+    priv site: str
+    priv offer: Doc
+    priv plan: Doc
+    priv unit: Doc
+}
+
+priv struct BusinessCase {
+    priv who: Principal
+    priv op: Operation
+    priv q: Doc
+    priv reply: Doc
+    priv refusal: u64
+}
+
+priv fn business_owner() -> Principal { Principal { role:.Owner,tenant:"*",actor:"operator" } }
+
+priv fn business_seed(s: Server) -> BusinessFixture needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let catalog = cold_room_offer(s)?
+    let site = catalog.require("site_id")?
+    let offer = test_reviewed_offering(s,catalog)?.child("offering")
+    let approval = site_permission(finance_tx(),"manager","site_id",site,["VIEW","SUBSCRIPTIONS","APPROVE"])
+    let _ = test_owner(s,.GrantSiteAccess,finance_request(approval,"manager"))?
+    let rates = finance_request(sale_plan("maintenance","USD",2800),"maintenance")
+    let plan = test_reviewed_plan(s,rates)?.child("plan")
+    let q = goods_order(site,"P-42")?
+    review_stock_host(s,mut q)?
+    let unit = test_owner(s,.ImportAssetPurchase,finance_request(q,"receive"))?.items("assets")[0].clone()
+    for action in ["ASSIGN","INSTALL","ACTIVATE"] {
+        let move_unit = finance_request(movement_input(unit,action)?,action)
+        unit = test_owner(s,.TransitionAsset,move_unit)?.child("asset")
+    }
+    BusinessFixture { site,offer,plan,unit }
+}
+
+priv fn business_source(path: str,teams: u64) -> BusinessFixture
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let owner = business_owner()
+    let s = transport_fixture(path)?
+    let west = field("slug","west")
+    west.set("display_name","West")
+    let _ = run_command(path,STORE_TEST_KEY,owner,.CreateTenant,west)?
+    let other = site_input("","west")
+    other.set("tenant_id","west")
+    other.set("idempotency_key","west-site")
+    let _ = run_command(path,STORE_TEST_KEY,owner,.RegisterSite,other)?
+    let f = business_seed(s)?
+    for i in 0..teams {
+        let q = field("tenant_id","acme")
+        q.set("slug","extra-$i")
+        q.set("display_name","Unrelated team $i")
+        let _ = run_command(path,STORE_TEST_KEY,owner,.UpsertTeam,q)?
+    }
+    f
+}
+
+priv fn business_case(path: str,mut cases: Vec<BusinessCase>,op: Operation,input: Doc,
+    actor: Option<Principal> = .None,refusal: u64 = 0) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let who = actor ?? business_owner()
+    let q = input.clone()
+    if who.role == .Owner { q.set("tenant_id","acme") }
+    if op.route().writes() { q.set("idempotency_key","business-${cases.len()}") }
+    let _ = business_scope(who,op,q) catch { e => fail conflict("scope ${op.wire()}: ${e.message}") }
+    let expected = if refusal == 0 {
+        run_command(path,STORE_TEST_KEY,who,op,q) catch { e => fail conflict("reference ${op.wire()}: ${e.message}") }
+    } else {
+        let before = inspect_store(path,STORE_TEST_KEY,"")?
+        let denied = try run_command(path,STORE_TEST_KEY,who,op,q)
+        if !(denied is .Err(e) && e.status == refusal) || inspect_store(path,STORE_TEST_KEY,"")? != before {
+            fail conflict("unexpected reference outcome for ${op.wire()}")
+        }
+        Doc {}
+    }
+    cases.push(BusinessCase { who:who.clone(),op,q,reply:expected.clone(),refusal })
+    expected
+}
+
+priv fn business_access(path: str,mut cases: Vec<BusinessCase>,f: BusinessFixture)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let guest = site_principal("floor")
+    let site = field("site_id",f.site)
+    let _ = business_case(path,mut cases,.GetSite,site,.Some(guest.clone()),403)?
+    let rights = site_permission(finance_tx(),"floor","site_id",f.site,["VIEW","SUPPORT"])
+    let grant = business_case(path,mut cases,.GrantSiteAccess,rights)?.child("grant")
+    assert business_case(path,mut cases,.GetSite,site,.Some(guest.clone()))?.child("site").strings("rights").contains("SUPPORT")
+    let revoke = field("grant_id",grant.require("id")?)
+    revoke.number("expected_version",1)
+    revoke.set("reason","Shift ended")
+    let saved = business_case(path,mut cases,.RevokeSiteAccess,revoke)?.child("grant")
+    assert saved.num("version") == 2 && saved.has("revoked_at")
+    let _ = business_case(path,mut cases,.GetSite,site,.Some(guest),403)?
+    let _ = business_case(path,mut cases,.RevokeSiteAccess,revoke,.None,409)?
+}
+
+priv fn business_plant(path: str,mut cases: Vec<BusinessCase>,f: BusinessFixture)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let source = business_case(path,mut cases,.RegisterInventorySource,inventory_profile(f.site))?.child("source").require("id")?
+    let inventory = inventory_manifest(source,[inventory_position(f.unit)])
+    let _ = business_case(path,mut cases,.SetExpectedInventory,inventory)?
+    let _ = business_case(path,mut cases,.SetExpectedInventory,inventory,.None,409)?
+    let current = business_case(path,mut cases,.GetInventorySource,field("source_id",source))?
+    assert current.child("manifest").items("positions").len() == 1
+    let primary = map_input(f.site,"router")
+    map_asset(mut primary,f.unit)?
+    let one = business_case(path,mut cases,.RegisterServiceResource,primary)?.child("resource")
+    let two = business_case(path,mut cases,.RegisterServiceResource,map_input(f.site,"backup"))?.child("resource")
+    let access = map_input(f.site,"office")
+    map_links(mut access,[one.clone()],1)?
+    let node = business_case(path,mut cases,.RegisterServiceDelivery,access)?.child("delivery")
+    let edit = map_edit(node)?
+    map_links(mut edit,[one,two],1)?
+    let revised = business_case(path,mut cases,.UpdateServiceDelivery,edit)?.child("delivery")
+    assert revised.num("version") == 2 && revised.items("requirements")[0].strings("members").len() == 2
+    let _ = business_case(path,mut cases,.UpdateServiceDelivery,edit,.None,409)?
+    let query = field("site_id",f.site)
+    query.set("node_id",node.require("id")?)
+    let graph = business_case(path,mut cases,.GetServiceTopology,query)?.child("topology")
+    assert graph.child("links").fields.len() == 2
+    let service = evidence_node(RECORD_SERVICE,"CUSTOMER_FACING_SERVICE")
+    let resource = evidence_node(RECORD_RESOURCE,"RESOURCE")
+    let link = evidence_edge(service,"REALIZED_BY",resource)
+    let batch = field<Vec<Doc>>("assertions",[service,resource,link])
+    assert business_case(path,mut cases,.IngestAssertions,batch)?.num("accepted_count") == 3
+    let root = field("root_sid_uri",RECORD_SERVICE)
+    assert business_case(path,mut cases,.GetServiceSubgraph,root)?.items("edges").len() == 1
+}
+
+priv fn business_orders(path: str,mut cases: Vec<BusinessCase>,f: BusinessFixture)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let buyer = site_principal("client")
+    let manager = site_principal("manager")
+    let request = storefront_request(f.offer)?
+    request.put("values",field("storage",field("temperature","-18")))
+    let order = business_case(path,mut cases,.PlaceSiteOrder,request,.Some(buyer.clone()))?.child("order")
+    assert order.text("status") == "PENDING_APPROVAL" && !order.has("price")
+    let query = storefront_query(order)?
+    let review = business_case(path,mut cases,.GetSiteOrder,query,.Some(manager.clone()))?.child("order")
+    assert review.child("price").num("monthly_unit_minor") == 2300 && review.num("quantity") == 2
+    let vote = storefront_decision(review,true)?
+    let _ = business_case(path,mut cases,.DecideSiteOrder,vote,.Some(buyer),403)?
+    let result = business_case(path,mut cases,.DecideSiteOrder,vote,.Some(manager.clone()))?
+    assert result.child("order").text("status") == "APPROVED"
+    let _ = business_case(path,mut cases,.DecideSiteOrder,vote,.Some(manager),409)?
+    let work = business_case(path,mut cases,.GetSiteOrder,query)?.child("order").require("work_item_id")?
+    let upload = principal_upload(work,"MSP_INTERNAL","dispatch")
+    let id = business_case(path,mut cases,.UploadAttachment,upload)?.require("attachment_id")?
+    let request = field("attachment_id",id)
+    let link = business_case(path,mut cases,.CreateAttachmentDownloadUrl,request)?
+    let signed = principal_file_request(link.require("presigned_get_url")?)?
+    assert business_case(path,mut cases,.ReadAttachment,signed)?.text("data") == "YWJj"
+    let _ = business_case(path,mut cases,.CreateAttachmentDownloadUrl,request,.Some(site_principal("client")),404)?
+}
+
+priv fn business_charges(path: str,mut cases: Vec<BusinessCase>,f: BusinessFixture)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let order = subscription_order(f.site,f.plan,1,FEB_1,"private-order")
+    let sale = business_case(path,mut cases,.CreateSubscription,order)?.child("subscription")
+    let meter = metered_request(sale,FEB_1,3,"reading-42")
+    let _ = business_case(path,mut cases,.RecordSubscriptionCharge,meter)?
+    let credit = adjustment_input(sale,"CREDIT")
+    let proposal = business_case(path,mut cases,.ProposeBillingAdjustment,credit)?.child("adjustment")
+    let vote = adjustment_vote(proposal,"APPROVE")
+    let _ = business_case(path,mut cases,.DecideBillingAdjustment,vote,.None,403)?
+    let _ = business_case(path,mut cases,.DecideBillingAdjustment,vote,.Some(commerce_reviewer()))?
+    let quote = business_case(path,mut cases,.PreviewSiteBill,bill_period(f.site,"2026-02"))?.child("bill")
+    let bill = business_case(path,mut cases,.IssueSiteBill,bill_issuance(quote))?.child("bill")
+    assert bill.num("line_count") == 4 && bill.num("total_minor") == 2801
+    let pending = business_case(path,mut cases,.PrepareSiteBillDelivery,transfer_input(bill,0,"JSON"))?.child("delivery")
+    let confirm = transfer_outcome(pending,wall_seconds(),true,"posting-35")
+    let _ = business_case(path,mut cases,.ConfirmSiteBillDelivery,confirm,.Some(commerce_reviewer()))?
+    let _ = business_case(path,mut cases,.ConfirmSiteBillDelivery,confirm,.Some(commerce_reviewer()),409)?
+    let history = business_case(path,mut cases,.GetSiteBillDelivery,pending.only("site_id bill_id"))?
+    assert history.text("status") == "ACCEPTED" && history.items("history").len() == 2
+}
+
+priv fn business_cases(path: str,f: BusinessFixture) -> Vec<BusinessCase>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let cases: Vec<BusinessCase> = []
+    business_access(path,mut cases,f)?
+    business_plant(path,mut cases,f)?
+    business_orders(path,mut cases,f)?
+    business_charges(path,mut cases,f)?
+    cases
+}
+
+test "business references exercise independent purchases, inventory, access, service links and billing" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/business.db"
+        let f = business_source(path,0)?
+        std.sim.ClockCtrl.advance(7000000000)
+        let cases = business_cases(path,f)?
+        assert cases.len() == 39
+        let data = reopen_segment_fixture(path,.Complete)?
+        let index = business_selection(data)?
+        assert !index.plant.paths.is_empty() && !index.orders.paths.is_empty() && !index.charges.paths.is_empty()
+    }
+}
