@@ -19,6 +19,15 @@ TITLE = "Reception desk still offline"
 LATER = "Keep all copies. Reconcile the accepted edit, audit entries and receipt before choosing a writer."
 
 
+def save(path, ticket, checkpoint):
+    """Keep a private comparison point even if a later step does not return."""
+    with path.open("x") as handle:
+        json.dump({"incident": ticket, "snapshot_id": checkpoint}, handle)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def incomplete(source, expected):
     """Stop copying halfway into a new directory. Never shorten an existing file."""
     lab.need(lab.closed(source) == expected, lab.STORE)
@@ -95,6 +104,7 @@ def after_write(old, new, backup, image, before, keys, ticket):
     checkpoint = after["snapshot_id"]
     lab.need(lab.hex64(checkpoint) and checkpoint != before["snapshot_id"] and changed != image and
              after["receipts"] == before["receipts"] + 1, LATER)
+    save(db.parent.parent / "after.json", ticket, checkpoint)
     # A healthy earlier copy is still the wrong choice. Never retry the edit to find out.
     old.verify(backup, keys, before["snapshot_id"])
     rejected(old, backup, keys, checkpoint, "store does not match the expected snapshot")
@@ -139,6 +149,7 @@ def run(parent, old, new):
     before = old.store(live, keys, "verify-store")
     checkpoint = before["snapshot_id"]
     lab.need(lab.hex64(checkpoint), lab.STORE)
+    save(parent / "before.json", ticket, checkpoint)
     backup = lab.copy(live, "backup", image)
     old.verify(backup, keys, checkpoint)
     partial = incomplete(backup, image)
@@ -167,7 +178,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         run(args.parent, lab.Release(*args.old), lab.Release(*args.new))
-    except (lab.Stop, OSError, ValueError, LookupError, TypeError, HTTPException, subprocess.SubprocessError) as error:
-        print("Stopped. Preserve every copy and the original keys.", error if isinstance(error, lab.Stop) else
-              "Check both releases, permissions, listener and incident. Never initialize or replay.", file=sys.stderr)
+    except (lab.Stop, OSError, ValueError, LookupError, TypeError, HTTPException,
+            subprocess.SubprocessError, KeyboardInterrupt) as error:
+        print("Stopped. Preserve all copies, checkpoint records and original keys. Never initialize or replay.",
+              error if isinstance(error, lab.Stop) else "Check both releases, permissions, listener and incident.",
+              file=sys.stderr)
         sys.exit(1)

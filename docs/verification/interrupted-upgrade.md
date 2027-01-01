@@ -23,6 +23,8 @@ python3 -IB evidence/private-install/interrupt.py "$lab" \
 
 Require exit zero and one JSON report. Record both manifest pins, the incident UUID, revision, checkpoint and times for each decision. Preserve the temporary keys separately if the lab needs investigation. On any unexpected result, stop and keep all files and sidecars. Use a fresh directory for a new run.
 
+Before copying the original, the driver saves the ticket UUID and verified snapshot ID in `before.json` in the private lab directory. After a confirmed edit and inspection of the closed candidate, it saves that pair in `after.json`. These files are comparison points only. Missing, incomplete or conflicting records leave the outcome uncertain. Keep both builds stopped. Verify each preserved copy separately and reconcile its ticket, audit history and receipts before choosing a writer. A missing reply or missing `after.json` does not rule out a committed edit.
+
 ## Check each decision
 
 1. **The copy stopped early.** River submits `INC-1`. Ada edits it to revision 2. After restart, the last successful read starts the first clock. With the service stopped, the driver records a checkpoint and verifies a backup. It writes only the first half of that backup into a new directory. The candidate must refuse `verify-store --expect` with exit 1, empty stdout and status 409. The driver keeps the fragment and verifies a new copy of the intact backup with the original build. River's matching read ends `short_copy.read_gap_seconds`.
@@ -38,7 +40,7 @@ On 1 January 2027 two separate runs used the optimized [original build](https://
 
 | Run | Read gap after short copy | Accepted edit to read | Candidate preparation through read | Whole driver |
 | --- | --- | --- | --- | --- |
-| 1 | 5.288 s | 8.840 s | 10.835 s | 24.44 s |
-| 2 | 4.434 s | 9.818 s | 13.609 s | 28.52 s |
+| 1 | 5.277 s | 5.505 s | 8.099 s | 22.34 s |
+| 2 | 4.612 s | 3.919 s | 7.008 s | 26.84 s |
 
 Both rejected a 16,384-byte fragment and returned the original ticket at revision 2. Both rejected the earlier backup against the later checkpoint and recovered revision 3 with one additional receipt and audit head 3. Times cover automated work on a shared builder with a temporary memory-backed volume. They exclude container startup, operator decisions and durable disk latency.
