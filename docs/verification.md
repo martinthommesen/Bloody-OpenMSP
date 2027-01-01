@@ -40,6 +40,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Restored delivery queue](verification/recovery-direction.md) | Compare the restored checkpoint, a later edit and receipts with an independent destination ledger before authorizing a restart. |
 | [Verified source](verification/source.md) | Read a frozen snapshot in order and reject an incomplete transfer. |
 | [Store format rehearsal](verification/store-format.md) | Reconcile an incident, its service credit and pending notices across two different v25 layouts. Hold a return after a destination edit. |
+| [Single-server rehearsal](verification/private-install.md) | Check a private installation and compare an actual incident across restart, compatible upgrade and recovery. |
 | [PostgreSQL client](verification/postgres.md) | Check the peer identity and the outcome of a database transaction. |
 | [PostgreSQL preflight](verification/postgres-preflight.md) | Verify the local peer, restricted login and read-only transaction before loading a fixture. |
 | [Local commit outcome](verification/command-commit.md) | Check confirmed rollback, uncertain commit guidance, store initialization uncertainty, keyed replay, no-receipt reconciliation, edge 503 classification and workspace failure guidance on local stores. |
