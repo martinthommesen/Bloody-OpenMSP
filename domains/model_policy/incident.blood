@@ -41,38 +41,55 @@ priv fn report_author_key(row: Doc,id: str) -> str {
     encode_parts([row.text("author_kind"),row.text("author_pseudonym_id"),row.text("visibility"),id.clone()])
 }
 
+priv fn eligible_draft_comment(t: Tx,row: Doc,ticket: str,revision: u64) -> bool {
+    row.text("work_item_id") == ticket && row.text("tenant_id") == t.tenant && row.text("entry_type") == "comment" &&
+        (row.read<u64>("work_version") ?? 0) == revision && (try check_audience(t,row.text("visibility"))).is_ok()
+}
+
+priv fn draft_timeline_limit() -> Fault {
+    Fault { status:409,code:"evidence_limit_exceeded",message:"Review the incident timeline manually." }
+}
+
 priv fn draft_evidence(t: Tx,q: Doc,grant: LocalModelGrant) -> IncidentDraftEvidence fails { Fault } {
     let work = draft_incident(t,q,grant)?
     if work.read<WorkStatus>("lifecycle_state")?.terminal() { fail conflict("The incident has ended.") }
     let ticket = work.require("id")?
     let revision = work.read<u64>("version")?
     let evidence = IncidentDraftEvidence { work }
-    let withdrawn = Set.new<str>()
+    let active = Set.new<str>()
     let candidates: Vec<(str,DraftObservation)> = []
     t.data.scan { kind,id,row =>
-        if kind != "timeline" || row.text("work_item_id") != ticket || row.text("tenant_id") != t.tenant ||
-            row.text("entry_type") != "comment" || row.text("id") != id || (row.read<u64>("work_version") ?? 0) != revision ||
-            (try check_audience(t,row.text("visibility"))).is_err() || !current_draft_source(t,row)? { return }
+        if kind != "timeline" || row.text("id") != id || !eligible_draft_comment(t,row,ticket,revision) { return }
         let body = row.text("body_tokenized_md")
-        if body.len() > 80 { return }
-        if (try body.strip_prefix("Withdraw recovery check: ")).ok() is .Some(target) {
-            let _ = withdrawn.insert(report_author_key(row,target))
-        } else {
-            let report: RecoveryReport = if body == "Recovery check v$revision: available" { .Available }
-                else if body == "Recovery check v$revision: unavailable" { .Unavailable }
-                else { return }
-            let source = DraftObservation {
-                timeline_id:id.to_owned(),version:row.read<u64>("version")?,created_at:row.require("created_at")?,
-                visibility:row.require("visibility")?,report
-            }
-            candidates.push((report_author_key(row,id),source))
+        let report: RecoveryReport = if body == "Recovery check v$revision: available" { .Available }
+            else if body == "Recovery check v$revision: unavailable" { .Unavailable }
+            else { return }
+        if !current_draft_source(t,row)? { return }
+        if candidates.len() == 64 { fail draft_timeline_limit() }
+        let source = DraftObservation {
+            timeline_id:id.to_owned(),version:row.read<u64>("version")?,created_at:row.require("created_at")?,
+            visibility:row.require("visibility")?,report
         }
-        if candidates.len()+withdrawn.len() > 64 {
-            fail Fault { status:409,code:"evidence_limit_exceeded",message:"Review the incident timeline manually." }
-        }
+        let key = report_author_key(row,id)
+        let _ = active.insert(key.clone())
+        candidates.push((key,source))
     }?
+    // A restored projection may visit a withdrawal before its report. Match
+    // committed withdrawals against the bounded set of current sources.
+    let source_count = candidates.len()
+    if source_count > 0 {
+        t.data.scan { kind,id,row =>
+            if kind != "timeline" || row.text("id") != id || !eligible_draft_comment(t,row,ticket,revision) { return }
+            let body = row.text("body_tokenized_md")
+            if body.len() > 80 { return }
+            let target = body.strip_prefix("Withdraw recovery check: ") ?? return
+            if !active.remove(report_author_key(row,target)) { return }
+            source_count += 1
+            if source_count > 64 { fail draft_timeline_limit() }
+        }?
+    }
     for (key,source) in move candidates {
-        if !withdrawn.contains(key) { evidence.observations.push(move source) }
+        if active.contains(key) { evidence.observations.push(move source) }
     }
     if evidence.observations.len()+1 > grant.profile.max_citations {
         fail Fault { status:409,code:"evidence_limit_exceeded",message:"Too many current reports to cite together. Review the timeline manually." }
