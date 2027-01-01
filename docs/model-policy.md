@@ -10,6 +10,29 @@ model or remote peer is qualified. Any future remote integration would need
 separate approval and verified post-quantum transport, including peer identity
 and refusal of downgrade. There is no such route or configuration switch here.
 
+## Check every reader before opting in
+
+**Use one matching build for every reader, writer, worker and recovery tool
+before choosing a new evidence type.** Keep that build with its backups.
+The database label is still v25; the allowed evidence names are a closed list
+in the executable. An older build may open the store but fail even on ordinary
+knowledge questions. Previewing is safe; saving the selection changes the
+company's persisted settings.
+
+On disposable copies, the earlier `b1a30c3f` binary could read an article-only
+policy and answer a question. With `["runbook","incident_recovery"]` enabled,
+both `GetLocalModelPolicy` and `AskLocalKnowledgeQuestion` returned 400
+`invalid settings` without changing the copy. Disabling stops questions but
+**retains** the selected types. It is not a downgrade or a migration.
+
+If a reader fails, stop mismatched processes and use the matching build to
+inspect the policy. With that build, an administrator can preview and approve a
+new article-only selection if appropriate. The earlier binary could then read
+the policy and answer on a **copy**. This does not establish that earlier
+software can safely resume the entire store: old receipts, history and other
+records remain. Follow the [store recovery checks](store-recovery.md) on an
+isolated copy with the matching key and executable. Never reset the original.
+
 ## Review, activate and stop
 
 Use the [command interface](commands.md) with synthetic data on a fresh

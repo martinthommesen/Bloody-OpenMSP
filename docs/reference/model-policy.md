@@ -30,7 +30,7 @@ Send `question` (1–1,024 UTF-8 bytes, not blank). Returns `status: simulated`,
 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
-Supply `work_item_id` (ID or display key) for a public, active incident. The [offline exercise](../incident-drafts.md) uses `incident_recovery` and the same lifetime ceiling. Success returns `status: simulated`, `staff_brief`, `customer_draft`, `review_token`, `usage_id`, `units: 1` and model and policy versions. Only accounting persists; an exact retry returns `already_charged` without the text or token. Too many reports to cite together return 409 `evidence_limit_exceeded` without charging. No ticket change or dispatch is available.
+Supply `work_item_id` (ID or display key) for a public, active incident. The [offline exercise](../incident-drafts.md) uses `incident_recovery` and the same lifetime ceiling. Success returns `status: simulated`, `staff_brief`, `customer_draft`, `review_token`, `usage_id`, `units: 1` and model and policy versions. Only accounting persists; an exact retry returns `already_charged` without the text or token, including after resolution or closure if the reader, policy and public ticket are still eligible. A fresh key or review on an ended incident cannot return text. Too many reports to cite together return 409 `evidence_limit_exceeded` without charging. No ticket change or dispatch is available.
 
 ## ReviewIncidentReply
 

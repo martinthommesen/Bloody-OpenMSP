@@ -4,6 +4,7 @@ Use [Investigate incident](analysis.md) as usual. If the company separately enab
 `incident_recovery`, an operations responder can also ask for a staff brief and
 an editable customer reply. This is a **deterministic offline simulation** on
 synthetic tickets, not inference. It makes no network requests and runs no checks.
+Before opting in, [check every reader and recovery build](model-policy.md#check-every-reader-before-opting-in).
 
 **Keep the whole result with staff.** Read `staff_brief.findings.work` and the
 `observations` beside it. Each finding identifies either the ticket and revision
@@ -25,7 +26,11 @@ Select one active `PUBLIC_REQUESTER` trouble ticket, not a service case or a sit
 order. The fixture recognizes just two complete timeline comment bodies for
 ticket revision 1: `Recovery check v1: available` and
 `Recovery check v1: unavailable`. Substitute the exact current revision for `1`.
-These are **reports**, not trusted telemetry. Public, tenant and provider notes
+The server also records the incident's `work_version` when the comment is
+posted. Both versions must match the current ticket. A comment naming a future
+revision, an unstamped comment or a check from before a reopen cannot qualify,
+even when the timestamps coincide. These are **reports**, not trusted telemetry.
+Public, tenant and provider notes
 must pass the current audience check. A note on another ticket, an old revision,
 a ticket title, a description, other prose and attachments are not inputs. No
 article scope is required or used.
@@ -81,7 +86,9 @@ jq -r .customer_draft.body_md <<<"$edited"
 ```
 
 The [draft command](reference/model-policy.md#draftincidentreply) consumes one
-unit in the policy's writer transaction. Retries recover only accounting.
+unit in the policy's writer transaction. With current permission, policy and
+public visibility, an exact retry recovers only accounting, even after
+resolution or closure. A closed or resolved ticket never yields new text.
 [Review](reference/model-policy.md#reviewincidentreply) rechecks this paid draft
 without another debit, even if that was the last unit. Change `follow_up` to
 `affected_tasks` or `current_status` for a different question. For free edits
