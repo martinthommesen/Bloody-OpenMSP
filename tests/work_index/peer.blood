@@ -1,0 +1,85 @@
+namespace openmsp
+
+priv layer WorkIndexSlot(cell: std.sync.Mutex<str>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Put,WORK_INDEX_SLOT,1)?
+        b.add(.Get,WORK_INDEX_SLOT,2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id == 2 {
+            let current = std.sync.Mutex.with<str,str>(cell,|mut saved: str| { saved.clone() })
+            if current.is_empty() { return http.Response.status(404) }
+            return http.Response.ok(current)
+        }
+        let text = std.text.from_utf8_slice(req.body_bytes()) ?? return http.Response.status(400)
+        if req.route_id != 1 || text.len() > WORK_INDEX_BYTES { return http.Response.status(400) }
+        let box = std.json.decode<Envelope>(text) ?? return http.Response.status(400)
+        if box.format != RECORD_FORMAT || std.json.encode(box) != text { return http.Response.status(400) }
+        let status = std.sync.Mutex.with<str,u16>(cell,|mut saved: str| {
+            if saved == text { return 204 }
+            if !saved.is_empty() { return 429 }
+            saved = text.clone()
+            503
+        })
+        http.Response.status(status)
+    }
+}
+
+priv fn index_round_trip(s: Server,who: Principal,peer: openmsp.transport.Endpoint,first: str,other: str)
+    -> bool needs { openmsp.transport.NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random } fails { Fault } {
+    if publish_work_index(peer,"not an index") != .Refused { return false }
+    if !fetch_work_index(peer).is_empty() { return false }
+    if publish_work_index(peer,first) != .Unknown { return false }
+    let original = fetch_work_index(peer)
+    if original != first || !work_index_matches(s,who,original,true,"original",1)? { return false }
+    if publish_work_index(peer,first) != .Accepted || publish_work_index(peer,other) != .Full { return false }
+    let _ = test_owner(s,.UpdateWorkItem,work_index_change("INC-1","title","Replacement"))?
+    let stale = fetch_work_index(peer)
+    stale == first && work_index_matches(s,who,stale,false,"replacement",1)?
+}
+
+priv fn serve_index_slot(dir: str,listener: std.os.Fd,cell: std.sync.Mutex<str>,s: Server,who: Principal,
+    peer: openmsp.transport.Endpoint,sealed: str,other: str)
+    -> bool needs { std.tasks.Tasks,openmsp.transport.NativeTls,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random } {
+    provide { WorkIndexSlot(cell) } {
+        scope {
+            let task = fork { index_round_trip(s,who,peer,sealed,other) ?? false }
+            let received = (try openmsp.transport.accept_for_test(dir,listener,6)).is_ok()
+            match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+                .Ok(value) => value && received
+                .Err { .. } => false
+            }
+        }
+    }
+}
+
+test "a loopback TLS index peer recovers an uncertain publication without overwriting a full slot" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host,openmsp.transport.NativeTls } {
+        let dir = std.r#test.TempDir.with_prefix("work-index-peer")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("tickets.db")?)?
+        let _ = test_owner(s,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Original"}"#)?)?
+        let who = Principal { actor:"staff",role:.Client,tenant:"acme" }
+        let sealed = rebuild_work_index(s.path,s.secret,who,"acme")?
+        let other = rebuild_work_index(s.path,s.secret,who,"acme")?
+        assert other != sealed && !sealed.contains("Original") && !sealed.contains("INC-1")
+        let peer = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let client = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+            let cell = std.sync.Mutex.new<str>("")
+            defer { let _ = std.sync.Mutex.into_inner(move cell) }
+            assert serve_index_slot(dir.path(),listener,cell,s,who,client,sealed,other)
+            client
+        }
+        let before = inspect_store(s.path,s.secret,"")?
+        let missing = fetch_work_index(peer)
+        assert missing.is_empty() && work_index_matches(s,who,missing,false,"replacement",1)?
+        let local = rebuild_work_index(s.path,s.secret,who,"acme")?
+        assert work_index_matches(s,who,local,true,"replacement",1)?
+        let foreign = peer.clone()
+        foreign.address = "192.0.2.1:443"
+        assert !work_index_peer(foreign)
+        assert inspect_store(s.path,s.secret,"")? == before
+    }
+}
