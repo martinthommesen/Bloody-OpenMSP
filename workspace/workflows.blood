@@ -1,0 +1,166 @@
+namespace openmsp
+
+priv const WORKFLOW_INPUTS: str = "mode steps key title description major_version minor_version owner_tenant_id source_ref status field field_type equals approver_team deadline_seconds operation recovery_instruction on_false on_refused on_timeout on_recovered check_title approve_title fulfill_title recover_title close_title decline_title example"
+
+priv fn workflow_home(c: ViewContext) -> str {
+    app_param(address(.Catalog,c.tenant),"tab","workflows")
+}
+
+priv fn new_workflow() -> Doc fails { Fault } {
+    parse(r#"{
+        "mode":"diagram","steps":"6","key":"access.trial","title":"Trial access",
+        "source_ref":"operations/catalog","major_version":"1","minor_version":"0","status":"DRAFT",
+        "check_title":"Check eligibility","field":"environment","field_type":"string","equals":"production",
+        "approve_title":"Independent approval","approver_team":"service-managers","deadline_seconds":"3600",
+        "fulfill_title":"Record access","operation":"recordInventoryWorkflow",
+        "recover_title":"Recover the request","recovery_instruction":"Verify no access was granted and notify the requester.",
+        "close_title":"Complete the request","decline_title":"Close without access",
+        "on_false":"decline","on_refused":"decline","on_timeout":"recover","on_recovered":"decline",
+        "example":"production"
+    }"#)?
+}
+
+priv fn workflow_draft(exported: Doc) -> Doc fails { Fault } {
+    let m = exported.child("manifest")
+    let graph = m.read<Doc>("workflow_graph")?
+    let form = m.only("key title description status owner_tenant_id")
+    form.set("mode","diagram")
+    form.set("steps","${graph.items("steps").len()}")
+    form.set("major_version","${m.num("major_version")}")
+    form.set("minor_version","${m.num("minor_version")}")
+    form.set("source_ref",param(exported.child("source"),"source_ref","operations/catalog"))
+    for step in graph.items("steps") {
+        form.set("${step.text("id")}_title",step.text("title"))
+        form.merge(step,"field approver_team operation recovery_instruction on_false on_refused on_timeout on_recovered")
+        if step.has("deadline_seconds") { form.set("deadline_seconds","${step.num("deadline_seconds")}") }
+        if step.has("equals") {
+            let value = step.value("equals")
+            form.set("equals",value.as_str() ?? value.encode())
+        }
+    }
+    form.set("example",form.text("equals"))
+    form.set("field_type",m.child("schema").child("properties").child(form.text("field")).text("type"))
+    form
+}
+
+priv fn workflow_value(form: Doc,schema: Doc,name: str) -> Doc fails { Fault } {
+    let values = Map.new<str,str>()
+    values.insert(form.text("field"),form.read<str>(name)?)
+    catalog_input(schema,values,.Explicit) catch {
+        problem => fail invalid("Step check: $name must match the field type. ${problem.message}")
+    }
+}
+
+priv fn workflow_request(c: ViewContext) -> Doc fails { Fault } {
+    let form = c.query
+    let count = form.text("steps")
+    if !among(count,"5 6") { fail invalid("Step 7: use five or six steps") }
+    let m = form.only("key title description owner_tenant_id status")
+    if !m.text("owner_tenant_id").is_empty() && m.text("owner_tenant_id") != c.tenant { fail denied() }
+    if !among(m.text("status"),"DRAFT PUBLISHED DEPRECATED") { fail invalid("Choose a workflow status.") }
+    m.set("kind","RUNBOOK_WORKFLOW")
+    m.set("max_autonomy_tier","DISABLED")
+    for name in ["major_version","minor_version"] {
+        m.number(name,std.num.parse_u64(form.text(name)) ?? fail invalid("Enter a whole number for $name."))
+    }
+    let key = form.text("field")
+    if !valid_slug(key) { fail invalid("Step check: use a lowercase field name with letters, digits or hyphens.") }
+    let schema = workflow_schema(key,form.text("field_type"))
+    m.put("schema",schema)
+    let nodes: Vec<Doc> = []
+    for node in service_nodes() {
+        if node.id == "decline" && count == "5" { break }
+        let step = field("id",node.id)
+        step.set("kind",node.kind)
+        step.set("title",form.text("${node.id}_title"))
+        match node.id {
+            "check" => {
+                step.set("field",key)
+                step.put("equals",workflow_value(form,schema,"equals")?.value(key))
+                step.set("on_true","approve")
+                step.merge(form,"on_false")
+            }
+            "approve" => {
+                step.merge(form,"approver_team on_refused on_timeout")
+                step.toggle("independent",true)
+                let seconds = std.num.parse_u64(form.text("deadline_seconds")) ?? fail invalid("Step approve: enter a whole number of seconds.")
+                step.number("deadline_seconds",seconds)
+                step.set("on_approved","fulfill")
+            }
+            "fulfill" => {
+                step.merge(form,"operation")
+                step.set("on_fulfilled","close")
+                step.set("on_failed","recover")
+            }
+            "recover" => step.merge(form,"recovery_instruction on_recovered")
+            _ => {}
+        }
+        nodes.push(step)
+    }
+    let graph = field("version",1u64)
+    graph.set("entry","check")
+    graph.put("steps",nodes)
+    m.put("workflow_graph",graph)
+    let request = field("manifest",m)
+    request.set("source_ref",form.text("source_ref"))
+    request
+}
+
+priv fn workflow_action(c: ViewContext) -> http.Response needs { WorkspaceQueries,ReviewSeals,FormActions } fails { Fault } {
+    let action = c.query.text("action")
+    let form = c.query.only(WORKFLOW_INPUTS)
+    if action != "workflow_commit" {
+        declared_members(c.query,"$WORKFLOW_INPUTS tenant csrf action action_key review proof confirm")?
+        if action == "workflow_view" {
+            form.set("mode",if form.text("mode") == "diagram" { "structured" } else { "diagram" })
+            return workspace_document(c,workflow_editor(c,form))
+        }
+        if action == "workflow_resize" {
+            if form.text("steps") == "6" {
+                form.set("steps","5")
+                for key in ["on_false","on_refused","on_timeout","on_recovered"] {
+                    if form.text(key) == "decline" { form.set(key,"close") }
+                }
+                form.remove("decline_title")
+            } else if form.text("steps") == "5" {
+                form.set("steps","6")
+                form.set("decline_title","Close without access")
+                form.set("on_refused","decline")
+            } else { fail invalid("Step 7: use five or six steps") }
+            return workspace_document(c,workflow_editor(c,form))
+        }
+        if action != "workflow_review" { fail invalid("Unknown workflow action.") }
+    }
+    let q = workflow_request(c)?
+    if action == "workflow_commit" {
+        let guard = reviewed_form(c,.ServiceWorkflow,action,WORKFLOW_INPUTS,true)?
+        if guard.text("form_digest") != digest(form.ordered()) { fail conflict("Workflow edited. Review and test the new revision.") }
+        q.set("expected_plan_digest",guard.require("plan_digest")?)
+        let saved = FormActions.commit(.PublishBlueprintRelease,q)?
+        return redirect(app_param(workflow_home(c),"id",saved.child("blueprint").require("id")?))
+    }
+    let plan = WorkspaceQueries.get(c.tenant,.PlanBlueprintRelease,q)?
+    let manifest = plan.child("manifest")
+    let example = workflow_value(form,manifest.child("schema"),"example")?
+    let samples: Vec<Doc> = []
+    let trial = field("manifest",manifest)
+    trial.put("example",example)
+    trial.set("expected_manifest_sha256",plan.require("manifest_sha256")?)
+    for scenario in ServiceExample.values() {
+        trial.put("scenario",scenario)
+        samples.push(WorkspaceQueries.get(c.tenant,.SimulateBlueprintWorkflow,trial)?)
+    }
+    let review = workflow_review(c,form,plan,samples)
+    workspace_document(c,workflow_editor(c,form,"",review))
+}
+
+priv fn workflow_submit(c: ViewContext) -> http.Response needs { WorkspaceQueries,ReviewSeals,FormActions } fails { Fault } {
+    if c.person.role != .Owner { fail denied() }
+    workflow_action(c) catch {
+        problem => {
+            if problem.status != 400 && problem.status != 409 { fail problem }
+            let page = workflow_editor(c,c.query.only(WORKFLOW_INPUTS),problem.message)
+            workspace_document(c,page,problem.status.to_u16())
+        }
+    }
+}

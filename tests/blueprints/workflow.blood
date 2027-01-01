@@ -1,0 +1,161 @@
+namespace openmsp
+
+priv fn workflow_from_editor(form: Doc) -> Doc fails { Fault } {
+    let c = form_context(catalog_provider().who,"acme",.Submit)
+    c.query = form.clone()
+    workflow_request(c)?
+}
+
+priv fn workflow_trial(revision: Doc,scenario: ServiceExample,matches: bool = true) -> Doc {
+    let q = revision.only("manifest")
+    q.set("expected_manifest_sha256",revision.text("manifest_sha256"))
+    q.put("scenario",scenario)
+    q.put("example",field("environment",if matches { "production" } else { "test" }))
+    q
+}
+
+priv fn workflow_path(result: Doc) -> str {
+    let path = ""
+    for step in result.items("steps") { path.push(" ${step.text("id")}") }
+    path.trim()
+}
+
+test "the diagram, structured form and shipped JSON share one reviewed six-step revision and four offline traces" {
+    provide { std.sys.Host } {
+        let t = catalog_provider()
+        let fixture = parse(std.sys.Fs.read_text("catalog/access.trial.json")?)?
+        let form = new_workflow()?
+        let visual = workflow_from_editor(form)?
+        assert fixture.ordered() == visual.ordered()
+        let plan = commit_test(mut t,.PlanBlueprintRelease,fixture)?
+        let saved = reviewed_release(mut t,fixture.child("manifest"),fixture.text("source_ref"))?
+        let key = fixture.child("manifest").only("key major_version minor_version")
+        let exported = commit_test(mut t,.ExportBlueprintManifest,key)?
+        assert exported.text("manifest_sha256") == saved.text("manifest_sha256")
+        assert exported.child("manifest").ordered() == plan.child("manifest").ordered()
+        let reopened = workflow_draft(exported)?
+        reopened.set("mode","structured")
+        let structured = commit_test(mut t,.ValidateBlueprintManifest,workflow_from_editor(reopened)?)?
+        assert structured.child("manifest").ordered() == plan.child("manifest").ordered()
+        let before = std.json.encode(t.data)
+        for sample in ServiceExample.values() {
+            let original = commit_test(mut t,.SimulateBlueprintWorkflow,workflow_trial(plan,sample))?
+            let result = commit_test(mut t,.SimulateBlueprintWorkflow,workflow_trial(structured,sample))?
+            assert result.ordered() == original.ordered() && !result.read<bool>("live_effects")?
+        }
+        assert before == std.json.encode(t.data)
+        let stale = workflow_trial(structured,.Approved)
+        stale.set("expected_manifest_sha256","outdated")
+        assert refused_command(mut t,.SimulateBlueprintWorkflow,stale,409)
+        let invalid = workflow_trial(structured,.Approved)
+        invalid.put("example",field("environment",true))
+        assert refused_command(mut t,.SimulateBlueprintWorkflow,invalid,400)
+        let outside = trial_tx()
+        assert refused_command(mut outside,.SimulateBlueprintWorkflow,workflow_trial(structured,.Approved),403)
+    }
+}
+
+priv fn workflow_guard(mut t: Tx,manifest: Doc,expected: str) -> Doc fails { Fault } {
+    let request = release_request(manifest)
+    let plan = commit_test(mut t,.PlanBlueprintRelease,request)?
+    if plan.text("action") != expected || plan.flag("can_publish") != (expected == "REVISE_DRAFT") {
+        fail invalid("unexpected workflow decision ${plan.text("action")}")
+    }
+    request.set("expected_plan_digest",plan.require("plan_digest")?)
+    request
+}
+
+test "only a second owner can publish an unchanged saved workflow and any changed plan leaves the catalog untouched" {
+    let t = catalog_provider()
+    let form = new_workflow()?
+    let draft = workflow_from_editor(form)?.child("manifest")
+    let target = draft.clone()
+    target.set("status","PUBLISHED")
+    let early = workflow_guard(mut t,target,"SAVE_DRAFT_FIRST")?
+    assert refused_command(mut t,.PublishBlueprintRelease,early,409)
+    let _ = reviewed_release(mut t,draft)?
+    let own = workflow_guard(mut t,target,"INDEPENDENT_REVIEW")?
+    assert refused_command(mut t,.PublishBlueprintRelease,own,409)
+    t.who.actor = "reviewer"
+    let older = workflow_guard(mut t,target,"REVISE_DRAFT")?
+    t.who.actor = "another"
+    assert refused_command(mut t,.PublishBlueprintRelease,older,409)
+    form.set("approver_team","operations")
+    let next = workflow_from_editor(form)?.child("manifest")
+    let changed = next.clone()
+    changed.set("status","PUBLISHED")
+    let skipped = workflow_guard(mut t,changed,"SAVE_DRAFT_FIRST")?
+    assert refused_command(mut t,.PublishBlueprintRelease,skipped,409)
+    t.who.actor = "catalog"
+    let _ = reviewed_release(mut t,next)?
+    t.who.actor = "reviewer"
+    assert refused_command(mut t,.PublishBlueprintRelease,older,409)
+    let publish = workflow_guard(mut t,changed,"REVISE_DRAFT")?
+    let wrong_source = publish.clone()
+    wrong_source.set("source_ref","different/team")
+    assert refused_command(mut t,.PublishBlueprintRelease,wrong_source,409)
+    publish.set("idempotency_key","publish-approved")
+    let saved = commit_test(mut t,.PublishBlueprintRelease,publish)?
+    let before = std.json.encode(t.data)
+    assert commit_test(mut t,.PublishBlueprintRelease,publish)?.ordered() == saved.ordered()
+    let exported = commit_test(mut t,.ExportBlueprintManifest,changed.only("key"))?
+    assert exported.child("manifest").text("status") == "PUBLISHED"
+    assert exported.child("manifest").child("workflow_graph").ordered() == changed.child("workflow_graph").ordered()
+    let trace = commit_test(mut t,.SimulateBlueprintWorkflow,workflow_trial(exported,.Approved))?
+    assert trace.text("outcome") == "FULFILLED" && workflow_path(trace) == "check approve fulfill close"
+    assert before == std.json.encode(t.data)
+    let reader = trial_tx()
+    reader.directory = t.data.clone()
+    reader.directory.rows.insert("tenant/acme",field("status","ACTIVE"))
+    assert commit_test(mut reader,.ResolveEffectiveCatalog,Doc {})?.items("effective_catalog_specs").is_empty()
+    let line = request_line("access.trial","trial")
+    line.set("service_characteristics_json",trace.child("example").ordered())
+    let q = order_request([line.clone()])
+    let tenant = std.json.encode(reader.data)
+    assert (try commit_test(mut reader,.CreateWorkItem,q)).is_err()
+    assert tenant == std.json.encode(reader.data)
+    let spec = draft.only("schema title")
+    spec.set("key","access.inventory")
+    spec.set("fulfillment_workflow_name","recordInventoryWorkflow")
+    let _ = reviewed_release(mut t,spec)?
+    reader.directory = t.data
+    reader.directory.rows.insert("tenant/acme",field("status","ACTIVE"))
+    line.set("blueprint_id",spec.text("key"))
+    let allowed = commit_test(mut reader,.CreateWorkItem,order_request([line]))?.child("work_item")
+    let id = allowed.require("id")?
+    assert reserve_next(mut reader,id)?.text("action") == "progress"
+    assert work_by_ref(reader,id)?.text("lifecycle_state") == "COMPLETED"
+    assert reader.all("order_step").len() == 1 && reader.all("node").len() == 1
+}
+
+test "typed workflow predicates compare exact scalar values and reject live bindings or graph removal" {
+    let t = catalog_provider()
+    let form = new_workflow()?
+    for kind in ["integer","boolean","number"] {
+        form.set("field_type",kind)
+        form.set("equals",if kind == "boolean" { "true" } else { "9007199254740993" })
+        let revision = commit_test(mut t,.ValidateBlueprintManifest,workflow_from_editor(form)?)?
+        let q = workflow_trial(revision,.Approved)
+        q.put("example",workflow_value(form,revision.child("manifest").child("schema"),"equals")?)
+        assert commit_test(mut t,.SimulateBlueprintWorkflow,q)?.text("outcome") == "FULFILLED"
+        form.set("equals",if kind == "boolean" { "false" } else { "9007199254740992" })
+        q.put("example",workflow_value(form,revision.child("manifest").child("schema"),"equals")?)
+        assert commit_test(mut t,.SimulateBlueprintWorkflow,q)?.text("outcome") == "NOT_ELIGIBLE"
+    }
+    let draft = workflow_from_editor(form)?.child("manifest")
+    for key in ["kind","max_autonomy_tier","fulfillment_workflow_name"] {
+        let m = draft.clone()
+        m.set(key,if key == "kind" { "CATALOG_SPEC" } else if key == "max_autonomy_tier" { "TIER_0_OBSERVE" } else { "recordInventoryWorkflow" })
+        assert refused_command(mut t,.ValidateBlueprintManifest,field("manifest",m),400)
+    }
+    let saved = reviewed_release(mut t,draft)?
+    let _ = commit_test(mut t,.ReleaseBlueprintSource,field("expected_source",saved.child("source")))?
+    let direct = item_spec(draft.child("schema").ordered())
+    direct.set("key",draft.text("key"))
+    assert refused_command(mut t,.ApplyBlueprint,direct,409)
+    draft.remove("workflow_graph")
+    let stripped = workflow_guard(mut t,draft,"IMMUTABLE")?
+    assert refused_command(mut t,.PublishBlueprintRelease,stripped,409)
+    draft.put("workflow_graph",std.json.Value.Null)
+    assert refused_command(mut t,.ValidateBlueprintManifest,field("manifest",draft),400)
+}
