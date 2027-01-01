@@ -22,6 +22,8 @@ After a write reaches `COMMIT`, only a successful rollback on a usable connectio
 
 The [request handler](../workspace/http.blood) binds browser sessions to [WorkspaceQueries](../workspace/commands.blood) and [ReviewSeals](../workspace/form_review.blood) to the server key. Queries include a company and refuse writes before opening the store. Only the [screen handler](../workspace/http/screens.blood) for a submission or attachment change provides `FormActions`. The [command layer](../workspace/commands.blood) rechecks company, action key and current permissions, including across [companies](workspace.md#compare-two-companies). Shared-article withdrawal goes to the provider.
 
+[Company sign-in](adr/0008-company-sign-in.md) keeps provider evidence in the session, separate from the operator's identity and directory membership. Each command checks the current grant before looking up a saved reply.
+
 ## Module boundaries
 
 When an event exceeds the webhook size limit, the command must fail before the ticket commits. Both the [queue](../domains/deliveries/queue.blood) and [sender](../transport/socket.blood) need the limit. Keeping it in [transport policy](../transport/policy/payload.blood) lets the queue validate without depending on sockets.
