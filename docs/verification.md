@@ -36,6 +36,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | When changing | Start with |
 | --- | --- |
 | [Commands, access and encrypted storage](verification/core.md) | Follow a change from role checks to the restored journal. |
+| [Service report questions](service-reports.md#verify-the-answers) | Reconcile totals, change finance access and recheck a selected delivery through the CLI and RPC. |
 | [Attachment evidence](verification/attachment-evidence.md) | Check stored bytes, private uploader principal bindings, public projection and declarations on download, confirmation and recovery. |
 | [Restored delivery queue](verification/recovery-direction.md) | Compare the restored checkpoint, a later edit and receipts with an independent destination ledger before authorizing a restart. |
 | [Verified source](verification/source.md) | Read a frozen snapshot in order and reject an incomplete transfer. |

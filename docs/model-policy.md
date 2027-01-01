@@ -10,6 +10,10 @@ model or remote peer is qualified. Any future remote integration would need
 separate approval and verified post-quantum transport, including peer identity
 and refusal of downgrade. There is no such route or configuration switch here.
 
+Use [service report questions](service-reports.md) to interpret deadlines and
+realized margins with the separate `service_report` evidence type. This uses
+the same company budget and never adds access to a case or financial record.
+
 ## Review, activate and stop
 
 Use the [command interface](commands.md) with synthetic data on a fresh

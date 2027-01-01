@@ -12,7 +12,9 @@ Returns `approved_models`, policy `version`, `enabled`, `settings` if selected, 
 
 Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
-Supply the current `expected_version` and a `settings` object with `model_id`, `model_version`, `evidence_types` and `usage_ceiling`. Select a listed model and exact string version, distinct article kinds and a positive unsigned question count. Returns the proposed next version, evidence and budget effect, `max_citations`, `simulated:true` and a reviewer-bound `preview_token`. `budget_scope: company_lifetime` means all readers share the allowance, with no per-reader reservation.
+Supply the current `expected_version` and a `settings` object with `model_id`, `model_version`, `evidence_types` and `usage_ceiling`. Select a listed model and exact string version, distinct evidence types and a positive unsigned question count. Returns the proposed next version, evidence and budget effect, `max_citations`, `simulated:true` and a reviewer-bound `preview_token`. `budget_scope: company_lifetime` means all readers share the allowance, with no per-reader reservation.
+
+The separate `service_report` scope enables [report questions](../service-reports.md) on `local-quote`. This scope alone grants no article retrieval. Article scopes alone grant no report questions.
 
 ## SetLocalModelPolicy
 
@@ -25,3 +27,9 @@ Supply `expected_version` and `enabled`. Enabling requires the reviewed `setting
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
 Send `question` (1–1,024 UTF-8 bytes, not blank). Returns `status: simulated`, `answer`, `citations`, `model_id`, `model_version`, `policy_version`, `usage_id` and `units: 1`. A permitted exact retry returns only `already_charged` and accounting metadata. A changed body conflicts. A fresh call can fail with 409 `policy_disabled`, `model_unavailable`, `usage_ceiling_reached`, `evidence_limit_exceeded` or `no_permitted_evidence`; none stores a receipt. A disabled policy or unavailable model also blocks receipt lookup results. A revoked assignment denies both new and repeated calls.
+
+## AskServiceReport
+
+Write · Access `any` · Scope `tenant` · Retry `require_key`
+
+Send one [supported question](../service-reports.md) in `question` with a fresh `idempotency_key`. Give an unambiguous month in the question or `billing_period`. Optional filters are `site_id` and one of `service_name` or `service_id`. Only the provider owner can ask for one delivery's realized margin with the issued bill's `currency`. For “What was its margin?” send that currency and one unmodified `follow_up` instead of the period and filters. Inspect `interpretation`, `report` and `citations` before relying on `answer`. Each successful simulation uses one unit. An exact authorized retry returns accounting only. Clarifications, denied access and unsupported requests consume no unit.

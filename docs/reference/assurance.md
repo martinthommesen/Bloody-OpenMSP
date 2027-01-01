@@ -52,6 +52,12 @@ In both case reads, monitoring cases include `initial_impact`, `current_impact` 
 
 Staff also see `opening_priority`, `priority` and `priority_review_required` on the monitoring case and its linked ticket at an active site. The flag calls for review when a confirmed outage or impairment differs from the opening impact. It confers no authority to change priority or notify a customer. The ticket title and opening severity remain on record.
 
+## GetServiceDeadlineReport
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Give one closed UTC `billing_period` as `YYYY-MM`. Optionally restrict by exact `site_id` or `service_id`. The [deadline report](../service-reports.md) includes only active sites where the caller has view and support rights and only cases they may read. Each missed customer clock contributes once when its `completed_at` falls in that period. Use `report.evidence` with `GetServiceCase` to check the result. An empty or partly untimed case set gives `complete:false`. More than 256 eligible cases or 512 misses requires a narrower request. Available with local models disabled.
+
 ## ListServiceNotices
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
