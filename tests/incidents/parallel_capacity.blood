@@ -78,3 +78,141 @@ test "the source can retry the same position when its full export exceeds the co
         assert run.num("lag") == 0 && run.num("confirmed") == 2 && t.all("attachment").len() == 512
     }
 }
+
+priv fn capacity_file_edit(data: Doc,revision: u64,file: Doc) -> Doc {
+    let q = queue_update(data,revision)
+    let manifest = q.child("manifest")
+    let rows = manifest.items("records")
+    let ids = rows[0].strings("attachment_ids")
+    let before = std.text.join(ids,"|")
+    let id = "append-$revision"
+    ids.push(id)
+    rows[0].put("attachment_ids",ids)
+    manifest.put("records",rows)
+    q.put("manifest",manifest)
+    let records = q.items("content")
+    let files = records[0].items("files")
+    let copy = file.clone()
+    copy.set("id",id)
+    copy.set("filename","$id.txt")
+    files.push(copy)
+    records[0].put("files",files)
+    q.put("content",records)
+    q.set("csv",q.text("csv").replace(",$before\n",",${std.text.join(ids,"|")}\n"))
+    let totals = q.child("control_totals")
+    totals.number("attachments",totals.num("attachments")+1)
+    q.put("control_totals",totals)
+    q
+}
+
+test "two source queues cannot promise the last company file to different incidents" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = import_export()?
+        let site = run_setup(mut t,data)?
+        let file = data.items("content")[0].items("files")[0]
+        let neighbor = neighbor_export(data)
+        let review = commit_test(mut t,.ReviewIncidentQueueImport,neighbor)?.child("review")
+        let _ = commit_test(mut t,.StageIncidentQueueImport,queue_input(neighbor,review,0,"other-stage"))?
+        let confirm = queue_approval(neighbor,review,1)
+        confirm.set("idempotency_key","other-confirm")
+        let _ = commit_test(mut t,.ConfirmIncidentQueueImport,confirm)?
+        let other = run_read(mut t,"lab/north/other")?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(other,site,neighbor))?
+        let desk = run_read(mut t)?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(desk,site,data))?
+        let local = file_work(mut t,"Other work")?
+        unrelated_files(mut t,508)?
+        let last = commit_test(mut t,.CreateAttachmentUploadUrl,projection_stage(local,"prior"))?
+        assert attachment_usage(t,"")?.tenant.count == 511
+        let source = run_read(mut t)?
+        let first = run_record(mut t,source,site,capacity_file_edit(data,2,file),1)?
+        let _ = commit_test(mut t,.RecordIncidentQueueUpdate,first)?
+        let pending = run_read(mut t)?
+        let _ = commit_test(mut t,.FreezeIncidentQueue,run_position(pending,site,1,"stop"))?
+        let waiting = run_read(mut t,"lab/north/other")?
+        let second = run_record(mut t,waiting,site,capacity_file_edit(neighbor,2,file),1)?
+        assert refused_command(mut t,.RecordIncidentQueueUpdate,second,409)
+        assert refused_command(mut t,.UploadAttachment,projection_upload(local,"extra"),409)
+        let frozen = run_read(mut t)?
+        let _ = commit_test(mut t,.DeliverIncidentQueueUpdate,run_position(frozen,site,1,"first"))?
+        assert attachment_usage(t,"")?.tenant.count == 512
+        assert refused_command(mut t,.RecordIncidentQueueUpdate,second,409)
+        let _ = commit_test(mut t,.DeleteAttachment,last.only("attachment_id"))?
+        let _ = commit_test(mut t,.RecordIncidentQueueUpdate,second)?
+        let accepted = run_read(mut t,"lab/north/other")?
+        let _ = commit_test(mut t,.DeliverIncidentQueueUpdate,run_position(accepted,site,1,"second"))?
+        assert attachment_usage(t,"")?.tenant.count == 512
+        assert run_read(mut t)?.child("run").num("lag") == 0
+        assert run_read(mut t,"lab/north/other")?.child("run").num("lag") == 0
+    }
+}
+
+test "partial delivery exchanges the pending byte reservation for each materialized file exactly once" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = import_export()?
+        let site = run_setup(mut t,data)?
+        let file = data.items("content")[0].items("files")[0]
+        let desk = run_read(mut t)?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(desk,site,data))?
+        for group in 0..3 {
+            let work = file_work(mut t,"Other bytes $group")?
+            for n in 0..8 {
+                let size = if group == 2 && n == 7 { MAX_ATTACHMENT-36 } else { MAX_ATTACHMENT }
+                let _ = commit_test(mut t,.CreateAttachmentUploadUrl,file_reservation(work,"$group-part-$n",size))?
+            }
+        }
+        let local = file_work(mut t,"Other upload")?
+        let one = capacity_file_edit(data,2,file)
+        let two = capacity_file_edit(one,3,file)
+        for position in 1u64..=2 {
+            let current = run_read(mut t)?
+            let next = if position == 1 { one.clone() } else { two.clone() }
+            let update = run_record(mut t,current,site,next,position)?
+            let _ = commit_test(mut t,.RecordIncidentQueueUpdate,update)?
+        }
+        for position in 1u64..=2 {
+            assert refused_command(mut t,.CreateAttachmentUploadUrl,file_reservation(local,"extra",1),409)
+            let pending = run_read(mut t)?
+            let _ = commit_test(mut t,.DeliverIncidentQueueUpdate,run_position(pending,site,position,"file-$position"))?
+        }
+        let limits = AttachmentLimits {}
+        assert attachment_usage(t,"")?.tenant.bytes == limits.tenant.bytes
+        assert run_read(mut t)?.child("run").num("confirmed") == 2
+    }
+}
+
+test "an uncollected upload cannot promise its slot again when the clock moves backwards" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = import_export()?
+        let site = run_setup(mut t,data)?
+        let desk = run_read(mut t)?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(desk,site,data))?
+        let local = file_work(mut t,"Last staged upload")?
+        let staged = commit_test(mut t,.CreateAttachmentUploadUrl,projection_stage(local,"expires-first"))?
+        let put = projection_file_request(staged.require("presigned_put_url")?)?
+        put.set("data","YWJj")
+        let _ = commit_test(mut t,.PutAttachment,put)?
+        t.now += 1
+        unrelated_files(mut t,509)?
+        let source = run_read(mut t)?
+        let next = capacity_file_edit(data,2,data.items("content")[0].items("files")[0])
+        let edit = run_record(mut t,source,site,next,1)?
+        t.now += 299
+        assert attachment_usage(t,"")?.expired.len() == 1 && attachment_usage(t,"")?.tenant.count == 511
+        assert refused_command(mut t,.RecordIncidentQueueUpdate,edit,409)
+        t.now -= 1
+        let _ = commit_test(mut t,.ConfirmAttachmentUpload,staged.only("attachment_id"))?
+        t.now += 1
+        assert attachment_usage(t,"")?.tenant.count == 512
+        assert refused_command(mut t,.RecordIncidentQueueUpdate,edit,409)
+        let _ = commit_test(mut t,.DeleteAttachment,staged.only("attachment_id"))?
+        let _ = commit_test(mut t,.RecordIncidentQueueUpdate,edit)?
+        let pending = run_read(mut t)?
+        let _ = commit_test(mut t,.DeliverIncidentQueueUpdate,run_position(pending,site,1,"deliver"))?
+        assert attachment_usage(t,"")?.tenant.count == 512
+        assert run_read(mut t)?.child("run").num("confirmed") == 1
+    }
+}

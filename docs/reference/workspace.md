@@ -62,7 +62,7 @@ To [cancel a freeze or recheck a stalled source](../incident-parallel.md#recover
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-On the source side, supply the [parallel controls](#resumeincidentqueuesource), next one-based `position`, complete later export and its reviewed digest. Change exactly one incident by one revision. The encrypted offline peer keeps the export until delivery. A competing edit can return `progress.conflict` instead of advancing: stop and review. A repeated position with identical content returns `duplicate: true`.
+On the source side, supply the [parallel controls](#resumeincidentqueuesource), next one-based `position`, complete later export and its reviewed digest. Change exactly one incident by one revision. The encrypted offline peer keeps the export until delivery. Each new file reserves its slot and verified size against the [company limits](../attachments.md#space-for-uploads). A capacity refusal leaves the position available to retry. A competing edit can return `progress.conflict` instead of advancing: stop and review. A repeated position with identical content returns `duplicate: true`.
 
 ## DeliverIncidentQueueUpdate
 
