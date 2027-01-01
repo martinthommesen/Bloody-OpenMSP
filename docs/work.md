@@ -56,6 +56,10 @@ For structured follow-up, select an existing [work extension](blueprint-releases
 
 Check for recurrence separately from incident recovery and change completion. If an eligible job ran without samples, keep the finding inconclusive and retain the assignee and next check. With complete observations, limit the finding to that window.
 
+## Compare slow incident paths
+
+Open **Work queue → Incident delays** to [reconcile a company’s incident history](incident-process.md). Compare two periods with the same team or incident filter, expand a path and follow its source events. The view separates time working, waiting and outside service hours. It flags unusual patterns without treating them as policy violations.
+
 ## Read activity
 
 `ListTimelineEntries` returns a ticket's visible entries in reverse posting order. Two entries with the same timestamp retain that order after reopening the store. To match the workspace, send `"page":{"page_size":25,"offset":0}` and supply the returned `page.next_page_token` as `page.page_token` on the next call. A missing token ends the list. This is offset paging over the current visible history. A new post between reads can move the boundary.

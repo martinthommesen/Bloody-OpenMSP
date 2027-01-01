@@ -1,0 +1,260 @@
+namespace openmsp
+
+@derive(Copy,std.Json,Eq,Show)
+priv struct ProcessDurations {
+    priv observed_seconds: u64 = 0
+    priv active_seconds: u64 = 0
+    priv waiting_team_seconds: u64 = 0
+    priv customer_wait_seconds: u64 = 0
+    priv calendar_excluded_seconds: u64 = 0
+    priv unclassified_seconds: u64 = 0
+    priv terminal_seconds: u64 = 0
+}
+
+@derive(Copy,std.Json,Eq,Show)
+priv struct ProcessClocks {
+    priv first_response_seconds: u64 = 0
+    priv resolution_seconds: u64 = 0
+    priv paused_seconds: u64 = 0
+    priv wait_outside_calendar_seconds: u64 = 0
+}
+
+priv struct ProcessSchedule {
+    priv clock: ServiceClock
+    priv known_from: u64
+    priv evidence: Doc
+}
+
+priv fn process_schedule(t: Tx,id: str) -> ProcessSchedule fails { Fault } {
+    let policy = assigned_policy(t,id,false)?
+    let clock = assignment_clock(t,policy)?
+    let evidence = field("sla_policy_id",id)
+    let known = 0u64
+    if !id.is_empty() {
+        if policy.text("id") != id || policy.text("tenant_id") != t.tenant { fail missing("policy") }
+        known = process_time(policy,"timing_since") ?? fail missing("policy timing")
+        let name = policy.text("name")
+        evidence.set("sla_policy_name",if name.len() > 128 { id } else { name })
+        evidence.number("sla_policy_version",policy.num("version"))
+    }
+    let calendar_id = policy.text("calendar_id")
+    if !calendar_id.is_empty() {
+        let row = t.data.lookup("calendar",calendar_id) ?? fail missing("calendar")
+        if row.text("id") != calendar_id || row.text("tenant_id") != t.tenant { fail missing("calendar") }
+        let since = process_time(row,"timing_since") ?? fail missing("calendar timing")
+        known = std.num.max(known,since)
+        evidence.set("calendar_id",calendar_id)
+        let name = row.text("name")
+        evidence.set("calendar_name",if name.len() > 128 { calendar_id } else { name })
+        evidence.number("calendar_version",row.num("version"))
+        evidence.set("iana_timezone",row.text("iana_timezone"))
+    }
+    if !id.is_empty() { evidence.set("timing_since",stamp(known)) }
+    ProcessSchedule { clock,known_from:known,evidence }
+}
+
+priv struct ProcessCursor {
+    priv at: u64
+    priv changed_at: u64
+    priv state: WorkStatus = .Open
+    priv entry_id: str = ""
+    priv policy_entry_id: str = ""
+    priv reason_recorded: bool = true
+    priv team: str
+    priv policy: str
+    priv schedule: Option<ProcessSchedule>
+    priv timed: bool
+    priv response_until: u64 = 0
+    priv resolution: bool = false
+}
+
+priv fn process_start(t: Tx,history: ProcessHistory,created: u64,mut gaps: Vec<str>) -> ProcessCursor {
+    let work = history.work
+    let first = history.next_handoff.clone()
+    for event in history.events {
+        if event.text("entry_type") == "work_handoff" { first = .Some(event.clone()); break }
+    }
+    let team = if first is .Some(row) { row.text("from_team_id") } else { work.text("assigned_team_id") }
+    let policy = if first is .Some(row) { row.text("from_sla_policy_id") } else { work.text("sla_policy_id") }
+    let cursor = ProcessCursor {
+        at:created,changed_at:created,team,policy:policy.clone(),timed:!policy.is_empty(),
+        schedule:(try process_schedule(t,policy)).ok()
+    }
+    if work.has("sla_timers") {
+        let timers = (try work.read<Vec<ServiceTimer>>("sla_timers")).ok() ?? []
+        let seen = Set.new<ServiceMetric>()
+        if timers.is_empty() { process_gap(mut gaps,"missing_service_clock") }
+        for timer in timers {
+            let at = process_time(field("at",timer.last_resumed_at),"at")
+            if !seen.insert(timer.metric_kind) || !timer_target_in_range(timer.target_duration_secs) ||
+                at.is_none() || (at ?? 0) < created {
+                process_gap(mut gaps,"missing_service_clock")
+            }
+            if timer.metric_kind == .Resolution { cursor.resolution = true }
+            else {
+                cursor.response_until = if timer.completed_at.is_empty() { std.u64.MAX }
+                    else { process_time(field("at",timer.completed_at),"at") ?? 0 }
+                if cursor.response_until < created || (!timer.completed_at.is_empty() && at != .Some(cursor.response_until)) {
+                    process_gap(mut gaps,"missing_service_clock")
+                }
+            }
+        }
+    }
+    cursor
+}
+
+priv fn process_wait(state: WorkStatus,held: bool) -> str {
+    if state is .WaitingCustomer | .AwaitingClientInfo | .AwaitingClientSignOff { return "customer_wait" }
+    if held || state is .Held | .Pending | .WaitingVendor | .WaitingChange { return "waiting_team" }
+    "active"
+}
+
+priv fn process_interval(cursor: ProcessCursor,start: u64,end: u64,category: str) -> Doc {
+    let interval = field("category",category)
+    interval.set("state",cursor.state.code())
+    interval.set("assigned_team_id",cursor.team)
+    interval.set("source_entry_id",cursor.entry_id)
+    interval.set("started_at",stamp(start))
+    interval.set("ended_at",stamp(end))
+    interval.number("seconds",end-start)
+    interval
+}
+
+priv fn unknown_schedule(mut path: ProcessPath,cursor: ProcessCursor,start: u64,end: u64,reason: str,evidence: Doc = Doc {}) {
+    process_gap(mut path.incomplete_reasons,reason)
+    path.durations.unclassified_seconds += end-start
+    let interval = process_interval(cursor,start,end,"unclassified")
+    if evidence.has("timing_since") { interval.put("schedule",evidence) }
+    path.intervals.push(move interval)
+}
+
+priv fn process_elapsed(mut path: ProcessPath,cursor: ProcessCursor,from: u64,end: u64) {
+    let start = std.num.max(cursor.at,from)
+    if end <= start { return }
+    if cursor.state.terminal() {
+        path.durations.terminal_seconds += end-start
+        path.intervals.push(process_interval(cursor,start,end,"terminal"))
+        return
+    }
+    path.durations.observed_seconds += end-start
+    let .Some(schedule) = cursor.schedule else {
+        unknown_schedule(mut path,cursor,start,end,"schedule_unavailable")
+        return
+    }
+    if schedule.known_from > start {
+        let boundary = std.num.min(schedule.known_from,end)
+        unknown_schedule(mut path,cursor,start,boundary,"calendar_transition",schedule.evidence)
+        start = boundary
+        if start == end { return }
+    }
+    let seconds = end-start
+    let business = elapsed(schedule.clock.calendar,start,end,seconds).used
+    let outside = seconds-business
+    let response = cursor.timed && start < cursor.response_until
+    let resolution = cursor.timed && cursor.resolution
+    let held = (response || resolution) && schedule.clock.pauses.contains(cursor.state)
+    let category = process_wait(cursor.state,held)
+    let interval = process_interval(cursor,start,end,category)
+    interval.put("schedule",schedule.evidence)
+    interval.number("outside_calendar_seconds",outside)
+    if business > 0 && outside > 0 {
+        let first = elapsed(schedule.clock.calendar,start,end,1).until-1
+        let last = elapsed(schedule.clock.calendar,start,end,business).until
+        if last-first == business {
+            interval.set("service_from",stamp(first))
+            interval.set("service_until",stamp(last))
+        }
+    }
+    interval.toggle("clock_paused",held)
+    if held {
+        path.clocks.paused_seconds += seconds
+        interval.toggle("reason_recorded",cursor.reason_recorded)
+        if !cursor.policy_entry_id.is_empty() { interval.set("policy_entry_id",cursor.policy_entry_id) }
+    } else {
+        if response { path.clocks.first_response_seconds += business }
+        if resolution { path.clocks.resolution_seconds += business }
+    }
+    if category == "active" {
+        path.durations.active_seconds += business
+        path.durations.calendar_excluded_seconds += outside
+    } else {
+        if category == "customer_wait" { path.durations.customer_wait_seconds += seconds }
+        else { path.durations.waiting_team_seconds += seconds }
+        path.clocks.wait_outside_calendar_seconds += outside
+    }
+    path.intervals.push(move interval)
+}
+
+priv fn process_move(t: Tx,mut cursor: ProcessCursor,event: Doc) -> bool {
+    if event.num("at_epoch") < cursor.at { return false }
+    cursor.at = event.num("at_epoch")
+    if event.text("entry_type") == "status_change" {
+        let next = event.read<WorkStatus>("to") ?? return false
+        let before = Lifecycle { kind:.TroubleTicket,state:cursor.state }
+        if cursor.state.code() != event.text("from") || !before.permits(next,.Staff) { return false }
+        cursor.state = next
+        cursor.entry_id = event.text("entry_id")
+        cursor.policy_entry_id = ""
+        cursor.reason_recorded = event.flag("reason_recorded")
+        cursor.changed_at = cursor.at
+    } else {
+        if cursor.policy != event.text("from_sla_policy_id") || cursor.team != event.text("from_team_id") { return false }
+        cursor.team = event.text("to_team_id")
+        if cursor.policy != event.text("to_sla_policy_id") {
+            cursor.policy = event.text("to_sla_policy_id")
+            cursor.policy_entry_id = event.text("entry_id")
+            cursor.timed = cursor.timed || !cursor.policy.is_empty()
+            cursor.schedule = (try process_schedule(t,cursor.policy)).ok()
+        }
+    }
+    true
+}
+
+priv fn process_replay(t: Tx,mut path: ProcessPath,history: ProcessHistory,start: u64,end: u64) {
+    let created = process_time(history.work,"created_at")
+    let changed = process_time(history.work,"status_changed_at")
+    if created.is_none() { process_gap(mut path.incomplete_reasons,"missing_work_clock") }
+    if changed.is_none() { process_gap(mut path.incomplete_reasons,"missing_status_clock") }
+    let cursor = process_start(t,history,created ?? start,mut path.incomplete_reasons)
+    for event in history.events {
+        let at = event.num("at_epoch")
+        if at >= start { path.events.push(event.clone()) }
+        if event.text("entry_type") == "sla_threshold" { continue }
+        process_elapsed(mut path,cursor,start,at)
+        if !process_move(t,mut cursor,event) { process_gap(mut path.incomplete_reasons,"broken_event_chain") }
+    }
+    let status_at_end = if changed is .Some(at) && at < end {
+        if at != cursor.changed_at { process_gap(mut path.incomplete_reasons,"missing_status_events") }
+        history.work.text("lifecycle_state")
+    } else if history.next_status is .Some(next) && !next.is_empty() { next.clone() }
+    else { cursor.state.code() }
+    if status_at_end != cursor.state.code() { process_gap(mut path.incomplete_reasons,"missing_status_events") }
+    if cursor.timed && !history.work.has("sla_timers") { process_gap(mut path.incomplete_reasons,"missing_service_clock") }
+    if !cursor.timed && history.work.has("sla_timers") && history.next_handoff.is_none() {
+        process_gap(mut path.incomplete_reasons,"handoff_chain_gap")
+    }
+    let team = history.work.text("assigned_team_id")
+    let policy = history.work.text("sla_policy_id")
+    if history.next_handoff is .Some(next) {
+        team = next.text("from_team_id")
+        policy = next.text("from_sla_policy_id")
+    }
+    if cursor.policy != policy || cursor.team != team { process_gap(mut path.incomplete_reasons,"handoff_chain_gap") }
+    for reason in path.incomplete_reasons {
+        if reason is "calendar_transition" | "schedule_unavailable" | "missing_approval_clock" | "approval_history_truncated" { continue }
+        path.intervals.clear()
+        path.durations = ProcessDurations { observed_seconds:end-start,unclassified_seconds:end-start }
+        path.clocks = ProcessClocks {}
+        return
+    }
+    path.open_at_end = .Some(!cursor.state.terminal())
+    process_elapsed(mut path,cursor,start,end)
+    if cursor.timed {
+        for timer in history.work.items("sla_timers") {
+            path.targets.number("${timer.text("metric_kind")}_seconds",timer.num("target_duration_secs"))
+        }
+        if cursor.response_until > 0 && cursor.response_until < end {
+            path.targets.set("first_response_completed_at",stamp(cursor.response_until))
+        }
+    }
+}

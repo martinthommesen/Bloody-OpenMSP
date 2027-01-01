@@ -1,0 +1,162 @@
+namespace openmsp
+
+priv fn record_incident_handoff(mut t: Tx,before: Doc,after: Doc) {
+    if after.text("kind") != "TROUBLE_TICKET" { return }
+    let team = before.text("assigned_team_id") != after.text("assigned_team_id")
+    let assignee = before.text("assignee_pseudonym_id") != after.text("assignee_pseudonym_id")
+    let policy = before.text("sla_policy_id") != after.text("sla_policy_id")
+    if !team && !assignee && !policy { return }
+    let internal = before.text("visibility") == "MSP_INTERNAL" || after.text("visibility") == "MSP_INTERNAL"
+    let row = field("work_item_id",after.text("id"))
+    row.set("entry_type","work_handoff")
+    row.set("visibility",if internal { "MSP_INTERNAL" } else { "TENANT_INTERNAL" })
+    row.set("author_pseudonym_id",t.who.actor)
+    row.set("author_kind",t.who.role.label())
+    row.set("source_operation",t.op.wire())
+    row.number("work_version",after.num("version"))
+    row.set("from_team_id",before.text("assigned_team_id"))
+    row.set("to_team_id",after.text("assigned_team_id"))
+    row.set("from_sla_policy_id",before.text("sla_policy_id"))
+    row.set("to_sla_policy_id",after.text("sla_policy_id"))
+    if assignee {
+        row.set("from_assignee_pseudonym_id",before.text("assignee_pseudonym_id"))
+        row.set("to_assignee_pseudonym_id",after.text("assignee_pseudonym_id"))
+    }
+    row.set("body_tokenized_md",if team { "Assigned team changed." } else if assignee { "Assignee changed." } else { "Service policy changed." })
+    let _ = t.add("timeline",row)
+}
+
+priv struct ProcessHistory {
+    priv work: Doc
+    priv events: Vec<Doc> = []
+    priv approvals: Vec<Doc> = []
+    priv gaps: Vec<str> = []
+    priv truncated: bool = false
+    priv next_status: Option<str> = .None
+    priv next_handoff: Option<Doc> = .None
+}
+
+priv fn process_gap(mut gaps: Vec<str>,reason: str) {
+    if !gaps.contains(reason) { gaps.push(reason.clone()) }
+}
+
+priv fn process_time(row: Doc,key: str) -> Option<u64> {
+    if !row.has(key) { return .None }
+    (try row.time(key)).ok()
+}
+
+priv fn process_event(t: Tx,mut history: ProcessHistory,entry: Doc,span: ProcessWindow) {
+    let kind = entry.text("entry_type")
+    let visible = (try check_audience(t,entry.text("visibility"))).is_ok()
+    if !visible && kind == "sla_threshold" { return }
+    let at = process_time(entry,"created_at") ?? {
+        process_gap(mut history.gaps,"missing_event_clock")
+        return
+    }
+    if at >= span.end {
+        if kind == "status_change" && history.next_status.is_none() {
+            history.next_status = .Some(if visible { entry.text("from_lifecycle_state") } else { "" })
+        }
+        if kind == "work_handoff" && history.next_handoff.is_none() {
+            if visible { history.next_handoff = .Some(entry.only("from_sla_policy_id from_team_id")) }
+            else { process_gap(mut history.gaps,"restricted_history") }
+        }
+        return
+    }
+    if !visible {
+        process_gap(mut history.gaps,"restricted_history")
+        return
+    }
+    if kind == "sla_threshold" && at < span.start { return }
+    if history.events.len() >= 256 {
+        process_gap(mut history.gaps,"history_truncated")
+        history.truncated = true
+        return
+    }
+    let event = field("entry_id",entry.text("id"))
+    event.set("entry_type",kind)
+    event.set("at",stamp(at))
+    event.number("at_epoch",at)
+    if kind == "status_change" {
+        event.set("from",entry.text("from_lifecycle_state"))
+        event.set("to",entry.text("to_lifecycle_state"))
+        event.toggle("reason_recorded",!entry.text("status_change_reason").trim().is_empty())
+    } else if kind == "work_handoff" {
+        event.merge(entry,"from_team_id to_team_id from_assignee_pseudonym_id to_assignee_pseudonym_id from_sla_policy_id to_sla_policy_id work_version source_operation")
+    } else {
+        event.merge(entry.child("deadline"),"metric threshold active_seconds target_seconds due")
+    }
+    history.events.push(move event)
+}
+
+priv fn process_approval(mut history: ProcessHistory,row: Doc,span: ProcessWindow) {
+    let requested = process_time(row,"created_at")
+    if requested is .Some(at) && at >= span.end { return }
+    let expires = process_time(row,"expires_at")
+    let pending = row.text("status") == "PENDING"
+    let resolved = process_time(row,"resolved_at")
+    if requested.is_none() || expires.is_none() || (!pending && resolved.is_none()) {
+        process_gap(mut history.gaps,"missing_approval_clock")
+        return
+    }
+    let start = requested ?? return
+    let expiry = expires ?? return
+    let decision = if pending { expiry } else { resolved ?? return }
+    let stop = std.num.min(decision,expiry)
+    if stop < start {
+        process_gap(mut history.gaps,"missing_approval_clock")
+        return
+    }
+    if stop <= span.start && start < span.start { return }
+    if history.approvals.len() >= 128 {
+        process_gap(mut history.gaps,"approval_history_truncated")
+        history.truncated = true
+        return
+    }
+    let approval = field("approval_id",row.text("id"))
+    approval.set("subject_kind",row.text("subject_kind"))
+    approval.set("requested_at",stamp(start))
+    approval.set("expires_at",stamp(expiry))
+    let status = "PENDING"
+    if stop < span.end {
+        if pending || expiry <= decision { status = "EXPIRED" }
+        else {
+            status = row.text("status")
+            approval.set("resolved_at",stamp(decision))
+        }
+    }
+    approval.set("status",status)
+    approval.number("wait_seconds",std.num.min(stop,span.end) - std.num.max(start,span.start))
+    history.approvals.push(move approval)
+}
+
+priv fn process_histories(t: Tx,span: ProcessWindow,filter: Doc) -> Map<str,ProcessHistory> fails { Fault } {
+    let by_id: Map<str,ProcessHistory> = Map.new()
+    if span.start >= span.end { return by_id }
+    let id = filter.text("work_item_id")
+    let team = filter.text("assigned_team_id")
+    t.data.scan { collection,key,row =>
+        if collection != "work_item" || key.is_empty() || row.text("id") != key { return }
+        if row.text("tenant_id") != t.tenant || row.text("kind") != "TROUBLE_TICKET" || !t.visible(row) { return }
+        if !id.is_empty() && row.text("id") != id { return }
+        if !team.is_empty() && row.text("assigned_team_id") != team { return }
+        if process_time(row,"created_at") is .Some(created) && created >= span.end { return }
+        if (try lifecycle(row)).ok() is .Some(current) && current.state.terminal() &&
+            process_time(row,"status_changed_at") is .Some(at) && at < span.start { return }
+        if by_id.len() >= 256 { fail conflict("More than 256 incidents. Narrow the window or choose a team or incident.") }
+        let work = row.only("id display_key title created_at status_changed_at lifecycle_state assigned_team_id sla_policy_id sla_timers")
+        by_id.insert(row.text("id"),ProcessHistory { work })
+    }?
+    if by_id.is_empty() { return by_id }
+    t.data.scan { kind,key,row =>
+        if !(kind is "timeline" | "approval") || row.text("tenant_id") != t.tenant { return }
+        if kind == "timeline" && !(row.text("entry_type") is "status_change" | "work_handoff" | "sla_threshold") { return }
+        let work_id = row.text("work_item_id")
+        let history = by_id.remove(work_id) ?? return
+        if key.is_empty() || key != row.text("id") { process_gap(mut history.gaps,"missing_event_source") }
+        else if kind == "timeline" { process_event(t,mut history,row,span) }
+        else { process_approval(mut history,row,span) }
+        by_id.insert(work_id,move history)
+    }
+    by_id
+}

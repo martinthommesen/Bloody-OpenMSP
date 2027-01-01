@@ -1,0 +1,239 @@
+namespace openmsp
+
+test "an open incident, a reopen at coincident boundaries and a private path reconcile in both periods after reload" {
+    let t = trial_tx()
+    let start = exact_second("2026-11-02T08:50:00Z")?
+    t.now = start
+    let desk = delay_team(mut t,"desk")?
+    let network = delay_team(mut t,"network")?
+    let calendar = delay_calendar(mut t)?
+    let policy = delay_policy(mut t,"Morning",calendar,[.WaitingCustomer])?
+    let _ = delay_work(mut t,desk,policy)?
+    let other = delay_work(mut t,network,"","Intermittent fault")?
+    let hidden = delay_work(mut t,desk,"","Internal work","MSP_INTERNAL")?
+    t.now += 300
+    let _ = request_move(mut t,"INC-1","WAITING_CUSTOMER","Checking")?
+    let _ = request_move(mut t,"INC-2","RESOLVED","Service returned")?
+    t.now += 300
+    let _ = request_move(mut t,"INC-2","OPEN","Fault recurred")?
+    let _ = request_move(mut t,"INC-2","WAITING_VENDOR","")?
+    let _ = request_move(mut t,"INC-2","IN_PROGRESS","")?
+    t.now += 300
+    let _ = request_move(mut t,"INC-1","IN_PROGRESS","")?
+    t.now += 300
+    let q = delay_query(start,t.now)
+    q.set("compare_from",stamp(start))
+    q.set("compare_to",stamp(start+600))
+    let admin = delay_read(mut t,q)?
+    assert admin.child("summary").num("incidents") == 3 && admin.child("comparison").child("summary").num("incidents") == 3
+    let paths = admin.items("incidents")
+    assert paths[0].text("work_item_id").cmp(paths[1].text("work_item_id")) == .Less
+    assert paths[2].text("display_key") == "INC-2"
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("reload")
+    t.who.role = .Client
+    let report = delay_read(mut t,q)?
+    assert !report.ordered().contains(hidden.text("id")) && !report.ordered().contains("Internal work")
+    let all = report.child("summary")
+    assert all.num("incidents") == 2 && all.num("open_incidents") == 2 && all.num("reopened_incidents") == 1
+    assert all.read<ProcessDurations>("durations")? == ProcessDurations {
+        observed_seconds:2100,active_seconds:1200,customer_wait_seconds:600,calendar_excluded_seconds:300,terminal_seconds:300
+    }
+    assert all.read<ProcessClocks>("clocks")? == ProcessClocks {
+        first_response_seconds:300,resolution_seconds:300,paused_seconds:600,wait_outside_calendar_seconds:300
+    }
+    let earlier = report.child("comparison").child("summary")
+    assert earlier.num("incidents") == 2 && earlier.num("open_incidents") == 1 && earlier.num("reopened_incidents") == 0
+    assert earlier.read<ProcessDurations>("durations")? == ProcessDurations {
+        observed_seconds:900,active_seconds:600,customer_wait_seconds:300,terminal_seconds:300
+    }
+    let reopened = report.items("incidents")[1]
+    let entries = reopened.items("events")
+    assert entries.len() == 5 && entries[2].flag("reopen") && entries[2].text("at") == entries[4].text("at")
+    assert entries[3].text("to") == "WAITING_VENDOR" && entries[4].text("to") == "IN_PROGRESS"
+    assert reopened.items("intervals").len() == 3 && reopened.child("durations").num("waiting_team_seconds") == 0
+    q.set("work_item_id",other.text("id"))
+    q.set("assigned_team_id",network)
+    let selected = delay_read(mut t,q)?
+    assert selected.child("summary").num("incidents") == 1 && selected.child("comparison").child("summary").num("incidents") == 1
+    q.set("assigned_team_id",desk)
+    let empty = delay_read(mut t,q)?
+    assert empty.items("incidents").is_empty() && empty.child("comparison").items("incidents").is_empty()
+    q.set("work_item_id",hidden.text("id"))
+    assert refused_command(mut t,.GetIncidentProcessView,q,404)
+}
+
+test "incomplete status chains and damaged clocks are not assigned a state, a timer or a fabricated pause" {
+    for defect in ["final","status_changed_at","created_at","sla_timers","cursor","timestamp"] {
+        let t = delay_fixture(.Reopen)?
+        let work = work_by_ref(t,"INC-1")?
+        let entries = t.all("timeline")
+        let last = entries[entries.len()-1].clone()
+        if defect == "final" { t.delete("timeline",last.text("id"))? }
+        else if defect == "timestamp" {
+            last.remove("created_at")
+            t.data.rows.insert("timeline/${last.text("id")}",last)
+        } else {
+            if defect == "cursor" {
+                let timers = work.items("sla_timers")
+                timers[0].remove("last_resumed_at")
+                work.put("sla_timers",timers)
+            } else { work.remove(defect) }
+            t.data.rows.insert("work_item/${work.text("id")}",work)
+        }
+        let report = delay_read(mut t,delay_query(t.now-1200,t.now))?
+        let path = report.items("incidents")[0]
+        assert path.text("classification") == "unclassified" && !path.flag("history_complete")
+        assert path.value("open_at_end").is_null() && report.child("summary").num("open_incidents") == 0
+        assert path.read<ProcessDurations>("durations")? == ProcessDurations { observed_seconds:1200,unclassified_seconds:1200 }
+        assert path.read<ProcessClocks>("clocks")? == ProcessClocks {} && path.items("intervals").is_empty()
+        assert path.items("observations").is_empty()
+    }
+}
+
+test "a restricted status exactly at the exclusive end cannot displace the known state before it" {
+    let t = delay_fixture(.PrivateHold)?
+    t.who.role = .Client
+    let q = delay_query(t.now-1200,t.now-900)
+    q.set("compare_from",stamp(t.now-900))
+    q.set("compare_to",stamp(t.now))
+    let report = delay_read(mut t,q)?
+    let path = report.items("incidents")[0]
+    assert path.flag("history_complete") && path.flag("open_at_end")
+    assert path.child("durations").num("active_seconds") == 300 && path.items("events").len() == 1
+    let incomplete = report.child("comparison").items("incidents")[0]
+    assert incomplete.strings("incomplete_reasons").contains("restricted_history")
+    assert incomplete.child("durations").num("unclassified_seconds") == 900
+    let source = t.all("timeline")[0]
+    assert !report.ordered().contains(source.text("id"))
+    let lookup = field("work_item_id","INC-1")
+    lookup.set("entry_id",source.text("id"))
+    assert refused_command(mut t,.ListTimelineEntries,lookup,404)
+}
+
+test "an archived journal prefix cannot erase schedule evidence or widen the audience of earlier handoffs" {
+    let t = trial_tx()
+    let start = t.now
+    let alpha = delay_team(mut t,"alpha")?
+    let beta = delay_team(mut t,"beta")?
+    let policy = delay_policy(mut t,"Day and night","",[.Held])?
+    let _ = delay_work(mut t,alpha,policy)?
+    t.now += 60
+    let change = field("assigned_team_id",beta)
+    change.set("visibility","MSP_INTERNAL")
+    let _ = delay_change(mut t,change)?
+    t.now += 60
+    let _ = delay_change(mut t,field("assignee_pseudonym_id","Internal specialist"))?
+    t.now += 60
+    change.set("assigned_team_id",alpha)
+    change.set("visibility","PUBLIC_REQUESTER")
+    let _ = delay_change(mut t,change)?
+    t.now += 60
+    let q = delay_query(start,t.now)
+    fill_journal(mut t,JOURNAL_SEGMENT_SIZE)
+    let expected = delay_read(mut t,q)?
+    let path = expected.items("incidents")[0]
+    assert path.flag("history_complete") && path.child("clocks").num("first_response_seconds") == 240
+    assert path.num("handoff_count") == 3 && expected.child("summary").num("repeated_transfer_incidents") == 1
+    advance_journal(mut t.data.archived,t.tenant,t.data.journal)?
+    t.data.journal.clear()
+    assert delay_read(mut t,q)?.ordered() == expected.ordered()
+    t.who.role = .Client
+    let client = delay_read(mut t,q)?
+    assert client.child("summary").num("handoffs") == 0 && client.child("summary").num("repeated_transfer_incidents") == 0
+    assert !client.ordered().contains(beta) && !client.ordered().contains("Internal specialist")
+    for row in t.all("timeline") {
+        assert row.text("visibility") == "MSP_INTERNAL" && !client.ordered().contains(row.text("id"))
+    }
+}
+
+test "a policy can pause an existing wait but an untimed incident never has a clock pause" {
+    let t = trial_tx()
+    let start = t.now
+    let policy = delay_policy(mut t,"Hold","",[.Held])?
+    let _ = delay_work(mut t,"","")?
+    let _ = request_move(mut t,"INC-1","HELD","")?
+    t.now += 3700
+    let _ = delay_change(mut t,field("sla_policy_id",policy))?
+    t.now += 3600
+    let q = delay_query(start,t.now)
+    q.set("compare_from",stamp(start))
+    q.set("compare_to",stamp(start+3700))
+    let report = delay_read(mut t,q)?
+    let path = report.items("incidents")[0]
+    assert path.child("durations").num("waiting_team_seconds") == 7300 && path.child("clocks").num("paused_seconds") == 3600
+    assert path.items("observations")[0].text("kind") == "long_pause" && path.items("observations")[0].strings("evidence_entry_ids").len() == 2
+    let prior = report.child("comparison").items("incidents")[0]
+    assert prior.items("observations").is_empty() && prior.read<ProcessClocks>("clocks")? == ProcessClocks {}
+    assert prior.child("targets").fields.is_empty()
+}
+
+test "a completed response alone cannot pause on a later wait, and clearing the policy keeps any resolution obligation" {
+    for resolution in [false,true] {
+        let t = trial_tx()
+        let start = t.now
+        let q = field("name","Response")
+        q.put<Vec<TargetRule>>("target_rules",[TargetRule { response_target_secs:600,resolution_target_secs:if resolution { 900 } else { 0 } }])
+        q.put<Vec<WorkStatus>>("pause_on_states",[])
+        let id = commit_test(mut t,.UpsertSlaPolicy,q)?.child("sla_policy").require("id")?
+        let _ = delay_work(mut t,"",id)?
+        t.now += 120
+        let _ = request_move(mut t,"INC-1","IN_PROGRESS","Responded")?
+        t.now += 60
+        let clear = field("sla_policy_id","")
+        clear.set("target_lifecycle_state","WAITING_CUSTOMER")
+        let _ = delay_change(mut t,clear)?
+        t.now += 3600
+        let updated = request_move(mut t,"INC-1","IN_PROGRESS","Customer replied")?
+        t.now += 30
+        let report = delay_read(mut t,delay_query(start,t.now))?
+        let path = report.items("incidents")[0]
+        let clocks = path.read<ProcessClocks>("clocks")?
+        assert path.flag("history_complete") && path.child("durations").num("customer_wait_seconds") == 3600
+        assert clocks.first_response_seconds == 120 && path.num("handoff_count") == 1
+        let timers = updated.read<Vec<ServiceTimer>>("sla_timers")?
+        assert clock_history_timer(timers,.FirstResponse)?.accumulated_active_secs == 120
+        if resolution {
+            assert clock_history_timer(timers,.Resolution)?.accumulated_active_secs == 180
+            assert clocks.resolution_seconds == 210 && clocks.paused_seconds == 3600
+            assert report.child("summary").num("long_pause_incidents") == 1
+        } else {
+            assert clocks.resolution_seconds == 0 && clocks.paused_seconds == 0 && path.items("observations").is_empty()
+        }
+    }
+}
+
+test "ranked paths are bounded independently of totals and oversized histories require narrowing" {
+    let t = trial_tx()
+    let start = t.now
+    let one = delay_work(mut t,"","")?
+    for index in 2..=256 {
+        t.now += 1
+        let row = one.clone()
+        row.set("status_changed_at",stamp(t.now))
+        row.set("display_key","INC-$index")
+        let _ = t.add("work_item",row)
+    }
+    t.now += 1
+    let q = delay_query(start,t.now+10)
+    let bounded = delay_read(mut t,q)?
+    assert bounded.child("window").text("observed_until") == stamp(t.now)
+    assert bounded.flag("paths_truncated") && bounded.items("incidents").len() == 10
+    assert bounded.child("summary").num("incidents") == 256 && bounded.child("summary").child("durations").num("active_seconds") == 32896
+    assert bounded.items("incidents")[0].text("display_key") == "INC-1" && bounded.items("incidents")[9].text("display_key") == "INC-10"
+    let _ = delay_work(mut t,"","")?
+    t.now += 1
+    assert refused_command(mut t,.GetIncidentProcessView,q,409)
+    q.set("work_item_id","INC-1")
+    assert delay_read(mut t,q)?.child("summary").num("incidents") == 1
+    for i in 1..=257 {
+        let event = field("work_item_id",one.text("id"))
+        event.set("visibility","TENANT_INTERNAL")
+        event.set("entry_type","sla_threshold")
+        event.put("deadline",field("active_seconds",i))
+        let _ = t.add("timeline",event)
+    }
+    t.now += 1
+    let partial = delay_read(mut t,q)?.items("incidents")[0]
+    assert partial.flag("evidence_truncated") && partial.strings("incomplete_reasons").contains("history_truncated")
+    assert partial.items("events").len() == 257 && partial.value("open_at_end").is_null()
+}
