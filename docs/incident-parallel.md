@@ -2,7 +2,21 @@
 
 This is an **offline** exercise for one company administrator, one exact site and a fixed list of synthetic incidents. The source writer and its disconnected delivery queue live in the same encrypted disposable store as the imported tickets. No process contacts ServiceNow, signs in to another system, disables a remote writer or sends a notification. Keep the incumbent in charge outside this exercise.
 
-An operator with the old reference `lab/north/desk/r1` can find the writer without reading the private import:
+## Find the current writer
+
+Open **Work queue → Imported incidents** in the company that received the import. Enter `lab/north/desk/r1` in **Source reference** and choose **Find incident**. Use the source, company, queue and incident ID from the original import. A ticket number alone can refer to different incidents.
+
+| Result | Next step |
+| --- | --- |
+| Edit at the original desk | Use the reference there. Keep the local copy read-only. |
+| Edits paused | Wait for the transfer or cancellation. Look up the reference again before editing. |
+| Open ticket | Check the incident number and follow the link. Returning to the lookup checks the writer again. |
+
+An administrator can follow **Queue reconciliation** from a matching incident or enter `lab/north/desk` under **Queue reference** and choose **Check queue**. A queue can have a new batch staged while the previous confirmed transfer still determines who can write. After a rollback the old local link stops working. Confirm the return on the queue page.
+
+The last reconciliation records the most recent source copy applied locally. A later cutover can change the writer without changing this time. During a parallel run, compare the delivered and recorded update numbers, local edits awaiting reconciliation and unresolved items. A competing export or a changed site or team can require review even with zero lag. These pages only read the local store.
+
+Operators can also check a reference from the command line.
 
 ```sh
 ./openmsp call ResolveIncidentLink '{"tenant_id":"acme","source_link":"lab/north/desk/r1"}'
