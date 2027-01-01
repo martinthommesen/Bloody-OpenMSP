@@ -72,6 +72,8 @@ Use [local sign-in](../private-install.md#exchange-a-ticket-and-restart) with Ri
 
 Stop traffic and preserve the lab, builds, keys and any sidecars. Keep raw key values out of arguments, logs and screenshots. Never rerun initialization to clear a failure.
 
+To practice the decision, [rehearse an interrupted upgrade](../verification/interrupted-upgrade.md) on a separate disposable lab. Compare returning before any new write with returning after the candidate accepts an edit.
+
 | Stop | Corrective action |
 | --- | --- |
 | Host, package or runtime mismatch | Check CPU, procfs, the loader and dependencies, [time zones and scratch](verify-runtime.md). Compare both build records. Obtain a fresh complete stage at another path; never regenerate the pin from the suspect copy. |
