@@ -63,6 +63,8 @@ From **Work queue**, open **Live triage**. Staff can use this view in a browser 
 
 The view checks for updates five seconds after each successful read. Selected, focused and open work can remain **Outside page** without changing the counts. **Stale** means the last reading could not be confirmed. Replies and assignment pause until an authorized read succeeds. On reconnect, inaccessible rows, selection and drafts disappear. Expiry or loss of the session clears the view. Sign in again to resume. No results, counts, selections or replies go into the saved filter.
 
+**Store busy** means the write was refused. Retry the same action. For **Reply not confirmed**, check the activity before sending again. For **Commit outcome unknown**, stop writers and have the operator [reconcile the store](verification/command-commit.md#reconcile-an-uncertain-outcome) before continuing. **I checked the outcome** only unlocks the controls. It does not send anything. An unchanged retry uses the original key; an edited reply or audience is a new request.
+
 For an [offline keyboard exercise](verification/workspace.md#check-live-triage), use two synthetic responders. The list and recent activity are separate reads. Open **Full work item** for the ticket page and files.
 
 ## Work an incident from both sides

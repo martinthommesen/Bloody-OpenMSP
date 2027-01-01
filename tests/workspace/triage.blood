@@ -181,3 +181,119 @@ test "live palette searches company services and visible work using the demo log
         }
     }
 }
+
+test "live triage rejects malformed offsets and duplicate canonical targets before any write" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(4559)
+        let s = office_server()?
+        let _ = test_owner(s,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Lift offline"}"#)?)?
+        provide { Web(s.clone()) } {
+            let cookie = office_login("admin")?
+            let csrf = rendered_attribute(visit(TRIAGE_PATH,cookie).body_text()?,"data-csrf")?
+            let before = inspect_store(s.path,s.secret,"")?
+            for offset in ["wrong","","-1"] {
+                assert triage_request(cookie,csrf,"action=triage_poll&offset=$offset").status == 400
+            }
+            let offers: Vec<Doc> = []
+            for _ in 0..2 {
+                let poll = parse(triage_request(cookie,csrf,"action=triage_poll").body_text()?)?
+                offers.push(poll.items("rows")[0].child("offer"))
+            }
+            assert offers[0].text("proof") != offers[1].text("proof")
+            let preview = "action=triage_preview&assignee=coordinator"
+            append_query(mut preview,"offers",std.json.encode(offers))
+            assert triage_request(cookie,csrf,preview).status == 400
+            assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+        }
+    }
+}
+
+test "live triage rechecks an inactive retained team member in the writer after preview" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(5559)
+        let s = office_server()?
+        let actor = test_owner(s,.ProvisionUser,field("userName","responder@example.test"))?.require("id")?
+        let team = test_owner(s,.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Desk"}"#)?)?.child("team")
+        let add = field("team_id",team.require("id")?)
+        add.set("subject_pseudonym_id",actor)
+        add.number("expected_version",team.num("version"))
+        let _ = test_owner(s,.SetTeamMember,add)?
+        let _ = test_owner(s,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Generator offline"}"#)?)?
+        provide { Web(s.clone()) } {
+            let cookie = office_login("admin")?
+            let csrf = rendered_attribute(visit(TRIAGE_PATH,cookie).body_text()?,"data-csrf")?
+            let poll = parse(triage_request(cookie,csrf,"action=triage_poll").body_text()?)?
+            assert poll.read<Vec<str>>("responders")?.contains(actor)
+            let preview = "action=triage_preview"
+            append_query(mut preview,"assignee",actor)
+            append_query(mut preview,"offers",std.json.encode<Vec<Doc>>([poll.items("rows")[0].child("offer")]))
+            let item = parse(triage_request(cookie,csrf,preview).body_text()?)?.items("assignments")[0]
+            let suspend = field("id",actor)
+            suspend.toggle("active",false)
+            let _ = test_owner(s,.ProvisionUser,suspend)?
+            assert office_record(s,"teams")?.child("members").has(actor)
+            let before = inspect_store(s.path,s.secret,"")?
+            let reply = triage_request(cookie,csrf,triage_selection(item)?)
+            assert parse(reply.body_text()?)?.text("result") == "unavailable"
+            let latest = parse(triage_request(cookie,csrf,"action=triage_poll").body_text()?)?
+            assert !latest.read<Vec<str>>("responders")?.contains(actor)
+            assert triage_request(cookie,csrf,preview).status == 409
+            assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+        }
+    }
+}
+
+test "the optional assignment guard follows visible membership without changing ordinary edits" {
+    let t = trial_tx()
+    let team = commit_test(mut t,.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Desk"}"#)?)?.child("team")
+    let add = field("team_id",team.require("id")?)
+    add.set("subject_pseudonym_id","duty")
+    add.number("expected_version",team.num("version"))
+    let _ = commit_test(mut t,.SetTeamMember,add)?
+    let names = field("responders_only",true)
+    let roster = commit_test(mut t,.ListTeams,names)?
+    assert roster.items("responders").len() == 2 && !roster.has("teams")
+    let mixed = names.clone()
+    mixed.set("team_id",team.require("id")?)
+    assert refused_command(mut t,.ListTeams,mixed,400)
+    let work = parse(r#"{"kind":"TROUBLE_TICKET","title":"Pump offline","visibility":"TENANT_INTERNAL"}"#)?
+    let id = commit_test(mut t,.CreateWorkItem,work)?.child("work_item").require("id")?
+    t.who = Principal { role:.Client,tenant:"acme",actor:"agent" }
+    let choices = commit_test(mut t,.ListTeams,names)?.items("responders")
+    assert choices.len() == 1 && choices[0].text("subject_pseudonym_id") == "agent"
+    let edit = field("work_item_id",id)
+    edit.number("expected_version",1)
+    edit.set("assignee_pseudonym_id","duty")
+    edit.toggle("require_available_assignee",true)
+    assert refused_command(mut t,.UpdateWorkItem,edit,409)
+    edit.set("require_available_assignee","true")
+    assert refused_command(mut t,.UpdateWorkItem,edit,400)
+    edit.remove("require_available_assignee")
+    let saved = commit_test(mut t,.UpdateWorkItem,edit)?.child("work_item")
+    assert saved.num("version") == 2 && saved.text("assignee_pseudonym_id") == "duty"
+}
+
+test "live triage distinguishes uncertain publication from a refused write and replays one reply" {
+    provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom,CommitFaultCtrl.Memory } {
+        provide { CommitFaultFs } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = office_server()?
+            let id = test_owner(s,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"New outage"}"#)?)?.child("work_item").require("id")?
+            provide { Web(s.clone()) } {
+                let cookie = office_login("admin")?
+                let csrf = rendered_attribute(visit(TRIAGE_PATH,cookie).body_text()?,"data-csrf")?
+                let poll = parse(triage_request(cookie,csrf,"action=triage_poll&id=$id").body_text()?)?
+                let key = poll.child("detail").require("reply_key")?
+                let body = "action=triage_reply&action_key=$key&work_item_id=$id&body_md=Checking&visibility=TENANT_INTERNAL"
+                let before = inspect_store(s.path,s.secret,"")?
+                CommitFaultCtrl.arm(.SyncDir,1)
+                let response = triage_request(cookie,csrf,body)
+                assert response.status == 503 && response.json<Doc>()?.text("code") == "commit_unknown"
+                let after = inspect_store(s.path,s.secret,"")?
+                assert after.receipts == before.receipts+1
+                assert triage_request(cookie,csrf,body).status == 200
+                assert inspect_store(s.path,s.secret,after.snapshot_id)? == after
+            }
+        }
+    }
+}
