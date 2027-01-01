@@ -106,6 +106,8 @@ An earlier 64-team reopen exceeded the native test runner’s 30-second limit. E
 
 ## Vary the number of stored companies
 
+[Compare the two lookups](order-companies.md) for 0, 16, 64 and 300 other companies. On both PostgreSQL versions the original lookup inspected more entries at each step. The replacement returned 599 bytes of source metadata throughout. The local v25 call remained quicker in all 192 measured pairs against the replacement.
+
 Use the [same private runner and clean environment](#run-the-comparison). In the loop above replace the three team selectors with `companies-0 companies-16 companies-64 companies-300`. Each selector creates a separate disposable business database. Record the selector, database version and exit status. Retain stdout and stderr separately. Keep the existing 120-second case, 480-second stage and database deadlines. Record a timeout or refusal with its phase and stage as an incomplete trial. Do not compute timings from it.
 
 For the fresh and reopened company trials, `pgcheck` runs the timed native test with `--release` and `BLOOD_NO_VERDICT_CACHE=1`. The other trial modes and setup checks keep their existing build settings. The company selector must run alone.
