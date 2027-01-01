@@ -1,0 +1,242 @@
+namespace openmsp
+
+test "a quiet denominator never produces a percentage and a lost incident needs no alarm to be visible" {
+    let t = trial_tx()
+    let team = pager_team(mut t)?
+    let _ = pager_policy(mut t,team.require("id")?,true)?
+    let start = t.now
+    let id = commit_test(mut t,.IngestAlarm,disk_issue("sid:carrier","carrier"))?.child("alarm").require("id")?
+    t.now += 10
+    let one = grouping_label("service",start,[id])
+    let q = grouping_query(start,t.now,[one.clone()])
+    let zero = scoped_call(mut t,"CompareAlarmGroupingShadow",q)?.child("report")
+    let reduction = zero.child("reduction")
+    assert reduction.text("reason") == "ZERO_BASELINE" && !reduction.has("observed_bps") && !reduction.has("meets_hypothesis")
+    assert zero.child("baseline").read<u64>("unnecessary_pages")? == 0 && zero.child("proposed").read<u64>("unnecessary_pages")? == 0
+    let silent = grouping_label("second",start+2,[])
+    let report = read_grouping(mut t,grouping_query(start,t.now,[one,silent]))?
+    assert report.baseline.missed_impacts == 1 && report.proposed.missed_impacts == 1
+    let missed = grouping_impact(report,"second")?
+    assert missed.outcome == .Missed && missed.baseline.detection_secs.is_none() && missed.proposed.detection_secs.is_none()
+    let work = priority_case(mut t,team.require("id")?,1,true)?
+    assert t.find("page","work_item_id",work.require("id")?)?.text("trigger_reason") == "priority_1"
+    let from = t.now
+    t.now += 1
+    let quiet = read_grouping(mut t,grouping_query(from,t.now,[grouping_label("silent",from,[])]))?
+    assert quiet.groups.is_empty() && quiet.non_alarm_pages == 1 && quiet.baseline.pages == 0 && quiet.proposed.pages == 0
+    assert quiet.proposed.missed_impacts == 1 && quiet.proposed.first_detection_secs.is_none()
+}
+
+test "manual pages and automatic pages at expiry stay visible even for an in-window duplicate" {
+    let t = trial_tx()
+    let team = pager_team(mut t)?
+    let policy = pager_policy(mut t,team.require("id")?,true)?
+    let start = t.now
+    let root = evidence_node("sid:carrier","RESOURCE")
+    let child = evidence_node("sid:shop","RESOURCE")
+    record_incident_context(mut t,[root.clone(),child.clone(),evidence_edge(child,"DEPENDS_ON",root)])?
+    let first = commit_test(mut t,.IngestAlarm,disk_issue("sid:carrier","first"))?.child("alarm").require("id")?
+    t.now += 1
+    let signal = disk_issue("sid:shop","second")
+    signal.set("perceived_severity","MAJOR")
+    let second = commit_test(mut t,.IngestAlarm,signal)?.child("alarm").require("id")?
+    let auto = t.find("page","alarm_id",second)?
+    let _ = acknowledge_page(mut t,auto,true)?
+    t.now += 1
+    let manual = commit_test(mut t,.TriggerIncidentPage,select_alarm_route(second,policy.require("id")?))?.child("page")
+    let _ = acknowledge_page(mut t,manual,true)?
+    t.now = start+10
+    signal.set("perceived_severity","CRITICAL")
+    let _ = commit_test(mut t,.IngestAlarm,signal)?
+    t.now += 1
+    let q = grouping_query(start,t.now,[grouping_label("shop",start,[first,second])],10)
+    let report = read_grouping(mut t,q)?
+    assert report.groups.len() == 1 && report.baseline.pages == 4 && report.proposed.pages == 3
+    let pages = grouping_member(report,"sid:shop")?.pages
+    assert pages.len() == 3 && !pages[0].retained && pages[0].page_id == auto.require("id")?
+    assert pages[1].retained && pages[1].page_id == manual.require("id")?
+    assert pages[2].retained && pages[2].triggered_at == report.groups[0].window_ends_at
+    assert report.reduction.observed_bps == .Some(3333) && report.reduction.meets_hypothesis == .Some(false)
+    let clear = field("alarm_id",auto.require("alarm_id")?)
+    clear.number("expected_version",2)
+    let _ = commit_test(mut t,.ClearAlarm,clear)?
+    let closed = read_grouping(mut t,q)?
+    assert grouping_member(closed,"sid:shop")?.reason == .Cleared && closed.baseline.pages == 4 && closed.proposed.pages == 4
+}
+
+test "incomplete, malformed, cross-tenant and write-shaped exercises never change the stored evidence" {
+    let t = trial_tx()
+    let start = t.now
+    let id = commit_test(mut t,.IngestAlarm,disk_issue("sid:carrier","first"))?.child("alarm").require("id")?
+    t.now += 30
+    let label = grouping_label("store",start,[id.clone()])
+    let q = grouping_query(start,t.now,[label.clone()])
+    for mutation in ["duplicate","shared","key","same-key","id","unknown","late","outside","empty","window","depth","huge","zero","live","extra","enum","limit","labels"] {
+        let bad = q.clone()
+        let impact = q.items("impacts")[0].clone()
+        match mutation {
+            "duplicate" => impact.put<Vec<str>>("alarm_ids",[id.clone(),id.clone()])
+            "key" => impact.set("key","store\nwest")
+            "id" => impact.put<Vec<str>>("alarm_ids",[" $id"])
+            "unknown" => impact.put<Vec<str>>("alarm_ids",["unknown"])
+            "late" => impact.number("started_at",start+1)
+            "outside" => impact.number("started_at",t.now)
+            "extra" => impact.set("outcome","DETECTED")
+            "enum" => impact.put("evidence_class",Doc {})
+            "limit" => {
+                let ids: Vec<str> = []
+                for i in 0..33 { ids.push("alarm-$i") }
+                impact.put("alarm_ids",ids)
+            }
+            "window" => bad.put("policy",field("grouping_window_secs",3601u64))
+            "depth" => bad.put("policy",parse(r#"{"max_depth":4,"grouping_window_secs":1}"#)?)
+            "huge" => bad.number("started_at",t.now-86401)
+            "zero" => bad.number("ends_at",start)
+            "live" => bad.toggle("activate",true)
+            _ => {}
+        }
+        let impacts: Vec<Doc> = []
+        if mutation != "empty" { impacts.push(impact.clone()) }
+        if mutation == "shared" { impact.set("key","other"); impacts.push(impact.clone()) }
+        if mutation == "same-key" { impact.put("alarm_ids",Vec.new<str>()); impacts.push(impact) }
+        if mutation == "labels" {
+            for i in 0..16 {
+                let other = q.items("impacts")[0].clone()
+                other.set("key","other-$i")
+                other.put("alarm_ids",Vec.new<str>())
+                impacts.push(other)
+            }
+        }
+        bad.put("impacts",impacts)
+        assert refused_command(mut t,.CompareAlarmGroupingShadow,bad,if mutation == "unknown" { 404 } else { 400 })
+    }
+    for role in [Role.Client,Role.Requester,Role.Worker,Role.Auditor] {
+        t.who.role = role
+        assert refused_command(mut t,.CompareAlarmGroupingShadow,q,403)
+    }
+    t.who.role = .Operator
+    q.set("tenant_id","other")
+    assert refused_command(mut t,.CompareAlarmGroupingShadow,q,403)
+    q.set("tenant_id","acme")
+    assert read_grouping(mut t,q)?.groups.len() == 1
+}
+
+test "history consumes no window capacity, but a page for a pre-start alarm cannot vanish" {
+    let t = trial_tx()
+    let start = t.now
+    let team = pager_team(mut t)?
+    let policy = pager_policy(mut t,team.require("id")?,true)?
+    let prior = commit_test(mut t,.IngestAlarm,panel_alarm("other"))?.child("alarm").require("id")?
+    t.now += 1
+    let id = commit_test(mut t,.IngestAlarm,disk_issue("sid:current","current"))?.child("alarm").require("id")?
+    let q = grouping_query(t.now,t.now+1,[grouping_label("now",t.now,[id.clone()])])
+    let page = t.find("page","alarm_id",id)?
+    for i in 0..513 {
+        let old = page.clone()
+        old.set("id","historical-$i")
+        old.set("triggered_at",stamp(start))
+        old.set("alarm_id",prior)
+        old.put("status",PageStatus.Resolved)
+        t.data.rows.insert("page/historical-$i",old)
+    }
+    t.now += 1
+    assert read_grouping(mut t,q)?.baseline.pages == 1
+    let history = t.clone()
+    let manual = commit_test(mut t,.TriggerIncidentPage,select_alarm_route(prior,policy.require("id")?))?
+    assert manual.child("page").time("triggered_at")? == t.now && !manual.flag("reused_active_page")
+    assert read_grouping(mut t,q)?.baseline.pages == 1
+    t.now += 1
+    q.number("ends_at",t.now)
+    assert refused_command(mut t,.CompareAlarmGroupingShadow,q,409)
+    t = history
+    q.number("ends_at",t.now)
+    for i in 0..511 {
+        let extra = page.clone()
+        extra.set("id","page-$i")
+        t.data.rows.insert("page/page-$i",extra)
+    }
+    assert read_grouping(mut t,q)?.baseline.pages == 512
+    page.set("id","one-too-many")
+    t.data.rows.insert("page/one-too-many",page)
+    assert refused_command(mut t,.CompareAlarmGroupingShadow,q,409)
+}
+
+test "a window must cover the alarm, an active overlap beats expiry, and a cancelled pin needs review" {
+    for mode in ["scheduled","cancelled","later","at-end","overlap","cancelled-pin","root"] {
+        let t = trial_tx()
+        let start = t.now
+        let team = pager_team(mut t)?
+        let _ = pager_policy(mut t,team.require("id")?,true)?
+        let root = evidence_node("sid:carrier","RESOURCE")
+        let child = evidence_node("sid:store","RESOURCE")
+        record_incident_context(mut t,[root.clone(),child.clone(),evidence_edge(child,"DEPENDS_ON",root)])?
+        let target = if mode == "root" { "sid:carrier" } else { "sid:store" }
+        let plan = storage_window(start,target)
+        if mode == "scheduled" { plan.number("starts_at",start+15) }
+        if mode == "later" { plan.number("starts_at",start+4) }
+        if mode == "at-end" { plan.number("ends_at",start+2) }
+        if mode == "overlap" { plan.number("ends_at",start+6) }
+        let first = book_repair(mut t,plan)?.child("maintenance_window")
+        let active = if mode == "overlap" {
+            book_repair(mut t,storage_window(start,target))?.child("maintenance_window").require("id")?
+        } else { first.require("id")? }
+        if mode == "cancelled" { let _ = scoped_call(mut t,"CancelMaintenanceWindow",window_cancellation(first))? }
+        t.now += 1
+        let a = commit_test(mut t,.IngestAlarm,disk_issue("sid:carrier","root"))?.child("alarm").require("id")?
+        t.now += 1
+        let alert = commit_test(mut t,.IngestAlarm,disk_issue("sid:store","shop"))?.child("alarm")
+        let b = alert.require("id")?
+        let q = grouping_query(start,start+10,[grouping_label("store",start,[a,b])])
+        t.now = start+10
+        if mode == "cancelled-pin" {
+            let _ = scoped_call(mut t,"CancelMaintenanceWindow",window_cancellation(first))?
+            assert refused_command(mut t,.CompareAlarmGroupingShadow,q,409)
+            continue
+        }
+        let report = read_grouping(mut t,q)?
+        let member = grouping_member(report,target)?
+        if mode == "overlap" || mode == "root" {
+            assert member.reason == .MaintenanceActive && member.pages.is_empty()
+            assert (member.maintenance ?? fail missing("active overlap")).window_id == active
+            assert report.groups.len() == 2 && report.proposed.pages == 1 && report.suppressed_duplicates == 0
+        } else {
+            assert member.maintenance.is_none() && member.reason == .SharedDependency
+            assert report.groups.len() == 1 && report.suppressed_duplicates == 1
+        }
+    }
+}
+
+test "a mislabeled page, malformed reporter or duplicate active identity stops comparison" {
+    let t = trial_tx()
+    let team = pager_team(mut t)?
+    let _ = pager_policy(mut t,team.require("id")?,true)?
+    let start = t.now
+    let direct = commit_test(mut t,.IngestAlarm,disk_issue("sid:store","circuit"))?.child("alarm")
+    let source = blast_source_binding(mut t,"Independent")?.require("id")?
+    let signal = disk_issue("sid:store","circuit")
+    signal.set("source_connector_binding_id",source)
+    let bound = commit_test(mut t,.IngestAlarm,signal)?.child("alarm")
+    let id = bound.require("id")?
+    let page = t.find("page","alarm_id",id)?
+    t.now += 2
+    let q = grouping_query(start,t.now,[grouping_label("store",start,[direct.require("id")?,id.clone()])])
+    let clean = read_grouping(mut t,q)?
+    assert clean.groups.len() == 2 && clean.baseline.pages == 2 && clean.proposed.pages == 2
+    for kind in ["fingerprint","source","duplicate","page","time","pin"] {
+        let copy = t.clone()
+        let damaged = bound.clone()
+        match kind {
+            "fingerprint" => damaged.set("dedup_fingerprint","bad\nid")
+            "source" => damaged.number("source_connector_binding_id",7)
+            "duplicate" => damaged.remove("source_connector_binding_id")
+            "pin" => damaged.set("suppressed_by_maint_id","missing")
+            _ => {
+                let bad = page.clone()
+                if kind == "page" { bad.set("alarm_id"," $id") } else { bad.remove("triggered_at") }
+                let _ = copy.save("page",page.require("id")?,bad)
+            }
+        }
+        let _ = copy.save("alarm",id,damaged)
+        assert refused_command(mut copy,.CompareAlarmGroupingShadow,q,409)
+    }
+}
