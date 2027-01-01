@@ -1,0 +1,137 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TailEdit { Original, Sequence, Owner, Previous, Content, Hash, Checkpoint, First }
+
+// Recompute the final entry's digest after changing one link property so
+// the owner, sequence and predecessor checks each have their own witness.
+priv fn edit_tail(mut data: Partition,edit: TailEdit) {
+    if edit == .Original { return }
+    if edit == .Checkpoint { data.archived.head = "invalid"; return }
+    if edit == .First { data.archived.first = std.text.repeat("z",64); return }
+    if data.journal.is_empty() { return }
+    let i = data.journal.len()-1
+    match edit {
+        .Sequence => data.journal[i].change.tenant_seq += 1
+        .Owner => data.journal[i].change.tenant_id = "west"
+        .Previous => data.journal[i].change.previous_hash = digest("other parent")
+        .Content => { data.journal[i].change.actor = "altered"; return }
+        .Hash => { data.journal[i].hash = digest("other entry"); return }
+        .Original | .First | .Checkpoint => return
+    }
+    let corrected = digest(std.json.encode(data.journal[i].change))
+    data.journal[i].hash = corrected
+}
+
+priv fn seal_inconsistent_tail(s: Server,data: Partition) needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(s.path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    seal_partition(mut db,s.secret,"acme",data)?
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn damaged_write_refused(length: u64)
+    needs { std.sys.Host,std.test.Asserts } fails { Fault,bsqlite.Error,std.sys.IoError,std.json.Bad } {
+        let dir = std.r#test.TempDir.with_prefix("current-tail")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("store.db")?)?
+        let _ = test_owner(s,.RegisterHubSubscription,hub_input("TMF621"))?
+        let t = trial_tx()
+        t.data = reopen_segment_fixture(s.path,.Current)?
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE+length)
+        flush_segment_fixture(s.path,t.data)?
+        let good = reopen_segment_fixture(s.path,.Current)?
+        assert good.archived.count == JOURNAL_SEGMENT_SIZE && good.journal.len() == length
+        let input = field("kind","TROUBLE_TICKET")
+        input.set("title","Test alarm")
+        input.set("idempotency_key","tail-boundary")
+        for edit in [TailEdit.Content,.Sequence,.Owner,.Previous,.Hash,.First,.Checkpoint] {
+            let bad = good.clone()
+            edit_tail(mut bad,edit)
+            seal_inconsistent_tail(s,bad)?
+            let sealed = stored_text(s.path,"acme")?
+            let bytes = std.sys.Fs.read(s.path)?
+            for _attempt in 0..2 {
+                let write = try test_owner(s,.CreateWorkItem,input)
+                assert write is .Err(e) && e.status == 409 && e.message.contains("journal")
+                let read = try test_owner(s,.ListWorkItems,Doc {})
+                assert read is .Err(e) && e.status == 409 && e.message.contains("journal")
+                let verify = try inspect_store(s.path,s.secret,"")
+                assert verify is .Err(e) && e.status == 409 && e.message.contains("journal")
+                assert stored_text(s.path,"acme")? == sealed && std.sys.Fs.read(s.path)? == bytes
+            }
+            // Read only the sealed fixture for diagnosis. Normal opens refuse it.
+            let envelope = std.json.decode<Envelope>(sealed)?
+            let retained = decrypt<Partition>(s.secret,"acme",.Partition,envelope)?
+            assert std.json.encode(retained) == std.json.encode(bad)
+            let last = bad.journal.len()-1
+            assert retained.receipt_pages.is_empty() && retained.all("delivery").is_empty() &&
+                retained.all("work_item").is_empty() && retained.journal[last].hash == bad.journal[last].hash
+        }
+        seal_inconsistent_tail(s,good)?
+        let accepted = test_owner(s,.CreateWorkItem,input)?
+        assert test_owner(s,.CreateWorkItem,input)?.ordered() == accepted.ordered()
+        let complete = reopen_segment_fixture(s.path,.Complete)?
+        assert complete.all("delivery").len() == 1 && complete.all("work_item").len() == 1 &&
+            complete.receipt_pages.len() == 1 && complete.sequence() == good.sequence()+2
+}
+
+test "a damaged final entry stops a keyed write and leaves the sealed evidence available after reopen" {
+    provide { std.sys.Host } {
+        damaged_write_refused(3)?
+        damaged_write_refused(JOURNAL_SEGMENT_SIZE-1)?
+    }
+}
+
+test "an empty active page accepts the next entry only when it continues the archived head" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tail-join")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("store.db")?)?
+        let t = trial_tx()
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE*3)
+        flush_segment_fixture(s.path,t.data)?
+        t.data = reopen_segment_fixture(s.path,.Current)?
+        assert t.data.journal.is_empty() && t.data.archived.count == JOURNAL_SEGMENT_SIZE*3
+        assert test_owner(s,.ListTeams,Doc {})?.child("consistency").num("jetstream_seq") == t.seq()
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE*3+1)
+        flush_segment_fixture(s.path,t.data)?
+        assert reopen_segment_fixture(s.path,.Current)?.journal[0].change.previous_hash == t.data.archived.head
+        edit_tail(mut t.data,.Previous)
+        seal_inconsistent_tail(s,t.data)?
+        let before = stored_text(s.path,"acme")?
+        let denied = try test_owner(s,.ListTeams,Doc {})
+        assert denied is .Err(e) && e.status == 409 && e.message.contains("journal")
+        assert stored_text(s.path,"acme")? == before
+    }
+}
+
+test "current history reads zero archived blocks while complete history reads every block" {
+    provide { std.sys.Host } {
+        for count in [0u64,1,4] {
+            let dir = std.r#test.TempDir.with_prefix("history-reads")?
+            defer dir.close_quiet()
+            let s = transport_fixture(dir.join("history.db")?)?
+            let t = trial_tx()
+            fill_journal(mut t,JOURNAL_SEGMENT_SIZE*count+3)
+            flush_segment_fixture(s.path,t.data)?
+            let text = stored_text(s.path,"acme")?
+            {
+                let db = bsqlite.Database.open_rw(s.path)?
+                defer bsqlite.Database.close(move db)
+                let (tail,current) = open_partition(mut db,s.secret,"acme",.Current,text)?
+                let (all,complete) = open_partition(mut db,s.secret,"acme",.Complete,text)?
+                assert current == 0 && complete == count
+                assert tail.journal.len() == 3 && tail.sequence() == all.journal.len()
+                assert all.journal[all.journal.len()-1].hash == tail.journal[2].hash
+                if count > 0 { let _ = db.exec("DELETE FROM journal_segments")? }
+            }
+            let list = test_owner(s,.ListTeams,Doc {})?
+            assert list.child("consistency").num("jetstream_seq") == t.seq()
+            let full = try test_owner(s,.VerifyAuditChain,Doc {})
+            if count == 0 { assert full.is_ok() }
+            else { assert full is .Err(e) && e.status == 409 && e.message == "missing journal segment" }
+        }
+    }
+}

@@ -59,6 +59,7 @@ A restored database needs its original key. [Verify the copy](store-recovery.md)
 Frequent measurements can create many changes to the same equipment. The [journal](../kernel/journal.blood) keeps the next sequence number independent of how history is stored.
 
 - The active row holds recent records, a checkpoint and deleted directory user IDs; a responder who lost their managed account stays unavailable. The [database adapter](../adapters/database/segments.blood) seals immutable segments; checkpoint and segment commit with records, outbox and retries.
+- Each open checks the checkpoint shape and every active entry's company, absolute sequence, predecessor and change hash. A disagreement returns 409 before a command can extend the journal. Preserve the store for diagnosis and [check a copy](store-recovery.md) with the original key. At most 127 entries follow a checkpoint.
 - Operational commands use the active row; retries, notifications and cursors keep the same absolute sequence across boundaries. Audit, sync, usage and [service exercise](service-exercises.md) commands read complete history in one snapshot and authenticate every segment. A missing segment stops them; ordinary operations do not check archived pages. Run [VerifyAuditChain](reference/evidence.md#verifyauditchain) to check the whole journal, and restore the whole database from a [verified backup](store-recovery.md) if a page is missing.
 
 ## Retry receipts
