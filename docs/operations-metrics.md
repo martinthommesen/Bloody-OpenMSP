@@ -80,6 +80,20 @@ Each comparison checks `GetSiteHealth` against the known monitor counts and rele
 
 On any failure keep the lab private, preserve every copy and check the selected build, volume, key and checkpoint before retrying in a new directory. The lab’s `key-directory` file records the private key directory path. After reconciliation retire only this disposable lab and its matching key directory. This exercise leaves listener access, downstream collector behavior, live failover and portfolio-scale load untested.
 
+### Observed on 1 January 2027
+
+One disconnected, unprivileged Linux x86-64 container run passed on temporary memory-backed storage. Acme’s 900-second and West’s 1,800-second reads agreed before and after the West update. Both failed with `store_missing` and no samples during the gap. The restored copy rejected the pre-update checkpoint, accepted the latest one and reproduced both sets of gauges. All three closed copies matched.
+
+| Input | Commit or SHA-256 |
+| --- | --- |
+| Optimized application | `0a0f04ec17e9c38dc6c845b3b16157765577e5d4` |
+| Executable | `3204bd94e20e0c5befde458fc896a8ab14fa993cec0d4b26d0ecf6f6108af95d` |
+| `SHA256SUMS` | `9439d3574b7fcd36ef2ed8632bdc03dfef8277ed70e0b09e52a06535f4e63c80` |
+| `metrics.py` | `9867ce37bf6ad81e9d8c82889809c9b5dcec007923dbda193e815e0a8dd3af8b` |
+| `rehearse.py` | `db0992b47ae997b504227b9df5111e4cf5101900e7538d72b3b0a79c11d4611f` |
+
+GNU time reported 17.74 seconds elapsed and 28,588 KiB maximum resident set size for the driver invocation. This includes release verification, fixture creation, collection and recovery. It excludes building, staging, container startup and operator preparation. The run gives no service downtime or sustained throughput estimate.
+
 ## Verify
 
 Run `blood test tests/provider tests/state/provider --engine native`.
