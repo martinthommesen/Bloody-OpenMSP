@@ -1,0 +1,85 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct GatewayReplyModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TicketOutcome { Empty, Unconfirmed, Confirmed, Broken }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReplyAttempt { Exact, ExtraByte, SmallerLimit, LoseReply }
+
+impl verify.Named<ReplyAttempt> for GatewayReplyModel {
+    fn action_name(_m: Self,a: ReplyAttempt) -> str { std.text.show(a) }
+}
+
+priv fn reply_step(state: TicketOutcome,attempt: ReplyAttempt) -> TicketOutcome
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let s = transport_fixture("/state/gateway-reply.db")?
+    let _ = boundary_worker(s)?
+    let who = s.keys.get(TEST_OWNER) ?? fail denied()
+    let original = reply_ticket(0)
+    let limit = candidate_length(original)?
+    if candidate_length(reply_ticket(1))? != limit+1 { return .Broken }
+    let initial = inspect_store(s.path,s.secret,"")?
+    let saved = state != .Empty
+    let previous = if saved { run_command(s.path,s.secret,who,.CreateWorkItem,original)? } else { Doc {} }
+    let before = inspect_store(s.path,s.secret,"")?
+    let q = reply_ticket(if attempt == .ExtraByte { 1 } else { 0 })
+    let bytes = if attempt == .SmallerLimit { limit-1 } else { limit }
+    let result = try run_projected(s.path,s.secret,who,.CreateWorkItem,q,StoreBudget {},.None,.None) { move reply =>
+        bounded_reply(move reply,bytes)
+    }
+    let after = inspect_store(s.path,s.secret,"")?
+    let next = match attempt {
+        .ExtraByte | .SmallerLimit => {
+            let .Err(e) = result else { return .Broken }
+            if saved && attempt == .ExtraByte {
+                if e.status != 409 { return .Broken }
+            } else if e.status != 422 || e.code != "reply_too_large" || std.json.encode(e).len() >= 256 { return .Broken }
+            if after != before { return .Broken }
+            state
+        }
+        .Exact | .LoseReply => {
+            let .Ok(reply) = result else { return .Broken }
+            if std.json.encode(reply).len() != limit || (saved && (before != after || reply.ordered() != previous.ordered())) {
+                return .Broken
+            }
+            if attempt == .LoseReply {
+                let lost = rpc_failure(.CreateWorkItem,.Unconfirmed)
+                if lost.code != "commit_unknown" || lost.status != 503 || edge_retryable(lost) { return .Broken }
+                if state == .Confirmed { TicketOutcome.Confirmed } else { TicketOutcome.Unconfirmed }
+            } else { TicketOutcome.Confirmed }
+        }
+    }
+    let restored = reopen_segment_fixture(s.path,.Complete)?
+    let expected = if next == .Empty { 0u64 } else { 1u64 }
+    if restored.all("work_item").len() != expected || restored.all("delivery").len() != expected ||
+        after.receipts != initial.receipts+expected || after.journal_entries != initial.journal_entries+2*expected {
+        return .Broken
+    }
+    next
+}
+
+impl verify.Model<TicketOutcome,ReplyAttempt> for GatewayReplyModel {
+    fn init(_m: Self,mut out: Vec<TicketOutcome>) { out.push(.Empty) }
+    fn actions(_m: Self,_s: TicketOutcome,mut out: Vec<ReplyAttempt>) {
+        for a in ReplyAttempt.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: TicketOutcome,a: ReplyAttempt) -> Option<TicketOutcome> {
+        let next = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            reply_step(s,a) ?? TicketOutcome.Broken
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TicketOutcome,mut errors: Vec<verify.FailureId>) {
+        if s == .Broken { errors.push(verify.FailureId.invariant("gateway reply",.Custom("unexpected result, publication or replay"))) }
+    }
+}
+
+test "model: a bounded gateway reply cannot publish a rejected ticket or duplicate an unconfirmed ticket" {
+    let spec = verify.spec<GatewayReplyModel,TicketOutcome,ReplyAttempt>(GatewayReplyModel {})
+    let run = spec.try_explore(.{ name:"gateway reply",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 3 && run.space.generated_edges() == 12
+}

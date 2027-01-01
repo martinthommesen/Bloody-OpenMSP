@@ -158,6 +158,8 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 ### Fixed
 
 - **Service impact checks.** The stored evidence test now initializes the required file index, restoring the full build and test run after the attachment and service impact changes landed together.
+- **Gateway startup.** Operators now get a capacity error instead of a stalled listener when the runtime cannot start every worker. Reduce workers, setup slots or ready slots before restarting. ([#596](https://github.com/martinthommesen/Bloody-OpenMSP/issues/596))
+- **Gateway replies.** An encoded command reply over 4 MiB is refused before publication. If a write reply is lost, `request` reports `commit_unknown` so callers can reconcile using the original key. ([#596](https://github.com/martinthommesen/Bloody-OpenMSP/issues/596))
 - **Monitored cases.** Customers and staff now see a confirmed outage on a case opened for impairment. Staff can review priority while the original notice and opening reason stay on record. ([#621](https://github.com/martinthommesen/Bloody-OpenMSP/issues/621))
 - **Work queues.** `ListWorkItems` rejects malformed text and SLA filters with `400 invalid_argument`, even on an empty queue. Previously a wrong type could silently remove a filter.
 - **Work and paging.** Operators get a field error for invalid priorities and malformed alarm, schedule, page and alias filters. Invalid work fields leave the ticket and retry key unchanged. ([#601](https://github.com/martinthommesen/Bloody-OpenMSP/issues/601))
@@ -238,6 +240,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Security
 
+- **Gateway plaintext.** The TLS transport clears its temporary plaintext buffers before growth replaces them and on exit, including cancellation and I/O errors. [Scope and limits](docs/transport.md#plaintext-lifetime). ([#596](https://github.com/martinthommesen/Bloody-OpenMSP/issues/596))
 - [External contributions](CONTRIBUTING.md#review-external-changes-safely) now have a static review route, isolation requirements for checks and an approval step for contributed examples. ([#520](https://github.com/martinthommesen/Bloody-OpenMSP/issues/520), [#521](https://github.com/martinthommesen/Bloody-OpenMSP/issues/521))
 - **Sealed records.** New record protection binds content to the tenant, schema, collection, key and revision. Existing v25 reads and data stay unchanged. (2026-12-31: [#619](https://github.com/martinthommesen/Bloody-OpenMSP/pull/619))
 - **Recycled logins.** A login alone can no longer restore a withdrawn person's profile and work history. Use a distinct `externalId` for a new person. [Resolve a provisioning conflict](docs/reference/directory.md). ([#589](https://github.com/martinthommesen/Bloody-OpenMSP/issues/589))
