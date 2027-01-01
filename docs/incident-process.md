@@ -2,7 +2,9 @@
 
 In a company’s **Work queue**, choose **Incident delays**. The initial period is the last seven days. Set **From** and **Until** in UTC, then choose **Show paths**. To compare periods, fill in both comparison dates. **Current team** and **Incident key or ID** apply to both periods. A team filter selects incidents assigned to that team **now**; it does not discard time spent with earlier teams.
 
-Expand a path to see where the time went. Follow a linked event to the exact activity entry, even if newer notes have pushed it off the first page. **All activity** opens the current timeline. **Incident delays** in the breadcrumb returns to the same company, periods and filters. An approval link shows the current authorized record; the period shows its status at the observation boundary.
+Expand a path to see where the time went. Follow a linked event to the exact activity entry, even if newer notes have pushed it off the first page. **All activity** opens the current timeline. **Incident delays** in the breadcrumb returns to the same company, periods and filters.
+
+An approval can be pending in the selected period but expired when you follow its link. The ticket, selected source and access checks use [one snapshot](adr/0009-ticket-read-snapshot.md) at the ticket’s **Updated** time. Refreshing checks access again. An approval or activity entry from another ticket cannot be shown on this one.
 
 The [read command](reference/workspace.md#getincidentprocessview) accepts [Unix seconds and RFC 3339 timestamps](reference/timestamps.md). Each period includes its start and excludes its end. Fractional timestamps round down to a whole second. The maximum span is 365 days. `observed_until` is the earlier of the requested end and the read time. A future period has no observations.
 
