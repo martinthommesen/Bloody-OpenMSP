@@ -181,7 +181,6 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Fixed
 
-- **Store recovery.** An unsupported store now tells the operator to preserve the database and key separately and check a copy with its matching build before resuming work. ([#553](https://github.com/martinthommesen/Bloody-OpenMSP/issues/553))
 - **Service impact checks.** The stored evidence test now initializes the required file index, restoring the full build and test run after the attachment and service impact changes landed together.
 - **Monitored cases.** Customers and staff now see a confirmed outage on a case opened for impairment. Staff can review priority while the original notice and opening reason stay on record. ([#621](https://github.com/martinthommesen/Bloody-OpenMSP/issues/621))
 - **Ticket details.** Requesters and staff now see the ticket, visible activity and files as of one instant, even when another responder saves a change while the page loads. A conflicting edit opens a fresh view with the permitted draft intact. ([#628](https://github.com/martinthommesen/Bloody-OpenMSP/issues/628))
@@ -203,6 +202,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 - **Calendar and rotation edits.** Surrounding whitespace in a time zone no longer blocks the next lookup. Edits save the name the service validated. See [recovery for unreadable zones](docs/scheduling.md#recover-an-unreadable-time-zone). ([#591](https://github.com/martinthommesen/Bloody-OpenMSP/issues/591))
 - **Mitigation links.** Problem updates validate every link and the relevant work revisions before accepting a corrective change. (2026-12-30: [#528](https://github.com/martinthommesen/Bloody-OpenMSP/pull/528))
 - **Local commits.** A lost commit acknowledgement tells operators to stop writers and check the store. Directory consistency guards now detect replacement when the provider's first journal entry changes. ([#597](https://github.com/martinthommesen/Bloody-OpenMSP/issues/597))
+- **Store recovery.** An unsupported store now tells the operator to preserve the database and key separately and check a copy with its matching build before resuming work. ([#553](https://github.com/martinthommesen/Bloody-OpenMSP/issues/553))
 - **Command inputs.** Invalid consistency, paging and directory controls are rejected. An explicit assertion end at the Unix epoch can no longer act like an omitted end. (2026-12-30: [#523](https://github.com/martinthommesen/Bloody-OpenMSP/pull/523), [#533](https://github.com/martinthommesen/Bloody-OpenMSP/pull/533))
 - **Command retries.** Correct malformed tenant selectors, revisions and audit controls before retrying. Commands now check these fields and the members of `page` and `consistency` before returning saved results. ([#600](https://github.com/martinthommesen/Bloody-OpenMSP/issues/600))
 - **Directory clients.** Use exact RPC control names and copy user and group IDs unchanged. Provisioning rejects miscapitalized controls, and TM Forum queries reject whitespace around `tenantId`. ([#610](https://github.com/martinthommesen/Bloody-OpenMSP/issues/610))
