@@ -1,0 +1,91 @@
+namespace openmsp
+
+test "malformed alarm identity cannot clear a direct report or consume the connector retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("alarm-identity")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("identity.db")?)?
+        let binding = evidence_source(s,"Carrier")?.require("connector_binding_id")?
+        let q = panel_alarm("circuit","MAJOR")
+        let direct = test_owner(s,.IngestAlarm,q)?.child("alarm")
+        q.set("source_connector_binding_id",binding)
+        let bound = test_owner(s,.IngestAlarm,q)?.child("alarm")
+        assert bound.require("id")? != direct.require("id")? && bound.require("work_item_id")? == direct.require("work_item_id")?
+        q.set("perceived_severity","CLEARED")
+        q.set("idempotency_key","clear-bound")
+        let before = std.sys.Fs.read(s.path)?
+        for key in ["dedup_fingerprint","source_connector_binding_id","connector_binding_id"] {
+            for raw in ["null","42","true","[]","{}"] {
+                let input = q.clone()
+                input.merge(parse("{\"$key\":$raw}")?,key)
+                assert (try test_owner(s,.IngestAlarm,input)) is .Err(err) && err.status == 400
+                assert std.sys.Fs.read(s.path)? == before
+            }
+        }
+        let cleared = test_owner(s,.IngestAlarm,q)?
+        assert cleared.flag("deduplicated") && cleared.child("alarm").require("id")? == bound.require("id")?
+        let update = field("connector_binding_id",binding)
+        update.number("expected_version",1)
+        update.toggle("enabled",false)
+        let _ = test_owner(s,.UpdateConnectorBinding,update)?
+        let reopened = Server { path:s.path.clone(),secret:STORE_TEST_KEY,keys:Map.new() }
+        let saved = std.sys.Fs.read(s.path)?
+        assert test_owner(reopened,.IngestAlarm,q)?.ordered() == cleared.ordered()
+        let lookup = field("alarm_id",direct.require("id")?)
+        assert test_owner(reopened,.GetAlarm,lookup)?.child("alarm").ordered() == direct.ordered()
+        q.remove("source_connector_binding_id")
+        assert (try test_owner(reopened,.IngestAlarm,q)) is .Err(err) && err.status == 409
+        q.set("source_connector_binding_id",binding)
+        q.set("idempotency_key","fresh")
+        assert (try test_owner(reopened,.IngestAlarm,q)) is .Err(err) && err.status == 409
+        assert std.sys.Fs.read(s.path)? == saved
+    }
+}
+
+test "reports keep their original connector and resource through updates, corrected retries and clear" {
+    let t = trial_tx()
+    let source = blast_source_binding(mut t,"Source")?.require("id")?
+    let target = blast_source_binding(mut t,"Target")?.require("id")?
+    let q = disk_issue("sid:store"," store-failure ")
+    q.set("source_connector_binding_id",source)
+    q.set("connector_binding_id",target)
+    let original = commit_test(mut t,.IngestAlarm,q)?.child("alarm")
+    assert original.require("dedup_fingerprint")? == "store-failure"
+    q.set("idempotency_key","repeat")
+    for key in ["source_connector_binding_id","connector_binding_id"] {
+        let changed = q.clone()
+        for text in [""," "," $source","$source\u{00a0}","$source\nx","x\u{2028}$source","x\u{2029}y"] {
+            changed.set(key,text)
+            assert refused_command(mut t,.IngestAlarm,changed,400)
+        }
+        changed.set(key,"missing")
+        assert refused_command(mut t,.IngestAlarm,changed,404)
+    }
+    q.set("connector_binding_id",source)
+    assert refused_command(mut t,.IngestAlarm,q,409)
+    q.remove("connector_binding_id")
+    q.set("affected_resource_uri","sid:elsewhere")
+    assert refused_command(mut t,.IngestAlarm,q,409)
+    q.remove("affected_resource_uri")
+    let accepted = commit_test(mut t,.IngestAlarm,q)?
+    let updated = accepted.child("alarm")
+    assert accepted.flag("deduplicated") && original.require("id")? == updated.require("id")?
+    assert updated.text("connector_binding_id") == target && updated.text("affected_resource_uri") == "sid:store"
+    let saved = std.json.encode(t.data)
+    assert commit_test(mut t,.IngestAlarm,q)?.ordered() == accepted.ordered() && std.json.encode(t.data) == saved
+    q.remove("idempotency_key")
+    q.set("perceived_severity","CLEARED")
+    assert commit_test(mut t,.IngestAlarm,q)?.child("alarm").text("alarm_state") == "CLEARED"
+}
+
+test "an absent reporter never adopts a stored malformed source" {
+    let t = trial_tx()
+    let q = panel_alarm("carrier")
+    let prior = commit_test(mut t,.IngestAlarm,q)?.child("alarm")
+    let id = prior.require("id")?
+    prior.number("source_connector_binding_id",7)
+    let stored = t.save("alarm",id,prior)
+    let fresh = commit_test(mut t,.IngestAlarm,q)?
+    assert !fresh.flag("deduplicated") && fresh.child("alarm").require("id")? != id
+    assert t.get("alarm",id)?.ordered() == stored.ordered()
+}
