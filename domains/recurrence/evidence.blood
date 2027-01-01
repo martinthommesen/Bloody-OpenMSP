@@ -18,7 +18,15 @@ priv struct RecurrenceIncident {
     priv observed_at: u64
 }
 
+priv struct RecurrenceBoundary {
+    priv assessed: u64 = 0
+    priv detected: u64 = 0
+    priv version: u64 = 0
+    priv outage_id: str = ""
+}
+
 priv struct RecurrenceHistory {
+    priv boundary: RecurrenceBoundary = RecurrenceBoundary {}
     priv candidates: u64 = 0
     priv incidents: Vec<RecurrenceIncident> = []
     priv unclassified: u64 = 0
@@ -87,16 +95,41 @@ priv struct RecurrenceOpening {
     priv row: Doc
 }
 
-/// One interval can contain several outages, and one outage can have many
-/// revisions. Count each episode lacking a same-day case only once. A staff
-/// review can copy an earlier assessment without measuring a new outage.
-priv fn unreported_outage(event: Doc,window: RecurrenceWindow,mut history: RecurrenceHistory) fails { Fault } {
-    let impact = event.read<Doc>("impact")?
-    if !matches(impact,window.scope,"site_id service_id") || impact.read<ImpactStatus>("status")? != .Outage { return }
-    let assessed = impact.child("proof").read<u64>("assessed_at")?
-    if assessed < window.from || assessed >= window.until { return }
-    let _ = history.unreported.insert(event.require("impact_id")?)
+/// Several episodes can share an interval and one episode can span days.
+/// A report in this window is checked separately against its opening proof.
+priv fn check_outage_case(id: str,i: u64,openings: Map<str,RecurrenceOpening>,mut history: RecurrenceHistory) fails { Fault } {
+    if openings.get_view(id) is .Some(report) && report.window == i { return }
+    let _ = history.unreported.insert(id.clone())
     if history.candidates + history.unreported.len() > 256 { fail conflict("Review the service manually. More than 256 outages.") }
+}
+
+/// An unchanged failure is measured without a new impact event. Reconstruct
+/// the one active episode at each midnight from immutable revisions. A
+/// recovery at midnight counts, but a later recovery cannot rewrite it.
+priv fn assess_recurrence_day(event: Doc,windows: Vec<RecurrenceWindow>,openings: Map<str,RecurrenceOpening>,
+    mut histories: Vec<RecurrenceHistory>) fails { Fault } {
+    let impact = event.read<Doc>("impact")?
+    if !matches(impact,windows[0].scope,"site_id service_id") { return }
+    let id = event.require("impact_id")?
+    let at = event.time("created_at")?
+    let assessed = impact.child("proof").read<u64>("assessed_at")?
+    let detected = impact.read<u64>("detected_at")?
+    let version = impact.read<u64>("version")?
+    let outage = impact.read<ImpactStatus>("status")? == .Outage
+    for i in 0..windows.len() {
+        let start = windows[i].from
+        if start == windows[i].until || at >= windows[i].until { continue }
+        if outage && at >= start && assessed >= start && assessed < windows[i].until {
+            check_outage_case(id,i,openings,mut histories[i])?
+        }
+        if at > start || assessed > start { continue }
+        let prior = histories[i].boundary
+        if assessed < prior.assessed || (assessed == prior.assessed && (detected < prior.detected ||
+            (detected == prior.detected && version <= prior.version))) { continue }
+        histories[i].boundary = RecurrenceBoundary {
+            assessed,detected,version,outage_id:if outage && detected < start { id.clone() } else { "" }
+        }
+    }
 }
 
 /// A single history window or disjoint whole days of one delivery. Select
@@ -134,10 +167,7 @@ priv fn recurrence_histories(t: Tx,windows: Vec<RecurrenceWindow>) -> Vec<Recurr
     let found = Set.new<str>()
     t.data.visit("impact_event") { event =>
         let id = event.text("impact_id")
-        if held_out && by_day.get_view(utc_service_day(event.time("created_at")?)) is .Some(i) &&
-            !(openings.get_view(id) is .Some(opening) && opening.window == i) {
-            unreported_outage(event,windows[i],mut histories[i])?
-        }
+        if held_out { assess_recurrence_day(event,windows,openings,mut histories)? }
         if openings.get_view(id) is .Some(report) &&
             event.child("impact").read<u64>("version")? == report.row.read<u64>("impact_version")? {
             if !found.insert(id.clone()) { fail conflict("Review duplicate impact evidence.") }
@@ -149,5 +179,9 @@ priv fn recurrence_histories(t: Tx,windows: Vec<RecurrenceWindow>) -> Vec<Recurr
         }
     }?
     if found.len() != openings.len() { fail conflict("Missing original outage evidence.") }
+    for i in 0..histories.len() {
+        let id = histories[i].boundary.outage_id.clone()
+        if !id.is_empty() { check_outage_case(id,i,openings,mut histories[i])? }
+    }
     histories
 }

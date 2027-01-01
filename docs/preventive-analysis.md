@@ -105,6 +105,10 @@ denominator for both methods. Report `days`, `no_forecast`, `pending` and
 Two outages in the same interval each need their own case opened that day.
 An outage without a report counts once in `unclassified`, even if monitoring
 revised that episode several times. A missed report excludes both methods.
+An outage still unresolved at midnight also excludes the day, even if
+monitoring repeats the same failure without a new episode. A recovery
+recorded by midnight clears that condition. A later recovery leaves the
+earlier result intact.
 
 For each method, `hits` plus `missed_recurrences` counts positive days.
 `false_positives` plus `correct_negatives` counts the remaining scored days.
