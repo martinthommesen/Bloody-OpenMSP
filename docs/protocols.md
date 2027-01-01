@@ -53,6 +53,10 @@ The reader counts nested edits, metadata and ignored extension data, rejects mal
 
 ### Provision or edit a profile
 
+SCIM checks a provisioner's active token and company before processing user or group changes. A revoked, expired or other-company token returns 403. Commands recheck authority in the transaction. Both the RPC commands and SCIM fold ASCII attribute names at every object level. Keep IDs and values intact. Supplying two spellings of the same attribute is an error.
+
+On SCIM routes, a duplicate or unsupported resource field returns 400 `invalidValue`. A malformed list filter returns 400 `invalidFilter`. A filtered address edit without its required match returns 400 `noTarget`. Correct the whole request and retry. RPC callers receive command faults; `scimType` belongs to the SCIM response.
+
 The [directory adapter](../adapters/scim_http.blood) supports the SCIM 2.0 core user and group subset. There is no bulk endpoint, password storage, nested groups or general extension processing. A configuration probe validates a scoped token and active company from the read-only provider and tenant snapshot without opening profiles.
 
 The [PATCH interpreter](../domains/directory/patch.blood) checks each of up to 256 operations against the result of the previous one. If any step is invalid, no profile, role, team or journal change commits. Attribute names, including those inside PATCH values, ignore ASCII case. Submitting the same name twice with different capitalization returns 400.
@@ -155,6 +159,8 @@ Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute any 
 
 ### Read a collection or item
 
+For TMF632 Organization, `?tenantId=acme` narrows the list and its counts to the authorized company `acme`. A detail path for another company returns 404 with that selector. Omit it to list all visible companies. An owner can inspect suspended companies. A provider operator sees only active companies with a current assignment.
+
 Collections use `tenantId`, `limit`, `offset` and optional comma-separated `fields`. A page starts at zero-based `offset`. The default and maximum `limit` are 500. A limit of zero returns count headers and an empty array. A selection such as `fields=name,status` always includes `id`, `href` and `@type`. Follow the response’s `href` using the same tenant.
 
 For [service and resource inventory](../tests/tmf/read.blood), follow the complete `href` and append `?tenantId=acme` for company `acme`. The `id` field remains the exact SID. A selector starting with `~` stands for a SID that starts with `~`, cannot fit safely in one route segment or exceeds 4,096 bytes after URL encoding. This keeps room for the route, tenant, authorization and validator in Blood’s 8,192-byte request head. Keep the selector intact. A literal percent sign already has its own encoding. An ambiguous link returns 409 without an item or validator. A plain alias resolves to the canonical SID in the same company. The response uses the canonical link.
@@ -174,6 +180,8 @@ When [creating a ticket](../tests/tmf/creation.blood), use the same company in t
 For an editable ticket, problem or change, include the current strong `ETag` in `If-Match`. A list such as `"prior", "1"` accepts revision 1 in either position. A weak tag such as `W/"1"` can validate a GET but cannot authorize an edit. This API requires a named revision for writes, so `*` is read-only. A missing `If-Match` returns 428. A malformed list or a list without the current strong tag returns 412. A concurrent commit can still fail the command's version check. Refetch before resubmitting. Patches accept top-level merge fields or ordered [JSON Patch](../adapters/tmf/patch.blood) operations. Each operation sees earlier edits in the same array. A successful test-only patch preserves the revision. Testing, replacing or removing a missing field fails with 409 and discards the entire patch. Use `add` for a new field.
 
 Clear `description`, or a change's `changeType` or `riskLevel`, with a JSON Patch `remove` or a merge patch `null`. Subsequent reads omit the property. An explicit empty string stays present. Required properties cannot be removed. To reopen a resolved or closed ticket, include both `status` and `statusChangeReason` in the patch, for example `{"status":"acknowledged","statusChangeReason":"Link flapping"}`. The reason is public to readers of the ticket.
+
+If a PATCH reply is lost, repeat the original `Idempotency-Key`, `If-Match` field (including list order), media type, resource and exact body bytes under the same authority. A match returns the saved representation and its original response `ETag`. Read the resource again for its current state. Changing the input under a used key returns 409. A fresh edit with a stale validator returns 412. After a rejected edit that wrote nothing, correct the request and reuse the key. See [receipt checks](verification/tmf-entry.md#verification) and the [store build requirements](store-formats.md).
 
 ### Subscribe to events
 
