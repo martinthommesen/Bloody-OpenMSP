@@ -58,7 +58,7 @@ The [reconciliation model](../../tests/state/reconciliation_independence.blood) 
 
 ### Reproduce the page measurement
 
-Run from the checkout root with synthetic data. The [page fixture](../../tests/actions/trace_pages.blood) interleaves two executions. It stops after processing steps 17–19 of A's second page, grows B alone and rereads the page. It then appends to A, checks the retried page, resumes after 19 and follows new arrivals through 37. The ordered IDs and details match the input, with 703 prompt tokens for A. A separate case checks a second tenant, malformed positions and lost visibility.
+Run from the checkout root with synthetic data. The [page fixture](../../tests/actions/trace_pages.blood) interleaves two executions. It stops after processing steps 17–19 of A's second page, grows B alone and rereads the page. It then appends to A, checks the retried page, resumes after 19 and follows new arrivals through 37. The ordered IDs and details match the input, with 703 prompt tokens for A. A 17-step poll passes `latest_step_index` straight back and receives 16, then one, then zero steps. Separate cases check a second tenant, malformed positions with a stale guard and lost visibility.
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood test tests/state/trace_window.blood tests/actions/trace_capacity.blood tests/actions/trace_pages.blood tests/store_audit/trace_records.blood tests/workspace/trace.blood --engine native --show-output

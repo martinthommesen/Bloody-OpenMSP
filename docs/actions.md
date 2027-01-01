@@ -101,7 +101,7 @@ Trace timestamps submitted in RFC 3339 are stored as UTC instants at nanosecond 
 
 An execution retains up to 1,024 worker frames and 1 MiB of [encoded evidence](reference/automation.md#appendagenttraceframes), whichever fills first. Two additional system frames with 2,048 bytes in total remain available for [incident recovery](recovery.md). At the limit, an identical replay still works. A new observation cannot displace earlier evidence. Preserve any unsubmitted evidence separately under your handling policy.
 
-Open **Automation**, select the execution and use **Next steps** or **Previous steps**. The action list keeps its own position. With [StreamAgentTrace](reference/automation.md#streamagenttrace), save the last step you finished processing. For example, if there are 35 steps and you stop three steps into the second 16-step page, the head is 35 but your position is 19. Resume with this request:
+Open **Automation**, select the execution and use **Next steps** or **Previous steps**. The action list keeps its own position. With [StreamAgentTrace](reference/automation.md#streamagenttrace), save `latest_step_index` after processing a whole page. If you stop partway through, save the last step you finished instead. For example, the second 16-step page of 35 ends at step 32. If you stop three steps into it, your position is 19. Resume with this request:
 
 ```json
 {"tenant_id":"acme","agent_execution_id":"<execution ID>","since_step_index":19}

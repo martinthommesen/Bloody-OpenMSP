@@ -44,7 +44,7 @@ Pass `agent_execution_id`, `expected_version` and an optional `reason` for a run
 
 Write · Access `worker` · Scope `tenant` · Retry `replay`
 
-For a running `agent_execution_id`, send 1–128 `frames` with `frame_id`, `phase` and `summary`. OpenMSP trims the ID and phase first. Both must be nonempty, at most 160 and 80 bytes respectively. Replace any ID beginning with `openmsp.recovery/` or phase beginning with `RECOVERY_` and retry the rejected batch. For a new frame, a supplied `step_index` must be next in sequence. A repeated ID must describe the [same observation](../actions.md#observe-a-decision). Keep `tokenized_detail_json` redacted and within [monthly limits](../usage.md#read-the-counters). Returns `latest_step_index`.
+For a running `agent_execution_id`, send 1–128 `frames` with `frame_id`, `phase` and `summary`. OpenMSP trims the ID and phase first. Both must be nonempty, at most 160 and 80 bytes respectively. Replace any ID beginning with `openmsp.recovery/` or phase beginning with `RECOVERY_` and retry the rejected batch. For a new frame, a supplied `step_index` must be next in sequence. A repeated ID must describe the [same observation](../actions.md#observe-a-decision). Keep `tokenized_detail_json` redacted and within [monthly limits](../usage.md#read-the-counters). The append returns the execution head as `latest_step_index`. After the execution ends, an exact keyed retry returns the saved reply; a new append returns 409.
 
 The [limits](../../domains/actions/trace.blood) are cumulative for one execution:
 
@@ -61,9 +61,9 @@ Identical observations, including duplicates within a batch, count once. A chang
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `agent_execution_id`. Each call returns at most 16 `frames` in increasing `step_index` order. `page.page_size` can request fewer; zero or omission selects 16 and larger sizes are clamped. `latest_step_index` and `page.total_count` describe the entire execution at this read, **not** the last delivered step.
+Supply `agent_execution_id`. Each call returns at most 16 `frames` in increasing `step_index` order. `page.page_size` can request fewer; zero or omission selects 16 and larger sizes are clamped. `latest_step_index` is the last step delivered, or the requested position on an empty page (zero at the beginning). After processing the whole page, pass it back as `since_step_index`. `page.total_count` is the execution head at this read, **not** a continuation.
 
-For the first page omit the position. To continue, send the returned `page.next_page_token` as `page.page_token` on the same execution. It is the canonical positive decimal step as a string, at most four digits. Alternatively send `since_step_index` or `page.offset` as an unsigned JSON integer (zero starts at the beginning). Supply only one position. A malformed position or one past the current head returns 400.
+For the first page omit the position. To continue, send the returned `page.next_page_token` as `page.page_token` on the same execution. It is the canonical positive decimal step as a string, at most four digits. Alternatively send `since_step_index` or `page.offset` as an unsigned JSON integer (zero starts at the beginning). Supply only one position. A malformed position returns 400 before [consistency comparisons](../reference.md#common-fields). After access checks, a position past the current head also returns 400.
 
 The next page starts strictly after that step. After an interruption, resume from the last **processed** step, even mid-page. At the head, `frames` is empty and there is no next token. Refresh from the same step to see later arrivals. Each call checks current tenant access and visibility of the linked work; a token grants no access. See [a worked example](../actions.md#observe-a-decision).
 
