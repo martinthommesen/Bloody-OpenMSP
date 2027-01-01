@@ -396,8 +396,10 @@ def exercise_workers(build, db, keys):
         item = call("CreateWorkItem", title=f"Access {number}", kind="SERVICE_ORDER",
                     order_items=[{"item_code": f"trial{number}", "blueprint_id": "access.demo",
                                   "order_action": "ADD"}])["work_item"]
-        need(item["display_key"] == f"ORD-{number}" and item["version"] == 1, WORKER)
-        orders[item["display_key"]] = item["id"]
+        # The incident already holds the first work-item number in this copy.
+        display = item["display_key"]
+        need(re.fullmatch(r"ORD-[1-9][0-9]*", display) and display not in orders and item["version"] == 1, WORKER)
+        orders[display] = str(UUID(item["id"]))
     need(len(set(orders.values())) == 3 and not completed(), WORKER)
     before = build.store(db, keys, "verify-store")
     with order_worker(build, db, keys, "worker-one", lose=True) as one:
