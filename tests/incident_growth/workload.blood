@@ -1,0 +1,192 @@
+namespace openmsp
+
+priv shareable service GrowthNeighbor {
+    fn update(step: u64,ready: std.sync.Latch,start: std.sync.Latch) -> (str,u64) fails { Fault };
+}
+
+priv layer GrowthAdmitted(ready: std.sync.Latch,start: std.sync.Latch,missed: std.sync.Atomic<u64>): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp {
+        ready.count_down()
+        if !start.wait_timeout(std.time.millis(5000)) { missed.store(1,.Relaxed) }
+        std.sys.Clock.wall()
+    }
+    ..
+}
+
+priv fn growth_west_reply(s: Server,step: u64,ready: std.sync.Latch,start: std.sync.Latch,missed: std.sync.Atomic<u64>)
+    -> (str,u64) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let q = incident_storage_reply_request("west","INC-1","west-$step")
+    q.set("body_md","West activity $step")
+    let reply = provide { GrowthAdmitted(ready,start,missed) } {
+        run_command(s.path,s.secret,incident_storage_staff("west"),.AppendTimelineEntry,q)?
+    }
+    if missed.load(.Relaxed) != 0 { fail conflict("neighbor missed the foreground start") }
+    (reply.child("entry").require("id")?,std.perf.now_ns())
+}
+
+priv layer GrowthWest(s: Server): GrowthNeighbor needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    fn update(step: u64,ready: std.sync.Latch,start: std.sync.Latch) -> (str,u64) fails { Fault } {
+        let missed = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move missed) }
+        growth_west_reply(s,step,ready,start,missed)?
+    }
+}
+
+priv layer GrowthReceiver(event: Doc,dispatched: std.sync.Atomic<u64>): WorkerChannel {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        let (_,first) = dispatched.compare_exchange(0,std.perf.now_ns(),.Relaxed,.Relaxed)
+        let id = event.require("id")?
+        if !first || method != .Post || peer.kind != .Event || body != event.require("payload")? ||
+            !headers.contains("X-OpenMSP-Idempotency-Key: $id\r\n") ||
+            !headers.contains("X-OpenMSP-Signature-256: sha256=") { fail denied() }
+        http.Reply { status:202,headers:"",body:[] }
+    }
+}
+
+priv struct GrowthVisit {
+    priv cookie: str
+    priv form: str = ""
+    priv pages: Vec<str> = []
+    priv west: Vec<str> = []
+    priv samples: Vec<GrowthSample> = []
+    priv started: u64 = 0
+}
+
+priv fn growth_request(op: GrowthOp,mut visit_state: GrowthVisit,worker: Worker,meter: std.sync.Mutex<GrowthMeter>,
+    dispatched: std.sync.Atomic<u64>,start: std.sync.Latch)
+    needs { http.App,std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerChannel,WorkerCredentials }
+    fails { Fault } {
+    std.sync.Mutex.with<GrowthMeter,()>(meter,|mut m: GrowthMeter| { m = GrowthMeter { armed:true } })
+    let delivered = 0u64
+    let allocated = std.perf.heap_bytes()
+    let begin = std.perf.now_ns()
+    start.count_down()
+    let response: Option<http.TestRes> = match op {
+        .Queue => .Some(visit("/app/queue?tenant=acme",visit_state.cookie))
+        .Detail => .Some(visit(GROWTH_DETAIL,visit_state.cookie))
+        .Reply => .Some(desk_post(visit_state.cookie,visit_state.form))
+        .Worker => {
+            delivered = run_cycle(worker)?.delivered
+            .None
+        }
+    }
+    let end = std.perf.now_ns()
+    let heap = std.perf.heap_bytes()-allocated
+    let stamps = std.sync.Mutex.with<GrowthMeter,GrowthMeter>(meter,|mut m: GrowthMeter| {
+        m.armed = false
+        m.clone()
+    })
+    let dispatch = dispatched.load(.Relaxed)
+    if end <= begin || (dispatch != 0 && dispatch <= begin) { fail conflict("invalid incident clock") }
+    visit_state.started = begin
+    let delay = if dispatch == 0 { 0u64 } else { dispatch-begin }
+    let sample = growth_sample(mut stamps,op,end-begin,heap,delay)?
+    if response is .Some(r) {
+        if r.error.is_some() { fail conflict("failed incident HTTP exchange") }
+        if op == .Reply {
+            if r.status != 303 || r.header("Location") != .Some(GROWTH_DETAIL) || r.body.view_of() != b"See Other\n" {
+                fail conflict("unexpected reply redirect")
+            }
+        } else {
+            let page = r.body_text() ?? fail conflict("invalid page text")
+            if r.status != 200 || !page.contains("Growth target incident") || !page.contains(GROWTH_ITEM) ||
+                page.contains("Private history") || page.contains("private-") || page.contains("West incident") {
+                fail conflict("incorrect incident page")
+            }
+            if op == .Queue {
+                if page.split("Other request ").len() != 25 { fail conflict("incomplete queue") }
+            } else {
+                let fields = office_form(page,"comment",GROWTH_ITEM)?
+                let form = "$fields&visibility=PUBLIC_REQUESTER&body_md="
+                std.url.encode_component(mut form,GROWTH_REPLY)
+                visit_state.form = move form
+            }
+            visit_state.pages.push(digest(page))
+        }
+    } else if delivered != 1 { fail conflict("worker did not progress") }
+    visit_state.samples.push(sample)
+}
+
+priv fn growth_journey(worker: Worker,busy: bool,meter: std.sync.Mutex<GrowthMeter>,dispatched: std.sync.Atomic<u64>)
+    -> GrowthVisit needs { http.App,GrowthNeighbor,std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerChannel,WorkerCredentials }
+    fails { Fault } {
+    let state = GrowthVisit { cookie:desk_login(TEST_CLIENT)? }
+    for op in GrowthOp.values() {
+        let start = std.sync.Latch.new(1)
+        if busy {
+            let ready = std.sync.Latch.new(1)
+            let result = scope {
+                let job = fork { GrowthNeighbor.update(op.index(),ready,start) ?? ("",0u64) }
+                let measured: Result<(),Fault> = if ready.wait_timeout(std.time.millis(5000)) {
+                    try growth_request(op,mut state,worker,meter,dispatched,start)
+                } else {
+                    start.count_down()
+                    .Err(conflict("neighbor not admitted"))
+                }
+                let completed = std.tasks.Task.join<(str,u64),std.tasks.NoError>(move job)
+                measured?
+                completed
+            }
+            let .Ok((id,finished)) = result else { fail conflict("neighbor did not finish") }
+            if id.is_empty() || finished <= state.started { fail conflict("neighbor did not overlap") }
+            state.west.push(id)
+        } else {
+            growth_request(op,mut state,worker,meter,dispatched,start)?
+        }
+    }
+    state
+}
+
+priv fn growth_reconcile(f: GrowthStore,state: GrowthVisit)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = f.server
+    let inspected = inspect_store(s.path,s.secret,"")?
+    if inspected.receipts != f.inspection.receipts+1+state.west.len() ||
+        inspected.journal_entries != f.inspection.journal_entries+3+state.west.len() {
+        fail conflict("unaccounted incident effects")
+    }
+    let who = site_principal("client")
+    let q = incident_storage_reply_request("acme",GROWTH_ITEM,query_params(state.form)?.require("action_key")?)
+    q.set("body_md",GROWTH_REPLY)
+    let replay = run_command(s.path,s.secret,who,.AppendTimelineEntry,q)?.child("entry")
+    let rows = run_command(s.path,s.secret,who,.ListTimelineEntries,field("work_item_id",GROWTH_ITEM))?.items("entries")
+    if rows.len() != 1 || replay.ordered() != rows[0].ordered() || replay.text("body_tokenized_md") != GROWTH_REPLY ||
+        replay.text("author_pseudonym_id") != who.actor || replay.text("visibility") != "PUBLIC_REQUESTER" ||
+        replay.text("work_item_id") != f.work.text("id") || replay.text("tenant_id") != "acme" ||
+        replay.time("created_at")? != GROWTH_NOW || inspect_store(s.path,s.secret,"")? != inspected {
+        fail conflict("missing, duplicated or changed public reply")
+    }
+    let west = run_command(s.path,s.secret,incident_storage_staff("west"),.ListTimelineEntries,field("work_item_id","INC-1"))?.items("entries")
+    if west.len() != state.west.len() { fail conflict("unaccounted neighbor reply") }
+    for i in 0..west.len() {
+        let row = west[west.len()-1-i]
+        if row.text("id") != state.west[i] || row.text("tenant_id") != "west" ||
+            row.text("body_tokenized_md") != "West activity $i" { fail conflict("wrong neighbor update") }
+    }
+    let events = worker_events(s)?
+    if events.len() != 1 || !recovery_delivery_state(events,f.event.require("id")?,"delivered",1) ||
+        events[0].num("last_http_status") != 202 { fail conflict("missing worker completion") }
+}
+
+priv fn growth_measure(f: GrowthStore,busy: bool,meter: std.sync.Mutex<GrowthMeter>,dispatched: std.sync.Atomic<u64>)
+    -> GrowthVisit needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    provide { GatewayTime(GROWTH_NOW),std.sim.SimTapeStore } {
+        std.sim.TapeCtrl.seed(GROWTH_SEED)
+        let state = provide { GrowthWest(f.server),TestWorkerKeys,GrowthReceiver(f.event,dispatched) } {
+            provide { GrowthDraws(meter),GrowthClock(meter),GrowthFiles(meter),Web(f.server) } {
+                growth_journey(f.worker,busy,meter,dispatched)?
+            }
+        }
+        growth_reconcile(f,state)?
+        state
+    }
+}
+
+priv fn growth_visit(f: GrowthStore,busy: bool) -> GrowthVisit
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let meter = std.sync.Mutex.new<GrowthMeter>(GrowthMeter {})
+    defer { let _ = std.sync.Mutex.into_inner(move meter) }
+    let dispatched = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move dispatched) }
+    growth_measure(f,busy,meter,dispatched)?
+}
