@@ -1,0 +1,107 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RestoreClaimModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RestoreClaimCase {
+    priv outcome: DestinationOutcome = .Pending
+    priv retry: bool = false
+    priv expired: bool = false
+    priv changed_body: bool = false
+    priv authorized: bool = true
+    priv withdrawn: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RestoreClaimStep { Result(DestinationOutcome), Retry, Expire, Change, Authorize, Withdraw }
+
+impl verify.Named<RestoreClaimStep> for RestoreClaimModel {
+    fn action_name(_m: Self,a: RestoreClaimStep) -> str { std.text.show(a) }
+}
+
+/// Recreate one queue through the real registration, outbox and lease
+/// commands. The expectation uses the original inputs, including whether
+/// the receiver can attest to the exact body of this notification.
+priv fn restore_claim_holds(s: RestoreClaimCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let q = field("callback_url","https://receiver.test/updates")
+    q.set("tmf_api_code","TMF621")
+    q.put("delivery_policy",DeliveryPolicy { max_attempts:if s.retry { 2 } else { 1 } })
+    let sub = commit_test(mut t,.RegisterHubSubscription,q)?.child("subscription").require("id")?
+    let _ = commit_test(mut t,.CreateWorkItem,audit_incident(1))?
+    let backup = t.data.clone()
+    let row = backup.all("delivery")[0]
+    let id = row.require("id")?
+    let ledger = RecoveryDestinationLedger { available:true }
+    if s.outcome != .Unknown {
+        let hash = if s.changed_body { digest("another update") } else { digest(row.require("payload")?) }
+        ledger.records.insert(id.clone(),DestinationRecord { payload:hash,outcome:s.outcome })
+    }
+    t.who.role = .Worker
+    let grant = if s.outcome == .Pending { Doc {} } else { pickup(mut t,sub)?.child("delivery") }
+    if s.withdrawn {
+        t.who.role = .Admin
+        let _ = commit_test(mut t,.UnregisterHubSubscription,field("subscription_id",sub))?
+        t.who.role = .Worker
+    }
+    if s.expired { t.now += 60 }
+    let actor = if s.authorized { RECOVERY_RESTART_ACTOR } else { "observer" }
+    let before = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(before) ?? fail conflict("cannot reopen queue")
+    let decision = ledger_plan(ledger,backup,t.data,true,true,actor,t.now)?
+    let unknown = s.outcome == .Unknown || s.changed_body
+    let can_run = s.authorized && !s.withdrawn && (if unknown { s.outcome != .Pending && !s.retry }
+        else { s.outcome == .Pending || !s.expired })
+    if decision.resume != can_run || decision.activate_restored ||
+        (decision.unknown == 1) != unknown || std.json.encode(t.data) != before { return false }
+    if !can_run { return decision.decision == .Hold }
+    if !unknown && s.outcome == .Completed {
+        let _ = commit_test(mut t,.CompleteDelivery,delivery_report(grant,202))?
+    }
+    t.who.actor = "restarted"
+    let first = pickup(mut t,sub)?
+    if s.outcome == .Pending {
+        if first.child("delivery").text("id") != id { return false }
+        let _ = commit_test(mut t,.CompleteDelivery,delivery_report(first.child("delivery"),202))?
+    } else if !first.flag("idle") { return false }
+    t.now += 60
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    if !pickup(mut t,sub)?.flag("idle") { return false }
+    let status = if unknown { DeliveryStatus.DeadLetter } else { DeliveryStatus.Delivered }
+    delivery_case_matches(t,DeliveryCase { state:status,attempts:1 })?
+}
+
+impl verify.Model<RestoreClaimCase,RestoreClaimStep> for RestoreClaimModel {
+    fn init(_m: Self,mut out: Vec<RestoreClaimCase>) { out.push(RestoreClaimCase {}) }
+    fn actions(_m: Self,_s: RestoreClaimCase,mut out: Vec<RestoreClaimStep>) {
+        for outcome in DestinationOutcome.values() { out.push(.Result(outcome)) }
+        out.push(.Retry)
+        out.push(.Expire)
+        out.push(.Change)
+        out.push(.Authorize)
+        out.push(.Withdraw)
+    }
+    fn step(_m: Self,s: RestoreClaimCase,a: RestoreClaimStep) -> Option<RestoreClaimCase> {
+        let next = s
+        match a {
+            .Result(outcome) => next.outcome = outcome
+            .Retry => next.retry = !s.retry
+            .Expire => next.expired = !s.expired
+            .Change => next.changed_body = !s.changed_body
+            .Authorize => next.authorized = !s.authorized
+            .Withdraw => next.withdrawn = !s.withdrawn
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RestoreClaimCase,mut errors: Vec<verify.FailureId>) {
+        if !(restore_claim_holds(s) ?? false) { errors.push(verify.FailureId.invariant("RestoreClaim",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only a reconciled pending delivery can be claimed after a restore decision" {
+    let spec = verify.spec<RestoreClaimModel,RestoreClaimCase,RestoreClaimStep>(RestoreClaimModel {})
+    let run = spec.try_explore(.{ name:"RestoreClaim",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 96 && run.space.generated_edges() == 768
+}

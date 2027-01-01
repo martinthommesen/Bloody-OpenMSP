@@ -1,0 +1,175 @@
+namespace openmsp
+
+/// Synthetic operator responsible for recording a restart decision.
+priv const RECOVERY_RESTART_ACTOR: str = "recovery-operator"
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DestinationOutcome { Completed, Pending, Unknown }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecoveryDecision { RefuseStale, Hold, ResumeOriginal }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecoveryEvidence {
+    priv restored_verified: bool = true
+    priv original_verified: bool = true
+    priv later_edit_matches: bool = true
+    priv ledger_available: bool = true
+    priv authorized: bool = true
+    priv isolated: bool = false
+    priv completed: u64 = 0
+    priv pending: u64 = 0
+    priv unknown: u64 = 0
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RestoreDecision {
+    priv decision: RecoveryDecision
+    priv resume: bool
+    priv select_original: bool
+    priv activate_restored: bool
+    priv completed: u64
+    priv pending: u64
+    priv unknown: u64
+}
+
+/// Independent inference over the finite evidence observed by the drill.
+/// Unavailable testimony makes every outstanding outcome unknown and holds
+/// both copies. A verified later original is selected only after explicit
+/// restart authority; the restored copy is never activated automatically.
+priv fn recovery_plan(e: RecoveryEvidence) -> RestoreDecision {
+    let total = e.completed + e.pending + e.unknown
+    let completed = if e.ledger_available { e.completed } else { 0 }
+    let pending = if e.ledger_available { e.pending } else { 0 }
+    let unknown = if e.ledger_available { e.unknown } else { total }
+    if !e.restored_verified {
+        return RestoreDecision {
+            decision:.RefuseStale, resume:false, select_original:false,
+            activate_restored:false, completed, pending, unknown
+        }
+    }
+    if !e.authorized || !e.ledger_available || !e.original_verified || !e.later_edit_matches ||
+        (unknown != 0 && !e.isolated) {
+        return RestoreDecision {
+            decision:.Hold, resume:false, select_original:false,
+            activate_restored:false, completed, pending, unknown
+        }
+    }
+    RestoreDecision {
+        decision:.ResumeOriginal, resume:true, select_original:true,
+        activate_restored:false, completed, pending, unknown
+    }
+}
+
+priv struct DestinationRecord {
+    priv payload: str
+    priv outcome: DestinationOutcome
+}
+
+priv struct RecoveryDestinationLedger {
+    priv available: bool
+    priv records: Map<str,DestinationRecord> = Map.new()
+}
+
+priv fn destination_result(ledger: RecoveryDestinationLedger,delivery: Doc) -> DestinationOutcome {
+    if !ledger.available { return .Unknown }
+    let observed = ledger.records.get_view(delivery.text("id")) ?? return .Unknown
+    if observed.payload != digest(delivery.text("payload")) { return .Unknown }
+    observed.outcome
+}
+
+/// Reconcile the entire queue by identity. An expired lease alone cannot
+/// isolate an ambiguous send: the route must have exhausted its attempts.
+priv fn ledger_plan(ledger: RecoveryDestinationLedger,restored: Partition,original: Partition,
+    verified: bool,edit_matches: bool,operator: str,now: u64) -> RestoreDecision fails { Fault } {
+    let evidence = RecoveryEvidence {
+        restored_verified:verified,original_verified:verified,later_edit_matches:edit_matches,
+        ledger_available:ledger.available,authorized:operator == RECOVERY_RESTART_ACTOR,
+        isolated:true
+    }
+    let rows = restored.all("delivery")
+    if rows.len() != original.all("delivery").len() { evidence.original_verified = false }
+    for row in rows {
+        let id = row.require("id")?
+        let current = original.get("delivery",id)?
+        let sub = row.require("subscription_id")?
+        let route = original.get("subscription",sub)?
+        let seq = row.read<u64>("jetstream_seq")?
+        if row.text("status") != "pending" || row.num("attempt_count") != 0 ||
+            current.text("subscription_id") != sub || current.text("payload") != row.text("payload") ||
+            current.num("jetstream_seq") != seq || seq == 0 || seq > restored.journal.len() ||
+            seq > original.journal.len() || original.journal[seq-1].hash != restored.journal[seq-1].hash ||
+            parse(row.require("payload")?)?.text("eventId") != restored.journal[seq-1].hash ||
+            !route.flag("active") || route.ordered() != restored.get("subscription",sub)?.ordered() {
+            evidence.original_verified = false
+        }
+        let outcome = destination_result(ledger,row)
+        match outcome {
+            .Completed => {
+                evidence.completed += 1
+                if current.text("status") != "sending" || !current.has("lease_hash") ||
+                    current.num("next_attempt_at") <= now { evidence.original_verified = false }
+            }
+            .Pending => {
+                evidence.pending += 1
+                if current.text("status") != "pending" || current.num("attempt_count") != 0 { evidence.original_verified = false }
+            }
+            .Unknown => {
+                evidence.unknown += 1
+                if current.text("status") != "sending" || current.num("attempt_count") < delivery_policy(route)?.max_attempts {
+                    evidence.isolated = false
+                }
+            }
+        }
+    }
+    recovery_plan(evidence)
+}
+
+/// Inspect a saved reply through a fresh read-only snapshot. Never submit
+/// the mutation to discover whether its receipt survived.
+priv fn restore_receipt(s: Server,who: Principal,op: Operation,q: Doc,expected: Doc) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
+    let tx = Tx { tenant:"acme",op,who:who.clone(),now:0,secret:s.secret.clone() }
+    let identity = request_identity(tx,q,"")? ?? fail conflict("missing recovery receipt key")
+    let db = bsqlite.Database.open(s.path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    let data = read_partition(mut db,s.secret,"acme")?
+    load_receipt_page(mut db,s.secret,"acme",mut data,identity.key)?
+    let saved = data.receipts.get_view(identity.key) ?? return false
+    std.crypto.ct_eq(saved.fingerprint,identity.fingerprint) && saved.result.ordered() == expected.ordered()
+}
+
+/// Record the customer update before losing its acknowledgement. The caller
+/// sees a transport error, while the destination can attest to its acceptance.
+priv layer AcceptedCustomerUpdateDestination(
+    a_count: std.sync.Atomic<u64>,
+    b_count: std.sync.Atomic<u64>,
+    c_count: std.sync.Atomic<u64>,
+    move a_id: str,
+    move b_id: str,
+    move c_id: str,
+    move a_payload: str,
+    move b_payload: str
+): WorkerChannel {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        if peer.kind != .Event || method != .Post ||
+            !headers.contains("X-OpenMSP-Signature-256: sha256=") ||
+            parse(body)?.text("eventId").is_empty() {
+            fail denied()
+        }
+        if headers.contains("X-OpenMSP-Idempotency-Key: $a_id\r\n") {
+            if digest(body) != a_payload { fail conflict("unexpected customer update") }
+            let _ = a_count.fetch_add(1,.Relaxed)
+            fail conflict("acknowledgement dropped")
+        } else if headers.contains("X-OpenMSP-Idempotency-Key: $b_id\r\n") {
+            if digest(body) != b_payload { fail conflict("unexpected pending update") }
+            let _ = b_count.fetch_add(1,.Relaxed)
+        } else if headers.contains("X-OpenMSP-Idempotency-Key: $c_id\r\n") {
+            let _ = c_count.fetch_add(1,.Relaxed)
+        } else {
+            fail denied()
+        }
+        http.Reply { status:202,headers:"",body:[] }
+    }
+}
