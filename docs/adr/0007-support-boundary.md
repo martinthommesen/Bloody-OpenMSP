@@ -31,7 +31,7 @@ Assume weekday daytime help only from either adviser or host. These annual estim
 | Advice, six hours of administration and one hour per upgrade review | 10 × 1 + 2 × 3 + 6 + 4 = 26 | 10 × 2 + 2 × 5 + 6 + 4 = 40 |
 | Operations including two hours per upgrade | 10 × 4 + 2 × 6 + 8 = 60 | 10 × 10 + 2 × 16 + 8 = 140 |
 
-With hosting, the support team takes on both rows: 86 or 180 hours, excluding incidents, standby and development.
+With hosting, the support team takes on both rows: 86 or 180 hours, excluding incidents, standby and development. For self-hosting, [compare a year of advisory costs](../advisory-costs.md) using the same workloads.
 
 ## An upgrade fails at 02:00 on Saturday
 
