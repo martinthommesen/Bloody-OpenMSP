@@ -24,9 +24,22 @@ priv fn return_lookup(path: str) -> u64 needs { std.sys.Fs,std.sys.Clock,std.sys
     }
 }
 
-priv fn return_held(path: str,c: ReturnCase,edited: bool)
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,std.sys.IoError } {
+// Never use a write probe to discover whether a restored path is fenced.
+// Reopen only an existing copy. Release the database lock before probing the
+// trigger so that a refusal cannot be a side effect of our own lock.
+priv fn return_require_fence(path: str,expected: str) needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    if !store_exists(path)? { fail conflict("missing rehearsal copy") }
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    begin_partition_access(mut db,true)?
+    let phase = return_phase(mut db)?
+    if (phase != "waiting" && phase != "retired") || phase != expected { fail conflict("unexpected rehearsal phase") }
+}
+
+priv fn return_held(path: str,c: ReturnCase,edited: bool,expected: str = "retired")
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error,std.sys.IoError } {
     let original = std.sys.Fs.read(path)?
+    return_require_fence(path,expected)?
     let q = trial_edit(c.incident.work,true)
     if edited {
         q.number("expected_version",3)
@@ -39,6 +52,10 @@ priv fn return_held(path: str,c: ReturnCase,edited: bool)
     let added = try run_command(path,STORE_TEST_KEY,agreement_owner(),.CreateTenant,directory)
     assert added is .Err(e) && e.status == 500 && e.code == "internal"
     let acme = incident_storage_partition(path,STORE_TEST_KEY,"acme")?
+    let _ = return_pending_duty(acme,c.incident.work)?
+    let timer = try return_due_cycle(path)
+    assert timer is .Err(e) && e.status == 500 && e.code == "internal"
+    assert std.sys.Fs.read(path)? == original
     let pending = acme.all("delivery")[0].require("subscription_id")?
     let claimed = try recovery_claim(path,STORE_TEST_KEY,"delivery-probe",pending)
     assert claimed is .Err(e) && e.status == 500 && e.code == "internal"
@@ -67,7 +84,7 @@ priv fn return_prepare(leg: ReturnLeg,wire: str,witness: str,ledger: RecoveryDes
     assert (try require_unused_store(partial)) is .Err(e) && e.status == 409
     return_stage(leg,wire,false)?
     let permit = return_reconcile(leg,wire)?
-    return_held(leg.target,packet.control,edited)?
+    return_held(leg.target,packet.control,edited,"waiting")?
     let unavailable = ledger.clone()
     unavailable.available = false
     let blocked = try { return_authorize(agreement_owner(),witness,permit,wire,unavailable)?; false } catch {
@@ -75,39 +92,76 @@ priv fn return_prepare(leg: ReturnLeg,wire: str,witness: str,ledger: RecoveryDes
         _ => ?
     }
     assert blocked
+    let changed = ledger.clone()
+    let update = packet.control.update
+    let record = changed.records.get(update) ?? fail missing("delivery evidence")
+    record.response = .Some(200)
+    changed.records.insert(update.clone(),record)
     if edited {
-        let mismatched = ledger.clone()
-        let id = packet.control.update
-        let entry = mismatched.records.get(id) ?? fail missing("delivery evidence")
-        entry.response = .Some(200)
-        mismatched.records.insert(id.clone(),entry)
         let prior = std.sys.Fs.read(witness)?
-        let wrong = try { return_authorize(agreement_owner(),witness,permit,wire,mismatched)?; false } catch {
+        let wrong = try { return_authorize(agreement_owner(),witness,permit,wire,changed)?; false } catch {
             Fault { message,.. } => message == "hold: independent delivery evidence missing"
             _ => ?
         }
         assert wrong && std.sys.Fs.read(witness)? == prior
     }
     return_authorize(agreement_owner(),witness,permit,wire,ledger)?
-    let failed = try { return_release(witness,permit,.BeforeDecision)?; false } catch {
+    let approved = std.sys.Fs.read(witness)?
+    let waiting = std.sys.Fs.read(leg.target)?
+    let unconfirmed = try { return_activation(agreement_owner(),witness,permit,wire,ledger,.Confirm)?; false } catch {
+        Fault { message,.. } => message == "hold release: verify both locked copies"
+        _ => ?
+    }
+    assert unconfirmed
+    let missing_peer = try { return_activation(agreement_owner(),witness,permit,wire,unavailable,.Publish)?; false } catch {
+        Fault { message,.. } => message == "hold: independent delivery evidence missing"
+        _ => ?
+    }
+    assert missing_peer
+    let contradicted = try { return_activation(agreement_owner(),witness,permit,wire,changed,.Publish)?; false } catch {
+        Fault { message,.. } => message == "hold: independent delivery evidence missing"
+        _ => ?
+    }
+    assert contradicted
+    let failed = try { return_activation(agreement_owner(),witness,permit,wire,ledger,.BeforeDecision)?; false } catch {
         Fault { message,.. } => message == "activation interrupted"
         _ => ?
     }
-    assert failed
+    assert failed && std.sys.Fs.read(witness)? == approved && std.sys.Fs.read(leg.target)? == waiting
     return_held(leg.source,packet.control,edited)?
-    return_held(leg.target,packet.control,edited)?
+    return_held(leg.target,packet.control,edited,"waiting")?
     assert return_reconcile(leg,wire)? == permit
     permit
 }
 
-priv fn return_activate(witness: str,permit: ReturnPermit,c: ReturnCase)
+priv fn return_lost_release(witness: str,permit: ReturnPermit,wire: str,ledger: RecoveryDestinationLedger)
+    needs { std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error } {
+    let lost = try { return_activation(agreement_owner(),witness,permit,wire,ledger,.AfterPublication)?; false } catch {
+        Fault { message,.. } => message == "release reply lost"
+        _ => ?
+    }
+    assert lost
+}
+
+priv fn return_confirm(witness: str,permit: ReturnPermit,wire: str,ledger: RecoveryDestinationLedger)
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error,std.sys.IoError } {
-    return_release(witness,permit,.None)?
-    let duplicate = try { return_release(witness,permit,.None)?; false } catch {
+    let c = return_open(permit.leg,wire)?.control
+    let spent = std.sys.Fs.read(witness)?
+    let active = std.sys.Fs.read(permit.leg.target)?
+    let unavailable = ledger.clone()
+    unavailable.available = false
+    let blocked = try { return_activation(agreement_owner(),witness,permit,wire,unavailable,.Confirm)?; false } catch {
+        Fault { message,.. } => message == "hold: independent delivery evidence missing"
+        _ => ?
+    }
+    assert blocked
+    return_activation(agreement_owner(),witness,permit,wire,ledger,.Confirm)?
+    return_activation(agreement_owner(),witness,permit,wire,ledger,.Confirm)?
+    let duplicate = try { return_activation(agreement_owner(),witness,permit,wire,ledger,.Publish)?; false } catch {
         Fault { message,.. } => message == "hold release: verify both locked copies"
         _ => ?
     }
-    assert duplicate
+    assert duplicate && std.sys.Fs.read(witness)? == spent && std.sys.Fs.read(permit.leg.target)? == active
     return_held(permit.leg.source,c,permit.leg.generation == 2)?
     let db = bsqlite.Database.open_rw(permit.leg.target)?
     defer bsqlite.Database.close(move db)
@@ -121,7 +175,7 @@ priv fn return_activate(witness: str,permit: ReturnPermit,c: ReturnCase)
     assert trial_head(mut db)? == permit.staged
 }
 
-priv fn return_finish(path: str,c: ReturnCase)
+priv fn return_finish(path: str,c: ReturnCase) -> StoreInspection
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error } {
     return_saved_edit(path,c)?
     let s = return_server(path)
@@ -142,8 +196,10 @@ priv fn return_finish(path: str,c: ReturnCase)
     assert inspect_store(path,s.secret,"")?.receipts == ready.receipts+1
     assert return_lookup(path)? == 1
     let completed = inspect_store(path,s.secret,"")?
+    assert completed.rows == 146 && completed.journal_entries == 179 && completed.receipts == 54
     assert test_owner(s,.GetAgentAction,field("agent_action_id",c.action))?.child("action").text("status") == "SUCCEEDED"
     assert return_lookup(path)? == 0 && inspect_store(path,s.secret,completed.snapshot_id)? == completed
+    move completed
 }
 
 test "v25 transfer checks every stored owner and the retained delivery and trace evidence" {
@@ -176,12 +232,19 @@ test "v25 transfer checks every stored owner and the retained delivery and trace
                 let checkpoint = inspect_store(leg.target,STORE_TEST_KEY,permit.staged)?
                 let backup = root.join("backup.db")?
                 return_restore(leg.target,backup,checkpoint)?
-                return_activate(witness,permit,c)?
-                let (later,ledger) = return_destination(leg,wire)?
+                return_lost_release(witness,permit,wire,return_pending(c))?
+                return_stale_restore(witness,permit,wire,return_pending(c),leg.target,backup,checkpoint)?
+                return_confirm(witness,permit,wire,return_pending(c))?
+                let (later,ledger) = return_destination(leg,wire,return_pending(c))?
+                let advanced = try { return_activation(agreement_owner(),witness,permit,wire,return_pending(c),.Confirm)?; false } catch {
+                    Fault { message,.. } => message == "hold release: verify both locked copies"
+                    _ => ?
+                }
+                assert advanced
                 let stale = root.join("stale.db")?
                 return_restore(backup,stale,checkpoint)?
                 assert (try inspect_store(stale,STORE_TEST_KEY,later.origin.snapshot_id)) is .Err(e) && e.status == 409
-                return_held(stale,c,false)?
+                return_held(stale,c,false,"waiting")?
                 let recent = root.join("recent.db")?
                 return_restore(leg.target,recent,later.origin)?
                 return_compare(later.owners,return_ledgers(recent,later.origin)?,false)?
@@ -189,13 +252,17 @@ test "v25 transfer checks every stored owner and the retained delivery and trace
                     generation:2,snapshot:later.origin.snapshot_id.clone() }
                 let reverse = return_seal(back,"inventory",later)?
                 let cleared = return_prepare(back,reverse,witness,ledger)?
-                let revoked = try { return_release(witness,permit,.None)?; false } catch {
+                let revoked = try { return_activation(agreement_owner(),witness,permit,wire,return_pending(c),.Publish)?; false } catch {
                     Fault { message,.. } => message == "stale release decision"
                     _ => ?
                 }
                 assert revoked
-                return_activate(witness,cleared,c)?
-                return_finish(back.target,c)?
+                return_stale_restore(witness,cleared,reverse,ledger,path,closed,control)?
+                return_lost_release(witness,cleared,reverse,ledger)?
+                return_confirm(witness,cleared,reverse,ledger)?
+                let before_tick = return_finish(back.target,c)?
+                let settled = return_settle_duty(back.target,c,before_tick)?
+                assert inspect_store(back.target,STORE_TEST_KEY,settled.snapshot_id)? == settled
                 return_held(path,c,false)?
                 return_held(leg.target,c,true)?
                 assert std.sys.Fs.read(path)? == frozen && std.sys.Fs.read(closed)? == original

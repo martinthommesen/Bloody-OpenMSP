@@ -45,6 +45,7 @@ priv const RETURN_TRIGGER: str = "CREATE TRIGGER return_hold BEFORE INSERT ON te
 priv fn return_guard(mut db: bsqlite.Database,stage: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec(RETURN_TRIGGER)?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS rehearsal (id INTEGER PRIMARY KEY, phase TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS rehearsal_publication (id INTEGER PRIMARY KEY, receipt TEXT NOT NULL)")?
     let phase = if stage { "waiting" } else { "retired" }
     let _ = db.exec_params("INSERT OR REPLACE INTO rehearsal VALUES (1,?)",[bsqlite.OwnedVal.text(phase)])?
 }
@@ -96,15 +97,42 @@ priv fn return_reconcile(leg: ReturnLeg,wire: str) -> ReturnPermit
 }
 
 priv fn return_phase(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let gate = db.query("SELECT sql FROM sqlite_master WHERE name='rehearsal'")?
+    if gate.cell(0,0) is .None { fail conflict("missing rehearsal gate") }
     let rows = db.query("SELECT phase FROM rehearsal WHERE id=1")?
     let .Some(.Text(raw)) = rows.cell(0,0) else { fail conflict("missing rehearsal gate") }
     let phase = std.text.from_utf8_slice(raw) ?? fail conflict("invalid rehearsal phase")
-    if phase != "active" {
-        let triggers = db.query("SELECT sql FROM sqlite_master WHERE name='return_hold'")?
+    let triggers = db.query("SELECT sql FROM sqlite_master WHERE name='return_hold'")?
+    if phase == "active" {
+        if triggers.cell(0,0) is .Some { fail conflict("active copy still fenced") }
+    } else {
         let .Some(.Text(sql)) = triggers.cell(0,0) else { fail conflict("missing writer fence") }
         if (std.text.from_utf8_slice(sql) ?? "") != RETURN_TRIGGER { fail conflict("unexpected writer fence") }
     }
     phase
+}
+
+priv fn return_published(mut db: bsqlite.Database,permit: ReturnPermit) -> bool
+    needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let rows = db.query("SELECT receipt FROM rehearsal_publication WHERE id=1")?
+    if rows.cell(0,0) is .None { return false }
+    let .Some(.Text(bytes)) = rows.cell(0,0) else { fail conflict("invalid publication receipt") }
+    let raw = std.text.from_utf8_slice(bytes) ?? fail invalid("publication encoding")
+    let box = std.json.decode<Envelope>(raw) ?? fail invalid("publication envelope")
+    let saved = decrypt<ReturnPermit>(STORE_TEST_KEY,"_provider",return_purpose(permit.leg,"publication"),box)?
+    if saved != permit { fail conflict("publication receipt differs") }
+    true
+}
+
+priv fn return_check_peer(leg: ReturnLeg,packet: ReturnInventory,ledger: RecoveryDestinationLedger) fails { Fault } {
+    if packet.owners.len() != 3 || packet.owners[2].owner != "west" { fail conflict("missing West ledger") }
+    let delivery = packet.owners[2].rows.get("delivery/${packet.control.update}") ?? fail missing("customer event")
+    let outcome = destination_result(ledger,delivery)
+    let record = ledger.records.get(packet.control.update) ?? fail conflict("hold: independent delivery evidence missing")
+    if (leg.generation == 1 && (outcome != .Pending || record.response.is_some())) ||
+        (leg.generation == 2 && (outcome != .Completed || receiver_status(ledger,delivery) != .Some(delivery.num("last_http_status")))) {
+        fail conflict("hold: independent delivery evidence missing")
+    }
 }
 
 priv fn return_authorize(who: Principal,witness: str,permit: ReturnPermit,wire: str,ledger: RecoveryDestinationLedger)
@@ -114,12 +142,7 @@ priv fn return_authorize(who: Principal,witness: str,permit: ReturnPermit,wire: 
     if return_reconcile(leg,wire)? != permit { fail conflict("unmatched release evidence") }
     let packet = return_open(leg,wire)?
     return_compare(return_ledgers(leg.source,packet.origin)?,packet.owners,false)?
-    let delivery = packet.owners[2].rows.get("delivery/${packet.control.update}") ?? fail missing("customer event")
-    let outcome = destination_result(ledger,delivery)
-    if (leg.generation == 1 && outcome != .Pending) ||
-        (leg.generation == 2 && (outcome != .Completed || receiver_status(ledger,delivery) != .Some(delivery.num("last_http_status")))) {
-        fail conflict("hold: independent delivery evidence missing")
-    }
+    return_check_peer(leg,packet,ledger)?
     if leg.generation == 1 { require_unused_store(witness)? }
     else if !store_exists(witness)? { fail conflict("missing forward decision") }
     let db = bsqlite.Database.open_rw(witness)?
@@ -128,10 +151,13 @@ priv fn return_authorize(who: Principal,witness: str,permit: ReturnPermit,wire: 
     if leg.generation == 1 {
         let _ = db.exec("CREATE TABLE decisions (generation INTEGER PRIMARY KEY, ticket TEXT NOT NULL, consumed INTEGER NOT NULL)")?
     } else {
-        let (prior,consumed) = return_latest(mut db)?
-        if !consumed || prior.leg.generation != 1 || prior.leg.target != leg.source || prior.leg.to != leg.from ||
-            prior.leg.from != leg.to || prior.leg.source == leg.target || prior.staged == leg.snapshot {
-            fail conflict("not a return from the activated destination")
+        let (prior,consumed) = return_decision(mut db,false)?
+        return_predecessor(prior,consumed,leg)?
+        let departed = bsqlite.Database.open_rw(leg.source)?
+        defer bsqlite.Database.close(move departed)
+        begin_partition_access(mut departed,true)?
+        if return_phase(mut departed)? != "retired" || !return_published(mut departed,prior)? {
+            fail conflict("missing forward publication")
         }
         let original = inspect_store(prior.leg.source,STORE_TEST_KEY,prior.leg.snapshot)?
         return_compare(return_ledgers(prior.leg.source,original)?,packet.owners,true)?
@@ -143,11 +169,25 @@ priv fn return_authorize(who: Principal,witness: str,permit: ReturnPermit,wire: 
     require_commit(finish_commit(mut db))?
 }
 
-priv fn return_latest(mut db: bsqlite.Database) -> (ReturnPermit,bool) needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
-    let records = db.query("SELECT generation,ticket,consumed FROM decisions ORDER BY generation DESC LIMIT 1")?
+priv fn return_predecessor(prior: ReturnPermit,consumed: bool,leg: ReturnLeg) fails { Fault } {
+    if !consumed || prior.leg.generation != 1 || prior.leg.target != leg.source || prior.leg.to != leg.from ||
+        prior.leg.from != leg.to || prior.leg.source == leg.target || prior.staged == leg.snapshot {
+        fail conflict("not a return from the activated destination")
+    }
+}
+
+priv fn return_decision(mut db: bsqlite.Database,forward: bool) -> (ReturnPermit,bool)
+    needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let query = if forward {
+        "SELECT generation,ticket,consumed FROM decisions WHERE generation=1"
+    } else {
+        "SELECT generation,ticket,consumed FROM decisions ORDER BY generation DESC LIMIT 1"
+    }
+    let records = db.query(query)?
     let .Some(.Int(generation)) = records.cell(0,0) else { fail conflict("missing decision generation") }
     let .Some(.Text(bytes)) = records.cell(0,1) else { fail conflict("missing release decision") }
     let .Some(.Int(consumed)) = records.cell(0,2) else { fail conflict("missing release status") }
+    if consumed != 0 && consumed != 1 { fail conflict("invalid release status") }
     let raw = std.text.from_utf8_slice(bytes) ?? fail invalid("decision encoding")
     let fields = std.json.decode<Vec<str>>(raw) ?? fail invalid("decision framing")
     if fields.len() != 2 { fail invalid("decision fields") }
@@ -158,21 +198,34 @@ priv fn return_latest(mut db: bsqlite.Database) -> (ReturnPermit,bool) needs { s
     (move permit,consumed != 0)
 }
 
-priv fn return_ready(permit: ReturnPermit,current: ReturnPermit,consumed: bool,source: str,target: str,old: str,next: str) -> bool {
-    !consumed && permit == current && source == current.leg.snapshot && target == current.staged &&
-        source != target && old == "retired" && next == "waiting"
+@derive(Copy,Eq)
+priv enum ReturnGate { Hold, Ready, Published }
+
+priv fn return_gate(permit: ReturnPermit,current: ReturnPermit,consumed: bool,source: str,target: str,
+    old: str,next: str,published: bool) -> ReturnGate {
+    if permit != current || source != current.leg.snapshot || target != current.staged ||
+        source == target || old != "retired" { return .Hold }
+    if !consumed && next == "waiting" && !published { return .Ready }
+    if consumed && next == "active" && published { return .Published }
+    .Hold
 }
 
 @derive(Copy,Eq)
-priv enum ReturnStop { BeforeDecision, AfterDecision, None }
+priv enum ReturnStep { BeforeDecision, AfterDecision, AfterPublication, Publish, Confirm }
 
-priv fn return_release(witness: str,permit: ReturnPermit,stop: ReturnStop)
-    needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+priv fn return_activation(who: Principal,witness: str,permit: ReturnPermit,wire: str,
+    ledger: RecoveryDestinationLedger,step: ReturnStep)
+    needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    trial_owner(who)?
+    if !store_exists(witness)? { fail conflict("missing release evidence") }
     let journal = bsqlite.Database.open_rw(witness)?
     defer bsqlite.Database.close(move journal)
     begin_partition_access(mut journal,true)?
-    let (current,consumed) = return_latest(mut journal)?
+    let (current,consumed) = return_decision(mut journal,false)?
     if current != permit { fail conflict("stale release decision") }
+    if current.package_digest != digest(wire) { fail conflict("unmatched release evidence") }
+    return_check_peer(current.leg,return_open(current.leg,wire)?,ledger)?
+    if !store_exists(current.leg.source)? || !store_exists(current.leg.target)? { fail conflict("missing release evidence") }
     let source = bsqlite.Database.open_rw(current.leg.source)?
     defer bsqlite.Database.close(move source)
     begin_partition_access(mut source,true)?
@@ -181,17 +234,44 @@ priv fn return_release(witness: str,permit: ReturnPermit,stop: ReturnStop)
     begin_partition_access(mut target,true)?
     let a = inspect_snapshot(mut source,STORE_TEST_KEY)?
     let b = inspect_snapshot(mut target,STORE_TEST_KEY)?
-    if !return_ready(permit,current,consumed,a.snapshot_id,b.snapshot_id,return_phase(mut source)?,return_phase(mut target)?) {
+    let published = return_published(mut target,current)?
+    let gate = return_gate(permit,current,consumed,a.snapshot_id,b.snapshot_id,
+        return_phase(mut source)?,return_phase(mut target)?,published)
+    if current.leg.generation == 2 {
+        // A pre-drain backup has the original business head, but no persistent fence.
+        let (prior,spent) = return_decision(mut journal,true)?
+        return_predecessor(prior,spent,current.leg)?
+        if !return_published(mut source,prior)? || !store_exists(prior.leg.source)? { fail conflict("missing forward publication") }
+        let retired = bsqlite.Database.open_rw(prior.leg.source)?
+        defer bsqlite.Database.close(move retired)
+        begin_partition_access(mut retired,true)?
+        if return_phase(mut retired)? != "retired" || inspect_snapshot(mut retired,STORE_TEST_KEY)?.snapshot_id != prior.leg.snapshot {
+            fail conflict("original source no longer retired")
+        }
+        return_apply_gate(mut journal,mut target,current,gate,step)?
+        return
+    }
+    return_apply_gate(mut journal,mut target,current,gate,step)?
+}
+
+priv fn return_apply_gate(mut journal: bsqlite.Database,mut target: bsqlite.Database,current: ReturnPermit,
+    gate: ReturnGate,step: ReturnStep) needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    if step == .Confirm && gate == .Published { return }
+    if step == .Confirm || gate != .Ready {
         fail conflict("hold release: verify both locked copies")
     }
+    // The receipt and the removal of the fence must survive or roll back together.
+    let receipt = return_seal(current.leg,"publication",current)?
+    let _ = target.exec_params("INSERT INTO rehearsal_publication VALUES (1,?)",[bsqlite.OwnedVal.text(receipt)])?
     let _ = target.exec("DROP TRIGGER return_hold")?
     let _ = target.exec("UPDATE rehearsal SET phase='active' WHERE id=1")?
-    if stop == .BeforeDecision { fail conflict("activation interrupted") }
+    if step == .BeforeDecision { fail conflict("activation interrupted") }
     let args = [bsqlite.OwnedVal.Int(current.leg.generation.to_i64())]
     if journal.exec_params("UPDATE decisions SET consumed=1 WHERE generation=? AND consumed=0",args)? != 1 {
         fail conflict("decision already consumed")
     }
     require_commit(finish_commit(mut journal))?
-    if stop == .AfterDecision { fail conflict("inspect publication before recovery") }
+    if step == .AfterDecision { fail conflict("inspect publication before recovery") }
     require_commit(finish_commit(mut target))?
+    if step == .AfterPublication { fail conflict("release reply lost") }
 }
