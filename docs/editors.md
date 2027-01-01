@@ -33,14 +33,14 @@ A source file can select tests that call it. If Blood refuses a large selection,
 
 ## Add language support
 
-The [pinned Blood source](https://github.com/anomalyco/blood/tree/v0.0.23/editors) contains these optional editor integrations. The installation paths in the upstream instructions are relative to a separate checkout of **Blood** at `v0.0.23`.
+The [pinned Blood source](https://github.com/anomalyco/blood/tree/v0.0.30/editors) contains these optional editor integrations. The installation paths in the upstream instructions are relative to a separate checkout of **Blood** at `v0.0.30`.
 
 | Editor | What to install |
 | --- | --- |
-| VS Code, VSCodium, Cursor, Windsurf | The [TextMate extension](https://github.com/anomalyco/blood/blob/v0.0.23/editors/textmate/README.md#install) adds highlighting, comments and indentation. It does not start the language server. The build tasks work without the extension. |
-| Neovim 0.11+ | The [filetype plugin, parser and language server configuration](https://github.com/anomalyco/blood/blob/v0.0.23/editors/nvim/README.md) enable highlighting and navigation. |
-| Zed | Use **Install Dev Extension** with [the Zed directory](https://github.com/anomalyco/blood/tree/v0.0.23/editors/zed) for highlighting and an outline. |
-| Sublime Text | Copy the [syntax file](https://github.com/anomalyco/blood/blob/v0.0.23/editors/sublime/README.md#install) to the user package directory. |
+| VS Code, VSCodium, Cursor, Windsurf | The [TextMate extension](https://github.com/anomalyco/blood/blob/v0.0.30/editors/textmate/README.md#install) adds highlighting, comments and indentation. It does not start the language server. The build tasks work without the extension. |
+| Neovim 0.11+ | The [filetype plugin, parser and language server configuration](https://github.com/anomalyco/blood/blob/v0.0.30/editors/nvim/README.md) enable highlighting and navigation. |
+| Zed | Use **Install Dev Extension** with [the Zed directory](https://github.com/anomalyco/blood/tree/v0.0.30/editors/zed) for highlighting and an outline. |
+| Sublime Text | Copy the [syntax file](https://github.com/anomalyco/blood/blob/v0.0.30/editors/sublime/README.md#install) to the user package directory. |
 
 ## Find a definition or caller
 
@@ -60,4 +60,4 @@ For a larger change, [trace a request](commands.md) from its public command thro
 
 Rerun the command Blood prints on failure, in the same package and with the same engine. Preserve the seed or tape for generated failures. Use [the proof guides](verification.md) to find a related state model. Work with disposable data and keep credentials and private records out of logs.
 
-For Linux or Apple Silicon, see [Blood’s CodeLLDB setup and limitations](https://github.com/anomalyco/blood/blob/v0.0.23/editors/textmate/README.md#debug-a-program). Use a development build with `--symbols`. The upstream guide reports limited variable display and no source-line debugging on Windows. A temporary `dbg` call on a synthetic value with `std.Show` can help in a development build. Remove it before committing.
+For Linux or Apple Silicon, see [Blood’s CodeLLDB setup and limitations](https://github.com/anomalyco/blood/blob/v0.0.30/editors/textmate/README.md#debug-a-program). Use a development build with `--symbols`. The upstream guide reports limited variable display and no source-line debugging on Windows. A temporary `dbg` call on a synthetic value with `std.Show` can help in a development build. Remove it before committing.

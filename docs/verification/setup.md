@@ -1,6 +1,6 @@
 # Toolchains and connections
 
-Check local setup, portable clocks, native cryptography and process metrics.
+Check local setup, portable clocks, native cryptography and process metrics. For a toolchain change, [rehearse the upgrade and refusal cases](blood-upgrade.md).
 
 [Run the checks](../verification.md) · [Browse all areas](../verification.md#what-the-proofs-cover) · [Add a state check](../verification.md#adding-a-state-check)
 

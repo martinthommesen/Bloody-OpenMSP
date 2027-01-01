@@ -11,7 +11,7 @@ OpenMSP is a service management workspace for providers and enterprise teams. Re
 
 Reviewing an external change? [Inspect it and isolate checks](CONTRIBUTING.md#review-external-changes-safely) before setup or commands.
 
-Start with the [Linux, macOS and Windows contributor guide](docs/development.md). Install [Blood](https://github.com/anomalyco/blood) 0.0.23, Clang 16 or newer and a threaded OpenSSL 3.5+ build in the 3.x series with development libraries and CLI. The [manifest](package.blood) and [lockfile](package.lock) pin the language and Blood packages. On Linux install the [libpq development files and private toolchain](docs/toolchain.md) before building. The host provides OpenSSL for [post-quantum connections](docs/transport.md).
+Start with the [Linux, macOS and Windows contributor guide](docs/development.md). Install [Blood](https://github.com/anomalyco/blood) 0.0.30, Clang 16+ on x64 or Apple Clang 17+ (upstream Clang 18+) on Apple Silicon, and a threaded OpenSSL 3.5+ build in the 3.x series with development libraries and CLI. The [manifest](package.blood) and [lockfile](package.lock) pin the language and Blood packages. On Linux install the [libpq development files and private toolchain](docs/toolchain.md) before building. The host provides OpenSSL for [post-quantum connections](docs/transport.md).
 
 ```sh
 blood run .agents/skills/check.blood

@@ -4,7 +4,7 @@ A service delivery lead and a customer can disagree about a missing measure, who
 
 ## Run the review
 
-For a quick replay, run the following from the checkout root with [Blood 0.0.23](development.md). The first command uses a fresh encrypted store, a clock set by the test and separate customer sessions. It submits a signed challenge, runs the timer worker twice, checks a download and reopens the store. The second compares the three sites. Both discard the synthetic data.
+For a quick replay, run the following from the checkout root with [Blood 0.0.30](development.md). The first command uses a fresh encrypted store, a clock set by the test and separate customer sessions. It submits a signed challenge, runs the timer worker twice, checks a download and reopens the store. The second compares the three sites. Both discard the synthetic data.
 
 ```sh
 blood test tests/decisions/integrated --engine native

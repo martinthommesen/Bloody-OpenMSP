@@ -14,9 +14,9 @@ Web → principal → command → tenant transaction
 
 ## Dependencies
 
-Choose a [native development host](development.md). Use Blood 0.0.23, Clang 16 or newer and a threaded build of OpenSSL 3.5 or newer in the 3.x series with the default provider, CLI and development libraries. Build and run with the same supported library. The Blood package links `libssl` and `libcrypto`. Treat the native libraries, provider configuration, system clock and host account as trusted. The CLI is also required for fresh certificates in tests. Confirm your installation with `openssl version -a` and `blood test tests/transport --engine native`.
+Choose a [native development host and its required Clang version](development.md). Use Blood 0.0.30 and a threaded build of OpenSSL 3.5 or newer in the 3.x series with the default provider, CLI and development libraries. Build and run with the same supported library. The Blood package links `libssl` and `libcrypto`. Treat the native libraries, provider configuration, system clock and host account as trusted. The CLI is also required for fresh certificates in tests. Confirm your installation with `openssl version -a` and `blood test tests/transport --engine native`.
 
-The pinned Blood TLS library lacks the required algorithms. [The binding](../transport/abi.blood) allows only explicitly listed OpenSSL symbols. Blood owns configuration, checks, socket I/O and the HTTP codec. OpenSSL handles TLS and certificate verification. Each connection handler has its own [OpenSSL context](https://docs.openssl.org/3.5/man7/openssl-threads/) and each connection has a single owner.
+[The binding](../transport/abi.blood) allows only explicitly listed OpenSSL symbols. OpenSSL handles TLS and certificate verification. Blood owns configuration, checks, socket I/O and the HTTP codec. The [socket adapter](../transport/socket.blood) passes only OpenSSL records to the TCP socket and uses `tls.Disabled` to reject a second TLS backend inside Blood’s HTTP library. Each connection handler has its own [OpenSSL context](https://docs.openssl.org/3.5/man7/openssl-threads/) and each connection has a single owner.
 
 ## Provision identities
 

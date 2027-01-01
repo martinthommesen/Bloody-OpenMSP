@@ -28,7 +28,7 @@ The [outbox](../../domains/deliveries/outbox.blood) serializes the alarm into an
 
 The complete alarm can expand to twice its encoded length when quoted. At 1,504 KiB this leaves 32 KiB within the 3,040 KiB limit for the event wrapper and delivery fields. Another 28 KiB separates the two delivery limits. The [record envelope](../../kernel/encryption.blood) adds a 16-byte authentication tag before standard base64 encoding and 167 bytes of JSON framing, format, salt and nonce. A 3,068 KiB document therefore occupies at most 4,189,031 bytes, below the 4,194,304-byte limits in the [SQL schema](../../adapters/database/postgres/schema.sql) and [libpq adapter](../../adapters/database/postgres/client/results.blood). Each input or output batch still has an 8 MiB text budget.
 
-The [local v25 store](../../adapters/database/partitions.blood) seals a whole partition. Pinned BSQLite budgets [64 MiB per buffered record](https://github.com/anomalyco/blood/blob/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/bsqlite/tree/btree.blood#L8-L9), including the [encoded row header](https://github.com/anomalyco/blood/blob/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/bsqlite/write/drain.blood#L8-L23). Check each store independently.
+The [local v25 store](../../adapters/database/partitions.blood) seals a whole partition. Pinned BSQLite budgets [64 MiB per buffered record](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/pkg/bsqlite/tree/btree.blood#L8-L9), including the [encoded row header](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/pkg/bsqlite/write/drain.blood#L8-L23). Check each store independently.
 
 ## Memory and proof boundaries
 
