@@ -1,0 +1,84 @@
+namespace openmsp
+
+priv fn queue_checkpoint(mut t: Tx,queue: Doc) -> Doc {
+    let row = queue.clone()
+    row.number("checkpoint",t.seq()+1)
+    let saved = t.save("incident_queue",row.text("id"),row)
+    field("queue",saved.only("id tenant_id version writer checkpoint stage active returned_by returned_at"))
+}
+
+priv fn stage_queue(mut t: Tx,q: Doc,mut queue: Doc,selection: QueueSelection) -> Doc fails { Fault } {
+    let limit = q.optional<u64>("batch_size")? ?? 16
+    if limit == 0 || limit > 16 { fail invalid("Stage 1–16 incidents at a time.") }
+    let stage = queue.child("stage")
+    let pending = queue.items("pending")
+    if q.optional<bool>("restart")? ?? false {
+        stage = Doc {}
+        pending = []
+    }
+    if stage.has("selection_digest") && stage.text("selection_digest") != selection.report.text("selection_digest") {
+        fail conflict("The selection changed. Review it and explicitly restart staging.")
+    }
+    let total = selection.records.len()
+    if pending.len() >= total { fail conflict("This selection is already staged.") }
+    let end = std.num.min(total,pending.len()+limit)
+    for i in pending.len()..end { pending.push(selection.records[i].clone()) }
+    stage.merge(selection.report,"selection_digest reconciliation archived verified_bytes")
+    stage.number("staged",end)
+    stage.toggle("ready",end == total)
+    stage.set("staged_by",t.who.actor)
+    queue.put("pending",pending)
+    queue.put("stage",stage)
+    queue_checkpoint(mut t,queue)
+}
+
+priv fn queue_selection(q: Doc,t: Tx) -> QueueSelection fails { Fault } {
+    let selection = review_queue(t,q)?
+    if !selection.report.flag("reconciled") { fail conflict("Resolve every hold, missing item and exclusion before importing.") }
+    if selection.report.text("queue_id") != q.text("queue_id") ||
+        selection.report.text("selection_digest") != service_id_field(q,"selection_digest")? {
+        fail conflict("The export or resolved team changed. Review the selection again.")
+    }
+    selection
+}
+
+priv fn incident_queue_import(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    if q.read<str>("tenant_id")? != t.tenant { fail denied() }
+    let controls = "queue_id expected_version selection_digest"
+    match t.op {
+        .ReviewIncidentQueueImport => {
+            service_input(q,IMPORT_FIELDS)?
+            return field("review",review_queue(t,q)?.report)
+        }
+        .GetIncidentQueueImport => service_input(q,"queue_id")?
+        .StageIncidentQueueImport => service_input(q,"$controls $IMPORT_FIELDS batch_size restart")?
+        .ConfirmIncidentQueueImport => service_input(q,"$controls $IMPORT_FIELDS source_frozen")?
+        .RollbackIncidentQueueImport => service_input(q,"$controls source_ready")?
+        _ => fail missing("operation")
+    }
+    let id = service_id_field(q,"queue_id")?
+    let queue = t.get("incident_queue",id) ?? {
+        if t.op != .StageIncidentQueueImport { fail missing("incident queue") }
+        let fresh = field("id",id)
+        fresh.set("writer","source")
+        fresh
+    }
+    if t.op == .GetIncidentQueueImport {
+        queue.remove("pending")
+        queue.toggle("unchanged_since_import",queue.num("checkpoint") == t.seq())
+        return field("queue",queue)
+    }
+    if q.read<u64>("expected_version")? != queue.num("version") { fail conflict("Stale queue revision.") }
+    if queue.has("active") && queue.num("checkpoint") != t.seq() {
+        fail conflict("Company activity followed cutover. Keep the current writer and reconcile later work first.")
+    }
+    if t.op == .RollbackIncidentQueueImport { return rollback_queue(mut t,q,mut queue)? }
+    let selection = queue_selection(q,t)?
+    if t.op == .StageIncidentQueueImport { return stage_queue(mut t,q,mut queue,selection)? }
+    let stage = queue.child("stage")
+    if !q.read<bool>("source_frozen")? || !stage.flag("ready") || stage.text("selection_digest") != q.text("selection_digest") ||
+        field("records",selection.records).ordered() != field("records",queue.items("pending")).ordered() {
+        fail conflict("Freeze the source and confirm the complete, unchanged stage.")
+    }
+    activate_queue(mut t,mut queue,selection)?
+}
