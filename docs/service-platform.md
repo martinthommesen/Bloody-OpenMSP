@@ -26,6 +26,8 @@ The scenarios follow a customer from site access and equipment purchases through
 
 The [proof index](verification.md#what-the-proofs-cover) links the verification guides for these journeys, including [shared outages](verification/agreements.md#assess-shared-outages). The warehouse has a radio backup. The cold store also depends on power from a depot. Restoring the carrier alone leaves the cold store’s case open. The [state check](../tests/state/journeys/shared.blood) varies radio availability, missing or expired evidence and reassessment.
 
+[Compare repairs, procurement and onboarding](service-comparison.md) as possible follow-ups to the managed-network trial. [Replay the same private request](verification/repair-replay.md) for connectivity, cold storage and office ventilation to see why a healthy signal cannot close a reported problem.
+
 ### Before any monitoring cutover
 
 Run a second, independent synthetic observation stream [in parallel](shadow.md). Start with [four monitored ports](shadow.md#compare-four-monitored-ports) to verify the two interface formats against known outage times. Compare the same entities and intervals, including quiet periods. Account for missing samples, clock skew, counter resets, disagreement, duplicate alarms, detection lag and recovery lag. Exercise stale topology, maintenance, supplier silence and partial recovery. Fail a comparison with missing evidence. Preserve discrepancies for an accountable decision.
