@@ -145,6 +145,8 @@ Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
 As the assigned provider operator, send `work_item_id`, `expected_version`, `review_token`, `capture_until`, the exact `identifier`, `summary` (up to 512 bytes), `filename`, `content_type` and standard base64 `data` for one PNG, JPEG or WebP. The server derives the `TENANT_INTERNAL` audience. Returns `work_item_id`, `attachment_id` and `version`. Reuse the exact body and key after a lost response. A new key cannot add a second photo to this assignment.
 
+A 409 `visit_attachment_capacity` means the new photo would exceed a ticket or company [attachment count or byte limit](../attachments.md#space-for-uploads). The server saves no photo or receipt. Retry the same body and key when space becomes available, before the original deadline. Other conflicts require review.
+
 ## DecideFieldVisit
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`

@@ -101,6 +101,97 @@ test "the local form seals one photo and rechecks the current session, assignmen
     }
 }
 
+test "a full ticket keeps the original visit form until a reservation expires and one sync succeeds" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(730)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let (s,id) = field_server()?
+        let path = "/app/item?tenant=acme&id=$id&tab=visit"
+        let limits = AttachmentLimits {}
+        for n in 0..limits.work.count {
+            let _ = test_owner(s,.CreateAttachmentUploadUrl,projection_stage(id,"reserve-$n"))?
+        }
+        provide { Web(s.clone()) } {
+            let tech = office_login("desk")?
+            assert stage_photo(tech,visit(path,tech).body_text()?)?.status == 303
+            let upload = office_form(visit(path,tech).body_text()?,"sync_visit")?
+            let before = inspect_store(s.path,s.secret,"")?
+            let blocked = office_post(tech,upload,"/app/item")
+            assert blocked.status == 409 && blocked.header("Cache-Control") == .Some("no-store")
+            let page = blocked.body_text()?
+            assert page.contains("Pending locally") && page.contains("attachment limit")
+            assert !page.contains("Checked line card") && !page.contains(VISIT_PNG)
+            assert office_form(page,"sync_visit")? == upload
+            assert office_post(office_login("desk")?,upload,"/app/item").status == 403
+            assert office_form(visit(path,tech).body_text()?,"sync_visit")? == upload
+            assert inspect_store(s.path,s.secret,"")? == before
+            std.sim.ClockCtrl.advance(300000000000)
+            assert office_post(tech,upload,"/app/item").status == 303
+            let saved = inspect_store(s.path,s.secret,"")?
+            assert saved.receipts == before.receipts+1
+            let data = order_storage(s)?
+            assert data.all("attachment").len() == 1 && data.all("blob").len() == 1
+            let photo = data.all("attachment")[0]
+            assert photo.text("filename") == "card.png" && data.get("blob",photo.require("id")?)?.text("data") == VISIT_PNG
+            let submitted = data.get("field_visit",id)?
+            assert submitted.num("version") == 2 && submitted.text("attachment_id") == photo.text("id")
+            let events = 0u64
+            for entry in data.journal {
+                if entry.change.operation == "SyncFieldVisit" && entry.change.collection == "field_visit" { events += 1 }
+            }
+            assert events == 1
+            assert office_post(tech,upload,"/app/item").status == 409
+            assert visit(path,tech).body_text()?.contains("Checked line card")
+            assert inspect_store(s.path,s.secret,"")? == saved
+        }
+    }
+}
+
+test "a quota refusal cannot renew a visit or retain it after reassignment or loss of authority" {
+    for change in ["reassigned","revoked","expired"] {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.TapeCtrl.seed(731)
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let (s,id) = field_server()?
+            let limits = AttachmentLimits {}
+            for n in 0..(limits.work.bytes/MAX_ATTACHMENT) {
+                let _ = test_owner(s,.CreateAttachmentUploadUrl,file_reservation(id,"full-$n",MAX_ATTACHMENT))?
+            }
+            provide { Web(s.clone()) } {
+                let tech = office_login("desk")?
+                let path = "/app/item?tenant=acme&id=$id"
+                assert stage_photo(tech,visit("$path&tab=visit",tech).body_text()?)?.status == 303
+                let upload = office_form(visit("$path&tab=pending",tech).body_text()?,"sync_visit")?
+                std.sim.ClockCtrl.advance(60000000000)
+                let blocked = office_post(tech,upload,"/app/item")
+                assert blocked.status == 409 && office_form(blocked.body_text()?,"sync_visit")? == upload
+                if change == "reassigned" {
+                    let edit = field("work_item_id",id)
+                    edit.number("expected_version",1)
+                    edit.set("assignee_pseudonym_id","someone-else")
+                    edit.set("idempotency_key","new-technician")
+                    let _ = test_owner(s,.UpdateWorkItem,edit)?
+                } else if change == "revoked" {
+                    let stop = order_storage(s)?.get("field_visit",id)?.only("assignment_id")
+                    stop.number("expected_version",2)
+                    stop.set("reason","Shift ended")
+                    stop.set("idempotency_key","end-rotation")
+                    let admin = s.keys.get("admin") ?? fail denied()
+                    let _ = run_command(s.path,s.secret,admin,.RevokeOperatorAssignment,stop)?
+                } else { std.sim.ClockCtrl.advance(840000000000) }
+                let before = inspect_store(s.path,s.secret,"")?
+                let refusal = office_post(tech,upload,"/app/item")
+                if change == "revoked" { assert refusal.status == 403 }
+                else { assert refusal.status == 409 }
+                assert !refusal.body_text()?.contains("Pending locally")
+                assert visit("$path&tab=pending",tech).status == 409
+                assert office_post(tech,upload,"/app/item").status == 409
+                assert inspect_store(s.path,s.secret,"")? == before && order_storage(s)?.all("blob").is_empty()
+            }
+        }
+    }
+}
+
 test "the device rejects imprecise origins and clears authenticated copies on expiry, sign-out and account switch" {
     let s = Server { path:"/fixture",secret:STORE_TEST_KEY,keys:Map.new() }
     s.workspace.device_port = 3000
