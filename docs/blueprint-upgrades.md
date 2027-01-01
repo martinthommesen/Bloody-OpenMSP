@@ -25,7 +25,15 @@ The digest covers the company reports as well as the manifest, source and stored
 
 ## Move unstarted work
 
-As a provider owner, inspect `GetOrderJournal` first. Use this [preview](reference/fulfillment.md#previeworderupgrade) on the example's first Acme order:
+As the owner, open **Work queue**, select the first Acme order and check its **Order journal**. After one item finishes and before the next starts, choose **Review remaining work** under **Fulfillment**. Only ordinary orders with unstarted additions from the same accepted edition can move.
+
+1. Check the order number and both revisions. Give a short reason and choose **Preview move**. Previewing leaves the order unchanged and does not pause the worker.
+2. Check the **Pending additions** and the release source. Compare **Changes for this company** with the terms accepted for this order. A limit of 6 on both revisions produces no change for that field. If Acme has since lowered its limit to 4, the preview shows 6 and 4.
+3. Under **Keep completed work**, match each item, revision and operation to the order journal or supplier records. Each hash identifies the receipt stored by OpenMSP. Compare it with an earlier OpenMSP preview when available. Confirm the exact pending work and choose **Move remaining work**. Check **Moved remaining work** in the journal for the recorded reason and the codes moved.
+
+If another owner acts, a limit changes or a worker advances the order, check the refreshed details before previewing again. A withdrawn accepted revision prevents the move. Follow the order journal for outstanding steps. If a response was lost, retry the same submission before starting another review.
+
+The local database owner can instead inspect `GetOrderJournal` and use the [preview command](reference/fulfillment.md#previeworderupgrade) on the same example order.
 
 ```sh
 move='{"tenant_id":"acme","order_work_item_id":"ORD-1","target_blueprint_id":":access.desk@1.1","reason":"Keep the supplier receipt and move the remaining desk addition."}'

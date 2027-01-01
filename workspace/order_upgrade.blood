@@ -1,0 +1,71 @@
+namespace openmsp
+
+/// The ticket snapshot can identify a possible pause between steps. The
+/// catalog preview checks the effective edition, provider and reservations.
+priv fn upgrade_available(work: Doc) -> bool fails { Fault } {
+    let current = lifecycle(work)?
+    if current.kind != .ServiceOrder || current.state != .InProgress ||
+        work.has("site_order_id") || work.has("active_operation_id") || work.flag("order_needs_review") {
+        return false
+    }
+    let completed = false
+    let pending = false
+    for line in work.read<Vec<OrderLine>>("order_items")? {
+        if line.item_state == .Completed { completed = true; continue }
+        if line.item_state != .Acknowledged || line.order_action != .Add || line.blueprint_id != work.text("blueprint_id") {
+            return false
+        }
+        pending = true
+    }
+    completed && pending
+}
+
+priv fn preview_upgrade(c: ViewContext,selection: Doc,reason: str) -> http.Response
+    needs { WorkspaceQueries,ReviewSeals } fails { Fault } {
+    let request = selection.only("order_work_item_id target_blueprint_id")
+    request.set("reason",reason)
+    let review = WorkspaceQueries.get(c.tenant,.PreviewOrderUpgrade,request)?
+    if review.num("order_version") != selection.num("order_version") ||
+        review.text("from_blueprint_id") != selection.text("from_blueprint_id") {
+        fail conflict("The order changed. Review the current revision before previewing again.")
+    }
+    let approval = review.only("order_work_item_id target_blueprint_id reason")
+    approval.set("expected_plan_digest",review.require("plan_digest")?)
+    let seal = sign_form(c,.OrderUpgrade,"approve_order_upgrade",approval)
+    workspace_document(c,upgrade_preview(c,review,seal,selection.require("display_key")?)?)
+}
+
+priv fn upgrade_submit(c: ViewContext,action: str) -> http.Response
+    needs { WorkspaceQueries,ReviewSeals,FormActions } fails { Fault } {
+    if !c.person.allows(.Owner) { fail denied() }
+    let approving = action == "approve_order_upgrade"
+    let allowed = if approving { "" } else { "reason" }
+    let selection = reviewed_form(c,.OrderUpgrade,action,allowed,approving)?
+    let id = selection.require("order_work_item_id")?
+    let reason = if approving { selection.require("reason")? } else { c.query.text("reason") }
+    if !approving {
+        return preview_upgrade(c,selection,reason) catch {
+            problem => upgrade_recovery(c,id,reason,problem)?
+        }
+    }
+    // An exact retry must reach the durable receipt even if the worker
+    // finished the order or the target was withdrawn after the move.
+    selection.toggle("approved",true)
+    let _ = FormActions.commit(.ApproveOrderUpgrade,selection) catch {
+        problem => return upgrade_recovery(c,id,reason,problem)?
+    }
+    redirect(address(.Detail,c.tenant,id))
+}
+
+priv fn upgrade_recovery(c: ViewContext,id: str,reason: str,problem: Fault) -> http.Response
+    needs { WorkspaceQueries,ReviewSeals } fails { Fault } {
+    // Withdrawing the last published edition removes the lookup by key.
+    // Reload the visible order by ID before presenting a stale selection.
+    if problem.status == 404 {
+        let page = upgrade_page(c,id,reason,"The order or catalog selection changed.")?
+        return workspace_document(c,page,409)
+    }
+    if problem.status != 400 && problem.status != 409 { fail problem }
+    let page = upgrade_page(c,id,reason,problem.message)?
+    workspace_document(c,page,problem.status.to_u16())
+}

@@ -1,0 +1,139 @@
+namespace openmsp
+
+priv fn upgrade_post(cookie: str,fields: str) -> http.TestRes needs { http.App } {
+    http.call_req(form_request("/app/catalog",fields,cookie))
+}
+
+priv fn try_catalog_move(file: str,withdraw: str)
+    needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerChannel,WorkerCredentials }
+    fails { Fault,std.sys.IoError,std.Malformed } {
+    let s = transport_fixture(file)?
+    s.keys.insert("administrator",Principal { role:.Admin,tenant:"acme",actor:"lead" })
+    s.keys.insert("reviewer",Principal { role:.Owner,tenant:"*",actor:"alternate" })
+    let _ = upgrade_call(s,.CreateTenant,parse(r#"{"slug":"north","display_name":"North"}"#)?)?
+    let first = upgrade_manifest(0,20)?
+    let initial = upgrade_call(s,.PlanBlueprintRelease,release_request(first))?
+    let _ = upgrade_call(s,.PublishBlueprintRelease,release_write(first,initial)?)?
+    let limit = upgrade_call(s,.ApplyTenantBlueprintOverride,upgrade_cap("acme",6))?.child("override")
+    let worker = upgrade_worker(s)?
+    let line = request_line("access.desk","desk")
+    line.set("service_characteristics_json",r#"{"seats":2}"#)
+    line.put<Vec<str>>("relies_on_item_codes",["vpn"])
+    let input = order_request([line,request_line("access.vpn","vpn")])
+    let order = test_owner(s,.CreateWorkItem,input)?.child("work_item")
+    let id = order.require("id")?
+    let query = field("order_work_item_id",id)
+    let cycle = Cycle { tenant_id:"acme" }
+    let routes = destinations(worker.profile,.Order,mut cycle)?
+    routes.set("order_work_item_id",id)
+    assert poll_order(worker,routes,mut cycle)? && poll_order(worker,routes,mut cycle)?
+    let steps = test_owner(s,.GetOrderJournal,query)?.items("steps")
+    assert cycle.submitted == 1 && steps.len() == 1
+    let key = order.require("display_key")?
+    let item = "/app/item?tenant=acme&id=$key"
+    let path = "/app/catalog?tenant=acme&tab=upgrade&id=$id"
+    provide { Web(s.clone()) } {
+        let owner = office_login(TEST_OWNER)?
+        let alternate = office_login("reviewer")?
+        let admin = office_login("administrator")?
+        let client = office_login(TEST_CLIENT)?
+        let admin_page = visit(item,admin).body_text()?
+        assert !admin_page.contains("Review remaining work")
+        let admin_token = hidden_value(admin_page,"csrf")?
+        assert visit(path,admin).status == 403 && visit(path,client).status == 403
+        assert visit(item,owner).body_text()?.contains("Review remaining work")
+        let waiting = visit(path,owner).body_text()?
+        assert waiting.contains("No newer minor revision") && !waiting.contains("Preview move")
+        let next = upgrade_manifest(1,8)?
+        let plan = upgrade_call(s,.PlanBlueprintRelease,release_request(next))?
+        let _ = upgrade_call(s,.PublishBlueprintRelease,release_write(next,plan)?)?
+        let original = std.sys.Fs.read(s.path)?
+        let active = visit(path,owner).body_text()?
+        assert active.contains(":access.desk@1.0") && active.contains(":access.desk@1.1")
+        let start = signed_controls_for(active,"preview_order_upgrade")?
+        let preview_as_admin = start.replace(hidden_value(active,"csrf")?,admin_token)
+        assert upgrade_post(admin,"$preview_as_admin&reason=Admin").status == 403
+        let need_reason = upgrade_post(owner,"$start&reason=")
+        assert need_reason.status == 400 && need_reason.body_text()?.contains("Preview move")
+        let form = "$start&reason=Keep+the+supplier+receipt"
+        let check = upgrade_post(owner,form)
+        let review = check.body_text()?
+        assert check.status == 200 && review.contains("Move remaining work")
+        assert review.contains("Keep completed work") && review.contains("vpn")
+        assert review.contains("Pending additions") && review.contains("desk")
+        assert review.contains("Keep the supplier receipt") && !review.contains("secret_ref_uri")
+        let path_limit = "/schema/properties/seats/maximum"
+        assert !review.contains(path_limit) && review.contains(steps[0].text("operation_id"))
+        let approve = signed_controls_for(review,"approve_order_upgrade")?
+        if !withdraw.is_empty() {
+            first.set("status","DEPRECATED")
+            let removal = upgrade_call(s,.PlanBlueprintRelease,release_request(first))?
+            let _ = upgrade_call(s,.PublishBlueprintRelease,release_write(first,removal)?)?
+            if withdraw == "both" {
+                next.set("status","DEPRECATED")
+                let last = upgrade_call(s,.PlanBlueprintRelease,release_request(next))?
+                let _ = upgrade_call(s,.PublishBlueprintRelease,release_write(next,last)?)?
+            }
+            let frozen = std.sys.Fs.read(s.path)?
+            let stale = upgrade_post(owner,"$approve&confirm=on")
+            assert stale.status == 409
+            for page in [stale.body_text()?,visit(path,owner).body_text()?] {
+                assert page.contains("accepted revision is no longer published") && page.contains("Back to $key")
+                assert !page.contains("approve_order_upgrade") && !page.contains("preview_order_upgrade")
+            }
+            assert std.sys.Fs.read(s.path)? == frozen && !test_owner(s,.GetOrderJournal,query)?.has("upgrades")
+            return
+        }
+        assert review.contains("Order $key")
+        assert upgrade_post(owner,approve).status == 400
+        let other = visit(path,alternate).body_text()?
+        let other_form = approve.replace(hidden_value(active,"csrf")?,hidden_value(other,"csrf")?)
+        assert upgrade_post(alternate,"$other_form&confirm=on").status == 403
+        let confirm_as_admin = approve.replace(hidden_value(active,"csrf")?,admin_token)
+        assert upgrade_post(admin,"$confirm_as_admin&confirm=on").status == 403
+        let elsewhere = approve.replace("tenant=acme","tenant=north")
+        assert upgrade_post(owner,"$elsewhere&confirm=on").status == 403
+        assert std.sys.Fs.read(s.path)? == original
+        let _ = upgrade_call(s,.ApplyTenantBlueprintOverride,upgrade_cap("acme",4,limit))?
+        let changed = std.sys.Fs.read(s.path)?
+        let stale = upgrade_post(owner,"$approve&confirm=on")
+        let retry = stale.body_text()?
+        assert stale.status == 409 && retry.contains("Preview move") && retry.contains("Keep the supplier receipt")
+        assert !retry.contains("approve_order_upgrade") && std.sys.Fs.read(s.path)? == changed
+        let fresh = signed_controls_for(retry,"preview_order_upgrade")?
+        let new_plan = upgrade_post(owner,"$fresh&reason=Keep+the+supplier+receipt").body_text()?
+        let difference = new_plan.split(path_limit).get(1) ?? fail missing("effective limit change")
+        let row = difference.split("</tr>")[0].clone()
+        assert row.contains(">6<") && row.contains(">4<")
+        let refreshed = signed_controls_for(new_plan,"approve_order_upgrade")?
+        let verified = "$refreshed&confirm=on"
+        let location = billing_redirect(upgrade_post(owner,verified))?
+        let after = std.sys.Fs.read(s.path)?
+        assert billing_redirect(upgrade_post(owner,verified))? == location && std.sys.Fs.read(s.path)? == after
+        let moved = visit(location,owner).body_text()?
+        assert moved.contains("Moved remaining work") && moved.contains("Keep the supplier receipt")
+        let journal = test_owner(s,.GetOrderJournal,query)?
+        assert journal.items("upgrades").len() == 1 && journal.items("steps")[0].ordered() == steps[0].ordered()
+        assert worker_result(s,id)?.text("blueprint_id") == ":access.desk@1.1"
+    }
+    assert poll_order(worker,routes,mut cycle)? && !poll_order(worker,routes,mut cycle)?
+    assert cycle.submitted == 1 && worker_result(s,id)?.text("lifecycle_state") == "COMPLETED"
+}
+
+test "the catalog owner checks a changed limit before moving one pending line, keeping the signed supplier result" {
+    provide { std.sys.Host,SyntheticProvider,TestWorkerKeys } {
+        let dir = std.r#test.TempDir.with_prefix("order-move")?
+        defer dir.close_quiet()
+        try_catalog_move(dir.join("orders.db")?,"")?
+    }
+}
+
+test "withdrawal of the accepted revision stops a preview and an outstanding approval without stranding the owner" {
+    provide { std.sys.Host,SyntheticProvider,TestWorkerKeys } {
+        let dir = std.r#test.TempDir.with_prefix("order-withdrawal")?
+        defer dir.close_quiet()
+        for withdrawn in ["original","both"] {
+            try_catalog_move(dir.join("$withdrawn.db")?,withdrawn)?
+        }
+    }
+}
