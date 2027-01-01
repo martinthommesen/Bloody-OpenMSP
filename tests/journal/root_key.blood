@@ -1,43 +1,119 @@
 namespace openmsp
 
-@derive(Copy,Eq,Show)
-priv enum RootEvent { Acquired, Used, Released }
-
-// Record only ownership changes. The linear value must be consumed even
-// when its caller stops immediately after decoding.
-priv fn exercise_root(secret: str,stop: bool,mut events: Vec<RootEvent>) fails { Fault } {
-    let key = root_key(secret)?
-    events.push(.Acquired)
-    defer {
-        std.crypto.Secret.wipe(move key)
-        events.push(.Released)
-    }
-    if stop { fail conflict("cancelled") }
-    if key.expose_bytes().len != 32 { fail conflict("invalid key width") }
-    events.push(.Used)
+priv fn root_rejection_cost(input: str,message: str) -> bool {
+    let first = std.perf.heap_bytes()
+    let expected = invalid(message)
+    let diagnostic = std.perf.heap_bytes()-first
+    let start = std.perf.heap_bytes()
+    let result = try validate_root_key(input)
+    let cost = std.perf.heap_bytes()-start
+    result is .Err(e) && e.status == 400 && e.message == expected.message && cost <= diagnostic
 }
 
-test "key validation leaves no decoded owner and a byte consumer releases once on either exit" {
+test "the configured key is checked in place and only its byte consumer allocates a decode buffer" {
     let valid = std.text.repeat("b7",32)
-    let events: Vec<RootEvent> = []
+    let allocated = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
     validate_root_key(valid)?
-    assert events.is_empty()
-    assert (try exercise_root(valid,true,mut events)) is .Err(e) && e.status == 409 && e.message == "cancelled"
-    assert events == [RootEvent.Acquired,.Released]
-    events.clear()
-    exercise_root(valid,false,mut events)?
-    assert events == [RootEvent.Acquired,.Used,.Released]
-    events.clear()
+    let validation_bytes = std.perf.heap_bytes()-bytes
+    let validation_allocations = std.perf.heap_allocs()-allocated
+    assert validation_bytes == 0 && validation_allocations == 0
+    let start = std.perf.heap_bytes()
+    let key = root_key(valid)?
+    defer std.crypto.Secret.wipe(move key)
+    let decoded = std.perf.heap_bytes()-start
+    assert decoded >= 32 && key.expose_bytes().len == 32
     let prefix = std.text.repeat("b",63)
     for bad in ["",prefix.clone(),"${prefix}G","${prefix}B","${prefix}ff"] {
-        assert (try exercise_root(bad,false,mut events)) is .Err(e) && e.status == 400 &&
-            e.message == "OPENMSP_SECRET must encode 32 random bytes in lowercase hex"
-        assert events.is_empty()
+        assert root_rejection_cost(bad,"OPENMSP_SECRET must encode 32 random bytes in lowercase hex")
     }
     for bad in ["$prefix!","${prefix}g","${std.text.repeat("b",62)}é"] {
-        assert (try exercise_root(bad,false,mut events)) is .Err(e) && e.status == 400 &&
-            e.message == "OPENMSP_SECRET requires hexadecimal input"
-        assert events.is_empty()
+        assert root_rejection_cost(bad,"OPENMSP_SECRET requires hexadecimal input")
+    }
+}
+
+priv fn released_once(life: RootLifetime) -> bool {
+    life.acquired.load(.Relaxed) == 1 && life.released.load(.Relaxed) == 1
+}
+
+test "SQLite releases the transaction key on commit and early refusal but never owns one before opening" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("transaction-key")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("test.db")?)?
+        let who = Principal { role:.Admin,actor:"pat",tenant:"acme" }
+        let done = RootLifetime { observe:true }
+        let saved = transact(s.path,s.secret,who,.CreateWorkItem,audit_incident(1),StoreBudget {},.None,done)?
+        assert saved.has("work_item") && released_once(done)
+        let refused = RootLifetime { observe:true }
+        let bad: Option<Doc> = try transact(s.path,s.secret,who,.CreateWorkItem,Doc {},StoreBudget {},.None,refused)
+        assert bad.is_none() && released_once(refused)
+        let absent = RootLifetime { observe:true }
+        let path = dir.join("absent.db")?
+        let missing: Option<Doc> = try transact(path,s.secret,who,.CreateWorkItem,audit_incident(2),StoreBudget {},.None,absent)
+        assert missing.is_none() && absent.acquired.load(.Relaxed) == 0 && absent.released.load(.Relaxed) == 0
+    }
+}
+
+test "the worker releases one owner before and after profile transfer and on successful completion" {
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks,NoReceiverCall,MissingWorkerKey } {
+        let dir = std.r#test.TempDir.with_prefix("worker-key")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("test.db")?)?
+        let file = dir.join("worker.json")?
+        let args: Vec<str> = ["worker",file.clone(),"--once"]
+        provide { std.sys.Stdio.Capture } {
+            let startup = RootLifetime { observe:true }
+            assert (try worker_cli(args,s.path,s.secret.clone(),startup)).is_err() && released_once(startup)
+            let profile = WorkerProfile { tenant_id:"acme",actor:"timer",orders:false,actions:false }
+            std.sys.write_text(file,std.json.encode(profile))?
+            let failure = RootLifetime { observe:true }
+            let path = dir.join("missing.db")?
+            let failed = try worker_cli(args,path,s.secret.clone(),failure)
+            assert failed is .Err(e) && e.code == "store_missing" && released_once(failure)
+            let success = RootLifetime { observe:true }
+            assert worker_cli(args,s.path,s.secret.clone(),success)? == 0 && released_once(success)
+            assert !std.sys.Stdio.Capture.stdout_text()?.contains(s.secret)
+        }
+    }
+}
+
+test "the application listener releases its root on a setup error, bind failure and orderly shutdown" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("listener-key")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("test.db")?)?
+        let port = {
+            let busy = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move busy)
+            let port = std.sys.Net.local_port(busy)?
+            provide { std.sys.Env.Test } {
+                let refused = RootLifetime { observe:true }
+                assert (try serve_application(s.clone(),.Loopback(port),refused)).is_err() && released_once(refused)
+                std.sys.Env.Test.set("OPENMSP_RUNTIME_PROFILE",dir.join("absent.json")?)
+                let setup = RootLifetime { observe:true }
+                let failed = try serve_application(s.clone(),.Loopback(port),setup)
+                assert failed is .Err(e) && e.status == 400 && released_once(setup)
+            }
+            port
+        }
+        let life = RootLifetime { observe:true }
+        provide { std.sys.Env.Test } {
+            let (live,stopped) = scope {
+                let stop = std.tasks.scope_token()
+                let client = fork {
+                    let serving = provide { http.ClientFetch(http.ClientFetchConfig { allow_http:true,allow_private_ips:true }),http.LiteralLookup } {
+                        let response: Option<http.ClientResponse> = try demo_wait_page(port)
+                        response.is_some() && life.acquired.load(.Relaxed) == 1 && life.released.load(.Relaxed) == 0
+                    }
+                    stop.cancel()
+                    serving
+                }
+                let ok = (try serve_application(s.clone(),.Loopback(port),life)).is_ok()
+                (std.tasks.Task.join_ok<bool>(move client),ok)
+            }
+            assert live && stopped && released_once(life)
+        }
     }
 }
 

@@ -48,6 +48,8 @@ A failed local transaction can discard provisional writes, but cannot undo a req
 
 [Encryption](../kernel/encryption.blood) seals current state, retry pages and completed journal segments before SQLite receives them. It covers receipts, attachments, private rows and profiles. AES-256-GCM authenticates format, tenant and purpose and binds each object to its subject, slot or offset. Reads authenticate before decoding; derived keys are wiped on ordinary exits.
 
+The CLI validates borrowed key text before transferring it to a long-running owner. The [listener](../gateway/listeners.blood) keeps that owner until its sockets stop. The HTTP layer borrows it. Each transaction, including a preflight, verification or child transaction, clears its own key on return or error. Staged edits swap the accepted transaction into the caller, so the same cleanup clears either a rejected candidate or the previous transaction. [Ownership tests](../tests/journal/root_key.blood) exercise normal and early exits.
+
 Choose a [private database and key](../README.md#try-a-private-local-database) for a new installation. Use one build for all readers, writers and workers; do not mix v25 with v24. The [current format](../kernel/encryption.blood) is v25, which preserves the [scoped onboarding decision](readiness.md) and installation evidence from v24. A v24 process would allow a second [service credit](reference/decision-finance.md#authorizedecisionexport) correction against the same frozen charge.
 
 A restored database needs its original key. [Verify the copy](store-recovery.md) against a trusted checkpoint before resuming work. If the build rejects the format, preserve the file and follow the [store format guide](store-formats.md). There is no migration command.
