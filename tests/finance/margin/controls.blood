@@ -1,0 +1,169 @@
+namespace openmsp
+
+test "two deliveries on one statement cannot both consume a supplier line or customer credit" {
+    let m = margin_example(false,0,false,true)?
+    let _ = imported_margin(mut m.t,margin_batch(m.query))?
+    let other = margin_query(m.installation.alternate.text("id"))
+    let request = margin_batch(other)
+    request.set("idempotency_key","second-service")
+    let facts = request.items("facts")
+    facts[0].set("source_reference","timesheet/23")
+    facts[1].set("source_reference","terms/6")
+    request.put("facts",facts)
+    assert commerce_rejection(mut m.t,"ImportDeliveryMargin",request,409)
+    facts[2].set("source_reference","private-invoice/17")
+    request.put("facts",facts)
+    let _ = imported_margin(mut m.t,request)?
+    let first = reported_margin(mut m.t,m.query)?
+    let second = reported_margin(mut m.t,other)?
+    assert first.num("customer_credits_minor") == 5000 && second.num("customer_credits_minor") == 0
+    assert first.num("net_revenue_minor")+second.num("net_revenue_minor") == m.bill.num("total_minor")
+    assert first.num("realized_margin_minor") == 45000 && second.num("realized_margin_minor") == 50000
+}
+
+test "a new usage statement revision neither reprices the closed delivery nor changes the earlier statement" {
+    let m = margin_example()?
+    let _ = imported_margin(mut m.t,margin_batch(m.query))?
+    let before = reported_margin(mut m.t,m.query)?
+    m.t.who = fixture().who
+    let first = monthly_statement(mut m.t,"2026-02")?
+    let q = field("billing_period","2026-02")
+    q.toggle("allow_new_revision",true)
+    q.number("expected_revision",1)
+    q.set("idempotency_key","usage-revision")
+    let next = scoped_call(mut m.t,"GenerateTenantUsageStatement",q)?
+    assert next.child("statement").num("statement_revision") == 2
+    assert scoped_call(mut m.t,"GenerateTenantUsageStatement",q)?.ordered() == next.ordered()
+    q.set("idempotency_key","stale-usage")
+    assert commerce_rejection(mut m.t,"GenerateTenantUsageStatement",q,409)
+    assert statement_intact(mut m.t,first)?
+    m.t.who = m.installation.authority.clone()
+    assert reported_margin(mut m.t,m.query)?.ordered() == before.ordered()
+}
+
+test "missing costs are not zero, mixed currencies and reused supplier charges or receipts never post" {
+    let m = margin_example()?
+    let empty = reported_margin(mut m.t,m.query)?
+    assert !empty.flag("complete") && !empty.has("realized_margin_minor") && empty.strings("missing_inputs").len() == 3
+    let original = margin_batch(m.query,"COLLECTED")
+    for reason in ["duplicate","currency","receipt","overflow","version"] {
+        let bad = original.clone()
+        let facts = bad.items("facts")
+        let status = 400u64
+        if reason == "duplicate" {
+            facts.push(facts[2].clone())
+            status = 409
+        }
+        if reason == "currency" { facts[2].set("currency","GBP") }
+        if reason == "receipt" { facts[3].remove("receipt_reference") }
+        if reason == "overflow" { facts[0].number("cost_rate_minor",std.u64.MAX) }
+        if reason == "version" { bad.set("source_version","1") }
+        bad.put("facts",facts)
+        assert commerce_rejection(mut m.t,"ImportDeliveryMargin",bad,status)
+    }
+    let _ = imported_margin(mut m.t,original)?
+    m.t.now = MAR_1+31*86400
+    let quote = quote_month(mut m.t,bill_period(m.bill.text("site_id"),"2026-03","NOK"))?
+    let _ = issued_month(mut m.t,bill_issuance(quote))?
+    let next = margin_query(m.query.text("service_id"),"2026-03")
+    let request = margin_batch(next,"COLLECTED")
+    request.set("idempotency_key","march")
+    let facts = request.items("facts")
+    for i in 0..facts.len() {
+        if i != 2 { facts[i].set("source_reference","march/$i") }
+    }
+    facts[2].set("source_reference","PRIVATE-invoice/16")
+    facts[3].set("receipt_reference","bank/2")
+    request.put("facts",facts)
+    assert commerce_rejection(mut m.t,"ImportDeliveryMargin",request,409)
+    facts[2].set("source_reference","march/2")
+    facts[3].set("receipt_reference","bank/1")
+    request.put("facts",facts)
+    assert commerce_rejection(mut m.t,"ImportDeliveryMargin",request,409)
+    facts[3].set("receipt_reference","bank/2")
+    request.put("facts",facts)
+    let _ = imported_margin(mut m.t,request)?
+    assert reported_margin(mut m.t,next)?.num("customer_credits_minor") == 0
+}
+
+test "service assignment and contract scope use the exclusive UTC cutoff, never current state" {
+    let late = margin_example(false,MAR_1)?
+    let _ = imported_margin(mut late.t,margin_batch(late.query))?
+    let _ = commerce_grant(mut late.t,"customer",late.installation.office.site,["VIEW","SIGN_OFF"])?
+    late.t.who = site_principal("customer")
+    let _ = scoped_call(mut late.t,"WithdrawServiceActivation",assignment_release(late.activation,false)?)?
+    late.t.who = late.installation.authority.clone()
+    let result = reported_margin(mut late.t,late.query)?
+    assert result.num("realized_margin_minor") == 45000 && result.items("purchases")[0].num("term_index") == 0
+    let early = margin_example(false,MAR_1-1)?
+    let changed = reported_margin(mut early.t,early.query)?
+    assert !changed.flag("complete") && changed.strings("missing_inputs").contains("delivery_purchase")
+    assert commerce_rejection(mut early.t,"ImportDeliveryMargin",margin_batch(early.query),409)
+    let shared = margin_example(true)?
+    for delivery in [shared.installation.delivery.clone(),shared.installation.alternate.clone()] {
+        let q = margin_query(delivery.text("id"))
+        let report = reported_margin(mut shared.t,q)?
+        assert report.strings("missing_inputs").contains("delivery_revenue_allocation")
+        assert report.items("lines").is_empty() && !report.has("realized_margin_minor")
+        assert commerce_rejection(mut shared.t,"ImportDeliveryMargin",margin_batch(q),409)
+    }
+}
+
+test "usage is part of gross once; an unissued, open, malformed or damaged month yields no financial evidence" {
+    let m = margin_example(false,0,true)?
+    let batch = margin_batch(m.query)
+    let _ = imported_margin(mut m.t,batch)?
+    let result = reported_margin(mut m.t,m.query)?
+    assert result.num("usage_overages_minor") == 21 && result.num("billed_revenue_minor") == 100021
+    assert result.num("realized_margin_minor") == 45021
+    for wrong in ["2026-03","2026-01"," 2026-02"] {
+        let bad = m.query.clone()
+        bad.set("billing_period",wrong)
+        assert commerce_rejection(mut m.t,"GetDeliveryMargin",bad,if wrong == " 2026-02" { 400 } else { 409 })
+    }
+    for table in ["subscription_charge","commercial_subscription","billing_adjustment","site_bill","delivery_margin"] {
+        let copy = m.t.clone()
+        let record = copy.all(table)[0].clone()
+        let id = record.text("id")
+        if table == "delivery_margin" { record.set("basis_digest","damaged") } else { record.set("id","other") }
+        copy.data.rows.insert("$table/$id",record)
+        assert commerce_rejection(mut copy,"GetDeliveryMargin",m.query,409)
+        assert commerce_rejection(mut copy,"ExportDeliveryMargin",m.query,409)
+        assert commerce_rejection(mut copy,"ImportDeliveryMargin",batch,409)
+    }
+}
+
+test "the original renewal revision is a gross supplier comparison not an extra cost" {
+    let t = period_base()
+    let d = decision_fixture(mut t)?
+    let offer = renewal_offer(t,d)
+    let id = renewal_open(mut t,d,offer)?
+    renewal_plan(mut t,d,id)?
+    t.now = period_april()?+30*86400
+    let _ = april_statement(mut t,d)?
+    let q = margin_query(d.service,"2027-04","GBP")
+    let _ = imported_margin(mut t,margin_batch(q))?
+    let result = reported_margin(mut t,q)?
+    let comparison = result.child("renewal_estimate")
+    assert comparison.text("basis") == "GROSS_SUPPLIER_MARGIN" && comparison.text("decision_id") == id
+    assert comparison.num("decision_version") == 4 && comparison.num("gross_supplier_margin_minor") == 80*2000-90*1300
+    assert result.num("realized_margin_minor") == 150000 && result.num("realized_minus_renewal_gross_minor") == 107000
+}
+
+test "a mismatched term currency cannot hide behind a valid statement digest, and missing history is incomplete" {
+    let m = margin_example()?
+    let id = m.installation.order.text("subscription_id")
+    let sale = m.t.get("commercial_subscription",id)?
+    let terms = contract_history(sale)?
+    terms[0].price.currency = "USD"
+    sale.put("terms",terms)
+    let broken = m.t.clone()
+    broken.data.rows.insert("commercial_subscription/$id",sale)
+    assert bill_records_agree(assess_bill(broken,m.bill)?)
+    assert commerce_rejection(mut broken,"GetDeliveryMargin",m.query,409)
+    assert commerce_rejection(mut broken,"ImportDeliveryMargin",margin_batch(m.query),409)
+    let event = m.t.all("service_activation_event")[0].text("id")
+    let _ = m.t.data.rows.remove("service_activation_event/$event")
+    let missing = reported_margin(mut m.t,m.query)?
+    assert missing.strings("missing_inputs").contains("delivery_assignment_history") && !missing.has("realized_margin_minor")
+}

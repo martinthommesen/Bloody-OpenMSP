@@ -1,0 +1,79 @@
+namespace openmsp
+
+priv fn concurrent_question(s: Server,key: str,start: std.sync.Latch) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    start.count_down()
+    if !start.wait_timeout(std.time.millis(8000)) { return field("status","start_failed") }
+    let q = fixture_question(key,"Router private-question-fragment")
+    test_owner(s,.AskLocalKnowledgeQuestion,q) catch { error => field("status",error.code) }
+}
+
+priv fn race_questions(s: Server,left: str,right: str) -> (Doc,Doc)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.tasks.Tasks } {
+    let start = std.sync.Latch.new(2)
+    scope {
+        let task = fork { concurrent_question(s,left,start) }
+        let b = concurrent_question(s,right,start)
+        let a = std.tasks.Task.join_ok<Doc>(move task)
+        (a,b)
+    }
+}
+
+test "two writers compete for one question, retry, stop and race again on the same encrypted store" {
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("model-writers")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("questions.db")?)?
+        let article = article_input("Router","Private answer fragment.")
+        let id = test_owner(s,.UpsertKnowledgeEntry,article)?.require("knowledge_entry_id")?
+        let selection = fixture_selection()
+        let review = test_owner(s,.PreviewLocalModelPolicy,selection)?
+        let _ = test_owner(s,.SetLocalModelPolicy,reviewed_model_selection(selection,review)?)?
+        let baseline = inspect_store(s.path,s.secret,"")?
+        let (left,right) = race_questions(s,"left","right")
+        let first = left.text("status") == "simulated"
+        let refused = if first { right.text("status") } else { left.text("status") }
+        let winner = if first { left } else { right }
+        assert winner.text("status") == "simulated" && winner.text("answer") == "Private answer fragment."
+        assert winner.num("units") == 1 && winner.flag("simulated")
+        assert refused == "usage_ceiling_reached"
+        let one = inspect_store(s.path,s.secret,"")?
+        assert one.receipts == baseline.receipts+1
+        let data = order_storage(s)?
+        let usage = data.get("local_model_usage",winner.require("usage_id")?)?
+        assert usage.num("units") == 1 && usage.num("policy_version") == 1 && usage.flag("simulated")
+        assert usage.text("model_id") == "local-quote" && usage.text("model_version") == "1"
+        assert data.get("knowledge",id)?.num("version") == 1
+        assert data.journal[data.journal.len()-1].change.collection == "local_model_usage"
+        assert !std.json.encode(data).contains("private-question-fragment")
+        for retained in [std.json.encode(data.receipts),std.json.encode(data.journal),usage.ordered()] {
+            assert !retained.contains("Private answer fragment") && !retained.contains("Router")
+        }
+        let status = test_owner(s,.GetLocalModelPolicy,Doc {})?
+        assert status.num("units_used") == 1 && status.read<u64>("remaining_units")? == 0
+        let key = if first { "left" } else { "right" }
+        let replay = test_owner(s,.AskLocalKnowledgeQuestion,fixture_question(key,"Router private-question-fragment"))?
+        assert replay.text("status") == "already_charged" && replay.text("usage_id") == usage.text("id")
+        assert !replay.has("answer") && !replay.has("citations")
+        let changed = try test_owner(s,.AskLocalKnowledgeQuestion,fixture_question(key,"Another question"))
+        assert changed is .Err(e) && e.status == 409 && e.code == "aborted"
+        assert inspect_store(s.path,s.secret,"")? == one
+        let _ = test_owner(s,.SetLocalModelPolicy,disable_fixture())?
+        let stopped = inspect_store(s.path,s.secret,"")?
+        let (a,b) = race_questions(s,"left","right")
+        assert a.text("status") == "policy_disabled" && b.text("status") == "policy_disabled"
+        let (c,d) = race_questions(s,"fresh-a","fresh-b")
+        assert c.text("status") == "policy_disabled" && d.text("status") == "policy_disabled"
+        assert test_owner(s,.GetLocalModelPolicy,Doc {})?.num("units_used") == 1
+        assert inspect_store(s.path,s.secret,"")? == stopped
+        let more = fixture_selection(2,2)
+        let preview = test_owner(s,.PreviewLocalModelPolicy,more)?
+        assert preview.num("remaining_units") == 1
+        let _ = test_owner(s,.SetLocalModelPolicy,reviewed_model_selection(more,preview)?)?
+        let (x,y) = race_questions(s,"identical","identical")
+        assert (x.text("status") == "simulated" && y.text("status") == "already_charged") ||
+            (y.text("status") == "simulated" && x.text("status") == "already_charged")
+        assert x.require("usage_id")? == y.require("usage_id")?
+        assert test_owner(s,.GetLocalModelPolicy,Doc {})?.num("units_used") == 2
+    }
+}
