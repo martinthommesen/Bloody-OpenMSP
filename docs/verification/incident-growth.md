@@ -1,6 +1,8 @@
 # What does one incident cost as company data grows?
 
-This [local comparison](https://github.com/martinthommesen/Bloody-OpenMSP/issues/627) varies stored data, not the foreground arrival rate. One requester opens the queue, reads the same ticket and posts one public reply. Then a worker delivers one pending event. Each journey starts from a fresh copy of an encrypted v25 store. No customer files, configured installation, network service or live peer are needed.
+This [local comparison](https://github.com/martinthommesen/Bloody-OpenMSP/issues/627) varies stored data at fixed foreground concurrency. One requester opens the queue, reads the same ticket and posts one public reply. Then a worker delivers one pending event. Each journey starts from a fresh copy of an encrypted v25 store. No customer files, configured installation, network service or live peer are needed.
+
+[See the three Linux runs](incident-growth-results.md) for the first measured slowdown, stage costs, sizing recommendation, historical v24 comparison and unavailable PostgreSQL operations.
 
 ## Reproduce the comparison
 
