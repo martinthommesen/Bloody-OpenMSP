@@ -27,9 +27,9 @@ The digest covers the company reports as well as the manifest, source and stored
 
 As the owner, open **Work queue**, select the first Acme order and check its **Order journal**. After one item finishes and before the next starts, choose **Review remaining work** under **Fulfillment**. Only ordinary orders with unstarted additions from the same accepted edition can move.
 
-1. Check the order number and both revisions. Give a short reason and choose **Preview move**. Previewing leaves the order unchanged and does not pause the worker.
+1. Check the company identifier, order number and both revisions. Two companies can use the same order number. Give a short reason and choose **Preview move**. Previewing leaves the order unchanged and does not pause the worker.
 2. Check the **Pending additions** and the release source. Compare **Changes for this company** with the terms accepted for this order. A limit of 6 on both revisions produces no change for that field. If Acme has since lowered its limit to 4, the preview shows 6 and 4.
-3. Under **Keep completed work**, match each item, revision and operation to the order journal or supplier records. Each hash identifies the receipt stored by OpenMSP. Compare it with an earlier OpenMSP preview when available. Confirm the exact pending work and choose **Move remaining work**. Check **Moved remaining work** in the journal for the recorded reason and the codes moved.
+3. Under **Keep completed work**, match item codes and operation IDs to the order journal. Check the blueprint revisions shown in the preview. Each hash identifies the receipt stored by OpenMSP. Compare it with an earlier OpenMSP preview when available. Confirm the exact pending work and choose **Move remaining work**. Check **Moved remaining work** in the journal for the recorded reason and the codes moved.
 
 If another owner acts, a limit changes or a worker advances the order, check the refreshed details before previewing again. A withdrawn accepted revision prevents the move. Follow the order journal for outstanding steps. If a response was lost, retry the same submission before starting another review.
 
