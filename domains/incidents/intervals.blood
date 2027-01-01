@@ -22,17 +22,29 @@ priv struct ProcessClocks {
 priv struct ProcessSchedule {
     priv clock: ServiceClock
     priv known_from: u64
+    priv settled_until: u64
     priv evidence: Doc
 }
 
-priv fn process_schedule(t: Tx,id: str) -> ProcessSchedule fails { Fault } {
+priv fn process_settlement(t: Tx,work: str,kind: str,id: str) -> u64 fails { Fault } {
+    let key = "$kind/$id/$work"
+    let row = t.data.lookup("incident_schedule_bound",key) ?? return 0
+    let at = exact_second(row.text("settled_at"))?
+    let edit = exact_second(row.text("updated_at"))?
+    if row.text("tenant_id") != t.tenant || row.text("id") != key || at <= edit { fail missing("schedule timing") }
+    at
+}
+
+priv fn process_schedule(t: Tx,id: str,work: str) -> ProcessSchedule fails { Fault } {
     let policy = assigned_policy(t,id,false)?
     let clock = assignment_clock(t,policy)?
     let evidence = field("sla_policy_id",id)
     let known = 0u64
+    let settled = 0u64
     if !id.is_empty() {
         if policy.text("id") != id || policy.text("tenant_id") != t.tenant { fail missing("policy") }
         known = schedule_known_from(policy) ?? fail missing("policy timing")
+        settled = process_settlement(t,work,"sla_policy",id)?
         let name = policy.text("name")
         evidence.set("sla_policy_name",if name.len() > 128 { id } else { name })
         evidence.number("sla_policy_version",policy.num("version"))
@@ -43,6 +55,7 @@ priv fn process_schedule(t: Tx,id: str) -> ProcessSchedule fails { Fault } {
         if row.text("id") != calendar_id || row.text("tenant_id") != t.tenant { fail missing("calendar") }
         let since = schedule_known_from(row) ?? fail missing("calendar timing")
         known = std.num.max(known,since)
+        settled = std.num.max(settled,process_settlement(t,work,"calendar",calendar_id)?)
         evidence.set("calendar_id",calendar_id)
         let name = row.text("name")
         evidence.set("calendar_name",if name.len() > 128 { calendar_id } else { name })
@@ -50,7 +63,7 @@ priv fn process_schedule(t: Tx,id: str) -> ProcessSchedule fails { Fault } {
         evidence.set("iana_timezone",row.text("iana_timezone"))
     }
     if !id.is_empty() { evidence.set("timing_since",stamp(known)) }
-    ProcessSchedule { clock,known_from:known,evidence }
+    ProcessSchedule { clock,known_from:known,settled_until:settled,evidence }
 }
 
 priv struct ProcessCursor {
@@ -68,8 +81,7 @@ priv struct ProcessCursor {
     priv reason_recorded: bool = true
     priv pending_since: u64 = std.u64.MAX
     priv last_clock_at: u64 = 0
-    priv gap_from: u64 = std.u64.MAX
-    priv gap_until: u64 = 0
+    priv work_id: str
     priv schedule: Option<ProcessSchedule>
     priv timed: bool
     priv response_until: u64 = 0
@@ -88,7 +100,7 @@ priv fn process_start(t: Tx,history: ProcessHistory,created: u64,mut gaps: Vec<s
     let policy = if !tracked { "" } else if first is .Some(row) { row.text("from_sla_policy_id") } else { work.text("sla_policy_id") }
     let cursor = ProcessCursor {
         at:created,changed_at:created,assignment_known:tracked,team,policy:policy.clone(),timed:!policy.is_empty(),
-        schedule:if tracked { (try process_schedule(t,policy)).ok() } else { .None }
+        work_id:work.text("id"),schedule:if tracked { (try process_schedule(t,policy,work.text("id"))).ok() } else { .None }
     }
     if work.has("sla_timers") {
         let timers = (try work.read<Vec<ServiceTimer>>("sla_timers")).ok() ?? []
@@ -111,13 +123,6 @@ priv fn process_start(t: Tx,history: ProcessHistory,created: u64,mut gaps: Vec<s
                     cursor.response_continuous = timer.accumulated_active_secs == cursor.response_until-created
                 }
             }
-        }
-    }
-    if work.has("schedule_gap_from") || work.has("schedule_gap_until") {
-        cursor.gap_from = process_time(work,"schedule_gap_from") ?? std.u64.MAX
-        cursor.gap_until = process_time(work,"schedule_gap_until") ?? 0
-        if cursor.gap_from >= cursor.gap_until || cursor.gap_until > cursor.last_clock_at {
-            process_gap(mut gaps,"missing_service_clock")
         }
     }
     cursor
@@ -175,6 +180,10 @@ priv fn process_elapsed(mut path: ProcessPath,cursor: ProcessCursor,from: u64,en
         unknown_schedule(mut path,cursor,start,end,"schedule_unavailable")
         return
     }
+    if schedule.settled_until > cursor.last_clock_at {
+        unknown_schedule(mut path,cursor,start,end,"schedule_unavailable")
+        return
+    }
     if schedule.known_from > start {
         let boundary = std.num.min(schedule.known_from,end)
         unknown_schedule(mut path,cursor,start,boundary,"calendar_transition",schedule.evidence)
@@ -183,7 +192,7 @@ priv fn process_elapsed(mut path: ProcessPath,cursor: ProcessCursor,from: u64,en
     }
     // Both a schedule change and first-response completion can fall
     // inside the same observed interval, in either order.
-    let gap = if schedule.known_from >= cursor.gap_from { cursor.gap_until } else { 0u64 }
+    let gap = schedule.settled_until
     for boundary in [std.num.min(gap,cursor.response_until),std.num.max(gap,cursor.response_until)] {
         if cursor.timed && start < boundary && boundary < end {
             process_known_interval(mut path,cursor,schedule,start,boundary)
@@ -200,14 +209,11 @@ priv fn process_known_interval(mut path: ProcessPath,cursor: ProcessCursor,sched
     let response = cursor.timed && start < cursor.response_until
     let resolution = cursor.timed && cursor.resolution
     let held = (response || resolution) && schedule.clock.pauses.contains(cursor.clock_state)
-    let shifted = schedule.known_from >= cursor.gap_from && start < cursor.gap_until
+    let shifted = start < schedule.settled_until
     if shifted || cursor.pending_since != std.u64.MAX {
         // A newer pause list cannot prove the old rule. A timer charged
         // for every second since creation independently proves no pause.
-        // A same-second edit may have followed resolution, which skips
-        // already terminal tickets when settling a schedule change.
-        let edited = schedule.evidence.num("sla_policy_version") > 1 || schedule.evidence.num("calendar_version") > 1
-        let revised = shifted || cursor.pending_since < schedule.known_from || (edited && cursor.pending_since == schedule.known_from)
+        let revised = shifted || cursor.pending_since < schedule.known_from
         let continuous = response && cursor.response_continuous
         if (revised && !continuous) || (continuous && (business != seconds || (!revised && held))) {
             unknown_schedule(mut path,cursor,start,end,"clock_transition")
@@ -299,7 +305,7 @@ priv fn process_clock_events(t: Tx,mut path: ProcessPath,mut cursor: ProcessCurs
             if cursor.schedule.is_none() || event.text("from_sla_policy_id") != policy {
                 cursor.policy_entry_id = event.text("entry_id")
                 cursor.timed = cursor.timed || event.flag("clock_assigned") || !policy.is_empty()
-                cursor.schedule = (try process_schedule(t,policy)).ok()
+                cursor.schedule = (try process_schedule(t,policy,cursor.work_id)).ok()
             }
         }
         cursor.clock_index += 1

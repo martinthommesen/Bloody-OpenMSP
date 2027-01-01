@@ -49,7 +49,7 @@ Suppose a customer wait started at 30 seconds in that example. The operator move
 
 If the operator instead resolves the ticket at 90 seconds, the report counts terminal time from 90 seconds. The earlier service clock still applies through 100 seconds. A comparison covering only those ten seconds includes the ticket even though its observed work time is zero.
 
-A policy or calendar edit at 80 seconds cannot change a clock already settled through 100 seconds. When the earlier rule is unavailable, this ticket shows uncertain service time until settlement. The same caution applies to a rule edited in the second of a backdated resolution.
+A policy or calendar edit at 80 seconds cannot change a clock already settled through 100 seconds. When the earlier rule is unavailable, this ticket shows uncertain service time until settlement. This applies even after resolution or a transfer to a different policy. The report checks each ticket and schedule separately, so other tickets can use the new rule immediately. Recording the settlement leaves the closed or transferred ticket unchanged.
 
 `sla_threshold` links are recorded clock events, not conclusions drawn from a long elapsed time. For the [missed-poll example](https://github.com/martinthommesen/Bloody-OpenMSP/issues/604), a 100-second response target starting at 09:58:20 completes at 10:00:01. With or without a poll immediately before completion, the history contains one breach at 101 active seconds with a 10:00:00 due time. Only the poll while still running can page. A later poll cannot page the completed target.
 
