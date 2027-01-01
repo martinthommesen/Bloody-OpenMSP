@@ -37,10 +37,10 @@ Once OpenMSP owns the queue, cancellation is unavailable. For an unchanged site 
 
 ## Return after a site or team revision
 
-A team can be renamed between import confirmation and first pairing. An enrolled site might also be suspended and reactivated while OpenMSP owns the queue. In either case, an old review cannot authorize the return.
+A team’s display name can change between import confirmation and first pairing. An enrolled site might also be suspended and reactivated while OpenMSP owns the queue. In either case, an old review cannot authorize the return.
 
-1. Read **GetIncidentQueueImport**. Check that OpenMSP is the writer, the original desk has the exact export from the active cutover and every source position is confirmed. Stop if there is a local edit, missing file or conflict. Keep both copies until reconciled.
-2. Check the current active site and incident list. Review the identical original export with **ReviewIncidentQueueImport**. Compare every source group and team ID, including standby groups, with the cutover. Never replace a team by recreating its name.
+1. Read **GetIncidentQueueImport**. Check that OpenMSP is the writer, the original desk has the exact export from the active cutover and every source position is confirmed. For an enrolled queue, check `run.local_edits` and any `run.conflict`. Before first pairing, compare each bound ticket, its timeline and its files with the confirmed import. A team edit alone makes `unchanged_since_import` false. Stop on any ticket change, missing file or conflict. Keep both copies until reconciled.
+2. Check the current active site and incident list. Review the identical original export with **ReviewIncidentQueueImport**. Compare every source group and team ID, including standby groups, with the cutover. Keep every team slug in the original mapping. Recreating a team with the same name or changing the export to match a new slug cannot restore the original binding.
 3. Use the [ordinary return fields](reference/workspace.md#resumeincidentqueuesource) with the current site version and the new review’s `selection_digest`. Add `handback_digest` from `active.selection_digest` and a short `reason`. A site-only change can leave both digests equal. Use a new key and omit `prior_digest` and `position`. A first pairing can review a team change only, since the initial import recorded no site.
 4. Read the queue again. Verify `writer` is `source`, the same IDs remain bound and `run.lag` and `run.unresolved` are zero. Inspect `run.handback` for the actor, cutover, confirmed position, previous versions and reason. A later freeze uses the refreshed `run.head_digest`.
 
