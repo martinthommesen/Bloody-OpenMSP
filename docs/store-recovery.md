@@ -37,6 +37,13 @@ A later write can change the ID. Running the first inspection against the restor
 
 ## Interpret the result
 
+If the command stops, leave the workers off. Keep the database files and the original checkpoint.
+
+| Diagnostic | How to proceed |
+| --- | --- |
+| `400`, missing `OPENMSP_SECRET` | Retrieve the original key from separate custody. Check the selected path and run `status` with the matching build, then repeat `verify-store --expect` with the trusted ID. If the original key is unavailable, stop. Never initialize a replacement. |
+| `409`, snapshot mismatch | Confirm the backup selection, build and separately saved ID. A readable store may be older or newer than the backup. Keep both histories and [account for later writes](#preserve-work-since-the-backup). Never replace the trusted ID with a value from the rejected copy. |
+
 A successful check returns the [format](store-formats.md), aggregate counts and the snapshot ID. The partition count includes the provider directory. Companies with no writes can have a directory entry without a separate partition. The ID covers the ordered partition identities and their encrypted state, including the recorded journal heads, trace index references and receipt page revisions. It identifies the logical snapshot, independent of SQLite page layout.
 
 [Verification](../adapters/database/verification.blood) checks all of the following in one read transaction.
