@@ -83,6 +83,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Collection, performance and alarms](verification/collection.md) | Check collection schedules, evidence quality and condition lifecycles. |
 | [Blast radius targets](verification/blast-targets.md) | Bound the number and size of targets before following dependencies. |
 | [Service maps and shared infrastructure](verification/topology.md) | Check service membership, dependency forecasts, shared evidence and reliability. |
+| [Service impact](verification/service-impact.md) | Check intake limits, projected evidence, the affected services and their required signers through approval and dispatch. |
 | [Parallel monitoring and connections](verification/parallel.md) | Compare independent observations and test topology under different evidence policies. |
 
 The [revision model](../tests/state/revisions.blood) and [database tests](../tests/database.blood) cover command-boundary replay and persistent SQLite commits; their sources define the exact cases and exclusions.

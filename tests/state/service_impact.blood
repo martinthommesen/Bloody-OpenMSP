@@ -1,0 +1,461 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ImpactDepthModel {}
+
+impl verify.Named<u64> for ImpactDepthModel {
+    fn action_name(_m: Self,n: u64) -> str { "attribute depth $n" }
+}
+
+priv fn keep_depth_raw(n: u64) -> str {
+    let raw = "0"
+    for _ in 0..n { raw = "[$raw]" }
+    raw
+}
+
+priv fn keep_deep_service(uri: str,environment: str,sla: str,cosign: bool,n: u64) -> Doc {
+    let app = evidence_node(uri,"CUSTOMER_FACING_SERVICE")
+    let raw = keep_depth_raw(n)
+    let flag = if cosign { "true" } else { "false" }
+    app.set("attributes_json","{\"environment\":\"$environment\",\"sla_tier\":\"$sla\",\"require_client_prod_cosign\":$flag,\"business_criticality\":$raw}")
+    app
+}
+
+priv fn keep_notes_service(uri: str,environment: str,n: u64) -> Doc {
+    let app = evidence_node(uri,"CUSTOMER_FACING_SERVICE")
+    let raw = keep_depth_raw(n)
+    app.set("attributes_json","{\"environment\":\"$environment\",\"notes\":$raw}")
+    app
+}
+
+priv fn keep_deep_change(uri: str,now: u64,n: u64) -> Doc {
+    let event = evidence_node(uri,"CHANGE_EVENT")
+    let raw = keep_depth_raw(n)
+    event.set("attributes_json","{\"occurred_at\":\"${stamp(now)}\",\"notes\":$raw}")
+    event
+}
+
+priv fn keep_legacy_row(mut t: Tx,row: Doc) fails { Fault } {
+    let stored = row.clone()
+    stored.set("subject_uri",canonical(t,row.require("subject_uri")?))
+    if stored.has("object_uri") { stored.set("object_uri",canonical(t,row.require("object_uri")?)) }
+    stored.set("valid_from",stamp(t.now))
+    stored.number("stale_after",t.now+600)
+    stored.set("source_binding_id","")
+    stored.set("source_connector","manual")
+    stored.number("source_priority",70)
+    stored.number("assertion_id",t.seq()+1)
+    let _ = t.add("assertion",stored)
+}
+
+priv fn keep_legacy_context(mut t: Tx,rows: Vec<Doc>) fails { Fault } {
+    for row in rows { keep_legacy_row(mut t,row)? }
+}
+
+priv fn keep_node(nodes: Vec<Doc>,uri: str) -> Option<Doc> {
+    for node in nodes { if node.text("sid_uri") == uri { return .Some(node.clone()) } }
+    .None
+}
+
+priv fn keep_service(services: Vec<Doc>,uri: str) -> Option<Doc> {
+    for service in services { if service.text("cfs_uri") == uri { return .Some(service.clone()) } }
+    .None
+}
+
+priv fn keep_impact_services(services: Vec<Doc>,raw: str,control: bool) -> bool {
+    let expected: u64 = if control { 2 } else { 1 }
+    if services.len() != expected { return false }
+    let prod = keep_service(services,"sid:cfs:app") ?? return false
+    if prod.text("environment") != "production" || prod.text("sla_tier") != "silver" ||
+        !prod.flag("require_client_prod_cosign") || prod.value("business_criticality").encode() != raw {
+        return false
+    }
+    if !control { return true }
+    let stage = keep_service(services,"sid:cfs:stage") ?? return false
+    stage.text("environment") == "staging" && stage.text("sla_tier") == "bronze" &&
+        !stage.flag("require_client_prod_cosign") &&
+        stage.value("business_criticality").encode() == raw
+}
+
+priv fn keep_impact_policy(policy: PolicyDecision,raw: str,control: bool) -> bool {
+    let authorized = policy.authorized_blast_radius.clone()
+    if !keep_impact_services(authorized,raw,control) { return false }
+    let quorum = policy.required_quorum
+    quorum.all_production_cfs_uris == ["sid:cfs:app"] && quorum.require_client_prod_cosign
+}
+
+priv fn keep_impact_preview(blast: Doc,raw: str,control: bool) -> bool fails { Fault } {
+    let services = blast.read<Vec<Doc>>("authorized_impacted_services")?
+    if !keep_impact_services(services,raw,control) { return false }
+    let nodes = blast.read<Vec<Doc>>("subgraph_nodes")?
+    let expected: u64 = if control { 3 } else { 2 }
+    if nodes.len() != expected { return false }
+    let prod = keep_node(nodes,"sid:cfs:app") ?? return false
+    if prod.child("properties").text("environment") != "production" ||
+        prod.child("properties").value("business_criticality").encode() != raw { return false }
+    if !control { return true }
+    let stage = keep_node(nodes,"sid:cfs:stage") ?? return false
+    stage.child("properties").text("environment") == "staging" &&
+        stage.child("properties").value("business_criticality").encode() == raw
+}
+
+priv fn keep_impact_depth_case(n: u64) -> bool fails { Fault } {
+    let t = trial_tx()
+    let db = evidence_node("sid:db","RESOURCE")
+    let other = evidence_node("sid:other","RESOURCE")
+    let prod = keep_deep_service("sid:cfs:app","production","silver",true,n)
+    let stage = keep_deep_service("sid:cfs:stage","staging","bronze",false,n)
+    let change = keep_deep_change("sid:change",t.now,n)
+    let shallow_change = keep_deep_change("sid:shallow-change",t.now,0)
+    keep_legacy_context(mut t,[db.clone(),other.clone(),prod.clone(),stage.clone(),change.clone(),shallow_change.clone(),
+        evidence_edge(prod,"DEPENDS_ON",db),evidence_edge(stage,"DEPENDS_ON",db),
+        evidence_edge(change,"MODIFIED",db),evidence_edge(shallow_change,"MODIFIED",other)])?
+    let raw = keep_depth_raw(n)
+    let targets: Vec<str> = ["sid:db"]
+    let work = field("primary_resource_uri","sid:db")
+    let before = std.json.encode(t.data)
+    // The raw attributes object has one container plus n arrays. The Blood
+    // decoder counts containers only, so n=127 parses and n=128 is unavailable.
+    if n > std.json.MAX_DEPTH - 1 {
+        let projected = try project(t)
+        let impacted = try impact(t,mut work)
+        let graph = try commit_test(mut t,.GetBlastRadius,field<Vec<str>>("target_sid_uris",targets.clone()))
+        let context = try commit_test(mut t,.GetServiceSubgraph,field("root_sid_uri","sid:db"))
+        let node = try commit_test(mut t,.GetNode,field("sid_uri","sid:cfs:app"))
+        let list = try commit_test(mut t,.ListNodes,Doc {})
+        let changes = try commit_test(mut t,.CorrelateRecentChanges,field("origin_sid_uri","sid:db"))
+        let policy = PolicyDecision { effective_tier:.Autonomous, risk:.Mutation }
+        let inspected = try inspect_impact(t,mut policy,Governance { require_client_production_signoff:true },targets)
+        return projected is .Err(p) && p.status == 400 &&
+            impacted is .Err(i) && i.status == 400 &&
+            graph is .Err(g) && g.status == 400 &&
+            context is .Err(c) && c.status == 400 &&
+            node is .Err(nr) && nr.status == 400 &&
+            list is .Err(lr) && lr.status == 400 &&
+            changes is .Err(cr) && cr.status == 400 &&
+            inspected is .Err(e) && e.status == 400 &&
+            before == std.json.encode(t.data)
+    }
+    let projected = project(t)?
+    let prod_node = projected.nodes.get_view("sid:cfs:app") ?? return false
+    let stage_node = projected.nodes.get_view("sid:cfs:stage") ?? return false
+    if prod_node.child("properties").value("business_criticality").encode() != raw ||
+        stage_node.child("properties").value("business_criticality").encode() != raw { return false }
+    impact(t,mut work)?
+    let impacted = work.strings("impacted_cfs_uris")
+    impacted.sort()
+    if impacted != ["sid:cfs:app","sid:cfs:stage"] { return false }
+    let policy = PolicyDecision { effective_tier:.Autonomous, risk:.Mutation }
+    inspect_impact(t,mut policy,Governance { require_client_production_signoff:true },targets.clone())?
+    if !keep_impact_policy(policy,raw,true) { return false }
+    let node_reply = try commit_test(mut t,.GetNode,field("sid_uri","sid:cfs:app"))
+    let list_reply = try commit_test(mut t,.ListNodes,Doc {})
+    let change_reply = try commit_test(mut t,.CorrelateRecentChanges,field("origin_sid_uri","sid:db"))
+    let node_ok = n + 3 <= std.json.MAX_DEPTH
+    let list_ok = n + 4 <= std.json.MAX_DEPTH
+    if node_ok {
+        let .Ok(reply) = node_reply else { return false }
+        let decoded = parse(std.json.encode(reply))?
+        if decoded.child("node").child("properties").value("business_criticality").encode() != raw { return false }
+    } else {
+        if !(node_reply is .Err(e) && e.status == 400) { return false }
+    }
+    if list_ok {
+        let .Ok(reply) = list_reply else { return false }
+        let decoded = parse(std.json.encode(reply))?
+        let rows = decoded.read<Vec<Doc>>("nodes")?
+        let app = keep_node(rows,"sid:cfs:app") ?? return false
+        if app.child("properties").value("business_criticality").encode() != raw { return false }
+    } else {
+        if !(list_reply is .Err(e) && e.status == 400) { return false }
+    }
+    if node_ok {
+        let .Ok(reply) = change_reply else { return false }
+        let decoded = parse(std.json.encode(reply))?
+        let rows = decoded.read<Vec<Doc>>("changes")?
+        if rows.len() != 1 || rows[0].value("notes").encode() != raw { return false }
+    } else {
+        if !(change_reply is .Err(e) && e.status == 400) { return false }
+    }
+    let db_reply = commit_test(mut t,.GetNode,field("sid_uri","sid:db"))?
+    if parse(std.json.encode(db_reply))?.child("node").text("sid_uri") != "sid:db" { return false }
+    let resource_reply = commit_test(mut t,.ListNodes,field("sid_layer","RESOURCE"))?
+    if parse(std.json.encode(resource_reply))?.read<Vec<Doc>>("nodes")?.len() != 2 { return false }
+    let shallow_reply = commit_test(mut t,.CorrelateRecentChanges,field("origin_sid_uri","sid:other"))?
+    let shallow_rows = parse(std.json.encode(shallow_reply))?.read<Vec<Doc>>("changes")?
+    if shallow_rows.len() != 1 || shallow_rows[0].value("notes").encode() != "0" { return false }
+    let graph = try commit_test(mut t,.GetBlastRadius,field<Vec<str>>("target_sid_uris",targets.clone()))
+    let context = try commit_test(mut t,.GetServiceSubgraph,field("root_sid_uri","sid:db"))
+    let action = field("id","pending")
+    let pinned = try pin_payload(mut action,ActionInput { target_uris:targets },policy)
+    if before != std.json.encode(t.data) { return false }
+    // Graph reads reserve the response root (n + 4 containers). Policy
+    // storage reserves five containers before the policy: Partition, rows or
+    // receipts, action/approval or Receipt, result and approval (n + 8 total).
+    let graph_ok = n + 4 <= std.json.MAX_DEPTH
+    let pin_ok = n + 8 <= std.json.MAX_DEPTH
+    if graph_ok {
+        let .Ok(blast) = graph else { return false }
+        let .Ok(plain) = context else { return false }
+        let full = parse(std.json.encode(blast))?
+        let nodes = full.read<Vec<Doc>>("subgraph_nodes")?
+        let nearby = parse(std.json.encode(plain))?.read<Vec<Doc>>("nodes")?
+        if nodes.len() != 3 || nearby.len() != 4 { return false }
+        let services = full.read<Vec<Doc>>("authorized_impacted_services")?
+        let prod_node = keep_node(nodes,"sid:cfs:app") ?? return false
+        let stage_node = keep_node(nodes,"sid:cfs:stage") ?? return false
+        let nearby_prod = keep_node(nearby,"sid:cfs:app") ?? return false
+        let nearby_stage = keep_node(nearby,"sid:cfs:stage") ?? return false
+        if !keep_impact_services(services,raw,true) ||
+            prod_node.child("properties").value("business_criticality").encode() != raw ||
+            stage_node.child("properties").value("business_criticality").encode() != raw ||
+            nearby_prod.child("properties").value("business_criticality").encode() != raw ||
+            nearby_stage.child("properties").value("business_criticality").encode() != raw { return false }
+    } else {
+        if !(graph is .Err(g) && g.status == 400 && context is .Err(c) && c.status == 400) { return false }
+    }
+    if !pin_ok {
+        return pinned is .Err(e) && e.status == 400 &&
+            action.ordered() == field("id","pending").ordered()
+    }
+    if pinned.is_err() { return false }
+    let policy_doc = parse(std.json.encode(policy))?
+    let saved = parse(std.json.encode(action))?.read<PolicyDecision>("policy")?
+    if action.child("policy").ordered() != policy_doc.ordered() || !keep_impact_policy(saved,raw,true) { return false }
+    let approval = action.clone()
+    let stored = Partition {}
+    stored.rows.insert("action/pending",action.clone())
+    stored.rows.insert("approval/pending",approval.clone())
+    stored.receipts.insert("receipt",Receipt { fingerprint:digest("r"), result:field("approval",approval) })
+    let sealed = encrypt(STORE_TEST_KEY,"acme",.Partition,stored,[7u8;44])?
+    let reopened = decrypt<Partition>(STORE_TEST_KEY,"acme",.Partition,sealed)?
+    let reopened_action = reopened.rows.get("action/pending") ?? return false
+    let reopened_approval = reopened.rows.get("approval/pending") ?? return false
+    let reopened_receipt = reopened.receipts.get("receipt") ?? return false
+    reopened_action.child("policy").ordered() == policy_doc.ordered() &&
+        reopened_approval.child("policy").ordered() == policy_doc.ordered() &&
+        reopened_receipt.result.child("approval").child("policy").ordered() == policy_doc.ordered()
+}
+
+impl verify.Model<u64,u64> for ImpactDepthModel {
+    fn init(_m: Self,mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Self,_n: u64,mut out: Vec<u64>) {
+        out.push(0)
+        for n in [119u64,120u64,121u64,124u64,125u64,126u64,127u64,128u64] { out.push(n) }
+    }
+    fn step(_m: Self,_n: u64,a: u64) -> Option<u64> { .Some(a) }
+    fn check(_m: Self,n: u64,mut errors: Vec<verify.FailureId>) {
+        if !(keep_impact_depth_case(n) ?? false) {
+            errors.push(verify.FailureId.invariant("ImpactDepth",.Custom("$n")))
+        }
+    }
+}
+
+test "model: complete impact evidence fits an enclosing graph and action or leaves both unavailable" {
+    let spec = verify.spec<ImpactDepthModel,u64,u64>(ImpactDepthModel {})
+    let run = spec.try_explore(.{ name:"ImpactDepth", deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 9 && run.space.generated_edges() == 81
+}
+
+@derive(Copy)
+priv struct ImpactIntakeModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ImpactIntakeDepth { Accepted, OnePast }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ImpactIntakeCase {
+    priv depth: ImpactIntakeDepth = .Accepted
+    priv reopened: bool = false
+    priv control: bool = true
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ImpactIntakeStep { Reopen, Control, Choose(ImpactIntakeDepth) }
+
+impl verify.Named<ImpactIntakeStep> for ImpactIntakeModel {
+    fn action_name(_m: Self,a: ImpactIntakeStep) -> str { std.text.show(a) }
+}
+
+priv fn keep_intake_rows(n: u64,control: bool) -> Vec<Doc> {
+    let db = evidence_node("sid:db","RESOURCE")
+    let prod = keep_deep_service("sid:cfs:app","production","silver",true,n)
+    if !control { return [db.clone(),prod.clone(),evidence_edge(prod,"DEPENDS_ON",db)] }
+    let stage = keep_deep_service("sid:cfs:stage","staging","bronze",false,n)
+    [db.clone(),prod.clone(),stage.clone(),evidence_edge(prod,"DEPENDS_ON",db),evidence_edge(stage,"DEPENDS_ON",db)]
+}
+
+priv fn keep_intake_count(control: bool) -> u64 { if control { 5 } else { 3 } }
+
+priv fn keep_intake_case(s: ImpactIntakeCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let raw = keep_depth_raw(8)
+    let rows = keep_intake_rows(if s.depth == .Accepted { 8 } else { 9 },s.control)
+    let q = field("assertions",rows)
+    q.set("idempotency_key","batch")
+    if s.depth == .OnePast {
+        let before = std.json.encode(t.data)
+        let directory = std.json.encode(t.directory)
+        let attempt = try commit_test(mut t,.IngestAssertions,q)
+        if !(attempt is .Err(e) && e.status == 400) { return false }
+        if std.json.encode(t.data) != before || std.json.encode(t.directory) != directory ||
+            !t.data.receipts.is_empty() { return false }
+        let corrected = field("assertions",keep_intake_rows(8,s.control))
+        corrected.set("idempotency_key","batch")
+        let accepted = commit_test(mut t,.IngestAssertions,corrected)?
+        if accepted.num("accepted_count") != keep_intake_count(s.control) { return false }
+    } else {
+        let accepted = commit_test(mut t,.IngestAssertions,q)?
+        if accepted.num("accepted_count") != keep_intake_count(s.control) { return false }
+    }
+    if s.reopened {
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+        t.directory = std.json.decode<Partition>(std.json.encode(t.directory)) ?? return false
+    }
+    let targets: Vec<str> = ["sid:db"]
+    let blast = commit_test(mut t,.GetBlastRadius,field<Vec<str>>("target_sid_uris",targets.clone()))?
+    if !keep_impact_preview(blast,raw,s.control)? { return false }
+    let policy = PolicyDecision { effective_tier:.Autonomous, risk:.Mutation }
+    inspect_impact(t,mut policy,Governance { require_client_production_signoff:true },targets)?
+    keep_impact_policy(policy,raw,s.control)
+}
+
+impl verify.Model<ImpactIntakeCase,ImpactIntakeStep> for ImpactIntakeModel {
+    fn init(_m: Self,mut out: Vec<ImpactIntakeCase>) { out.push(ImpactIntakeCase {}) }
+    fn actions(_m: Self,_s: ImpactIntakeCase,mut out: Vec<ImpactIntakeStep>) {
+        out.push(.Reopen)
+        out.push(.Control)
+        out.push(.Choose(.Accepted))
+        out.push(.Choose(.OnePast))
+    }
+    fn step(_m: Self,s: ImpactIntakeCase,a: ImpactIntakeStep) -> Option<ImpactIntakeCase> {
+        let next = s
+        match a {
+            .Reopen => next.reopened = !s.reopened
+            .Control => next.control = !s.control
+            .Choose(value) => next.depth = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ImpactIntakeCase,mut errors: Vec<verify.FailureId>) {
+        if !(keep_intake_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("ImpactIntake",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: accepted service depth round-trips and too-deep batches reject atomically with reusable key" {
+    let spec = verify.spec<ImpactIntakeModel,ImpactIntakeCase,ImpactIntakeStep>(ImpactIntakeModel {})
+    let run = spec.try_explore(.{ name:"ImpactIntake", deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 8 && run.space.generated_edges() == 32
+}
+
+@derive(Copy)
+priv struct DiscoveryPollModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DiscoveryChoice { Next, First, Second }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DiscoveryCase {
+    priv first_deep: bool = false
+    priv second_deep: bool = false
+    priv choice: DiscoveryChoice = .Next
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum DiscoveryStep { FirstDepth, SecondDepth, Choose(DiscoveryChoice) }
+
+impl verify.Named<DiscoveryStep> for DiscoveryPollModel {
+    fn action_name(_m: Self,a: DiscoveryStep) -> str { std.text.show(a) }
+}
+
+priv fn keep_lookup_observation(uri: str,deep: bool) -> Doc {
+    let row = evidence_node(uri,"RESOURCE")
+    // A stored discovery graph adds seven containers around the attribute
+    // arrays: Partition, rows, action, impact, nodes, node and properties.
+    // 122 arrays are one past the 128-container decoder limit; 0 is usable.
+    let value = keep_depth_raw(if deep { std.json.MAX_DEPTH - 6 } else { 0 })
+    row.set("attributes_json","{\"notes\":$value}")
+    row
+}
+
+priv fn keep_queue_lookup(execution_id: str,uri: str) -> Doc {
+    let input = field("agent_execution_id",execution_id)
+    input.set("idempotency_key","lookup-$uri")
+    input.put("mcp_tool_name",AgentTool.Discover)
+    input.put("tool_input",ActionInput { target_uris:[uri.clone()] })
+    input
+}
+
+priv fn keep_discovery_poll_case(s: DiscoveryCase) -> bool fails { Fault } {
+    let t = agent_fixture()?
+    let execution = t.all("execution")[0].require("id")?
+    keep_legacy_context(mut t,[keep_lookup_observation("sid:busy",s.first_deep),
+        keep_lookup_observation("sid:ready",s.second_deep)])?
+    t.who.role = .Worker
+    let first = commit_test(mut t,.EvaluateAgentAction,keep_queue_lookup(execution,"sid:busy"))?.require("agent_action_id")?
+    let second = commit_test(mut t,.EvaluateAgentAction,keep_queue_lookup(execution,"sid:ready"))?.require("agent_action_id")?
+    let before = t.get("action",first)?
+    let later = t.get("action",second)?
+    if first == second || before.text("status") != "READY" || later.text("status") != "READY" { return false }
+    let q = field<Vec<ApprovedPeer>>("destinations",[])
+    let expected = match s.choice {
+        .First => {
+            q.set("agent_action_id",first)
+            if s.first_deep { return refused_command(mut t,.ClaimAgentAction,q,400) }
+            first.clone()
+        }
+        .Second => {
+            q.set("agent_action_id",second)
+            if s.second_deep { return refused_command(mut t,.ClaimAgentAction,q,400) }
+            second.clone()
+        }
+        .Next => if !s.first_deep { first.clone() } else if !s.second_deep { second.clone() } else { "" }
+    }
+    let skipped = if s.choice != .Next || !s.first_deep { 0u64 } else if s.second_deep { 2 } else { 1 }
+    let initial = std.json.encode(t.data)
+    let reply = commit_test(mut t,.ClaimAgentAction,q)?
+    if reply.read<u64>("unavailable")? != skipped || reply.has("lease") { return false }
+    if expected.is_empty() {
+        return !reply.read<bool>("has_action")? && !reply.has("action") && initial == std.json.encode(t.data)
+    }
+    let untouched = if expected == first { later } else { before }
+    let saved = t.get("action",expected)?
+    reply.read<bool>("has_action")? && reply.child("action").require("id")? == expected &&
+        saved.text("status") == "SUCCEEDED" && !saved.has("lease_hash") &&
+        saved.child("impact").items("subgraph_nodes").len() == 1 &&
+        t.get("action",untouched.require("id")?)?.ordered() == untouched.ordered()
+}
+
+impl verify.Model<DiscoveryCase,DiscoveryStep> for DiscoveryPollModel {
+    fn init(_m: Self,mut out: Vec<DiscoveryCase>) { out.push(DiscoveryCase {}) }
+    fn actions(_m: Self,_s: DiscoveryCase,mut out: Vec<DiscoveryStep>) {
+        out.push(.FirstDepth)
+        out.push(.SecondDepth)
+        for choice in DiscoveryChoice.values() { out.push(.Choose(choice)) }
+    }
+    fn step(_m: Self,s: DiscoveryCase,a: DiscoveryStep) -> Option<DiscoveryCase> {
+        let next = s
+        match a {
+            .FirstDepth => next.first_deep = !s.first_deep
+            .SecondDepth => next.second_deep = !s.second_deep
+            .Choose(choice) => next.choice = choice
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: DiscoveryCase,mut errors: Vec<verify.FailureId>) {
+        if !(keep_discovery_poll_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("DiscoveryPoll",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: discovery polls report blocked evidence and preserve every unselected action" {
+    let spec = verify.spec<DiscoveryPollModel,DiscoveryCase,DiscoveryStep>(DiscoveryPollModel {})
+    let run = spec.try_explore(.{ name:"DiscoveryPoll", deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 12 && run.space.generated_edges() == 60
+}

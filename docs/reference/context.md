@@ -34,6 +34,8 @@ Omit both binding fields for manual input. Empty IDs and versions without IDs ar
 
 Supply the exact binding ID as a string and its revision as an unsigned JSON integer. `ttl_seconds` also takes an unsigned integer, `confidence` a number from zero to one, and `freshness_policy` and `attributes_json` strings. Correct a rejected batch with the same request key.
 
+`attributes_json` reserves six levels for projections, graph responses, action and approval policies, saved approval replies and stored discovery graphs. With the default depth of 16, the embedded object may use 10 counted levels. A field containing eight nested arrays fits; one more level rejects the whole batch and preserves prior evidence and receipts. If historical attributes cannot be decoded, projected reads and proposals return 400. Parseable attributes remain usable while the complete representation fits the storage and response limits.
+
 ## ListNodeAssertions
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
@@ -44,19 +46,19 @@ Supply `subject_uri` for a page of source `assertions` in reverse recording orde
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `sid_uri` or an alias for one projected `node`. The call fails when there is no current node.
+Supply `sid_uri` or an alias for one projected `node`. The call fails when there is no current node. If the complete node response exceeds the JSON nesting limit, the read fails with 400.
 
 ## ListNodes
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Filter the current projection by `sid_layer` or `subtype`. Returns a page of `nodes`. Check freshness before relying on the result.
+Filter the current projection by `sid_layer` or `subtype`. Returns a page of `nodes`. Check freshness before relying on the result. Only the rows selected by the filter and page are checked against the response envelope; if a selected row makes the complete response exceed the JSON nesting limit, the read fails with 400.
 
 ## GetServiceSubgraph
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Pass `root_sid_uri` and an optional `max_depth`. Zero or omitted means three hops. The service caps traversal at eight. Returns `nodes` and `edges` reached in either direction.
+Pass `root_sid_uri` and an optional unsigned integer `max_depth`. Zero or omitted means three hops. Values over eight select eight hops. Strings, fractions, negatives and null return 400 before projection. The result contains the `nodes` and `edges` reached in either direction. If node attributes make the complete graph exceed the JSON nesting limit, the whole read fails with 400.
 
 ## GetBlastRadius
 
@@ -66,11 +68,13 @@ Pass `target_sid_uris` as an array of up to 128 strings, each at most 512 UTF-8 
 
 Matching preserves spaces and case. OpenMSP resolves aliases, counts each distinct unresolved URI once and sorts the matched URIs. It traces up to six reverse dependency and realization hops. Check `authorized_impacted_services`, `matched_target_sid_uris`, `target_is_stale` and `redacted_summary.unresolved_target_count` alongside the subgraph. An unresolved target can leave affected services unknown.
 
+The graph includes all edges between reached URIs, even when the predicate did not extend the search. If the complete graph exceeds the JSON nesting limit, expect 400. OpenMSP can still derive a ticket's `impacted_cfs_uris` from the service IDs reached by the same search.
+
 ## CorrelateRecentChanges
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Pass `origin_sid_uri` to find nearby `changes` linked by modification evidence. `lookback_seconds` defaults to 7,200 and cannot exceed 604,800. `max_hops` defaults to four and cannot exceed six. Check the change evidence before attributing a cause.
+Pass `origin_sid_uri` to find nearby `changes` linked by modification evidence. `lookback_seconds` defaults to 7,200 and cannot exceed 604,800. `max_hops` defaults to four and cannot exceed six. Check the change evidence before attributing a cause. If a returned change's copied properties make the complete response exceed the JSON nesting limit, the read fails with 400; unrelated projected rows do not cause refusal.
 
 ## ListPortalServices
 

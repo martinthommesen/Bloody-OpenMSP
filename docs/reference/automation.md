@@ -60,6 +60,8 @@ Supply `agent_execution_id`, `mcp_tool_name`, typed `tool_input` and a fresh `id
 
 A keyed retry rechecks access and returns the current worker view of the same proposal. The audit seal identifies the original commit. Consistency reflects the current read. Repeating the request never duplicates an action or a charge. See [worker and reviewer visibility](../actions.md#worker-contract).
 
+If service evidence makes the action policy exceed the JSON nesting limit once stored in the action, approval or saved approval reply, expect 400. The proposal creates no action, approval or charge. [Correct the observation](context.md#ingestassertions) and retry with the same key.
+
 For `service.changeProfile` see [permitted inputs and approval](../managed-changes.md#submit-for-approval-from-an-agent). An exact return to the previous profile at the last confirmed revision requires a [separate staff change](../managed-changes.md#restore-a-previous-profile).
 
 ## ListApprovalRequests
@@ -79,6 +81,8 @@ Use `approval_request_id` for the current `approval`, including the version, pro
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
 Send `approval_request_id`, `expected_version` and `expected_payload_digest`. For a vote, add `approved` and a [visible reason](../actions.md#reasons-and-independent-evidence) in `decision_reason` of at most 1,000 UTF-8 bytes. To amend an action, send `modified_input` separately with its own retry key. Review the [effect and exact parameters](../actions.md#review-a-tools-effect) again after any edit. A stale version or digest returns 409. Reload the approval before deciding. Check the returned `approval` and `quorum_fully_satisfied`. One vote may leave review pending.
+
+If the revised policy exceeds the JSON nesting limit, the amendment returns 400. The pending proposal keeps its original payload, digest and policy; a corrected amendment can reuse the rejected request key.
 
 ## ListAgentActions
 
@@ -109,6 +113,8 @@ Use `agent_action_id` for the current `action` after a proposal, lost reply or l
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
 Supply worker-approved `destinations` or a `bindings` array of ID and version pairs for remote claims; optionally select `agent_action_id`. For local discovery, `agent_action_id` alone is sufficient. Check `has_action`. A remote claim returns `action` and a private `lease`. The grant contains the pinned payload, digest, tool, connector identity and revision, action and tenant IDs, version, status and lease deadline. A local discovery completes during the claim. Workers receive the same limited action fields as a detail read. Reviewers can inspect the service list in [ListAgentActions](#listagentactions).
+
+Local discovery saves the full [impact graph](context.md#getblastradius) in the action. If authorization still holds but the graph would exceed the stored document's nesting limit, the action stays ready. A claim for that ID returns 400. A poll without an ID skips the blocked lookup and continues to the next eligible action. The reply's `unavailable` count includes mismatched destination pins and each blocked lookup encountered during this poll, even when `has_action` is true. Correct the nested observation and retry. If dispatch re-evaluation cannot represent the current impact, the ready action is cancelled without a lease. A change to the approved policy also cancels the pending dispatch and requires a new proposal.
 
 ## HeartbeatAgentAction
 
