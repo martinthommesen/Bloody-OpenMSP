@@ -1,0 +1,143 @@
+namespace openmsp
+
+priv struct CompanyTrial {
+    priv config: openmsp.postgres.Config
+    priv reopen: bool
+    priv extra: u64
+}
+
+priv fn company_trial_selection() -> Option<CompanyTrial> needs { std.sys.Env } fails { Fault } {
+    let name = "OPENMSP_TEST_COMPANIES"
+    let value = alarm_setting_text(read_alarm_setting(name),name)? ?? return .None
+    let extra = match value {
+        "0" => 0u64
+        "16" => 16u64
+        "64" => 64u64
+        "300" => 300u64
+        _ => fail invalid("select a supported company count")
+    }
+    let trial = private_record_trial(name)?
+    .Some(CompanyTrial { config:trial.config.clone(),reopen:trial.reopen,extra })
+}
+
+@derive(Copy,Eq)
+priv struct CompanyQueryWork {
+    priv lookup: BusinessReadWork = BusinessReadWork {}
+    priv queries: u64 = 0
+    priv rows: u64 = 0
+    priv bytes: u64 = 0
+}
+
+priv struct CompanyTiming {
+    priv work: CompanyQueryWork = CompanyQueryWork {}
+    priv v25_ns: u64 = 0
+    priv pg_ns: u64 = 0
+    priv pg_open_ns: u64 = 0
+    priv pg_command_ns: u64 = 0
+}
+
+priv fn company_elapsed(start: u64) -> u64 fails { Fault } {
+    let finish = std.perf.now_ns()
+    if finish <= start { fail conflict("invalid company sample clock") }
+    finish-start
+}
+
+// Measure the same read-only transaction as run_business. Keep the outer
+// time through connection close and the command/session counters separate.
+priv fn company_record_read(config: openmsp.postgres.Config,owner: Principal,q: Doc,mut sample: CompanyTiming) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Poll,std.sys.Random }
+    fails { Fault,openmsp.postgres.Error } {
+    let start = std.perf.now_ns()
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    sample.pg_open_ns = company_elapsed(start)?
+    openmsp.postgres.start(mut db,true)?
+    let before = openmsp.postgres.session_work(db)
+    let command = std.perf.now_ns()
+    let reply = process_counted_business(mut db,STORE_TEST_KEY,owner,.GetSiteOrder,q,.Submit,mut sample.work.lookup)?
+    sample.pg_command_ns = company_elapsed(command)?
+    let after = openmsp.postgres.session_work(db)
+    sample.work.queries = after.queries-before.queries
+    sample.work.rows = after.result_rows-before.result_rows
+    sample.work.bytes = after.result_bytes-before.result_bytes
+    openmsp.postgres.commit(mut db)?
+    reply
+}
+
+priv fn company_pair(config: openmsp.postgres.Config,path: str,fixed: CompanyOrder,pg_first: bool) -> CompanyTiming
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Poll,std.sys.Random }
+    fails { Fault,openmsp.postgres.Error } {
+    let sample = CompanyTiming {}
+    let owner = business_owner()
+    for pg in [pg_first,!pg_first] {
+        let start = std.perf.now_ns()
+        let reply = if pg { company_record_read(config,owner,fixed.q,mut sample)? }
+            else { run_command(path,STORE_TEST_KEY,owner,.GetSiteOrder,fixed.q)? }
+        let elapsed = company_elapsed(start)?
+        if pg { sample.pg_ns = elapsed } else { sample.v25_ns = elapsed }
+        if reply.ordered() != fixed.reply.ordered() { fail conflict("different authorized order") }
+    }
+    sample
+}
+
+priv fn company_readback(config: openmsp.postgres.Config,path: str,reference: CompanyReference)
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let source = open_verified_source(path,STORE_TEST_KEY,reference.source.snapshot_id)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    check_incident_layout(mut db,BUSINESS_SCHEMA)?
+    let header = read_transfer(mut db,STORE_TEST_KEY)? ?? fail missing("company transfer")
+    assert header.schema == BUSINESS_SCHEMA && header.owners == source.owners
+    loop {
+        let .Some(item) = next_source_partition(mut source)? else { break }
+        let data = restore_record_partition(mut db,STORE_TEST_KEY,item.owner)?
+        assert same_alarm_partition(item.data,data,true)
+    }
+    openmsp.postgres.commit(mut db)?
+}
+
+priv fn company_reads(trial: CompanyTrial,path: str) -> str
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Poll,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let fixed = company_order(path)?
+    let initial = company_reference(path,fixed,0)?
+    for i in 0..trial.extra { company_peer(path,i)? }
+    let reference = company_reference(path,fixed,trial.extra)?
+    assert reference.control == initial.control && reference.acme_bytes == initial.acme_bytes
+    if !trial.reopen { install_business_trial(trial.config,path,.Business)? }
+    let before = openmsp.postgres.company_record_digest(trial.config)?
+    let samples = ""
+    let work = CompanyQueryWork {}
+    for i in 0..14 {
+        let pg_first = i%2 != 0
+        let sample = company_pair(trial.config,path,fixed,pg_first)?
+        if i == 0 { work = sample.work }
+        assert sample.work == work
+        let kind = if i < 2 { "WARMUP" } else { "SAMPLE" }
+        let index = if i < 2 { i } else { i-2 }
+        let first = if pg_first { "pg" } else { "v25" }
+        samples.push("\nCOMPANY_$kind index=$index first=$first v25_ns=${sample.v25_ns} pg_ns=${sample.pg_ns}")
+        samples.push(" pg_open_ns=${sample.pg_open_ns} pg_command_ns=${sample.pg_command_ns}")
+    }
+    assert openmsp.postgres.company_record_digest(trial.config)? == before
+    assert inspect_store(path,STORE_TEST_KEY,"")? == reference.source
+    company_readback(trial.config,path,reference)?
+    let count = trial.extra
+    let phase = if trial.reopen { "reopen" } else { "fresh" }
+    let source = work.lookup.source
+    assert source.owners == count+2 && source.provider_visits == count+1 && source.company_visits == count+2
+    assert source.header_queries == 1 && work.lookup.settings_queries == 1
+    let reply = digest(fixed.reply.ordered())
+    let report = "COMPANY_CONTROL extra=$count owners=${source.owners} acme=${reference.control} reply=$reply"
+    report.push("\nCOMPANY_READ phase=$phase provider_visits=${source.provider_visits} acme_visits=${source.company_visits}")
+    report.push(" header_queries=${source.header_queries} settings_queries=${work.lookup.settings_queries}")
+    report.push(" queries=${work.queries} rows=${work.rows} bytes=${work.bytes} header_bytes=${source.header_bytes}")
+    report.push(" settings_bytes=${work.lookup.settings_bytes} v25_directory_bytes=${reference.directory_bytes} v25_acme_bytes=${reference.acme_bytes}")
+    report.push(samples)
+    report.push("\nCOMPANY_DONE phase=$phase extra=$count matched=14 unchanged=true")
+    report
+}
