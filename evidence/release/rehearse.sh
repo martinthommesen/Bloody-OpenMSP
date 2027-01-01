@@ -14,7 +14,7 @@ manifest=$4
 blood=$5
 compiler=$6
 lab=$7
-[[ $verifier == /* && $installed == /* && $lab == /* && $revision =~ ^[0-9a-f]{40}$ ]]
+[[ $verifier == /* && $installed == /* && $lab == /* && $revision =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]
 [[ $compiler =~ ^[0-9a-f]{64}$ && $manifest =~ ^[0-9a-f]{64}$ && $blood =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 [[ $(realpath "$installed") == "$installed" && $(realpath -m "$lab") == "$lab" && $lab != "$installed"/* ]]
 mkdir -- "$lab"
@@ -82,8 +82,8 @@ reject 'missing SBOM' 'matching SBOM'
 mv "$lab/missing-sbom" "$bundle/SBOM.json"
 sign reviewer PROVENANCE
 reject 'untrusted builder' 'ML-DSA-87'
-other=${revision:0:39}0
-if [[ $other == "$revision" ]]; then other=${revision:0:39}1; fi
+other=${revision%?}0
+if [[ $other == "$revision" ]]; then other=${revision%?}1; fi
 jq -c --arg revision "$other" '.build.source_commit=$revision' "$bundle/PROVENANCE.json" > "$lab/other.json"
 mv "$lab/other.json" "$bundle/PROVENANCE.json"
 sign builder PROVENANCE

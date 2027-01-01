@@ -43,20 +43,21 @@ Set `verifier`, `bundle`, `trust` and, for the second command, `installed` to th
 | 1 | Stop. Preserve the previous program, closed store and matching keys. Check the selection, signature, missing evidence, `bundle_verified`, installation mismatch or `invalid` assessment. Recover a complete copy in a fresh location; never regenerate trust from a failed copy. If build evidence cannot be authenticated, there is a diagnostic and no procurement report. |
 | 2 | Incorrect arguments. Supply exactly the inputs shown. |
 
-The report separates the signed build record, its provenance digest, the time of checking, the candidate bytes, the installed bytes and the dated assessment **of the original build**. A current review cannot make altered bytes pass. Only an authenticated, releasable review appears in `assessment`. Read the owners, evidence dates, exclusions and expiry before sharing the report. After admission, separately verify [runtime assets](verify-runtime.md), library selection, store readiness and worker progress. Neither a digest nor a signature demonstrates that the service runs.
+The report separates the signed build record, its provenance digest, the time of checking, the candidate bytes, the installed bytes and the dated assessment **of the original build**. A current review cannot make altered bytes pass. Missing `release/` or an unexpected bundle entry fails the bundle check without discarding an authenticated review. Neither review file means `unassessed`; only one means `invalid`. Only an authenticated, releasable review appears in `assessment`. Read the owners, evidence dates, exclusions and expiry before sharing the report. After admission, separately verify [runtime assets](verify-runtime.md), library selection, store readiness and worker progress. Neither a digest nor a signature demonstrates that the service runs.
 
 ## Produce and sign evaluation evidence
 
 The [Blood producer](../../.agents/skills/guide-setup/release/bundle.blood) handles a clean `blood build openmsp.main --release -o openmsp` staged with the selected executable digest. It does **not** witness compilation. Record the actual inputs on the build host. `build.json` is compact UTF-8 JSON, fields in this order, followed by LF; replace the explanatory values:
 
 ```json
-{"source_commit":"40 lowercase hex","manifest_sha256":"64 lowercase hex from staging","blood":"version","compiler_sha256":"64 lowercase hex","builder":"build identity","built_at":"2027-01-01T00:00:00Z"}
+{"source_commit":"40 or 64 lowercase hex","manifest_sha256":"64 lowercase hex from staging","blood":"version","compiler_sha256":"64 lowercase hex","builder":"build identity","built_at":"2027-01-01T00:00:00Z"}
 ```
 
 Run `"$verifier" emit "$bundle/release" "$trust"` to get an unsigned JSON receipt with `sbom` and `provenance` strings. Write their exact bytes with `jq -jr .sbom` and `jq -jr .provenance` respectively. The terminal LF is part of each string. Sign the latter file with OpenSSL `pkeyutl -sign -rawin` and a disposable builder key, not a release key. The [rehearsal](../../evidence/release/rehearse.sh) demonstrates the full sequence. The read-only verifier only consumes public keys.
 
-* `openmsp-sbom-v1` binds target, source, compiler version, direct library names from `RELEASE.json`, [locked dependencies](../../.agents/skills/guide-setup/release/inventory.blood), and sizes and SHA-256 for `openmsp`, `LICENSE`, `BLOOD-WEB-NOTICE.txt`, `package.blood`, `package.lock`, `INSTALL.md`, `RELEASE.json` and `SHA256SUMS`. The last file covers the first seven, in that order. Dependency rows preserve source order, URL, version, ref, commit, hash, path, complete direct edges, capabilities and test-only status. The current lock profile refuses unknown fields, missing targets, duplicate nodes, self-links and cycles. This is not an inventory of all packages on the receiving host.
-* `openmsp-build-v1` binds the exact build record, build command, evaluation-only purpose and SBOM SHA-256. Verification reconstructs the statement and the SBOM, including the checksum manifest and dependency graph, rather than trusting the supplied inventory. Limits: 256 MiB executable, 1 MiB companion or JSON document, 256 KiB lock, 256 dependency records of at most 4 KiB each and 8 KiB per signature.
+* `openmsp-sbom-v1` binds target, source, compiler version, direct library names from `RELEASE.json`, [locked dependencies](../../.agents/skills/guide-setup/release/inventory.blood), and sizes and SHA-256 for `openmsp`, `LICENSE`, `BLOOD-WEB-NOTICE.txt`, `package.blood`, `package.lock`, `INSTALL.md`, `RELEASE.json` and `SHA256SUMS`. The last file covers the first seven, in that order. Dependency rows preserve source order, URL, version, ref, commit, hash, path, complete direct edges, capabilities and test-only status. The full, nonzero Git source ID must match `RELEASE.json` exactly; dependency commits still require 40 digits.
+* The release profile compares the application's `deps` and `test_deps` with lock roots, including the Blood tag, capabilities and pinned Git source. It accepts the repository's canonical declaration layout, not arbitrary Blood syntax. Unknown lock fields, missing targets, duplicate nodes, self-links and cycles fail closed. This is not an inventory of all packages on the receiving host.
+* `openmsp-build-v1` binds the exact build record, build command, evaluation-only purpose and SBOM SHA-256. Verification reconstructs the statement and the SBOM, including the checksum manifest and dependency graph, rather than trusting the supplied inventory. Limits: 256 MiB executable, 1 MiB companion or JSON document (including the final LF when emitting or reading the SBOM), 256 KiB lock, 256 dependency records of at most 4 KiB each and 8 KiB per signature.
 
 ## Independent review and procurement
 
@@ -90,7 +91,7 @@ On [the installed-build candidate](https://github.com/martinthommesen/Bloody-Ope
 | Executable changed only in the bundle | Failed | Matched | Current for the original build only | Refuse (1) |
 | Original restored | Verified | Matched | Current | Evaluation only (0) |
 
-For the [native checks](../../.agents/skills/guide-setup/release/checks.blood) and [admission model](../../.agents/skills/guide-setup/release/model.blood):
+For the [native checks](../../.agents/skills/guide-setup/release/checks_test.blood), [interface regressions](../../.agents/skills/guide-setup/release/interfaces_test.blood) and [admission model](../../.agents/skills/guide-setup/release/admission_test.blood):
 
 ```sh
 cd .agents/skills
