@@ -42,7 +42,7 @@ Open the installed asset at an active site and choose **Compare discovery fields
 
 1. Compare the accepted manufacturer, model and serial number with each report. Check the source, position, observation time, revision and expiry interval. The lowest rank wins for that field only. A tie for first place, ambiguous identity or unusable report holds the decision for review.
 2. Choose **Assign to me** on an unassigned discrepancy. An administrator or owner can enter a staff actor and role instead. Expand **Original finding** to see the comparison that opened the review.
-3. Check the equipment and correct the underlying report. When every source agrees, the assignee can enter a reason and evidence reference, then resolve that field. If the evidence changes before submission, reload and inspect it again. A later change leaves the earlier resolution and its evidence visible.
+3. Check the equipment and correct the underlying report. When every source agrees, the assignee can enter a reason and evidence reference, then resolve that field. If the evidence changes before submission, reload and inspect it again. A later change marks a resolution as outdated until another finding replaces it. A provider who returns on a new shift needs an administrator to reassign an open review.
 
 Resolving one field leaves the other reviews, accepted equipment and installation unchanged. Complete separate installation reviews on the source page.
 
