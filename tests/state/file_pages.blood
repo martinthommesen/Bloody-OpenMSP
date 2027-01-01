@@ -1,0 +1,127 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct FilePagesModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct FilePagesCase {
+    priv audience: AttachmentAudience = .PublicRequester
+    priv viewer: FileViewer = .Uploader
+    priv reopened: bool = false
+    priv private_work: bool = false
+    priv single: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum FilePagesStep { Share(AttachmentAudience), Switch(FileViewer), Reopen, Restrict, Resize }
+
+impl verify.Named<FilePagesStep> for FilePagesModel {
+    fn action_name(_m: Self,a: FilePagesStep) -> str { std.text.show(a) }
+}
+
+priv fn file_pages_hold(s: FilePagesCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let work = file_work(mut t,"File visibility")?
+    let first = commit_test(mut t,.UploadAttachment,projection_upload(work,"first"))?.require("attachment_id")?
+    let pending = commit_test(mut t,.CreateAttachmentUploadUrl,projection_stage(work,"pending"))?.require("attachment_id")?
+    let scoped = projection_upload(work,"restricted")
+    scoped.put("visibility",s.audience)
+    let middle = commit_test(mut t,.UploadAttachment,scoped)?.require("attachment_id")?
+    let last = commit_test(mut t,.UploadAttachment,projection_upload(work,"last"))?.require("attachment_id")?
+    if s.private_work {
+        let change = field("work_item_id",work)
+        change.set("visibility","MSP_INTERNAL")
+        change.number("expected_version",1)
+        let _ = commit_test(mut t,.UpdateWorkItem,change)?
+    }
+    if s.reopened {
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("failed file reopen")
+        if t.data.lookups != rebuilt_lookups(t.data) { return false }
+    }
+    t.who = file_reader(s.viewer)
+    let staff = s.viewer is .Uploader | .Provider | .NewRole
+    let eligible = staff || (!s.private_work && (s.viewer is .TenantStaff | .Requester))
+    let size = if s.single { 1u64 } else { 2u64 }
+    let page = field("page_size",size)
+    let q = field("work_item_id",work)
+    q.put("page",page)
+    let before = std.json.encode(t.data)
+    if !eligible { return (try commit_test(mut t,.ListAttachments,q)).is_err() && std.json.encode(t.data) == before }
+    let expected: Vec<str> = [first]
+    if s.viewer == .Uploader { expected.push(pending.clone()) }
+    if staff || s.audience == .PublicRequester || (s.viewer == .TenantStaff && s.audience == .TenantInternal) {
+        expected.push(middle)
+    }
+    expected.push(last)
+    let cursor = 0u64
+    while cursor < expected.len() {
+        let result = commit_test(mut t,.ListAttachments,q)?
+        if result.child("consistency").ordered() != current_position(t).ordered() { return false }
+        result.remove("consistency")
+        let cost = AttachmentPageWork {}
+        if attachment_page(t,q,mut cost)?.ordered() != result.ordered() || cost.visited != 4 { return false }
+        let meta = result.child("page")
+        let rows = result.items("attachments")
+        if meta.num("total_count") != expected.len() || rows.len() != std.num.min(size,expected.len()-cursor) { return false }
+        let signed = 0u64
+        for row in rows {
+            let id = row.require("id")?
+            if id != expected[cursor] || row.has("uploaded_by") { return false }
+            let target = field("containing",id)
+            target.number("page_size",size)
+            let jump = field("work_item_id",work)
+            jump.put("page",target)
+            let selected = commit_test(mut t,.ListAttachments,jump)?
+            selected.remove("consistency")
+            if selected.ordered() != result.ordered() { return false }
+            if id == pending {
+                if row.has("presigned_get_url") { return false }
+            } else {
+                let link = file_request(row.require("presigned_get_url")?)?
+                if link.text("attachment_id") != id || commit_test(mut t,.ReadAttachment,link)?.text("data") != "YWJj" { return false }
+                signed += 1
+            }
+            cursor += 1
+        }
+        if signed != cost.links || meta.has("next_page_token") != (cursor < expected.len()) { return false }
+        if cursor < expected.len() {
+            let token = meta.require("next_page_token")?
+            if token != expected[cursor-1] { return false }
+            page.set("page_token",token)
+            q.put("page",page)
+        }
+    }
+    std.json.encode(t.data) == before
+}
+
+impl verify.Model<FilePagesCase,FilePagesStep> for FilePagesModel {
+    fn init(_m: Self,mut out: Vec<FilePagesCase>) { out.push(FilePagesCase {}) }
+    fn actions(_m: Self,_s: FilePagesCase,mut out: Vec<FilePagesStep>) {
+        for level in AttachmentAudience.values() { out.push(.Share(level)) }
+        for viewer in FileViewer.values() { out.push(.Switch(viewer)) }
+        out.push(.Reopen)
+        out.push(.Restrict)
+        out.push(.Resize)
+    }
+    fn step(_m: Self,s: FilePagesCase,a: FilePagesStep) -> Option<FilePagesCase> {
+        let next = s
+        match a {
+            .Share(level) => next.audience = level
+            .Switch(viewer) => next.viewer = viewer
+            .Reopen => next.reopened = !s.reopened
+            .Restrict => next.private_work = !s.private_work
+            .Resize => next.single = !s.single
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: FilePagesCase,mut errors: Vec<verify.FailureId>) {
+        if !(file_pages_hold(s) ?? false) { errors.push(verify.FailureId.invariant("FilePages",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: file pages apply live authorization before selecting metadata and signing downloads" {
+    let spec = verify.spec<FilePagesModel,FilePagesCase,FilePagesStep>(FilePagesModel {})
+    let run = spec.try_explore(.{name:"FilePages",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 168 && run.space.generated_edges() == 2184
+}

@@ -1,0 +1,71 @@
+namespace openmsp
+
+/// Start the two independent database commands together. No scheduler order
+/// is presumed. Only a quota conflict counts as the losing writer.
+priv fn contend_for_file(s: Server,key: str,start: std.sync.Latch) -> u64
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    start.count_down()
+    if !start.wait_timeout(std.time.millis(8000)) { return 0 }
+    let result = try test_owner(s,.CreateAttachmentUploadUrl,projection_stage("INC-1",key))
+    match result {
+        .Ok(reply) => if reply.has("attachment_id") { 200 } else { 0 }
+        .Err(e) => if e.status == 409 && e.message == "Work item attachment count limit reached" { 409 } else { 0 }
+    }
+}
+
+priv fn reopened_file_cost(s: Server,work: str) -> AttachmentAmount
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let t = trial_tx()
+    t.data = order_storage(s)?
+    t.now = wall_seconds()
+    if t.data.lookups != rebuilt_lookups(t.data) { fail conflict("inconsistent saved file index") }
+    let usage = attachment_usage(t,work)?
+    if usage.tenant != usage.work || !usage.expired.is_empty() { fail conflict("unaccounted file reservation") }
+    usage.work
+}
+
+test "two database writers race for the last file reservation and reuse it only after cleanup" {
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("file-writers")?
+        defer folder.close_quiet()
+        let s = transport_fixture(folder.join("race.db")?)?
+        let work = test_owner(s,.CreateWorkItem,audit_incident(1))?.child("work_item").require("id")?
+        for n in 0..31 {
+            let _ = test_owner(s,.UploadAttachment,projection_upload(work,"baseline-$n"))?
+        }
+        let low = AttachmentAmount { count:31,bytes:93 }
+        let high = AttachmentAmount { count:32,bytes:96 }
+        assert reopened_file_cost(s,work)? == low
+        let start = std.sync.Latch.new(2)
+        let (left,right) = scope {
+            let task = fork { contend_for_file(s,"left",start) }
+            let b = contend_for_file(s,"right",start)
+            let a = match std.tasks.Task.join<u64,std.tasks.NoError>(move task) {
+                .Ok(code) => code
+                .Err { .. } => 0u64
+            }
+            (a,b)
+        }
+        assert (left == 200 && right == 409) || (right == 200 && left == 409)
+        let first = if left == 200 { "left" } else { "right" }
+        let other = if left == 200 { "right" } else { "left" }
+        let peak = inspect_store(s.path,s.secret,"")?
+        assert reopened_file_cost(s,work)? == high
+        let intent = test_owner(s,.CreateAttachmentUploadUrl,projection_stage("INC-1",first))?
+        assert inspect_store(s.path,s.secret,"")? == peak
+        let id = intent.require("attachment_id")?
+        let expires = intent.time("upload_expires_at")?
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base((expires*1000000000).to_i64())
+            let cleanup = order_actor(s,.Worker,"timer",.Tick,Doc {})?
+            assert cleanup.num("expired_uploads") == 1 && reopened_file_cost(s,work)? == low
+            let once = inspect_store(s.path,s.secret,"")?
+            assert order_actor(s,.Worker,"timer",.Tick,Doc {})?.num("expired_uploads") == 0
+            assert inspect_store(s.path,s.secret,"")? == once && reopened_file_cost(s,work)? == low
+            let next = test_owner(s,.CreateAttachmentUploadUrl,projection_stage("INC-1",other))?
+            assert next.require("attachment_id")? != id && reopened_file_cost(s,work)? == high
+            assert !order_storage(s)?.has("attachment",id)
+            let _ = inspect_store(s.path,s.secret,"")?
+        }
+    }
+}

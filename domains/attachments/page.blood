@@ -1,0 +1,87 @@
+namespace openmsp
+
+priv const ATTACHMENT_PAGE_SIZE: u64 = 8
+
+priv struct AttachmentPageWork {
+    priv visited: u64 = 0
+    priv links: u64 = 0
+}
+
+priv struct VisibleAttachment {
+    priv metadata: Doc
+    priv pending: bool
+    priv can_delete: bool
+}
+
+/// Continue after a visible file, so removing an earlier file cannot skip
+/// the next one. An anchor grants no access to the work item or the file.
+priv fn attachment_page_request(q: Doc) -> (u64,str,str) fails { Fault } {
+    let p = q.optional<Doc>("page")? ?? Doc {}
+    declared_members(p,"page_size page_token containing")?
+    let size = p.optional<u64>("page_size")? ?? 0
+    let anchor = p.optional<str>("page_token")? ?? ""
+    let containing = p.optional<str>("containing")? ?? ""
+    if (!anchor.is_empty() && anchor.len() != 36) ||
+        (p.has("containing") && (containing.len() != 36 || p.has("page_token"))) {
+        fail invalid("invalid file page token")
+    }
+    (if size == 0 { ATTACHMENT_PAGE_SIZE } else { std.num.min(size,ATTACHMENT_PAGE_SIZE) },anchor,containing)
+}
+
+priv fn attachment_page(t: Tx,q: Doc,mut cost: AttachmentPageWork) -> Doc fails { Fault } {
+    let w = attachment_work(t,q.require("work_item_id")?)?
+    let work = w.require("id")?
+    let (size,anchor,containing) = attachment_page_request(q)?
+    let rows: Vec<Doc> = []
+    let deletable: Vec<str> = []
+    let visible: Vec<VisibleAttachment> = []
+    let start = 0u64
+    let found = anchor.is_empty() && containing.is_empty()
+    if t.data.lookups.files.get_view(work) is .Some(ids) {
+        if ids.len() > (AttachmentLimits {}).work.count { fail conflict("invalid work item attachment count") }
+        for id in ids.view_of() {
+            cost.visited += 1
+            let a = indexed_attachment(t,work,id)?
+            if (try check_attachment_audience(t,w,a)).is_err() { continue }
+            let owner = attachment_owner(t,a)?
+            let pending = a.read<AttachmentStatus>("upload_status")? == .PendingUpload
+            if pending && !owner { continue }
+            if id == anchor { start = visible.len()+1; found = true }
+            if id == containing { start = visible.len()/size*size; found = true }
+            visible.push(VisibleAttachment { metadata:public_attachment(a),pending,can_delete:owner || (t.internal() && !pending) })
+        }
+    }
+    if !found { fail invalid("file page unavailable, start again") }
+    let end = std.num.min(start+size,visible.len())
+    for i in start..end {
+        let a = visible[i].metadata
+        let row = a.clone()
+        if visible[i].pending {
+            row.set("upload_expires_at",stamp(attachment_expiry(a.time("created_at")?)?))
+        } else {
+            add_download(mut row,t,a)?
+            cost.links += 1
+        }
+        if visible[i].can_delete { deletable.push(a.require("id")?) }
+        rows.push(move row)
+    }
+    let page = field("total_count",visible.len())
+    if end < visible.len() { page.set("next_page_token",visible[end-1].metadata.require("id")?) }
+    if start > 0 {
+        page.set("current_page_token",visible[start-1].metadata.require("id")?)
+        page.set("previous_page_token",if start > size { visible[start-size-1].metadata.require("id")? } else { "" })
+    }
+    let audiences: Vec<AttachmentAudience> = []
+    for v in AttachmentAudience.values() { if (try check_file_audience(t,w,v)).is_ok() { audiences.push(v) } }
+    let result = field("attachments",rows)
+    result.put("page",page)
+    result.put("deletable_attachment_ids",deletable)
+    result.put("upload_visibilities",audiences)
+    result.number("max_upload_bytes",MAX_ATTACHMENT)
+    result
+}
+
+priv fn list_attachments(t: Tx,q: Doc) -> Doc fails { Fault } {
+    let cost = AttachmentPageWork {}
+    attachment_page(t,q,mut cost)?
+}

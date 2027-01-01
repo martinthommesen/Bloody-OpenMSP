@@ -1,0 +1,93 @@
+namespace openmsp
+
+@derive(Copy,Eq)
+priv struct AttachmentAmount {
+    priv count: u64 = 0
+    priv bytes: u64 = 0
+}
+
+@derive(Copy)
+priv struct AttachmentLimits {
+    priv work: AttachmentAmount = AttachmentAmount { count:32,bytes:8388608 }
+    priv tenant: AttachmentAmount = AttachmentAmount { count:512,bytes:25165824 }
+}
+
+priv struct AttachmentUsage {
+    priv work: AttachmentAmount = AttachmentAmount {}
+    priv tenant: AttachmentAmount = AttachmentAmount {}
+    priv expired: Vec<str> = []
+}
+
+priv fn charge_file(mut amount: AttachmentAmount,size: u64,limit: AttachmentAmount,scope: str) fails { Fault } {
+    if amount.count >= limit.count { fail conflict("$scope attachment count limit reached") }
+    if amount.bytes > limit.bytes || size > limit.bytes-amount.bytes {
+        fail conflict("$scope attachment byte limit exceeded")
+    }
+    amount.count += 1
+    amount.bytes += size
+}
+
+priv fn indexed_attachment(t: Tx,work: str,id: str) -> view Doc from { t } fails { Fault } {
+    let row = t.data.lookup("attachment",id) ?? fail conflict("missing indexed attachment")
+    if row.text("id") != id || row.text("work_item_id") != work || row.text("tenant_id") != t.tenant {
+        fail conflict("inconsistent attachment index")
+    }
+    row
+}
+
+/// The declaration is the reservation. PUT and confirmation change no
+/// charges. Count only file metadata, inside the writer's current snapshot.
+priv fn attachment_usage(t: Tx,target: str,limits: AttachmentLimits = AttachmentLimits {}) -> AttachmentUsage fails { Fault } {
+    let usage = AttachmentUsage {}
+    let scanned = 0u64
+    for work in t.data.lookups.files.keys_view() {
+        let ids = t.data.lookups.files.get_view(work) ?? fail conflict("missing work attachment index")
+        if ids.is_empty() || ids.len() > limits.work.count { fail conflict("invalid work item attachment count") }
+        if ids.len() > limits.tenant.count-scanned { fail conflict("invalid company attachment count") }
+        scanned += ids.len()
+        let amount = AttachmentAmount {}
+        for id in ids.view_of() {
+            let a = indexed_attachment(t,work,id)?
+            let size = a.read<u64>("byte_size") ?? fail conflict("invalid attachment size")
+            if size == 0 || size > MAX_ATTACHMENT { fail conflict("invalid attachment size") }
+            let status = a.read<AttachmentStatus>("upload_status") ?? fail conflict("invalid attachment status")
+            if status == .PendingUpload {
+                if !a.has("created_at") { fail conflict("missing upload creation time") }
+                let created = a.time("created_at") ?? fail conflict("invalid upload creation time")
+                if t.now >= attachment_expiry(created)? {
+                    usage.expired.push(id.clone())
+                    continue
+                }
+            }
+            charge_file(mut amount,size,limits.work,"Work item")?
+            charge_file(mut usage.tenant,size,limits.tenant,"Company")?
+        }
+        if work == target { usage.work = amount }
+    }
+    usage
+}
+
+priv fn remove_attachment(mut t: Tx,id: str) fails { Fault } {
+    if t.data.has("blob",id) { t.delete("blob",id)? }
+    t.delete("attachment",id)?
+}
+
+priv fn expire_uploads(mut t: Tx,ids: Vec<str>) -> u64 fails { Fault } {
+    for id in ids { remove_attachment(mut t,id)? }
+    ids.len()
+}
+
+priv fn reserve_attachment(mut t: Tx,row: Doc) fails { Fault } {
+    let limits = AttachmentLimits {}
+    let usage = attachment_usage(t,row.require("work_item_id")?,limits)?
+    let size = row.read<u64>("byte_size")?
+    charge_file(mut usage.work,size,limits.work,"Work item")?
+    charge_file(mut usage.tenant,size,limits.tenant,"Company")?
+    // Reject first, so even provisional cleanup waits for an admitted write.
+    let _ = expire_uploads(mut t,usage.expired)?
+}
+
+priv fn tick_uploads(mut t: Tx) -> u64 fails { Fault } {
+    let usage = attachment_usage(t,"")?
+    expire_uploads(mut t,usage.expired)?
+}

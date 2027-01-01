@@ -95,6 +95,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Changed
 
+- **Work item files.** Uploads reserve space against work item and company limits. Follow the file links to browse eight at a time. The new [file index](docs/attachments.md#store-compatibility) requires a matching store. ([#612](https://github.com/martinthommesen/Bloody-OpenMSP/issues/612))
 - **Release packages.** Packagers must add `BLOOD-WEB-NOTICE.txt` for the bundled Blood Web notice to native releases, OCI build contexts and Windows artifact layouts; staging and verification check it without creating a Windows archive.
 - **Build and recovery checks.** Local checks flag the wrong compiler, missing or changed lockfiles and storage calls outside approved modules. They also verify a restored copy against its checkpoint. CI skips duplicate verification for matching full PR results and caches validated macOS OpenSSL builds from main.
 - **CI.** [The workflow](docs/development.md#what-ci-verifies) checks PR metadata first, verifies native results in one application run and reuses recent full checks for identical merges. Ordinary guide edits run the contributor checks.
