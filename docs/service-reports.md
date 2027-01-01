@@ -55,7 +55,8 @@ month in UTC. A question on 1 March 2026 selects February 2026.
   Completion at the next month boundary belongs to the next month. A still
   running breach has no completion month. Supplier clocks are excluded.
 * **Coverage.** `case_count` includes visible cases opened before the period
-  ended that had not finished before it started. `completed_count` includes
+  ended that had not finished before it started. Coverage ends at resolution
+  even if staff close the case in a later month. `completed_count` includes
   targets met and missed. `missed_count` counts clocks and `delivery_count`
   counts distinct affected deliveries. A case with no customer targets
   contributes to `untimed_case_count`. With any untimed case or no visible
