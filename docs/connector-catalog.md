@@ -2,6 +2,8 @@
 
 Use a disposable company and synthetic notes. `sandbox.desk` appends one note to a simulated service desk. The catalog contains **data, not packages**. Installing a version selects compiled Blood code in this company only. It never registers a network worker, subscribes to events, changes a real ticket or reads a credential. The ordinary [connector settings](integrations.md) cannot enable this peer.
 
+**Keep replies private to the company.** A search filters `entries`, not `binding`. Even with no matches or after withdrawal, the binding can include a case ID and note. Withdrawal stops dispatch; it does not erase history. Keep notes, full replies, qualification evidence and receipts out of logs and shared caches. Reads and saved replies require current tenant admin or owner access and an active company.
+
 ## Inspect and install
 
 Use a fresh [private local database](../README.md#try-a-private-local-database) through `CreateTenant` for `acme`. The local CLI runs as owner. A tenant administrator can use the same [commands](reference/delivery.md#listconnectorcatalog) for their own company. Start with:
@@ -40,6 +42,8 @@ With `simulation: "timeout"` the reply is also uncertain but no note was written
 ## For integration authors
 
 The [typed peer](../domains/integrations/desk_peer.blood) takes a `DeskUpdate` and an exact `DeskTarget`. Both IDs use 1–64 lowercase ASCII letters, digits or hyphens with no leading or trailing hyphen. Use a single unpadded line of 1–256 UTF-8 bytes for the note. The peer stores one `DeskReceipt` per request ID, including both target and payload. The [sandbox](../domains/integrations/sandbox.blood) permits one outstanding update per company and checks the pin before queue and dispatch.
+
+With the right binding revision and a pending request, a malformed `request_id` returns `400 invalid_argument`. A valid ID that differs from the pending request returns `409 aborted`. Neither refusal consumes the retry key.
 
 For another reviewed version, change the [compiled catalog](../domains/integrations/connector_catalog.blood) in source review. Give changed behavior a new version and update the suite identifier when the checks change. Do not repoint an old entry or interpret manifest fields as commands. The local suite runs success, duplicate, timeout, lost acknowledgement, lookup and revoked-access cases against the same peer used by dispatch.
 
