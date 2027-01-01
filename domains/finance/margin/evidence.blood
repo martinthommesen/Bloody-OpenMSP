@@ -1,0 +1,157 @@
+namespace openmsp
+
+priv struct MarginEvidence {
+    priv scope: BillScope
+    priv service: str
+    priv bill: Doc
+    priv purchases: Vec<Doc> = []
+    priv missing: Vec<str> = []
+}
+
+priv fn margin_statement(t: Tx,scope: BillScope) -> Doc fails { Fault } {
+    let seen = 0u64
+    let statement = Doc {}
+    t.data.scan { kind,key,row =>
+        if kind != "site_bill" { return }
+        seen += 1
+        if seen > 10000 { fail conflict("Delivery margin supports 10000 site_bill rows per company.") }
+        if row.text("site_id") != scope.site || row.text("currency") != scope.currency { return }
+        if billing_month(row,"Reconcile the billing period.")?.start != scope.month.start { return }
+        billing_record_owned(t,key,scope.site,scope.currency,row)?
+        if !statement.fields.is_empty() { fail conflict("Multiple statements for the same site month.") }
+        statement = row.clone()
+    }?
+    if statement.fields.is_empty() { fail conflict("Issue the site statement first.") }
+    if statement.num("line_count") > 500 { fail conflict("Delivery margin supports 500 statement lines.") }
+    let check = assess_bill(t,statement) catch { _ => fail conflict("Reconcile the issued statement.") }
+    if !bill_records_agree(check) { fail conflict("Reconcile the issued statement.") }
+    statement
+}
+
+priv fn margin_activation(t: Tx,scope: BillScope,row: Doc,events: Map<str,Doc>) -> Doc fails { Fault } {
+    let id = row.require("id")?
+    let version = row.read<u64>("version")?
+    if version == 0 || version > events.len() { fail conflict("Incomplete activation history.") }
+    let last = Doc {}
+    let previous = 0u64
+    for i in 1..version+1 {
+        let event = events.get(publication_key(id,i)) ?? fail conflict("Missing activation event.")
+        let at = event.time("created_at")?
+        let record = event.read<Doc>("record")?
+        if at < previous || record.time("updated_at")? != at || record.text("id") != id ||
+            (i == 1 && at != row.time("created_at")?) || (i == version && row.ordered() != record.ordered()) ||
+            record.text("tenant_id") != t.tenant || record.text("site_id") != scope.site ||
+            record.text("site_order_id") != row.text("site_order_id") ||
+            record.text("subscription_id") != row.text("subscription_id") {
+            fail conflict("Inconsistent activation event.")
+        }
+        previous = at
+        if at < scope.month.end { last = record.clone() }
+    }
+    last
+}
+
+priv fn margin_purchase(t: Tx,mut evidence: MarginEvidence,record: Doc) fails { Fault } {
+    if !record.has("accepted") { return }
+    let accepted = record.read<ServiceAssignment>("accepted")?
+    let services = Set.new<str>()
+    for item in accepted.items { let _ = services.insert(item.service_id.clone()) }
+    if !services.contains(evidence.service) { return }
+    let id = record.require("subscription_id")?
+    let contract = close_evidence_record(t,"commercial_subscription",evidence.scope.site,id)?
+    let terms = contract_history(contract)?
+    let at = evidence.scope.month.end-1
+    let index = term_index(terms,at)
+    let basis = accepted.basis
+    if basis.term_index > index || contract.require("site_order_id")? != record.require("site_order_id")? {
+        fail conflict("Inconsistent purchase history.")
+    }
+    let term = terms[index]
+    let original = terms[basis.term_index]
+    if original.quantity != accepted.quantity || purchase_generation(terms,basis.term_index) != basis.scope_generation {
+        fail conflict("Inconsistent purchase scope.")
+    }
+    if contract_status(term,at) != .Active || term.quantity != accepted.quantity ||
+        purchase_generation(terms,index) != basis.scope_generation || term.price.plan_id != terms[0].price.plan_id ||
+        term.price.unit != terms[0].price.unit { return }
+    let currency = evidence.scope.currency
+    if contract.text("currency") != currency || original.price.currency != currency {
+        evidence.missing.push("delivery_purchase_currency")
+        return
+    }
+    let start = term_index(terms,evidence.scope.month.start)
+    for i in start..index+1 {
+        if terms[i].price.currency != currency {
+            evidence.missing.push("delivery_purchase_currency")
+            return
+        }
+    }
+    if services.len() != 1 {
+        if !evidence.missing.contains("delivery_revenue_allocation") { evidence.missing.push("delivery_revenue_allocation") }
+        return
+    }
+    let link = record.only("site_order_id subscription_id")
+    link.set("activation_id",record.require("id")?)
+    link.number("activation_version",record.read<u64>("version")?)
+    link.number("term_index",index)
+    evidence.purchases.push(link)
+}
+
+priv fn margin_assignments(t: Tx,mut evidence: MarginEvidence) fails { Fault } {
+    let events = Map.new<str,Doc>()
+    let activations: Vec<Doc> = []
+    let counts = [0u64,0u64]
+    t.data.scan { kind,key,row =>
+        if kind != "service_activation" && kind != "service_activation_event" { return }
+        let i = if kind == "service_activation" { 0u64 } else { 1u64 }
+        counts[i] += 1
+        if counts[i] > 1000 { fail conflict("Delivery margin supports 1000 rows per activation table per company.") }
+        if row.text("site_id") != evidence.scope.site { return }
+        if row.text("id") != key || row.text("tenant_id") != t.tenant { fail conflict("Invalid activation identity.") }
+        if i == 0 {
+            activations.push(row.clone())
+            return
+        }
+        let id = row.require("activation_id")?
+        let revision = row.read<Doc>("record")?.read<u64>("version")?
+        let ref = publication_key(id,revision)
+        if events.contains(ref) { fail conflict("Duplicate activation event.") }
+        events.insert(ref,row.clone())
+    }?
+    let subscriptions = Set.new<str>()
+    let revisions = 0u64
+    for row in activations {
+        let record = margin_activation(t,evidence.scope,row,events) catch { error => {
+            if error.status != 400 && error.status != 409 { fail error }
+            evidence.missing.push("delivery_assignment_history")
+            return
+        } }
+        revisions += row.read<u64>("version")?
+        if record.fields.is_empty() { continue }
+        if !subscriptions.insert(record.require("subscription_id")?) { fail conflict("Ambiguous purchase assignment.") }
+        margin_purchase(t,mut evidence,record) catch { error => {
+            if error.status != 400 && error.status != 409 { fail error }
+            evidence.missing.push("delivery_assignment_history")
+            return
+        } }
+    }
+    if revisions != events.len() { fail conflict("Unmatched activation event.") }
+    evidence.purchases.sort_by { a,b => a.text("subscription_id").cmp(b.text("subscription_id")) }
+    if evidence.purchases.is_empty() { evidence.missing.push("delivery_purchase") }
+}
+
+priv fn margin_evidence(t: Tx,q: Doc) -> MarginEvidence fails { Fault } {
+    require_finance(t)?
+    let service = service_id_field(q,"service_id")?
+    let delivery = t.get("service_delivery",service) ?? fail denied()
+    if delivery.text("id") != service || delivery.text("tenant_id") != t.tenant { fail denied() }
+    let site = billing_location(t,delivery.require("site_id")?)?
+    let scope = bill_scope(site.id.clone(),billing_period(q)?)
+    if scope.month.end > t.now { fail conflict("Wait until the UTC month ends.") }
+    let bill = margin_statement(t,scope)?
+    let evidence = MarginEvidence { scope,service,bill }
+    margin_assignments(t,mut evidence)?
+    if evidence.missing.contains("delivery_purchase_currency") { fail conflict("Use the delivery purchase currency.") }
+    if evidence.missing.contains("delivery_assignment_history") { evidence.purchases = [] }
+    evidence
+}
