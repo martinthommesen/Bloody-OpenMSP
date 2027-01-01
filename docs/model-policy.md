@@ -1,7 +1,7 @@
 # Limit a company's offline knowledge questions
 
 Every company starts disabled. A company administrator or owner can review a
-specific local fixture, the article types it may use and a lifetime ceiling in
+specific local fixture, the evidence types it may use and a lifetime ceiling in
 questions. This is **deterministic simulation**, not inference. The only
 admitted models are compiled-in versions of `local-quote`: `1` quotes one
 matching passage and `2` quotes up to three. Neither loads weights, invokes a
@@ -21,9 +21,12 @@ history or command-line arguments.
 1. `GetLocalModelPolicy` returns the current policy version (initially `0`),
    enabled state, approved fixtures, selected settings if any, used and
    remaining units. This and `PreviewLocalModelPolicy` are administrator reads.
-2. Preview a complete selection. Choose one or more distinct article kinds:
+2. Preview a complete selection. Choose one or more distinct evidence types. For knowledge use:
    `runbook`, `faq`, `known_error`, `postmortem` or explicitly
-   `provider_shared_runbook`. The ceiling is a positive whole number of
+   `provider_shared_runbook`. Separately, `incident_recovery` allows a
+   [cited incident draft](incident-drafts.md) on version `2` only. It selects
+   no articles, and article kinds alone never permit incident drafts.
+   The ceiling is a positive whole number of
    questions shared by all eligible readers at the company. One reader can
    spend the entire allowance. The preview shows what would be available **after** the change.
    It neither turns the policy on nor reserves capacity.

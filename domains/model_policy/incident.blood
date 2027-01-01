@@ -1,0 +1,153 @@
+namespace openmsp
+
+priv const DRAFT_WINDOW_SECONDS: u64 = 900
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum RecoveryReport { Available, Unavailable }
+
+@derive(std.Json)
+priv struct DraftObservation {
+    priv timeline_id: str
+    priv version: u64
+    priv created_at: str
+    priv visibility: str
+    priv report: RecoveryReport
+}
+
+@derive(std.Json)
+priv struct IncidentDraftEvidence {
+    priv work: Doc
+    priv observations: Vec<DraftObservation> = []
+}
+
+priv fn draft_incident(t: Tx,q: Doc,grant: LocalModelGrant) -> Doc fails { Fault } {
+    if !grant.settings.evidence_types.contains(.IncidentRecovery) {
+        fail Fault { status:409,code:"no_permitted_evidence",message:"This policy does not allow incident recovery reports." }
+    }
+    let work = work_by_ref(t,service_id_field(q,"work_item_id")?)?
+    if work.text("tenant_id") != t.tenant || work.text("visibility") != "PUBLIC_REQUESTER" ||
+        work.has("service_case_id") || work.has("site_order_id") { fail denied() }
+    if work.read<WorkKind>("kind")? != .TroubleTicket { fail invalid("Choose an incident.") }
+    if work.read<WorkStatus>("lifecycle_state")?.terminal() { fail conflict("The incident has ended.") }
+    work.only("id version lifecycle_state")
+}
+
+priv fn current_draft_source(t: Tx,row: Doc) -> bool fails { Fault } {
+    let at = row.time("created_at")?
+    at > 0 && at <= t.now && t.now-at < DRAFT_WINDOW_SECONDS
+}
+
+priv fn report_author_key(row: Doc,id: str) -> str {
+    encode_parts([row.text("author_kind"),row.text("author_pseudonym_id"),row.text("visibility"),id.clone()])
+}
+
+priv fn draft_evidence(t: Tx,q: Doc,grant: LocalModelGrant) -> IncidentDraftEvidence fails { Fault } {
+    let work = draft_incident(t,q,grant)?
+    let ticket = work.require("id")?
+    let revision = work.read<u64>("version")?
+    let evidence = IncidentDraftEvidence { work }
+    let withdrawn = Set.new<str>()
+    let candidates: Vec<(str,DraftObservation)> = []
+    t.data.scan { kind,id,row =>
+        if kind != "timeline" || row.text("work_item_id") != ticket || row.text("tenant_id") != t.tenant ||
+            row.text("entry_type") != "comment" || row.text("id") != id ||
+            (try check_audience(t,row.text("visibility"))).is_err() || !current_draft_source(t,row)? { return }
+        let body = row.text("body_tokenized_md")
+        if body.len() > 80 { return }
+        if (try body.strip_prefix("Withdraw recovery check: ")).ok() is .Some(target) {
+            let _ = withdrawn.insert(report_author_key(row,target))
+        } else {
+            let report: RecoveryReport = if body == "Recovery check v$revision: available" { .Available }
+                else if body == "Recovery check v$revision: unavailable" { .Unavailable }
+                else { return }
+            let source = DraftObservation {
+                timeline_id:id.to_owned(),version:row.read<u64>("version")?,created_at:row.require("created_at")?,
+                visibility:row.require("visibility")?,report
+            }
+            candidates.push((report_author_key(row,id),source))
+        }
+        if candidates.len()+withdrawn.len() > 64 {
+            fail Fault { status:409,code:"evidence_limit_exceeded",message:"Review the incident timeline manually." }
+        }
+    }?
+    for (key,source) in move candidates {
+        if !withdrawn.contains(key) { evidence.observations.push(move source) }
+    }
+    if evidence.observations.len()+1 > grant.profile.max_citations {
+        fail Fault { status:409,code:"evidence_limit_exceeded",message:"Too many current reports to cite together. Review the timeline manually." }
+    }
+    evidence.observations.sort_by { a,b => a.timeline_id.cmp(b.timeline_id) }
+    evidence
+}
+
+priv fn incident_staff_brief(evidence: IncidentDraftEvidence) -> Doc {
+    let brief = field("findings",evidence)
+    let reports = evidence.observations
+    let disagreement = reports.len() == 2 && reports[0].report != reports[1].report
+    brief.set("assessment",if disagreement { "conflict" } else if reports.is_empty() { "missing" } else { "unverified" })
+    brief.set("summary",if disagreement { "The recovery reports disagree. Do not announce recovery." }
+        else if reports.is_empty() { "No current recovery check is available. The incident is still active." }
+        else { "A reported result is not independent verification. The incident is still active." })
+    brief.set("hypothesis",if disagreement { "The checks may have reached different endpoints." } else { "No cause established." })
+    brief.set("suggested_check",diagnostic_note(if reports.is_empty() { .GatherObservations } else { .CheckAvailability }))
+    brief
+}
+
+@derive(Copy,std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum IncidentFollowUp { CurrentStatus, LastOccurrence, AffectedTasks }
+
+priv fn customer_reply_draft(evidence: IncidentDraftEvidence,follow_up: IncidentFollowUp) -> Doc {
+    let draft = field("work",evidence.work)
+    let public_checks: Vec<Doc> = []
+    for report in evidence.observations {
+        if report.visibility != "PUBLIC_REQUESTER" { continue }
+        let citation = field("timeline_id",report.timeline_id)
+        citation.number("version",report.version)
+        public_checks.push(citation)
+    }
+    let message = "Your incident is still open."
+    if !public_checks.is_empty() { message.push(" A recent check is on the ticket.") }
+    message.push(match follow_up {
+        .CurrentStatus => " Is the problem still affecting you?"
+        .LastOccurrence => " When did you last notice the problem?"
+        .AffectedTasks => " Which tasks are still affected, if any?"
+    })
+    draft.put("observations",public_checks)
+    draft.set("body_md",message)
+    draft
+}
+
+priv fn incident_review_token(t: Tx,usage: Doc,evidence: IncidentDraftEvidence) -> str fails { Fault } {
+    let authority = if t.who.role == .ProviderOperator { checked_assignment(t,t.who.actor)? }
+        else if t.company_session is .Some(session) { session.grant_id.clone() } else { "" }
+    t.sign("incident-draft-v1",encode_parts([t.epoch(),std.json.encode(t.who),authority,usage.ordered(),std.json.encode(evidence)]))
+}
+
+priv fn draft_incident_reply(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"work_item_id")?
+    let grant = local_model_grant(t)?
+    let evidence = draft_evidence(t,q,grant)?
+    let usage = record_local_model_usage(mut t,grant)?
+    let reply = usage.only("units simulated model_id model_version policy_version")
+    reply.set("status","simulated")
+    reply.set("usage_id",usage.require("id")?)
+    reply.set("review_token",incident_review_token(t,usage,evidence)?)
+    reply.put("staff_brief",incident_staff_brief(evidence))
+    reply.put("customer_draft",customer_reply_draft(evidence,.CurrentStatus))
+    reply
+}
+
+priv fn review_incident_reply(t: Tx,q: Doc) -> Doc fails { Fault } {
+    declared_members(q,"tenant_id consistency work_item_id usage_id review_token follow_up")?
+    let token = q.require("review_token")?
+    let follow_up = q.optional<IncidentFollowUp>("follow_up")? ?? .CurrentStatus
+    let grant = active_local_model(t)?
+    let evidence = draft_evidence(t,q,grant)?
+    let stale = conflict("Discard this draft. Review the incident and its current sources again.")
+    let usage = t.get("local_model_usage",service_id_field(q,"usage_id")?) ?? fail stale
+    if usage.num("policy_version") != grant.policy_version || !current_draft_source(t,usage)? ||
+        !std.crypto.ct_eq(token,incident_review_token(t,usage,evidence)?) { fail stale }
+    field("customer_draft",customer_reply_draft(evidence,follow_up))
+}
