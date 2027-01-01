@@ -21,6 +21,20 @@ For this fixture require **zero lost accepted edits, zero repeated customer upda
 
 At every reconciliation check 100 seats × £20 = £2,000, one 5% reservation, no reversal, **£1,900 remaining**. Check the incident's site, service, one-hour deadline, private attachment parent and downloaded `abc` bytes. Require the original profile to decrypt, 64 trace frames, one trace index, 2,080 prompt tokens, one historical journal segment and one anchor before the edit, two after it. Acme's two pending notices become three, all with zero attempts. No accounting or supplier operation runs.
 
+## Reconcile the two companies
+
+Do not use matching totals as permission to release a copy. The [negative control](../../tests/v25_return/refusals.blood) prepares a fresh, sealed stage with a different grant in one saved reply. Ordinary store verification succeeds and the totals match, but the release check rejects that stage. Keep the original and the stage stopped.
+
+Check these [effects](../../tests/v25_return/effects.blood) on both legs:
+
+| Evidence | What must still be true |
+| --- | --- |
+| West's sign-in | Match the keyed enrollment reply to the company, responder, identity, security key requirement and grant. The original ticket reply is still stored. A bare operator and an expired session get 403. After withdrawal the review receipt must match the revoked policy and review row. A retry of the enrollment returns the old reply without restoring access. |
+| West's pending update | One active, unfiltered TMF621 route points to the expected offline receiver. Match the event to the ticket, original journal entry, time and payload. Before dispatch there is no lease, response or attempt. After reconciliation expect one attempt, no live lease and the original 204. Even a different successful response (200) must hold the return. |
+| Acme's completed order | The saved purchase and approval acknowledge versions 1 and 2. Both site grants have expired; retries get 403. Version 3 has two published steps with applied receipts and one linked commercial subscription. Each target has one `ClaimOrderStep` reservation and a matching deletion with the same payload hash. Neither lock is present. The installer's next claim is idle. |
+
+The installer claim does not accept an idempotency key. Do not invent a missing command receipt or retry an external operation to discover its result.
+
 ## What enforces the stop
 
 The [inventory](../../tests/v25_return/inventory.blood) reads the complete [verified source](source.md) through end of stream. `openmsp/test/v25-indexed-traces/1` binds the exact build pair, paths, direction (generation 1 outbound, 2 return) and independently recorded snapshot ID to an encrypted envelope. Keep a separate trusted record of those choices. This generation is a test decision, **not** an immutable store identity built into v25. The format label or a directory epoch alone does not identify a copy.
@@ -41,7 +55,7 @@ Run the [native exercise](../../tests/v25_return/rehearsal.blood) with both ends
 BLOOD_NO_VERDICT_CACHE=1 blood test tests/v25_return tests/state/v25_return.blood --engine native --show-output
 ```
 
-Require three passes, no skips or refusals. [ReturnGate](../../tests/state/v25_return.blood) requires **Proved, 64 states / 384 generated edges**. Six binary choices vary consumption, decision generation, each head and each required phase. This checks the actual release predicate, not crash ordering, cryptography, SQL or arbitrary concurrency.
+Require four passes, no skips or refusals. [ReturnGate](../../tests/state/v25_return.blood) requires **Proved, 64 states / 384 generated edges**. Six binary choices vary consumption, decision generation, each head and each required phase. This checks the actual release predicate, not crash ordering, cryptography, SQL or arbitrary concurrency.
 
 For the separate Linux two-build run use Blood 0.0.23, fresh private directories and only trusted local Git objects. The [boundary driver](../../tests/v25_return/pair.blood.in) is deliberately outside normal test discovery. It uses fixed names one directory above the checkout. Do not install it in a working checkout.
 
