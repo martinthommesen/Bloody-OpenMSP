@@ -37,7 +37,7 @@ A later write can change the ID. Running the first inspection against the restor
 
 ## Interpret the result
 
-A successful check returns the [format](store-formats.md), aggregate counts and the snapshot ID. The partition count includes the provider directory. Companies with no writes can have a directory entry without a separate partition. The ID covers the ordered partition identities and their encrypted state, including the recorded journal heads and receipt page revisions. It identifies the logical snapshot, independent of SQLite page layout.
+A successful check returns the [format](store-formats.md), aggregate counts and the snapshot ID. The partition count includes the provider directory. Companies with no writes can have a directory entry without a separate partition. The ID covers the ordered partition identities and their encrypted state, including the recorded journal heads, trace index references and receipt page revisions. It identifies the logical snapshot, independent of SQLite page layout.
 
 [Verification](../adapters/database/verification.blood) checks all of the following in one read transaction.
 
@@ -46,6 +46,7 @@ A successful check returns the [format](store-formats.md), aggregate counts and 
 - Agreement between the final change for each record and the [current projection](../application/store_audit.blood), including deletions and readable profiles
 - Every attachment declaration against its stored body, digest, size and work item, including orphan blobs; see [attachment evidence](verification/attachment-evidence.md)
 - Every retained [monitoring history](telemetry.md#how-history-is-stored) against its own measurement policy, including earlier revisions
+- Every [execution trace](architecture.md#execution-trace-records) against its ordered frame IDs, capacity charges and monthly token totals, with `trace_frames` and `trace_indexes` accounting for all stored trace records
 - Each occupied retry page against its recorded revision, the stored request fingerprints and the total numbers of historical segments and pages
 
 The verifier reads one complete company history and up to one receipt page at a time. Budget memory for the largest company. Isolate large checks from live traffic. A busy database can require a retry. A missing file, incompatible format, wrong key, inconsistent record or failed comparison exits with a fault on standard error. Keep the original copy, stop there and investigate. Do not generate a fresh database at that path.

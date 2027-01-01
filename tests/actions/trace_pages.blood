@@ -1,0 +1,225 @@
+namespace openmsp
+
+priv fn traced_steps(s: Server,id: str,prefix: str,after: u64,count: u64)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let frames = trace_chunk(prefix,after,count)
+    if prefix == "a" && after == 0 { frames[0].set("summary","Contact user@example.invalid") }
+    let saved = order_actor(s,.Worker,"runner",.AppendAgentTraceFrames,trace_append(id,frames))?
+    if saved.num("latest_step_index") != after+count { fail conflict("unexpected trace head") }
+}
+
+priv fn trace_measurement(s: Server,id: str,other: str,request: Doc) -> u64
+    needs { std.test.Asserts,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Stdio } fails { Fault,bsqlite.Error,std.NotFound } {
+    let wire = test_owner(s,.StreamAgentTrace,request)?
+    let db = bsqlite.Database.open(s.path)?
+    defer bsqlite.Database.close(move db)
+    begin_partition_access(mut db,false)?
+    let directory = read_partition(mut db,s.secret,"_provider",.Current)?
+    let data = read_partition(mut db,s.secret,"acme",.Current)?
+    let who = Principal { role:.Owner,tenant:"*",actor:"operator" }
+    let t = Tx { tenant:"acme",op:.StreamAgentTrace,who,secret:s.secret.clone(),now:wall_seconds(),data,directory }
+    defer std.text.zeroize(mut t.secret)
+    let q = request.clone()
+    q.set("tenant_id","acme")
+    let _ = authorize_command(t,q)?
+    assert t.data.all("trace").is_empty() && t.data.traces.get(id)?.keys.is_empty()
+    let head = t.data.traces.get(id)?.closed ?? fail conflict("missing execution head")
+    let selected = trace_record_rows(mut db,head.location)?
+    assert selected.outcome.plan is .RowidSeek(_) && selected.len() == 1
+    prepare_trace_read(mut db,mut t,q)?
+    let hydrated = t.data.all("trace")
+    assert hydrated.len() == 16 && t.data.traces.get(other)?.keys.is_empty()
+    for row in hydrated { assert row.text("agent_execution_id") == id }
+    let page = trace_page(t,id,q)?
+    let reply = trace_reply(t,mut page)?
+    reply.put("consistency",current_position(t))
+    assert page.visited == 16 && std.json.encode(wire) == std.json.encode(reply)
+    let bytes = std.json.encode(wire).len()
+    let unrelated = trace_count(t.data.traces.get(other)?.balance)
+    std.sys.Stdio.eprintln("TRACE_PAGE unrelated=$unrelated loaded=${hydrated.len()} visited=${page.visited} bytes=$bytes")
+    bytes
+}
+
+test "a poller can pass the last delivered step straight back without skipping a partial final page" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(JAN_15.to_i64()*1000000000)
+        let s = transport_fixture("/agents/poll.db")?
+        let id = worker_execution(s)?
+        traced_steps(s,id,"a",0,17)?
+        let read = field("agent_execution_id",id)
+        let saved = std.sys.Fs.read(s.path)?
+        for checkpoint in [16u64,17,17] {
+            let reply = test_owner(s,.StreamAgentTrace,read)?
+            let rows = reply.items("frames")
+            let after = read.num("since_step_index")
+            assert reply.num("latest_step_index") == checkpoint && reply.child("page").num("total_count") == 17
+            assert rows.len() == checkpoint-after
+            for i in 0..rows.len() { assert rows[i].num("step_index") == after+i+1 }
+            read.number("since_step_index",reply.read<u64>("latest_step_index")?)
+        }
+        assert std.sys.Fs.read(s.path)? == saved
+        traced_steps(s,id,"a",17,1)?
+        let arrival = test_owner(s,.StreamAgentTrace,read)?
+        assert arrival.items("frames").len() == 1 && arrival.items("frames")[0].num("step_index") == 18
+    }
+}
+
+test "trace position syntax precedes a stale guard but comparing the head requires visibility" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(JAN_15.to_i64()*1000000000)
+        let s = transport_fixture("/agents/controls.db")?
+        let id = worker_execution(s)?
+        traced_steps(s,id,"a",0,1)?
+        let guard = field("expected_store_epoch_id","stale")
+        let saved = std.sys.Fs.read(s.path)?
+        for raw in [
+            r#"{"since_step_index":"1"}"#,r#"{"since_step_index":null}"#,r#"{"since_step_index":-1}"#,
+            r#"{"since_step_index":1,"page":{"offset":0}}"#,r#"{"since_step_index":0,"page":{"page_token":"1"}}"#,
+            r#"{"page":{"offset":0,"page_token":"1"}}"#,r#"{"page":{"page_token":"01"}}"#,
+            r#"{"page":{"page_token":"0"}}"#,r#"{"page":{"page_token":"12345"}}"#,r#"{"page":{"page_token":" 1"}}"#
+        ] {
+            let q = parse(raw)?
+            q.set("agent_execution_id",id)
+            q.put("consistency",guard)
+            assert (try test_owner(s,.StreamAgentTrace,q)) is .Err(e) && e.status == 400
+        }
+        let q = field("agent_execution_id",id)
+        q.put("consistency",guard)
+        for step in [1u64,2] {
+            q.number("since_step_index",step)
+            assert (try test_owner(s,.StreamAgentTrace,q)) is .Err(e) && e.status == 409
+        }
+        q.remove("consistency")
+        assert (try test_owner(s,.StreamAgentTrace,q)) is .Err(e) && e.status == 400
+        assert std.sys.Fs.read(s.path)? == saved
+        let update = parse(r#"{"work_item_id":"INC-1","visibility":"MSP_INTERNAL","expected_version":1}"#)?
+        let _ = test_owner(s,.UpdateWorkItem,update)?
+        assert (try order_actor(s,.Client,"reader",.StreamAgentTrace,q)) is .Err(e) && e.status == 404
+    }
+}
+
+test "a resumed trace reads only its ordered steps after interleaved arrivals and an interrupted page" {
+    provide { std.sys.Host } {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            std.sim.ClockCtrl.set_wall_base(JAN_15.to_i64()*1000000000)
+            let s = transport_fixture("/agents/read.db")?
+            let a = worker_execution(s)?
+            let b = test_owner(s,.CreateAgentExecution,field("work_item_id","INC-1"))?.child("execution").require("id")?
+            let read = field("agent_execution_id",a)
+            let empty = test_owner(s,.StreamAgentTrace,read)?
+            assert empty.items("frames").is_empty() && empty.num("latest_step_index") == 0
+            traced_steps(s,a,"a",0,12)?
+            traced_steps(s,b,"b",0,128)?
+            traced_steps(s,a,"a",12,21)?
+            traced_steps(s,b,"b",128,128)?
+            traced_steps(s,a,"a",33,2)?
+            let saved = std.sys.Fs.read(s.path)?
+            let first = test_owner(s,.StreamAgentTrace,read)?
+            let accepted = first.items("frames")
+            assert accepted.len() == 16 && first.num("latest_step_index") == 16 && first.child("page").num("total_count") == 35
+            assert accepted[0].text("summary") == "Contact [redacted]" && !std.json.encode(first).contains("@")
+            let token = first.child("page").require("next_page_token")?
+            assert token == "16"
+            read.put("page",field("page_token",token))
+            let second = test_owner(s,.StreamAgentTrace,read)?
+            assert second.items("frames").len() == 16 && second.child("page").text("next_page_token") == "32"
+            accepted.append_cloned(second.items("frames").slice(0,3))
+            assert accepted.len() == 19 && std.sys.Fs.read(s.path)? == saved
+            let before = trace_measurement(s,a,b,read)?
+            for i in 2..7 { traced_steps(s,b,"b",i*128,128)? }
+            let after = trace_measurement(s,a,b,read)?
+            assert before == 6028 && before == after
+            traced_steps(s,a,"a",35,1)?
+            let retry = test_owner(s,.StreamAgentTrace,read)?
+            assert retry.num("latest_step_index") == 32 && retry.child("page").num("total_count") == 36
+            assert retry.value("frames") == second.value("frames")
+            read.remove("page")
+            read.number("since_step_index",accepted[18].num("step_index"))
+            let resumed = test_owner(s,.StreamAgentTrace,read)?
+            assert resumed.child("page").text("next_page_token") == "35"
+            accepted.append_cloned(resumed.items("frames"))
+            read.remove("since_step_index")
+            read.put("page",field("page_token",resumed.child("page").require("next_page_token")?))
+            let end = test_owner(s,.StreamAgentTrace,read)?
+            assert !end.child("page").has("next_page_token") && end.items("frames").len() == 1
+            accepted.append_cloned(end.items("frames"))
+            read.remove("page")
+            read.number("since_step_index",36)
+            assert test_owner(s,.StreamAgentTrace,read)?.items("frames").is_empty()
+            traced_steps(s,a,"a",36,1)?
+            accepted.append_cloned(test_owner(s,.StreamAgentTrace,read)?.items("frames"))
+            assert accepted.len() == 37
+            let input = trace_chunk("a",0,37)
+            let total = 0u64
+            for i in 0..accepted.len() {
+                assert accepted[i].text("frame_id") == input[i].text("frame_id") && accepted[i].num("step_index") == i+1
+                assert accepted[i].text("agent_execution_id") == a && accepted[i].text("tenant_id") == "acme"
+                let detail = accepted[i].require("tokenized_detail_json")?
+                assert detail == input[i].text("tokenized_detail_json")
+                total += parse(detail)?.num("prompt_tokens")
+            }
+            assert total == 703
+            let bill = test_owner(s,.GenerateTenantUsageStatement,field("billing_period","2026-01"))?.child("statement")
+            assert bill.num("llm_prompt_tokens_total") == total + 896*897/2
+            let verified = inspect_store(s.path,s.secret,"")?
+            assert verified.trace_frames == 933 && verified.trace_indexes == 2
+        }
+    }
+}
+
+test "trace positions are bounded, unambiguous and never an access grant across tenants or visibility changes" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(JAN_15.to_i64()*1000000000)
+        let s = office_server()?
+        let id = worker_execution(s)?
+        traced_steps(s,id,"a",0,18)?
+        let read = field("agent_execution_id",id)
+        read.put("page",field("page_size",std.u64.MAX))
+        let first = order_actor(s,.Client,"reader",.StreamAgentTrace,read)?
+        let token = first.child("page").require("next_page_token")?
+        assert token == "16" && first.items("frames").len() == 16
+        let saved = std.sys.Fs.read(s.path)?
+        for raw in [
+            r#"{"page":{"page_token":"0"}}"#,r#"{"page":{"page_token":" 1"}}"#,r#"{"page":{"page_token":"02"}}"#,
+            r#"{"page":{"page_token":"19"}}"#,r#"{"page":{"page_token":16}}"#,r#"{"page":{"page_token":""}}"#,
+            r#"{"page":{"page_token":"18446744073709551615"}}"#,r#"{"page":{"page_token":"x"}}"#,
+            r#"{"page":{"offset":1,"page_token":"1"}}"#,r#"{"page":{"offset":19}}"#,r#"{"page":{"page_size":-1}}"#,
+            r#"{"since_step_index":1,"page":{"page_token":"1"}}"#,r#"{"since_step_index":0,"page":{"offset":1}}"#,
+            r#"{"since_step_index":"1"}"#,r#"{"since_step_index":19}"#
+        ] {
+            let invalid = parse(raw)?
+            invalid.set("agent_execution_id",id)
+            assert (try test_owner(s,.StreamAgentTrace,invalid)) is .Err(e) && e.status == 400
+        }
+        assert saved == std.sys.Fs.read(s.path)?
+        let page = field("page_size",1u64)
+        page.set("page_token",token)
+        read.put("page",page)
+        let next = order_actor(s,.Client,"reader",.StreamAgentTrace,read)?
+        assert next.items("frames").len() == 1 && next.items("frames")[0].num("step_index") == 17
+        assert next.child("page").text("next_page_token") == "17"
+        let west = Principal { tenant:"west",role:.Admin,actor:"reader" }
+        let work = parse(r#"{"kind":"TROUBLE_TICKET","title":"West queue"}"#)?
+        let _ = run_command(s.path,s.secret,west,.CreateWorkItem,work)?
+        let other = run_command(s.path,s.secret,west,.CreateAgentExecution,field("work_item_id","INC-1"))?.child("execution").require("id")?
+        let worker = Principal { tenant:"west",role:.Worker,actor:"runner" }
+        let frames = trace_chunk("a",0,18)
+        frames[16].set("summary","West only")
+        let _ = run_command(s.path,s.secret,worker,.AppendAgentTraceFrames,trace_append(other,frames))?
+        assert (try run_command(s.path,s.secret,west,.StreamAgentTrace,read)) is .Err(e) && e.status == 404
+        let foreign = read.clone()
+        foreign.set("agent_execution_id",other)
+        let separate = run_command(s.path,s.secret,west,.StreamAgentTrace,foreign)?
+        assert separate.items("frames")[0].text("summary") == "West only" && !std.json.encode(next).contains("West only")
+        assert (try test_owner(s,.StreamAgentTrace,foreign)) is .Err(e) && e.status == 404
+        foreign.set("tenant_id","acme")
+        assert (try run_command(s.path,s.secret,west,.StreamAgentTrace,foreign)) is .Err(e) && e.status == 403
+        let update = parse(r#"{"work_item_id":"INC-1","visibility":"MSP_INTERNAL","expected_version":1}"#)?
+        let _ = test_owner(s,.UpdateWorkItem,update)?
+        let hidden = std.sys.Fs.read(s.path)?
+        assert (try order_actor(s,.Client,"reader",.StreamAgentTrace,read)) is .Err(e) && e.status == 404
+        assert (try order_actor(s,.Requester,"reader",.StreamAgentTrace,read)) is .Err(e) && e.status == 403
+        assert test_owner(s,.StreamAgentTrace,read)?.value("frames") == next.value("frames")
+        assert std.sys.Fs.read(s.path)? == hidden
+    }
+}
