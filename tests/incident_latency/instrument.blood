@@ -1,0 +1,97 @@
+namespace openmsp
+
+@derive(Copy,std.Json)
+priv struct IncidentCost {
+    priv started: u64 = 0
+    priv finished: u64 = 0
+    priv commands: u64 = 0
+    priv command_ns: u64 = 0
+    priv cpu_start: u64 = 0
+    priv cpu_end: u64 = 0
+    priv heap_bytes: u64 = 0
+    priv sync_ns: u64 = 0
+}
+
+@derive(Copy)
+priv struct IncidentWindows {
+    priv started: u64 = 0
+    priv handle: i32 = -1
+    priv commands: u64 = 0
+    priv elapsed: u64 = 0
+    priv sync_ns: u64 = 0
+    priv valid: bool = true
+}
+
+priv layer IncidentStoreWindows(database: str,windows: std.sync.Shared<std.sync.Mutex<IncidentWindows>>): std.sys.Fs
+    needs { std.sys.Fs,std.sys.Clock } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == database {
+            let now = std.sys.Clock.now()
+            windows.with_mutex { w => if w.started == 0 { w.started = now } }
+        }
+        std.sys.Fs.stat(path)?
+    }
+    fn open(path: str,how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let file = std.sys.Fs.open(path,how)?
+        if path == database && how == .ReadWrite {
+            let raw = file.borrow().raw_fd()
+            windows.with_mutex { w =>
+                if w.handle != -1 || w.started == 0 { w.valid = false }
+                w.handle = raw
+            }
+        }
+        move file
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        std.sys.Fs.close(move fd)?
+        let now = std.sys.Clock.now()
+        windows.with_mutex { w =>
+            if w.handle == raw {
+                if now <= w.started { w.valid = false } else { w.elapsed += now-w.started }
+                w.commands += 1
+                w.handle = -1
+                w.started = 0
+            }
+        }
+    }
+    fn sync(fd: std.os.Fd,how: std.os.SyncMode) fails { std.sys.IoError } {
+        let start = std.sys.Clock.now()
+        std.sys.Fs.sync(fd,how)?
+        let end = std.sys.Clock.now()
+        windows.with_mutex { w => if end >= start { w.sync_ns += end-start } else { w.valid = false } }
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let start = std.sys.Clock.now()
+        std.sys.Fs.sync_dir_os(dir)?
+        let end = std.sys.Clock.now()
+        windows.with_mutex { w => if end >= start { w.sync_ns += end-start } else { w.valid = false } }
+    }
+    ..
+}
+
+priv fn incident_thread_cpu() -> u64 needs { std.sys.Fs } {
+    if !std.os.linux() { return 0 }
+    let raw = std.sys.Fs.read_text("/proc/thread-self/schedstat") ?? return 0
+    std.num.parse_u64(raw.split(" ")[0]) ?? 0
+}
+
+priv layer IncidentHandler(windows: std.sync.Shared<std.sync.Mutex<IncidentWindows>>): http.App
+    needs { http.App,std.sys.Clock,std.sys.Fs } {
+    fn handle(mut req: http.Request) -> http.Response {
+        windows.with_mutex { w => w = IncidentWindows {} }
+        let cpu = incident_thread_cpu()
+        let started = std.sys.Clock.now()
+        let bytes = std.perf.heap_bytes()
+        let response = http.App.handle(mut req)
+        let allocated = std.perf.heap_bytes()-bytes
+        let finished = std.sys.Clock.now()
+        let end_cpu = incident_thread_cpu()
+        let spans = windows.with_mutex { w => w }
+        if !spans.valid || spans.started != 0 || spans.handle != -1 || finished <= started { return move response }
+        let sample = IncidentCost { started,finished,commands:spans.commands,command_ns:spans.elapsed,
+            cpu_start:cpu,cpu_end:end_cpu,heap_bytes:allocated,sync_ns:spans.sync_ns }
+        response.with_header("X-Incident-Sample",std.json.encode(sample))
+    }
+    ..
+}

@@ -1,0 +1,185 @@
+namespace openmsp
+
+priv fn margin_renewal(t: Tx,evidence: MarginEvidence) -> Option<Doc> fails { Fault } {
+    let latest: Option<ServiceDecision> = .None
+    let count = 0u64
+    t.data.scan { kind,key,row =>
+        if kind != "service_decision" { return }
+        count += 1
+        if count > 10000 { fail conflict("Delivery margin supports 10000 service_decision rows per company.") }
+        if row.text("site_id") != evidence.scope.site || row.text("kind") != "RENEWAL" { return }
+        let decision = stored_decision(t,row)?
+        let scope = decision.scope
+        if scope.service_id != evidence.service || scope.currency != evidence.scope.currency { return }
+        if decision.id != key || decision.version != row.num("version") { fail conflict("Check the renewal revision.") }
+        if latest is .Some(prior) && (prior.opened_at > decision.opened_at ||
+            (prior.opened_at == decision.opened_at && prior.id >= decision.id)) { return }
+        for link in evidence.purchases {
+            if link.text("subscription_id") == scope.subscription_id { latest = .Some(decision.clone()) }
+        }
+    }?
+    let decision = latest ?? return .None
+    let renewal = decision_payload<SupplierRenewal>(decision.body)?
+    let feed = renewal.quote.feed ?? return .None
+    if !feed.permitted || feed.currency != evidence.scope.currency || feed.unit != decision.scope.unit { return .None }
+    let option = if renewal.plan is .Some(plan) { plan.option } else { RenewalOption.Keep }
+    let quantity = if renewal.plan is .Some(plan) { plan.quantity } else {
+        renewal_available(renewal,renewal.assessment_at_revision,option)? ?? return .None
+    }
+    let revenue = renewal_cost(decision.scope.monthly_unit_minor,renewal.quote.offer_quantity)?
+    let supplier = renewal_cost(feed.unit_minor,quantity)?
+    let estimate = field("basis","GROSS_SUPPLIER_MARGIN")
+    estimate.set("decision_id",decision.id)
+    estimate.number("decision_version",decision.version)
+    estimate.set("subscription_id",decision.scope.subscription_id)
+    estimate.put("option",option)
+    estimate.number("monthly_total_minor",revenue)
+    estimate.number("supplier_total_minor",supplier)
+    estimate.put("gross_supplier_margin_minor",minor_value(revenue)?-minor_value(supplier)?)
+    .Some(estimate)
+}
+
+priv fn margin_scope_fields(evidence: MarginEvidence) -> Doc fails { Fault } {
+    let report = evidence.bill.only("tenant_id site_id currency billing_period period_start period_end")
+    report.set("service_id",evidence.service)
+    report.set("bill_id",evidence.bill.require("id")?)
+    report.set("bill_digest",evidence.bill.require("digest")?)
+    report.put("purchases",evidence.purchases)
+    report
+}
+
+priv fn margin_reference(row: Doc) -> Doc {
+    row.only("id source_version supersedes basis_digest created_at")
+}
+
+priv fn margin_digest(row: Doc) -> str {
+    let content = row.clone()
+    for name in ["basis_digest","version","created_at","updated_at"] { content.remove(name) }
+    digest(content.ordered())
+}
+
+priv struct MarginBook {
+    priv history: Vec<Doc> = []
+    priv count: u64 = 0
+}
+
+priv fn margin_book(t: Tx,evidence: MarginEvidence) -> MarginBook fails { Fault } {
+    let book = MarginBook {}
+    t.data.scan { kind,key,row =>
+        if kind != "delivery_margin" { return }
+        book.count += 1
+        if book.count > 500 { fail conflict("Delivery margin supports 500 imports per company.") }
+        if row.text("id") != key || row.text("tenant_id") != t.tenant || row.num("version") != 1 ||
+            row.text("basis_digest") != margin_digest(row) { fail conflict("Check the saved margin evidence.") }
+        if row.text("service_id") != evidence.service || row.text("billing_period") != evidence.scope.period ||
+            row.text("currency") != evidence.scope.currency { return }
+        if row.text("site_id") != evidence.scope.site || row.text("bill_id") != evidence.bill.text("id") ||
+            row.text("bill_digest") != evidence.bill.text("digest") { fail conflict("Check the original margin statement.") }
+        book.history.push(row.clone())
+    }?
+    book.history.sort_by { a,b => a.num("source_version").cmp(b.num("source_version")) }
+    let previous = ""
+    for i in 0..book.history.len() {
+        let row = book.history[i]
+        if row.num("source_version") != i+1 || row.text("supersedes") != previous {
+            fail conflict("Check the margin revision history.")
+        }
+        previous = row.require("id")?
+    }
+    book
+}
+
+priv fn check_margin_sources(t: Tx,costs: MarginCosts,replacing: str) fails { Fault } {
+    let inactive = Set.new<str>()
+    let _ = inactive.insert(replacing.clone())
+    t.data.visit("delivery_margin") { row =>
+        if row.has("supersedes") { let _ = inactive.insert(row.require("supersedes")?) }
+    }?
+    t.data.visit("delivery_margin") { row =>
+        if inactive.contains(row.text("id")) { return }
+        for fact in row.read<Vec<Doc>>("facts")? {
+            if costs.sources.contains(std.text.lower(fact.require("source_reference")?)) ||
+                costs.sources.contains(std.text.lower(fact.text("receipt_reference"))) {
+                fail conflict("This source line already belongs to another active delivery month.")
+            }
+        }
+    }?
+}
+
+priv fn import_delivery_margin(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"service_id billing_period currency source_version supersedes facts")?
+    let evidence = margin_evidence(t,q)?
+    if !evidence.missing.is_empty() { fail conflict("Resolve the delivery purchase before importing costs.") }
+    let book = margin_book(t,evidence)?
+    if book.count >= 500 { fail conflict("Delivery margin supports 500 imports per company.") }
+    let version = q.read<u64>("source_version")?
+    let previous = optional_service_id(q,"supersedes")?
+    let n = book.history.len()
+    if version != n+1 || (n == 0 && !previous.is_empty()) || (n > 0 && book.history[n-1].text("id") != previous) {
+        fail conflict("Replace only the latest margin import with the next source version.")
+    }
+    let facts = q.read<Vec<Doc>>("facts")?
+    let costs = margin_costs(facts,evidence.scope.currency)?
+    check_margin_sources(t,costs,previous)?
+    let row = margin_scope_fields(evidence)?
+    row.set("id",t.id("delivery_margin"))
+    row.number("source_version",version)
+    if !previous.is_empty() { row.set("supersedes",previous) }
+    row.put("facts",facts)
+    if margin_renewal(t,evidence)? is .Some(estimate) { row.put("renewal_estimate",estimate) }
+    row.set("basis_digest",margin_digest(row))
+    let preview = row.clone()
+    calculate_margin(evidence,costs,mut preview)?
+    let saved = t.add("delivery_margin",row)
+    field("import",margin_reference(saved))
+}
+
+priv fn check_margin_retry(t: Tx,q: Doc,reply: Doc) fails { Fault } {
+    let evidence = margin_evidence(t,q)?
+    let saved = reply.read<Doc>("import")?
+    let book = margin_book(t,evidence)?
+    for row in book.history {
+        if margin_reference(row).ordered() == saved.ordered() &&
+            row.only("purchases").ordered() == field("purchases",evidence.purchases).ordered() { return }
+    }
+    fail conflict("Check the original margin import.")
+}
+
+priv fn delivery_margin_report(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"service_id billing_period currency import_id")?
+    let evidence = margin_evidence(t,q)?
+    let selected = optional_service_id(q,"import_id")?
+    let book = margin_book(t,evidence)?
+    let report = margin_scope_fields(evidence)?
+    let history: Vec<Doc> = []
+    let basis = Doc {}
+    for row in book.history {
+        history.push(margin_reference(row))
+        if selected.is_empty() || selected == row.text("id") { basis = row.clone() }
+    }
+    if !selected.is_empty() && basis.fields.is_empty() { fail missing("margin import") }
+    report.put("history",history)
+    let facts: Vec<Doc> = []
+    if !basis.fields.is_empty() {
+        if basis.only("purchases").ordered() != report.only("purchases").ordered() {
+            fail conflict("Reconcile the original delivery assignment.")
+        }
+        report.put("basis",margin_reference(basis))
+        report.merge(basis,"renewal_estimate")
+        facts = basis.read<Vec<Doc>>("facts")?
+    }
+    report.put("facts",facts)
+    calculate_margin(evidence,margin_costs(facts,evidence.scope.currency)?,mut report)?
+    report
+}
+
+priv fn read_delivery_margin(t: Tx,q: Doc) -> Doc fails { Fault } {
+    let report = delivery_margin_report(t,q)?
+    if t.op == .GetDeliveryMargin { return field("margin",report) }
+    let content = report.ordered()
+    let file = field("content",content)
+    file.set("content_type","application/json")
+    file.set("filename","margin-${report.text("bill_id")}-${report.text("service_id")}.json")
+    file.set("sha256",digest(content))
+    file
+}

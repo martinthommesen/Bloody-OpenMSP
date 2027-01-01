@@ -1,0 +1,138 @@
+namespace openmsp
+
+@derive(std.Json)
+priv struct IncidentRun {
+    priv seed: u64
+    priv foreground_plan: str
+    priv foreground_clients: u64
+    priv neighbor_clients: u64
+    priv target_ns: u64
+    priv timeout_ns: u64
+    priv neighboring: bool
+    priv period_ns: u64
+    priv duration_ns: u64
+    priv warmup: u64
+    priv rounds: u64
+    priv store_bytes_before: u64
+    priv store_bytes_after: u64
+    priv peak_rss_bytes: Option<u64>
+    priv listener_cpu_ns: Option<u64>
+    priv overlap: u64
+    priv peak_in_flight: u64
+    priv pending_at_end: u64
+    priv verified: bool
+    priv operations: Vec<IncidentSummary>
+}
+
+priv fn incident_report(trial: IncidentTrial,before: u64,after: u64) -> IncidentRun fails { Fault } {
+    let measured: Vec<IncidentSample> = []
+    let cutoff = trial.start+trial.period*INCIDENT_ROUNDS
+    let end = cutoff
+    let pending = 0u64
+    let earliest = std.u64.MAX
+    let latest = 0u64
+    let warmup = 0u64
+    let plan: Vec<str> = []
+    let distinct = Set.new<str>()
+    let verified = true
+    for sample in trial.samples {
+        let id = "${std.text.show(sample.kind)}/${sample.index}"
+        if !distinct.insert(id.clone()) { fail conflict("duplicate incident offer") }
+        if sample.due < trial.start {
+            if incident_outcome(sample) != .Completed { fail conflict("unverified incident warm-up") }
+            warmup += 1
+            continue
+        }
+        if sample.kind != .Neighbor { plan.push("$id/${sample.due-trial.start}") }
+        if !sample.expected || !incident_metered(sample) ||
+            (incident_write(sample.kind) && sample.entry_id.is_empty()) { verified = false }
+        end = std.num.max(end,sample.ended)
+        if sample.ended > cutoff || sample.ended == 0 { pending += 1 }
+        earliest = std.num.min(earliest,sample.cost.cpu_start)
+        latest = std.num.max(latest,sample.cost.cpu_end)
+        measured.push(sample.clone())
+    }
+    if warmup != 3*INCIDENT_WARMUP { fail conflict("wrong warm-up size") }
+    let overlap = 0u64
+    let peak = 0u64
+    for a in measured {
+        let alongside = false
+        let active = 0u64
+        for b in measured {
+            if b.sent <= a.sent && b.ended > a.sent { active += 1 }
+            if a.kind != .Neighbor && b.kind == .Neighbor && !b.entry_id.is_empty() &&
+                a.sent < b.ended && b.sent < a.ended { alongside = true }
+        }
+        peak = std.num.max(peak,active)
+        if alongside { overlap += 1 }
+    }
+    let duration_ns = end-trial.start
+    let operations: Vec<IncidentSummary> = []
+    for kind in IncidentRequest.values() {
+        if kind == .Neighbor && !trial.neighboring { continue }
+        let summary = incident_summary(measured,kind,duration_ns)?
+        let rounds = if kind == .Neighbor { INCIDENT_ROUNDS*INCIDENT_BURST } else { INCIDENT_ROUNDS }
+        if summary.totals.offered != rounds { fail conflict("wrong incident offer count") }
+        operations.push(summary)
+    }
+    let cpu: Option<u64> = if earliest != 0 && latest > earliest { .Some(latest-earliest) } else { .None }
+    IncidentRun { seed:INCIDENT_SEED,foreground_plan:digest(encode_parts(plan)),neighboring:trial.neighboring,
+        foreground_clients:INCIDENT_A_CLIENTS,neighbor_clients:if trial.neighboring { INCIDENT_B_CLIENTS } else { 0 },
+        target_ns:INCIDENT_TARGET_NS,timeout_ns:INCIDENT_TIMEOUT_NS,
+        period_ns:trial.period,duration_ns,warmup,rounds:INCIDENT_ROUNDS,
+        store_bytes_before:before,store_bytes_after:after,peak_rss_bytes:std.perf.peak_rss_bytes(),
+        listener_cpu_ns:cpu,overlap,peak_in_flight:peak,pending_at_end:pending,verified,operations }
+}
+
+priv fn incident_period() -> Option<u64> needs { std.sys.Env } fails { Fault } {
+    let raw = std.sys.Env.var_bytes("OPENMSP_TEST_INCIDENT_LATENCY_MS") ?? return .None
+    let setting = raw.to_str() ?? fail invalid("incident period must be UTF-8")
+    let ms = std.num.parse_u64(setting) ?? fail invalid("incident period must be in milliseconds")
+    if ms < 5 || ms > 500 { fail invalid("incident period outside 5 to 500 ms") }
+    .Some(ms*1000000)
+}
+
+test "incident measurements require an explicit bounded period" {
+    provide { std.sys.Env.Test } {
+        let name = "OPENMSP_TEST_INCIDENT_LATENCY_MS"
+        assert incident_period()?.is_none()
+        for raw in ["","0","4","501","unbounded"] {
+            std.sys.Env.Test.set(name,raw)
+            assert (try incident_period()).is_err()
+        }
+        std.sys.Env.Test.set(name,"5")
+        assert incident_period()? == .Some(5000000)
+        std.sys.Env.Test.set(name,"500")
+        assert incident_period()? == .Some(500000000)
+    }
+}
+
+@timeout(ms:600000)
+test "trial: measure matched incident pages and replies beside another company's updates" {
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let period = incident_period()? ?? return
+        if std.tasks.Tasks.width() < INCIDENT_A_CLIENTS+INCIDENT_B_CLIENTS+2 {
+            fail invalid("set BLOOD_THREADS=84 for the incident trial")
+        }
+        let baseline = ""
+        for neighboring in [false,true] {
+            let dir = std.r#test.TempDir.with_prefix("incident-latency")?
+            defer dir.close_quiet()
+            let server = incident_fixture(dir.join("workspace.db")?)?
+            let before = std.sys.Fs.stat(server.path)?.len
+            let trial = incident_trial(server,period,neighboring)?
+            incident_reconcile(server,mut trial)?
+            let run = incident_report(trial,before,std.sys.Fs.stat(server.path)?.len)?
+            std.sys.Stdio.eprintln("INCIDENT_RUN=${std.json.encode(run)}")
+            for sample in trial.samples {
+                if sample.due >= trial.start {
+                    std.sys.Stdio.eprintln("INCIDENT_SAMPLE=${std.json.encode(sample)}")
+                }
+            }
+            assert run.verified
+            if neighboring {
+                assert run.overlap > 0 && run.foreground_plan == baseline
+            } else { baseline = run.foreground_plan.clone() }
+        }
+    }
+}

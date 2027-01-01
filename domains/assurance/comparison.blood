@@ -1,0 +1,125 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum UnknownResponse { ReviewOnly, RequestCase, RequestCaseAndNotice }
+
+priv struct ResponseTrial {
+    priv site_id: str
+    priv service_id: str
+    priv profile: Doc
+    priv current: Doc
+    priv proposed: Doc
+    priv unknown: UnknownResponse
+}
+
+priv fn response_trials(t: Tx,selection: Vec<Doc>,proposal: Doc) -> Vec<ResponseTrial> fails { Fault } {
+    declared_members(proposal,"unknown_site create_cases publish_notices include_impairment require_subscription outage_priority impairment_priority duty")?
+    if proposal.fields.len() > 1 { fail invalid("compare one response rule at a time") }
+    let unknown = proposal.optional<UnknownResponse>("unknown_site")? ?? .ReviewOnly
+    let seen = Set.new<str>()
+    let trials: Vec<ResponseTrial> = []
+    for target in selection {
+        declared_members(target,"site_id service_id")?
+        let service = action_service(t,target)?
+        require_service_site(t,service)?
+        let id = service.require("id")?
+        if !seen.insert(id.clone()) { fail invalid("choose distinct deliveries") }
+        let current = planned_action_settings(t,id)
+        let proposed = current.clone()
+        if !proposal.fields.is_empty() && !proposal.has("unknown_site") {
+            if !current.flag("enabled") { fail conflict("choose deliveries with enabled action policies") }
+            let policy = current.read<Doc>("policy")?
+            for key in proposal.fields.keys_view() { policy.merge(proposal,key) }
+            let checked = field("policy",policy).read<ServiceActionPolicy>("policy")?
+            validate_action_policy(checked)?
+            proposed.put("policy",checked)
+        }
+        trials.push(ResponseTrial {
+            site_id:service.require("site_id")?,service_id:id,profile:planned_profile(t,id),current,proposed,unknown
+        })
+    }
+    trials
+}
+
+priv fn trial_policy(settings: Doc,unknown: UnknownResponse) -> Doc {
+    let version = settings.only("response_version handover_version policy")
+    version.number("version",settings.num("version"))
+    version.toggle("enabled",settings.flag("enabled"))
+    version.put("unknown_site",unknown)
+    version.set("revision",digest(version.ordered()))
+    version
+}
+
+priv fn trial_rates(q: Doc) -> Doc fails { Fault } {
+    let rates = q.read<Doc>("rates")?
+    declared_members(rates,"currency case_minor notice_minor approval_minor")?
+    let _ = billing_currency(rates)?
+    for key in ["case_minor","notice_minor","approval_minor"] {
+        if rates.has(key) { let _ = minor_value(rates.read<u64>(key)?)? }
+    }
+    rates
+}
+
+priv fn compare_service_action_policies(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"started_at ends_at interval_secs deliveries proposal rates expected_comparison")?
+    let start = q.read<u64>("started_at")?
+    let end = q.read<u64>("ends_at")?
+    let interval = q.read<u64>("interval_secs")?
+    let selection = q.read<Vec<Doc>>("deliveries")?
+    if start == 0 || end <= start || end-start > 604800 || interval == 0 || (end-start)%interval != 0 {
+        fail invalid("choose whole intervals in a positive window of at most seven days")
+    }
+    if end > t.now { fail conflict("wait for the comparison window to end") }
+    let count = (end-start)/interval
+    if selection.is_empty() || selection.len() > 8 || count*selection.len() > 64 {
+        fail invalid("choose 1 to 8 deliveries and at most 64 delivery assessments")
+    }
+    let expected = optional_service_id(q,"expected_comparison")?
+    let proposal = q.read<Doc>("proposal")?
+    let rates = trial_rates(q)?
+    let trials = response_trials(t,selection,proposal)?
+    let policies: Vec<Doc> = []
+    for trial in trials {
+        let policy = field("service_id",trial.service_id)
+        policy.set("site_id",trial.site_id)
+        policy.put("monitoring",trial.profile.only("version service_version enabled"))
+        policy.put("current",trial_policy(trial.current,.ReviewOnly))
+        policy.put("proposed",trial_policy(trial.proposed,trial.unknown))
+        policies.push(policy)
+    }
+    let assessments: Vec<Doc> = []
+    let differences: Vec<Doc> = []
+    let changed: Vec<str> = []
+    let bytes = 0u64
+    for index in 0..count {
+        let at = start+(index+1)*interval-1
+        let history = map_revisions(t,at)?
+        for trial in trials {
+            let (known,revised) = incident_views(t,trial.service_id,history)?
+            let assessment = compare_delivery_response(t,trial,known,revised,rates)?
+            bytes += assessment.ordered().len()
+            if bytes > 1048576 { fail conflict("narrow the comparison to fit one evidence report") }
+            if assessment.flag("changed") {
+                let difference = assessment.only("site_id service_id at status current proposed cost_change_minor")
+                for key in proposal.fields.keys_view() { difference.set("rule",key) }
+                differences.push(difference)
+                if !changed.contains(trial.service_id) { changed.push(trial.service_id.clone()) }
+            }
+            assessments.push(assessment)
+        }
+    }
+    let report = q.only("started_at ends_at interval_secs proposal")
+    report.set("tenant_id",t.tenant)
+    report.put("position",current_position(t))
+    report.put("rates",rates)
+    report.put("policies",policies)
+    report.put("assessments",assessments)
+    report.put("differences",differences)
+    report.put("changed_deliveries",changed)
+    report.toggle("activation_allowed",false)
+    let pin = site_decision_token(t,"service-action-comparison-v1",report)
+    if !expected.is_empty() && !std.crypto.ct_eq(pin,expected) { fail conflict("comparison changed; run both policies again") }
+    report.set("comparison_id",pin)
+    field("report",report)
+}
