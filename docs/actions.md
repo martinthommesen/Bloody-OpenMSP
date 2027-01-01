@@ -99,6 +99,16 @@ Submit 1–128 frames for a running execution. OpenMSP trims surrounding whitesp
 
 Trace timestamps submitted in RFC 3339 are stored as UTC instants at nanosecond precision. Reusing a frame ID with a different offset for the same instant is a replay. A different instant is a conflict. Use the original frame ID, phase, summary, redacted detail and step index when retrying. A replay with a saved request key requires the original request body. See [monthly token limits](usage.md#read-the-counters) for delays and adjustments.
 
+An execution retains up to 1,024 worker frames and 1 MiB of [encoded evidence](reference/automation.md#appendagenttraceframes), whichever fills first. Two additional system frames with 2,048 bytes in total remain available for [incident recovery](recovery.md). At the limit, an identical replay still works. A new observation cannot displace earlier evidence. Preserve any unsubmitted evidence separately under your handling policy.
+
+Open **Automation**, select the execution and use **Next steps** or **Previous steps**. The action list keeps its own position. With [StreamAgentTrace](reference/automation.md#streamagenttrace), save the last step you finished processing. For example, if there are 35 steps and you stop three steps into the second 16-step page, the head is 35 but your position is 19. Resume with this request:
+
+```json
+{"tenant_id":"acme","agent_execution_id":"<execution ID>","since_step_index":19}
+```
+
+You receive steps 20–35. If more have arrived, follow `page.next_page_token`. Otherwise check again from step 35 when ready. A reader who loses access must obtain it again; a saved link or token cannot restore visibility.
+
 ## Worker contract
 
 Workers receive an [outcome and execution identifiers](reference/automation.md#evaluateagentaction). Keep the returned action ID. After an uncertain response, use [GetAgentAction](reference/automation.md#getagentaction) as the original proposer or assigned worker. The current status and deadline can change between calls. Only a successful remote claim gives you a payload and lease.

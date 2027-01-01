@@ -1,0 +1,118 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct TraceWindowModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum WindowAppend { Exact, ExtraByte, ExtraFrame, Replay, Changed, Reserved, Recovery, Gap }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TraceWindow {
+    priv input: WindowAppend = .Exact
+    priv reopen: bool = false
+    priv resume: bool = false
+    priv hidden: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TraceWindowStep { Batch(WindowAppend), Reopen, Resume, Hide }
+
+impl verify.Named<TraceWindowStep> for TraceWindowModel {
+    fn action_name(_m: Self,a: TraceWindowStep) -> str { std.text.show(a) }
+}
+
+priv fn trace_window_holds(s: TraceWindow) -> bool fails { Fault } {
+    let t = billing_tx()
+    let _ = billable_ticket(mut t,3)?
+    let id = billing_execution(mut t,.Observe)?
+    t.who.role = .Worker
+    let first = trace_chunk("model",0,1)[0].clone()
+    let next = trace_chunk("model",1,1)[0].clone()
+    let _ = commit_test(mut t,.AppendAgentTraceFrames,trace_append(id,[first.clone()]))?
+    let full = t.clone()
+    let _ = commit_test(mut full,.AppendAgentTraceFrames,trace_append(id,[next.clone()]))?
+    let limits = TraceLimits { submitted:TraceSpend { frames:2,bytes:trace_bytes(full.data,id) } }
+    if s.input is .Replay | .Recovery { t = full }
+    if s.reopen { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let old = std.json.encode(t.data)
+    let phase = "RECOVERY_RESOLVED"
+    let batch: Vec<Doc> = [first.clone(),next.clone(),next.clone()]
+    match s.input {
+        .Exact | .Replay => {}
+        .ExtraByte => { next.set("summary","Reading model-2.!"); batch = [first,next] }
+        .ExtraFrame => { batch.push(trace_chunk("model",2,1)[0].clone()); limits.submitted.bytes = 4096 }
+        .Changed => { first.set("summary","Changed"); batch.push(first) }
+        .Reserved | .Recovery => {
+            let reserved = field("frame_id","openmsp.recovery/action/$phase")
+            reserved.set("phase",phase)
+            reserved.set("summary","Verified recovery")
+            batch = [reserved]
+        }
+        .Gap => { next.number("step_index",3); batch = [first,next] }
+    }
+    let origin: TraceOrigin = if s.input == .Recovery { .Recovery } else { .Submission }
+    let attempt = try trace(mut t,trace_append(id,batch),origin,limits)
+    let expected = match s.input { .Exact | .Replay => 2u64, .Recovery => 3, _ => 1 }
+    if expected == 1 {
+        let status = if s.input == .Reserved { 400u64 } else { 409 }
+        if !(attempt is .Err(e) && e.status == status) { return false }
+    } else if !(attempt is .Ok(reply) && reply.num("latest_step_index") == expected) { return false }
+    if !(s.input is .Exact | .Recovery) && std.json.encode(t.data) != old { return false }
+    let log = t.data.traces.get_view(id) ?? return false
+    if trace_count(log.balance) != expected || (expected > 1 && log.balance.submitted != limits.submitted) { return false }
+    verify_trace_indexes(t)?
+    t.who.role = .Admin
+    let statement = monthly_statement(mut t,"2026-01")?
+    if statement.num("llm_prompt_tokens_total") != (if expected == 1 { 1 } else { 3 }) { return false }
+    if s.hidden {
+        let edit = parse(r#"{"work_item_id":"INC-1","visibility":"MSP_INTERNAL","expected_version":1}"#)?
+        let _ = commit_test(mut t,.UpdateWorkItem,edit)?
+    }
+    let read = field("agent_execution_id",id)
+    let page = field("page_size",1u64)
+    if s.resume { page.set("page_token","1") }
+    read.put("page",page)
+    t.who.role = .Client
+    t.op = .StreamAgentTrace
+    let before = std.json.encode(t.data)
+    let result = try execute(mut t,read)
+    if before != std.json.encode(t.data) { return false }
+    if s.hidden { return result is .Err(e) && e.status == 404 }
+    let .Ok(reply) = result else { return false }
+    let index = if s.resume { 2u64 } else { 1 }
+    let rows = reply.items("frames")
+    if reply.num("latest_step_index") != expected || reply.child("page").num("total_count") != expected { return false }
+    if index > expected { return rows.is_empty() && !reply.child("page").has("next_page_token") }
+    let token = if index < expected { "$index" } else { "" }
+    rows.len() == 1 && rows[0].text("frame_id") == "model-$index" && reply.child("page").text("next_page_token") == token
+}
+
+impl verify.Model<TraceWindow,TraceWindowStep> for TraceWindowModel {
+    fn init(_m: Self,mut out: Vec<TraceWindow>) { out.push(TraceWindow {}) }
+    fn actions(_m: Self,_s: TraceWindow,mut out: Vec<TraceWindowStep>) {
+        for input in WindowAppend.values() { out.push(.Batch(input)) }
+        out.push(.Reopen)
+        out.push(.Resume)
+        out.push(.Hide)
+    }
+    fn step(_m: Self,s: TraceWindow,a: TraceWindowStep) -> Option<TraceWindow> {
+        let next = s
+        match a {
+            .Batch(input) => next.input = input
+            .Reopen => next.reopen = !s.reopen
+            .Resume => next.resume = !s.resume
+            .Hide => next.hidden = !s.hidden
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TraceWindow,mut errors: Vec<verify.FailureId>) {
+        if !(trace_window_holds(s) ?? false) { errors.push(verify.FailureId.invariant("TraceWindow",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a bounded mixed trace append is atomic and its next page checks current visibility" {
+    let spec = verify.spec<TraceWindowModel,TraceWindow,TraceWindowStep>(TraceWindowModel {})
+    let run = spec.try_explore(.{ name:"TraceWindow",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 64 && run.space.generated_edges() == 704
+}
