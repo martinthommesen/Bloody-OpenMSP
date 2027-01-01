@@ -4,6 +4,40 @@ Build an image that checks its own runtime without a compiler, database mount, c
 
 Use a trusted Linux x86-64-v3 host, a local Docker Engine with BuildKit, Buildx and delegated cgroup v2 controllers for CPU, memory and process limits, Bash, GNU coreutils and an unprivileged account. Access to a Docker socket grants control over that daemon. Use a dedicated builder. Keep the host, daemon and build context under your control throughout.
 
+## Check the engine before compiling
+
+From the trusted checkout root, set `DOCKER_SOCKET` to the authorized
+local daemon's absolute Unix socket path. Run this check before preparing
+an optimized release for the image trial.
+
+```bash
+set -euo pipefail
+docker_bin=$(type -P docker)
+socket=$(realpath -- "${DOCKER_SOCKET:?select a local Unix socket}")
+test -S "$socket"
+blood run .agents/skills/guide-setup/try_container.blood -- --check-engine "$docker_bin" "$socket"
+```
+
+This runs one local `docker info` query with an empty environment and
+no saved client configuration. It neither loads an image nor starts a
+container. Exit zero means Docker reports cgroup v2, a supported driver
+and CPU quota, CPU period, memory and PID controls. The full check below
+must still read the limits inside the selected image.
+
+Exit 2 means the arguments or host OS need attention. On exit 1, check
+the selected socket and the daemon's controller delegation. Hold the
+image trial until the check passes. A [native installation](native.md)
+can be evaluated separately.
+
+For Kubernetes, check the export path separately. If a previously
+approved disposable build is available, rehearse the [offline image
+checks](#run-the-checks) and [layout check](kubernetes.md#stage-the-exact-image)
+with its own pins before committing build time. Record an untested path
+as such. In [one local trial](installed-trial.md#identify-the-offline-image),
+Docker returned a configuration ID and exported uncompressed layers.
+Both prevented preload. Keep rejected artifacts intact and repeat the
+checks for each new build.
+
 ## Prepare the inputs
 
 1. Stage the release using the [native procedure](native.md#stage-on-the-build-host). Retain the approved binary digest and the separately recorded manifest digest. Keep the original staged directory unchanged.
