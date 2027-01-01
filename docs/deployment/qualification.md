@@ -2,6 +2,8 @@
 
 **Local evidence, not release approval.** The Linux amd64 [candidate](https://github.com/martinthommesen/Bloody-OpenMSP/commit/21c3c13f5bdbdba427e2b0f305ba3b4bd7aab4f1) passed the checks below. These are observations on that revision, not results for a future merge, compiler upgrade or signed release. All stores and data were disposable.
 
+See the [separate Linux repeat](installed-trial.md) for the later executable, changed dependency versions and current limits.
+
 ## What ran
 
 The build host was Ubuntu 24.04.5 LTS x86-64 with x86-64-v3 support. Blood 0.0.23 built `openmsp.main` and `openmsp.postgres.main` with `--release`. The build used the pinned compiler directly, `/usr/bin/clang` and private OpenSSL 3.5.10 and libpq 18.7 link directories. The development wrapper adds a forbidden `RUNPATH`; no stripping or staging exception was used. The staged executable also passed the two checks directly on 24.04 with these private runtime library paths. That was **not** an empty-environment system install.
