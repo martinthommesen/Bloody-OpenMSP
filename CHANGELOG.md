@@ -11,6 +11,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 ### Added
 
 - **Recovery verification.** Contributors can check alarms, acknowledgement retries and pending deliveries on disposable PostgreSQL 17.12→18.7 and 18.7→18.7. The runner identifies failed control stages without printing database output. The application keeps store format v25. ([#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550), [#643](https://github.com/martinthommesen/Bloody-OpenMSP/issues/643))
+- **PostgreSQL incident drill.** Operators can interrupt a commit response, restart a disposable database and recover the exact incident result without duplicating deliveries. The drill reports changed records as unrelated teams grow; the service still uses v25. ([#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550))
 - **Changelog.** Contributors can trace changes back to the first two commits. Pull requests now have a [changelog check](CONTRIBUTING.md#update-the-changelog).
 - **Offline questions.** Company administrators can [preview and limit a local simulation](docs/model-policy.md) by model version, article type and cumulative question count. It starts disabled. No live inference or external provider is enabled. ([#577](https://github.com/martinthommesen/Bloody-OpenMSP/issues/577))
 - **Restore drill.** Operators can rehearse reconciling a lost delivery acknowledgement, a later incident edit and a receipt-only change before restarting a worker. ([#625](https://github.com/martinthommesen/Bloody-OpenMSP/issues/625))
