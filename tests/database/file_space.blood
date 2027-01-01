@@ -1,0 +1,101 @@
+namespace openmsp
+
+priv fn sealed_partition_size(data: Partition) -> u64 fails { Fault } {
+    std.json.encode(encrypt(STORE_TEST_KEY,"acme",.Partition,data,[1u8;44])?).len()
+}
+
+test "each pending file reserves space for the encoded blob, its journal and confirmation on every seal" {
+    let t = trial_tx()
+    let work = file_work(mut t,"Storage pressure")?
+    let body = std.text.repeat("x",MAX_ATTACHMENT)
+    let intent = file_reservation(work,"first",MAX_ATTACHMENT)
+    intent.set("sha256_digest",digest(body))
+    let first = commit_test(mut t,.CreateAttachmentUploadUrl,intent)?
+    intent.set("idempotency_key","second")
+    let second = commit_test(mut t,.CreateAttachmentUploadUrl,intent)?
+    let initial = sealed_partition_size(t.data)?
+    let raw = std.enc.base64_encoded_len(MAX_ATTACHMENT,.Standard)
+    let step = 4096+std.json.encode(t.who.actor).len()
+    let reserve = std.enc.base64_encoded_len(raw+2*step,.Standard)
+    let limit = initial+2*reserve
+    check_partition_space(t.data,initial,limit)?
+    assert (try check_partition_space(t.data,initial+1,limit)) is .Err(e) && e.status == 409
+    assert (try check_partition_space(t.data,SEALED_PARTITION_LIMIT-2*reserve+1)) is .Err(e) && e.status == 409
+    for saved in [first,second] {
+        let put = projection_file_request(saved.require("presigned_put_url")?)?
+        put.set("data",std.enc.base64_str(body,.Standard))
+        let _ = commit_test(mut t,.PutAttachment,put)?
+        check_partition_space(t.data,sealed_partition_size(t.data)?,limit)?
+        let _ = commit_test(mut t,.ConfirmAttachmentUpload,saved.only("attachment_id"))?
+        check_partition_space(t.data,sealed_partition_size(t.data)?,limit)?
+    }
+    let confirmed = sealed_partition_size(t.data)?
+    assert confirmed > initial+2*raw && confirmed <= limit
+    check_partition_space(t.data,confirmed,confirmed)?
+    assert (try check_partition_space(t.data,confirmed,confirmed-1)) is .Err(e) && e.status == 409
+    let _ = inspect_partition(t)?
+}
+
+priv fn attempt_file_growth(path: str,data: Partition) needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    flush_segment_fixture(path,data) catch {
+        Fault { status,code,message } => fail Fault { status,code,message }
+        _ => fail conflict("unexpected database error")
+    }
+}
+
+@timeout(ms: 120000)
+test "a full company can fill all its reservations after an unrelated oversized writer rolls back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("file-space")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("files.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()
+        let body = std.text.repeat("a",MAX_ATTACHMENT)
+        let expected = digest(body)
+        let pending: Vec<Doc> = []
+        for group in 0..3 {
+            let work = file_work(mut t,"Files $group")?
+            for part in 0..8 {
+                let intent = file_reservation(work,"$group-$part",MAX_ATTACHMENT)
+                intent.set("sha256_digest",expected)
+                pending.push(commit_test(mut t,.CreateAttachmentUploadUrl,intent)?)
+            }
+        }
+        let full = AttachmentAmount { count:24,bytes:25165824 }
+        assert attachment_usage(t,"")?.tenant == full
+        flush_segment_fixture(s.path,t.data)?
+        let before = inspect_store(s.path,s.secret,"")?
+        {
+            // 14 MiB of unrelated data fits on its own. With both layers
+            // of base64 for the 24 promised bodies the seal would exceed 60 MiB.
+            let other = t.clone()
+            let _ = other.save("gauge","pressure",field("value",std.text.repeat("p",14*MAX_ATTACHMENT)))
+            let size = sealed_partition_size(other.data)?
+            assert size < SEALED_PARTITION_LIMIT
+            let failed = try attempt_file_growth(s.path,other.data)
+            assert failed is .Err(e) && e.status == 409 && e.message == "company storage limit exceeded"
+        }
+        assert inspect_store(s.path,s.secret,"")? == before
+        t.data = order_storage(s)?
+        assert !t.data.has("gauge","pressure") && attachment_usage(t,"")?.tenant == full
+        let encoded = std.enc.base64_str(body,.Standard)
+        for saved in pending {
+            let put = projection_file_request(saved.require("presigned_put_url")?)?
+            put.set("data",encoded)
+            t.op = .PutAttachment
+            let _ = execute(mut t,put)?
+            t.op = .ConfirmAttachmentUpload
+            let _ = execute(mut t,saved.only("attachment_id"))?
+        }
+        flush_segment_fixture(s.path,t.data)?
+        t.data = order_storage(s)?
+        assert t.data.lookups == rebuilt_lookups(t.data) && attachment_usage(t,"")?.tenant == full
+        for saved in pending {
+            let id = saved.require("attachment_id")?
+            assert t.data.get("attachment",id)?.text("upload_status") == "VERIFIED"
+            assert t.data.get("blob",id)?.text("data") == encoded
+        }
+        let _ = inspect_store(s.path,s.secret,"")?
+    }
+}
