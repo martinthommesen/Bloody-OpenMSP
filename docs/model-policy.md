@@ -1,7 +1,7 @@
 # Limit a company's offline knowledge questions
 
 Every company starts disabled. A company administrator or owner can choose
-an exact local model, its allowed article types and a lifetime question
+an exact local model, its allowed evidence types and a lifetime question
 ceiling. [Knowledge search](knowledge.md) works with assistance off.
 
 | Model and version | What runs | What can come back |
@@ -14,6 +14,30 @@ provider or falls back to a different model. There is no remote route. Any
 future remote integration requires separate approval and verified
 post-quantum transport with peer identity checks and refusal of downgrade.
 
+## Check every reader before opting in
+
+**Use one matching build for every reader, writer, worker and recovery tool
+before choosing a new model or evidence type.** Keep that build with its backups.
+The database label is still v25. Each build has its own list of models and
+evidence names. A reader that recognises every evidence name but lacks
+`local-passage` may report `model_unavailable` for an active passage policy.
+A reader that cannot decode an evidence name may reject even ordinary
+knowledge questions. Previewing is safe. Saving changes the company's
+persisted settings.
+
+On disposable copies, the earlier `b1a30c3f` binary could read an article-only
+policy and answer a question. With `["runbook","incident_recovery"]` enabled,
+both `GetLocalModelPolicy` and `AskLocalKnowledgeQuestion` returned 400
+`invalid settings` without changing the copy. Disabling stops questions but
+**retains** the selected types. It is not a downgrade or a migration.
+
+If a reader fails, stop mismatched processes and use the matching build to
+inspect the policy. With that build, an administrator can preview and approve a
+new article-only `local-quote` selection if appropriate. The earlier binary
+could then read the policy and answer on a **copy**. Old receipts, history and
+other records remain. Treat the entire store as tied to the matching build. Follow the [store recovery checks](store-recovery.md) on an
+isolated copy with the matching key and executable. Never reset the original.
+
 ## Review, activate and stop
 
 Use the [command interface](commands.md) with synthetic data on a fresh
@@ -25,9 +49,13 @@ history or command-line arguments.
 1. `GetLocalModelPolicy` returns the current policy version (initially `0`),
    enabled state, approved models, selected settings if any, used and
    remaining units. This and `PreviewLocalModelPolicy` are administrator reads.
-2. Preview a complete selection. Choose one or more distinct article kinds:
-   `runbook`, `faq`, `known_error`, `postmortem` or explicitly
-   `provider_shared_runbook`. The ceiling is a positive whole number of
+2. Preview a complete selection. Choose one or more distinct evidence types.
+   The article types are `runbook`, `faq`, `known_error`, `postmortem` or explicitly
+   `provider_shared_runbook`. Choose **only article types** for
+   `local-passage`. Separately, `incident_recovery` allows a
+   [cited incident draft](incident-drafts.md) on `local-quote` version `2` only.
+   It selects no articles. Article kinds alone never permit incident drafts.
+   The ceiling is a positive whole number of
    questions shared by all eligible readers at the company. One reader can
    spend the entire allowance. The preview shows what would be available **after** the change.
    It neither turns the policy on nor reserves capacity.
