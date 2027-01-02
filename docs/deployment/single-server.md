@@ -19,7 +19,11 @@ Use the reviewed [rehearsal](../../evidence/private-install/rehearse.py) from th
 set +x
 set -euo pipefail
 umask 077
-lab=$(mktemp -d "${volume:?select the lab volume}/openmsp.XXXXXXXX")
+: "${volume:?select the lab volume}"
+volume=${volume%/}
+[[ $volume == /* && -d $volume && $(realpath -e -- "$volume") == "$volume" ]] ||
+  { echo "Select the canonical absolute path to the private lab volume." >&2; exit 1; }
+lab=$(mktemp -d "$volume/openmsp.XXXXXXXX")
 printf 'Private lab: %s\n' "$lab"
 python3 -I -B evidence/private-install/rehearse.py "$lab" --attended \
   --old "$OLD" "$OLD_REV" "$OLD_SHA" "$OLD_PIN" \
