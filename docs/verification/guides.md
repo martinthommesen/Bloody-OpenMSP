@@ -16,6 +16,8 @@ Start at the [README](../../README.md) as the reader would. Pick a task, follow 
 
 **External proposal?** Stop before setup, opening an editor workspace, baseline checks or reruns. Follow [review, approval and isolation](../../CONTRIBUTING.md#review-external-changes-safely). A sponsored change is still external. With no suitable sandbox report **checks not run**. Without both recorded maintainer approval for the exact guide commands and inputs and adequate isolation, report **examples unverified**. Never extract a branch’s shell blocks and run them to check its documentation.
 
+**Outside contributor route?** Recheck the repository policy and follow the [controlled synthetic exercise](contributor-route.md#controlled-synthetic-exercise) from the README without posting a test issue or changing repository settings. Automated checks cover the documented links and wording only. An independent tester with no assumed collaborator rights must record dead ends, time to the first actionable step and how they would follow a decision; do not fabricate their participation.
+
 For a trusted revision:
 
 1. Record the commit, host and tool versions. Run [guide and contributor checks](../development.md#verify-a-guide) on **each** revision, then the [application checks](../development.md#build-and-test) for the affected behavior. Save the selected, executed, cached, failed, skipped and refused results separately. A proof covers only its [listed model](../verification.md#what-the-proofs-cover).
