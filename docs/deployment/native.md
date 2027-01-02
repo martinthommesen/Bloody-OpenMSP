@@ -68,6 +68,7 @@ A missing library or a filesystem mounted without execution permission can preve
 Stay in the verified release directory. Use only a new private directory on local storage with SQLite locking. This disposable example keeps a temporary key in the current shell. Closing the shell loses access to the copies. For any retained store arrange independent key custody before initialization. Keep tracing off.
 
 ```bash
+unset OPENMSP_SECRET_FILE
 lab=$(mktemp -d "$HOME/openmsp-check.XXXXXXXX")
 lab=$(realpath "$lab")
 mkdir "$lab/live" "$lab/backup" "$lab/restored"

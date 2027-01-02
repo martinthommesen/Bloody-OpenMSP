@@ -43,7 +43,7 @@ Choose **Retain access** to schedule the next review 1–365 days from the decis
 
 Revocation applies to the next authorization check, including downloads and retries. A command that already obtained a snapshot may finish. OpenMSP sends `Cache-Control: no-store` and checks conditional reads, but cannot erase an already rendered page, a browser's restored snapshot, downloaded files or saved copies. There is no push logout. Close stale views on the device.
 
-**Authorized owner:** if the provider or browser is unavailable, stop `serve` and keep the original database, matching executable and `OPENMSP_SECRET`. Unset `OPENMSP_FIXTURE_IDP`. Local `call` uses owner authority and does not need provider access. For an active company, inspect the current status and version:
+**Authorized owner:** if the provider or browser is unavailable, stop `serve` and keep the original database, matching executable and [original key source](runtime.md#select-the-store-key). Unset `OPENMSP_FIXTURE_IDP`. Local `call` uses owner authority and does not need provider access. For an active company, inspect the current status and version:
 
 ```sh
 ./openmsp call GetCompanySignIn '{"tenant_id":"acme"}'
