@@ -171,8 +171,8 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 - **Contributor workflows.** Documented review and security requirements, GitHub issue routing and project vocabulary. Added Blood tools and finite checks for contributor workflows. (2026-12-25: [#2](https://github.com/martinthommesen/Bloody-OpenMSP/pull/2), [#4](https://github.com/martinthommesen/Bloody-OpenMSP/pull/4), [#6](https://github.com/martinthommesen/Bloody-OpenMSP/pull/6), [#7](https://github.com/martinthommesen/Bloody-OpenMSP/pull/7))
 - **Tenant workflows.** Added versioned orders, topology and alarm correlation, scheduling, governed actions, synchronization and durable deliveries within the command transaction. (2026-12-25: [#1](https://github.com/martinthommesen/Bloody-OpenMSP/pull/1))
 - **First implementation.** The Blood CLI and authenticated API introduced tenant transactions, work item lifecycles, a journal and audit proofs. The next commit added subject privacy, scoped access, schema checks and example blueprints. (2026-12-25: [6cd00cba](https://github.com/martinthommesen/Bloody-OpenMSP/commit/6cd00cba102138e885ae7f0b8ebd8e12f47838c6), [e3f4e452](https://github.com/martinthommesen/Bloody-OpenMSP/commit/e3f4e45253583216e0f577bd49289a0dd95db081))
+- **Enterprise journeys.** Contributors can [check site edit recovery, navigation context, service order views and high-volume inventory](docs/verification/enterprise-journeys.md) across roles, contexts and lists, with automated checks separated from unmeasured human acceptance. ([#650](https://github.com/martinthommesen/Bloody-OpenMSP/issues/650))
 - **Linux key delivery.** Operators can supply the [store key](docs/runtime.md#select-the-store-key) through a private file and verify the same encrypted store after switching sources. Unset the inline key before selecting the file. [#649](https://github.com/martinthommesen/Bloody-OpenMSP/issues/649)
-
 - **Platform assessment.** Review the [repository-side assessment](docs/assessment.md) of main-branch outcomes, bounded evidence, open issues and the human and external checks that remain unverified. ([#640](https://github.com/martinthommesen/Bloody-OpenMSP/issues/640))
 
 ### Changed
@@ -351,6 +351,9 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 - **Command retries.** Authorized retries return one saved result for the same operation. (2026-12-25: [#14](https://github.com/martinthommesen/Bloody-OpenMSP/pull/14))
 - **Server startup.** The HTTP server can start with both object routes registered. (2026-12-25: [#3](https://github.com/martinthommesen/Bloody-OpenMSP/pull/3))
 - **Request limits.** The CLI, RPC, CloudEvents, SCIM, TM Forum and workspace reject duplicate fields, invalid Unicode and oversized structured input before building a full document. ([#586](https://github.com/martinthommesen/Bloody-OpenMSP/issues/586))
+- **Site edits.** Administrators and owners can correct an invalid or unavailable site time zone without losing the submitted name, address, departments, revision or target context, and the edit form accepts 256 checked departments with search headers. ([#650](https://github.com/martinthommesen/Bloody-OpenMSP/issues/650))
+- **On-call and asset navigation.** Operators can keep an on-call preview time or asset purchase source and reference filters through paging and appearance changes without copying private or unrelated query fields. ([#650](https://github.com/martinthommesen/Bloody-OpenMSP/issues/650))
+- **Service order controls.** Signed order and entitlement forms decode controls once, keep explicit blanks separate from omitted edits, and leave balances and the provider directory unchanged on stale resets or refused submissions. ([#650](https://github.com/martinthommesen/Bloody-OpenMSP/issues/650))
 
 ### Security
 
