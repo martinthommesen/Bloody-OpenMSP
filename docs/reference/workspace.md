@@ -36,7 +36,7 @@ Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
 Supply `tenant_id` and `queue_id` (`source/company/queue`). Read `queue.writer`, `version`, `checkpoint`, any pending `stage`, the `active` or `returned` transfer and `bindings`. Source history is read-only. Match `bindings[].source.files` to `attachment_ids` by position; use [ListAttachments](#listattachments) for authorized local files. Returned bindings are historical, not live file links. Pending bodies are never in the response.
 
-For an enrolled queue, `run` adds `site_id`, `site_version`, `site_current`, `source_ids`, the original cutover, `updates`, `source_position`, `confirmed`, `last_reconciled`, `lag`, `unresolved`, `local_edits`, any `conflict` and the last actor and boundary for each [parallel-run step](../incident-parallel.md). `active` is the last transfer to OpenMSP, not a claim that it still owns the queue. Read `writer` afresh.
+For an enrolled queue, `run` adds `site_id`, `site_version`, `site_current`, `source_ids`, the original cutover, `updates`, `source_position`, `confirmed`, `last_reconciled`, `lag`, `unresolved`, `local_edits`, any `conflict` and the last actor and boundary for each [parallel-run step](../incident-parallel.md). Pending updates that add files include `reserved` with the `work_item_id`, file `count` and `bytes` held for delivery. `active` is the last transfer to OpenMSP, not a claim that it still owns the queue. Read `writer` afresh.
 
 ## RollbackIncidentQueueImport
 
@@ -60,13 +60,13 @@ Start a [parallel run](../incident-parallel.md) or return an unchanged queue. Su
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-On the source side, supply the [parallel controls](#resumeincidentqueuesource), next one-based `position`, complete later export and its reviewed digest. Change exactly one incident by one revision. The encrypted offline peer keeps the export until delivery. A competing edit can return `progress.conflict` instead of advancing: stop and review. A repeated position with identical content returns `duplicate: true`.
+On the source side, supply the [parallel controls](#resumeincidentqueuesource), next one-based `position`, complete later export and its reviewed digest. Change exactly one incident by one revision. The encrypted offline peer keeps the export until delivery. New files reserve their work-item and company capacity until delivery; a position that would exceed either limit returns 409 without changing the queue, so freeze and transfer remain possible at the previous position. A competing edit can return `progress.conflict` instead of advancing: stop and review. A repeated position with identical content returns `duplicate: true`.
 
 ## DeliverIncidentQueueUpdate
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Use the [parallel controls](#resumeincidentqueuesource) with `position` and digest from `run.updates`. Only `confirmed + 1` can advance the read-only copy. A gap or wrong digest fails without advancing. Redelivery of an already applied position returns `duplicate: true` without reapplying it. A retry with the same key and body returns its original receipt.
+Use the [parallel controls](#resumeincidentqueuesource) with `position` and digest from `run.updates`. Only `confirmed + 1` can advance the read-only copy. A gap or wrong digest fails without advancing. Delivery consumes the pending position's reserved file capacity as it creates the local files. Redelivery of an already applied position returns `duplicate: true` without reapplying it. A retry with the same key and body returns its original receipt.
 
 ## ResolveIncidentQueueConflict
 
