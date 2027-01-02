@@ -105,7 +105,7 @@ check_mounted_restore() {
     printf '%s\n' "$key" > "$keys/database"
     fingerprint=$(printf '%s' "$db" | sha256sum | cut -d' ' -f1)
     mounted status | jq -e --arg path "$fingerprint" '.ready and .location_fingerprint == $path' >/dev/null
-    refuse_mounted_restore "$wrong" snapshot
+    refuse_mounted_restore "$wrong" 'does not match the expected snapshot'
     mounted verify-store --expect "$checkpoint" | jq -e --arg id "$checkpoint" '.snapshot_id == $id' >/dev/null
     mounted call GetWorkItem '{"tenant_id":"acme","id_or_display_key":"ORD-1"}' |
         jq -e '.work_item.display_key == "ORD-1" and .work_item.version == 2' >/dev/null
