@@ -46,4 +46,4 @@ Only the MSP holds the original database key. Assume the operator making the cha
 
 The maintainer will revisit after a second reader [reproduces the quotes](https://github.com/martinthommesen/Bloody-OpenMSP/issues/548) and operators [rehearse recovery](https://github.com/martinthommesen/Bloody-OpenMSP/issues/553), or sooner if custody, coverage or funding assumptions fail. Check whether renewals could cover the work and leave time for core fixes.
 
-Retain MSP authority in [partner assessments](https://github.com/martinthommesen/Bloody-OpenMSP/issues/549) and the [alternate maintainer drill](https://github.com/martinthommesen/Bloody-OpenMSP/issues/634). On-call and release cover remain unproven.
+Retain MSP authority in [partner certification options](../partner-certification.md) and the [alternate maintainer drill](https://github.com/martinthommesen/Bloody-OpenMSP/issues/634). On-call and release cover remain unproven.
