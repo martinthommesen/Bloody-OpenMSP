@@ -96,7 +96,7 @@ Using Tab and Enter, **Next actions** focused the action section, followed by th
 
 ### Independent walkthrough still required
 
-Give a new operator and a customer reviewer the dispute separately, without coaching. Ask: “Who must act next, by when, and what changes if the 20 minutes are excluded?” Record each person's role, device and assistive technology, time to identify the action and deadline, errors and whether they recognized the separate financial approval. Score against 60 of 43,200 minutes (99.8611%, £100 proposed) and 40 of 43,180 (99.9074%, no credit). No participant timings, comprehension results or screen-reader session have been recorded for this change.
+Give a new operator and a customer reviewer the dispute separately, without coaching. Ask: “Who must act next, by when, and what changes if the 20 minutes are excluded?” Record each person's role, device and assistive technology, time to identify the action and deadline, errors and whether they recognized the separate financial approval. Score against 60 of 43,200 minutes (99.8611%, £100 proposed) and 40 of 43,180 (99.9074%, no credit). The [later keyboard and Orca checks](enterprise-journeys.md#separate-machine-observations-from-participant-results) are automated. Participant timings, comprehension and observed screen-reader use remain unmeasured.
 
 ## Remaining gates
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set +x
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 unset OPENMSP_DB OPENMSP_SECRET OPENMSP_SECRET_FILE OPENMSP_KEYS
 [[ $# == 3 && $1 == /* && $2 =~ ^[0-9a-f]{64}$ && $3 == /* && $EUID != 0 ]] || {
@@ -140,6 +140,15 @@ refuse 400 ./openmsp verify-release --expect "sha256:$pin"
 refuse 400 ./openmsp verify-release --expect "$(printf '%064d' 0)"
 refuse 400 ./openmsp verify-release --expect "$pin" extra
 refuse 409 ./openmsp verify-release --expect "$wrong"
+refuse 400 env -i OPENMSP_DB="$db" ./openmsp status
+jq -e '.code == "invalid_argument" and .message == "Missing or unreadable OPENMSP_SECRET. Check for 64 lowercase hex digits. For an existing store, restore the original key and check status with the matching build. Use generate-key only for a new store."' "$lab/err" >/dev/null
+# Keep arbitrary bytes out of timeout and env arguments. Only the application reads the value.
+refuse 400 env -i OPENMSP_DB="$db" bash -c 'printf -v OPENMSP_SECRET "\377"; export OPENMSP_SECRET; exec ./openmsp status'
+jq -e '.code == "invalid_argument" and (.message | contains("lowercase hex"))' "$lab/err" >/dev/null
+refuse 409 ./openmsp verify-store --expect "$wrong"
+jq -e '.code == "aborted" and .message == "Store does not match the expected snapshot. Preserve every copy and the trusted checkpoint. Check the backup selection and reconcile later writes before resuming."' "$lab/err" >/dev/null
+app verify-store --expect "$checkpoint" | jq -e --arg id "$checkpoint" '.snapshot_id == $id' >/dev/null
+unchanged
 for damage in missing malformed oversized reordered notice guide metadata substituted symlink hardlink large detached extra; do
     cp -R "$release" "$lab/$damage"
     cd "$lab/$damage"

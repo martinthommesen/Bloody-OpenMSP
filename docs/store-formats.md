@@ -11,6 +11,12 @@ The [current build](../kernel/encryption.blood) reads and writes `openmsp/v25/ae
 
 The [greenfield policy](adr/0002-greenfield.md) permits breaking changes. OpenMSP rejects an incompatible format. Never edit the format label or replace an unreadable store at the same path.
 
+## When the format check fails
+
+If `status` or `verify-store` reports `409 aborted` with `unsupported store format`, stop writers. The selected file may belong to a different build or its contents may be damaged. Preserve the file and any sidecars together. Keep the original key separate. Do not run `init-store`.
+
+Confirm the original installation path, mount and build from independent records. Use the matching build and key to [verify a separate, consistent copy](store-recovery.md) against its recorded snapshot ID. Check the expected company, first incident and latest accepted revision before resuming. If verification fails or later writes are unaccounted for, keep both copies and investigate. A new store starts empty.
+
 ## Check an existing installation
 
 Current v25 partitions require the [work item file index](attachments.md#store-compatibility), trace heads and monthly token balances. The [indexed trace layout](architecture.md#execution-trace-records) also uses a distinct authenticated provider directory and a `trace_records` table. Earlier builds can report the same v25 label without these structures. The new and earlier directory readers reject one another's seals. Keep the matching executable and key with each existing store. Choose a new private path and key for this build; do not mix readers or copy individual tables.

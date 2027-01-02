@@ -1,0 +1,127 @@
+namespace openmsp
+
+priv struct OutageTrace {
+    priv site: str
+    priv service: str
+    priv at: u64
+    priv audience: DecisionAudience
+    priv resource: Option<ServiceRevision> = .None
+    priv updates: Vec<Doc> = []
+    priv checks: Vec<Doc> = []
+    priv cases: Vec<Doc> = []
+    priv periods: Vec<Doc> = []
+}
+
+priv fn outage_update(mut trace: OutageTrace,at: u64,kind: str,detail: Doc) fails { Fault } {
+    if trace.updates.len() >= 256 { fail conflict("Review this delivery's longer history in the source records.") }
+    let event = field("at",at)
+    event.set("kind",kind)
+    event.put("detail",detail)
+    trace.updates.push(move event)
+}
+
+priv fn outage_map_summary(view: Doc) -> Doc {
+    view.only("node_id at name code version status incomplete late gap")
+}
+
+priv fn outage_order(event: Doc) -> u64 {
+    let detail = event.child("detail")
+    if detail.has("impact_version") { return detail.num("impact_version") }
+    std.u64.MAX
+}
+
+priv fn outage_delivery(t: Tx,node: Doc,comparison: Doc,resource: Option<ServiceRevision> = .None) -> Doc fails { Fault } {
+    let site = node.require("site_id")?
+    let service = node.require("id")?
+    let incident = comparison.read<Doc>("revised")?
+    let audience = decision_audience(t,site)?
+    let trace = OutageTrace { site,service,at:incident.read<u64>("at")?,audience,resource:resource.clone() }
+    let row = node.only("site_id")
+    row.set("service_id",trace.service)
+    row.set("site_name",require_site(t,trace.site,.View)?.require("name")?)
+    for phase in ["known","revised","current"] { row.put(phase,outage_map_summary(comparison.read<Doc>(phase)?)) }
+    if !incident.has("gap") {
+        outage_response(t,mut trace)?
+        if decision_visible(audience,.Period) { outage_periods(t,mut trace)? }
+    }
+    trace.updates.sort_by { a,b =>
+        if a.num("at") != b.num("at") { a.num("at").cmp(b.num("at")) }
+        else { outage_order(a).cmp(outage_order(b)) }
+    }
+    row.put("updates",trace.updates)
+    row.put("cases",trace.cases)
+    row.put("periods",trace.periods)
+    if audience.provider { row.put("checks",trace.checks) }
+    row
+}
+
+priv fn exposed_deliveries(t: Tx,root: str,history: MapRevisions) -> Vec<Doc> fails { Fault } {
+    let parents = Map.new<str,Vec<str>>()
+    for table in ["service_resource","service_delivery"] {
+        t.data.visit(table) { current =>
+            let id = current.require("id")?
+            let (row,gap) = incident_definition(t,id,history)?
+            if !gap.is_empty() { return }
+            for group in service_record(row)?.requirements {
+                for member in group.members {
+                    let ids = parents.get(member) ?? []
+                    ids.push(id.clone())
+                    parents.insert(member.clone(),move ids)
+                }
+            }
+        }?
+    }
+    let deliveries: Vec<Doc> = []
+    let seen = Set.new<str>()
+    let _ = seen.insert(root.clone())
+    let pending: Vec<str> = [root.clone()]
+    while !pending.is_empty() {
+        let id = pending.pop() ?? break
+        let targets = parents.get(id) ?? continue
+        for parent in targets {
+            if !seen.insert(parent.clone()) { continue }
+            let row = service_node(t,parent)?
+            require_service_site(t,row)?
+            if row.text("kind") == "SERVICE" {
+                if deliveries.len() >= 32 { fail conflict("More than 32 exposed deliveries. Select a delivery instead.") }
+                deliveries.push(row)
+            }
+            pending.push(parent.clone())
+        }
+    }
+    deliveries.sort_by { a,b => a.text("id").cmp(b.text("id")) }
+    deliveries
+}
+
+priv fn outage_timeline(t: Tx,q: Doc) -> Doc fails { Fault } {
+    let site = service_id_field(q,"site_id")?
+    let id = service_id_field(q,"node_id")?
+    let root = service_node(t,id) ?? fail denied()
+    let resource = root.text("kind") == "RESOURCE"
+    if resource && !t.who.role.support_actor() { fail denied() }
+    let comparison = reconstruct_service_map(t,q)?
+    let at = q.read<u64>("at")?
+    let report = field("site_id",site)
+    report.put("incident",outage_map_summary(comparison.child("revised")))
+    report.toggle("resource",resource)
+    let rows: Vec<Doc> = []
+    if !resource {
+        rows.push(outage_delivery(t,root,comparison)?)
+    } else if !comparison.child("revised").has("gap") {
+        let revision = ServiceRevision { id:id.clone(),version:comparison.child("revised").read<u64>("version")? }
+        let history = map_revisions(t,at)?
+        let live = map_revisions(t,t.now)?
+        for delivery in exposed_deliveries(t,id,history)? {
+            let key = delivery.require("id")?
+            let (known,revised) = incident_views(t,key,history)?
+            let views = field("known",known.view)
+            views.put("revised",revised)
+            if at == t.now { views.put("current",known.view) }
+            else { views.put("current",incident_snapshot(t,key,live,t.now)?.view) }
+            rows.push(outage_delivery(t,delivery,views,.Some(revision.clone()))?)
+        }
+    }
+    report.put("deliveries",rows)
+    if report.ordered().len() > 1048576 { fail conflict("Select a narrower outage timeline.") }
+    field("timeline",report)
+}

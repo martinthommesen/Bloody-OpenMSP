@@ -1,0 +1,128 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DraftSignal { Missing, Available, Unavailable }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DraftChange { Unchanged, Withdrawal, ClockCorrection, ReorderedWithdrawal, SourceAge, Expired, NewReport, TicketEdit, Hidden, Demoted, Stopped }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct IncidentDraftCase {
+    priv note: DraftSignal = .Missing
+    priv observation: DraftSignal = .Missing
+    priv change: DraftChange = .Unchanged
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum DraftVariation { Private(DraftSignal), Public(DraftSignal), Review(DraftChange) }
+
+priv fn fixture_recovery_signal(mut t: Tx,signal: DraftSignal,visibility: str) -> str fails { Fault } {
+    if signal == .Missing { return "" }
+    let result = if signal == .Available { "available" } else { "unavailable" }
+    let entry = recovery_entry("Recovery check v1: $result",visibility)
+    commit_test(mut t,.AppendTimelineEntry,entry)?.child("entry").require("id")?
+}
+
+priv fn check_incident_draft(s: IncidentDraftCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let _ = enable_fixture(mut t,incident_draft_selection())?
+    let work = commit_test(mut t,.CreateWorkItem,draft_ticket_input())?.child("work_item")
+    let note = fixture_recovery_signal(mut t,s.note,"MSP_INTERNAL")?
+    let observation = fixture_recovery_signal(mut t,s.observation,"PUBLIC_REQUESTER")?
+    t.now += 300
+    let seq = t.seq()
+    let draft = commit_test(mut t,.DraftIncidentReply,draft_request())?
+    let brief = draft.child("staff_brief")
+    let findings = brief.child("findings")
+    let customer = draft.child("customer_draft")
+    let count = (if note.is_empty() { 0u64 } else { 1u64 }) + (if observation.is_empty() { 0u64 } else { 1u64 })
+    let expected = if count == 2 && s.note != s.observation { "conflict" } else if count == 0 { "missing" } else { "unverified" }
+    if brief.text("assessment") != expected || findings.items("observations").len() != count ||
+        findings.child("work").text("id") != work.text("id") || !customer.text("body_md").ends_with("Is the problem still affecting you?") ||
+        customer.ordered().contains("available") || customer.ordered().contains("recovery") ||
+        (!note.is_empty() && (!findings.ordered().contains(note) || customer.ordered().contains(note))) ||
+        (!observation.is_empty() && (!findings.ordered().contains(observation) || !customer.ordered().contains(observation))) ||
+        t.seq() != seq+1 || local_units_used(t) != 1 || t.get("work_item",work.require("id")?)?.ordered() != work.ordered() ||
+        !t.all("delivery").is_empty() || !refused_command(mut t,.DraftIncidentReply,draft_request("INC-1","extra"),409) { return false }
+    let review = draft_review(draft)
+    let status = 409u64
+    match s.change {
+        .Unchanged => status = 0
+        .Withdrawal | .ClockCorrection | .ReorderedWithdrawal => {
+            if s.change == .ClockCorrection { t.now += 60 }
+            if observation.is_empty() { status = 0 }
+            else {
+                let withdrawal = recovery_entry("Withdraw recovery check: $observation")
+                let entry = commit_test(mut t,.AppendTimelineEntry,withdrawal)?.child("entry")
+                if s.change == .ReorderedWithdrawal {
+                    read_withdrawal_first(mut t,observation,entry.require("id")?)?
+                }
+            }
+            if s.change == .ClockCorrection { t.now -= 60 }
+        }
+        .SourceAge => {
+            t.now += 600
+            if count == 0 { status = 0 }
+        }
+        .Expired => t.now += 900
+        .NewReport => { let _ = fixture_recovery_signal(mut t,.Available,"PUBLIC_REQUESTER")? }
+        .TicketEdit | .Hidden => {
+            let edit = field("work_item_id","INC-1")
+            edit.number("expected_version",1)
+            if s.change == .Hidden {
+                edit.set("visibility","MSP_INTERNAL")
+                status = 403
+            } else { edit.set("title","Revised title") }
+            let _ = commit_test(mut t,.UpdateWorkItem,edit)?
+        }
+        .Demoted => {
+            t.who.role = .Client
+            status = 403
+        }
+        .Stopped => { let _ = commit_test(mut t,.SetLocalModelPolicy,disable_fixture())? }
+    }
+    if status != 0 { return refused_command(mut t,.ReviewIncidentReply,review,status) }
+    let before = std.json.encode(t.data)
+    let checked = commit_test(mut t,.ReviewIncidentReply,review)?
+    checked.child("customer_draft").ordered() == customer.ordered() && !checked.has("staff_brief") &&
+        std.json.encode(t.data) == before && local_units_used(t) == 1
+}
+
+@derive(Copy)
+priv struct IncidentDraftModel {}
+
+impl verify.Named<DraftVariation> for IncidentDraftModel {
+    fn action_name(_m: Self,a: DraftVariation) -> str { std.text.show(a) }
+}
+
+impl verify.Model<IncidentDraftCase,DraftVariation> for IncidentDraftModel {
+    fn init(_m: Self,mut out: Vec<IncidentDraftCase>) { out.push(IncidentDraftCase {}) }
+    fn actions(_m: Self,_s: IncidentDraftCase,mut out: Vec<DraftVariation>) {
+        for signal in DraftSignal.values() {
+            out.push(.Private(signal))
+            out.push(.Public(signal))
+        }
+        for change in DraftChange.values() { out.push(.Review(change)) }
+    }
+    fn step(_m: Self,s: IncidentDraftCase,a: DraftVariation) -> Option<IncidentDraftCase> {
+        let next = s
+        match a {
+            .Private(signal) => next.note = signal
+            .Public(signal) => next.observation = signal
+            .Review(change) => next.change = change
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: IncidentDraftCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_incident_draft(s) ?? false) {
+            errors.push(verify.FailureId.invariant("incident draft review",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: review only an authorized unchanged incident draft with all public and private reports still current" {
+    let spec = verify.spec<IncidentDraftModel,IncidentDraftCase,DraftVariation>(IncidentDraftModel {})
+    let run = spec.try_explore(.{ name:"incident draft review",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 99 && run.space.generated_edges() == 1683
+}
