@@ -88,4 +88,4 @@ Use the [mutual TLS guide](docs/transport.md) to provision a gateway and client.
 
 See the [service integration guide](docs/protocols.md) for SCIM 2.0 provisioning, CloudEvents alarm ingestion and TM Forum API projections.
 
-[Check the four connections](docs/interoperability.md) before planning a trial. Trace a synthetic carrier outage through Chrome to one simulated desk update and see which real installations remain untested.
+[Check the four connections](docs/interoperability.md) before planning a trial. Trace a synthetic carrier outage through Chrome to one simulated desk update, then check the reproducible compatibility record that keeps end-to-end support open until real installations pass.
