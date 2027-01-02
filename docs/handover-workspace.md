@@ -2,6 +2,8 @@
 
 Open **Handover** and choose a site. The same page opens from the site overview. Each link stays in the selected company. The server checks the signed-in account and its current site rights on every read, decision and retry.
 
+For the [first site](first-site.md), open **Sites → Setup** to check the installation, the selected delivery’s repair duty and who should act next.
+
 ## Who can act
 
 | Person | Rights and controls |

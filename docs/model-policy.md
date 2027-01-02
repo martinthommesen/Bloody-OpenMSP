@@ -20,6 +20,12 @@ One complete [workflow proposal](service-workflows.md#describe-a-company-workflo
 uses one unit. Review, save, discard and manual entry spend no additional
 units. Discarding a proposal leaves the charge in place.
 
+For service recurrence, choose `service_recurrence` on `local-quote` version `2`.
+This separate permission selects no articles.
+One [service forecast](preventive-analysis.md) uses one unit.
+Its prediction and human reviews stay in a staff record. Reading and reviewing
+the forecast spend no additional units.
+
 ## Check every reader before opting in
 
 **Use one matching build for every reader, writer, worker and recovery tool
@@ -63,6 +69,8 @@ history or command-line arguments.
    It selects no articles. Article kinds alone never permit incident drafts.
    For workflow proposals alone, choose only `workflow_request`
    on `local-quote` version `1` or `2`.
+   For service recurrence alone, choose only `service_recurrence`
+   on `local-quote` version `2`.
    The ceiling is a positive whole number of units shared by all eligible
    users in the company. One user can
    spend the entire allowance. The preview shows what would be available **after** the change.

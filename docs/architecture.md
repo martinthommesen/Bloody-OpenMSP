@@ -49,6 +49,8 @@ A failed local transaction can discard provisional writes, but cannot undo a req
 
 [Secondary indexes](../kernel/lookups.blood) narrow a search to candidate records. Each read still depends on the current caller’s visibility. A [selection](../kernel/selection.blood) belongs to one snapshot. A later request can see different data and a different order.
 
+The [provider contracts and work index exercise](infrastructure.md) distinguish disposable search data from authenticated records that must be restored together.
+
 ## Storage protection
 
 [Encryption](../kernel/encryption.blood) seals current state, retry pages and completed journal segments before SQLite receives them. It covers receipts, attachments, private rows and profiles. AES-256-GCM authenticates format, tenant and purpose and binds each object to its subject, slot or offset. Reads authenticate before decoding; derived keys are wiped on ordinary exits.
