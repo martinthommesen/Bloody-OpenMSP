@@ -63,7 +63,7 @@ ticket='{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Lost access","idemp
 ./openmsp call VerifyAuditChain '{"tenant_id":"acme"}'
 ```
 
-Both calls return `INC-1`. The second call replays the first receipt. Check for one ticket in `work_items` and `chain_intact` set to `true`. Local `call` has owner authority. Keep the random 32-byte key separate from the database. Losing it makes encrypted content unreadable. Choose a fresh path for an [unsupported store format](docs/architecture.md#storage-protection) and [verify any backup](docs/store-recovery.md) before using it.
+Both calls return `INC-1`. The second call replays the first receipt. Check for one ticket in `work_items` and `chain_intact` set to `true`. Local `call` has owner authority. Keep the random 32-byte key separate from the database. Losing it makes encrypted content unreadable. If the [store format is unsupported](docs/store-formats.md#when-the-format-check-fails), preserve the original and [verify a copy](docs/store-recovery.md) with its matching build and key. Use an unused path for a new installation.
 
 To open the ticket in your browser, stop the demo and keep this shell open. Generate a separate sign-in key for the Acme administrator. Have `TOKEN` ready to enter before starting the server. Keep it out of URLs, logs and screenshots.
 
