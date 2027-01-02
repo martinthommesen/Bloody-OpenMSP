@@ -46,6 +46,15 @@ isolated copy with the matching key and executable. Never reset the original.
 
 ## Review, activate and stop
 
+Company administrators can use **Directory → Local model** in the
+[workspace](administration.md#local-model-policy). The page shows the current
+policy revision, engine, evidence scope and remaining units. **Preview
+settings** shows the effect before a separate confirmation enables the
+policy; **Ask a knowledge question** shows the cited answer or the unavailable
+code and message without charging; **Disable local model policy** stops new
+questions and keeps usage. The workspace binds a preview to the signed-in
+administrator and current policy revision.
+
 Use the [command interface](commands.md) with synthetic data on a fresh
 [private store](../README.md#try-a-private-local-database). The local CLI runs
 as owner. For company administrators use authenticated RPC with the same
@@ -152,11 +161,20 @@ memory, external model service or production accuracy claim is involved.
 
 ## Verify the local options
 
-Run the [native scenarios](../tests/model_policy/) and [finite model](../tests/state/model_policy.blood) from the checkout root.
+Run the [workspace exercise](../tests/administration/model_policy.blood), [native scenarios](../tests/model_policy/) and [finite model](../tests/state/model_policy.blood) from the checkout root.
 
 ```sh
-blood test tests/model_policy tests/state/model_policy.blood --engine native
+blood test tests/administration/model_policy.blood tests/model_policy tests/state/model_policy.blood --engine native
 ```
+
+The `local-quote` scenarios and the workspace simulation selection exercise a
+**deterministic offline simulation**. They check scope, accounting, refusals,
+retries, disablement and concurrent writers; they make no inference-quality
+claim. The `local-passage` scenarios and workspace passage selection exercise
+the **local extractive ranker**: a frozen linear classifier whose weights the
+training test rebuilds from a synthetic corpus. It returns one exact cited
+excerpt or refuses. No generative model, remote provider or network call ran,
+and no production accuracy is claimed.
 
 For each engine two independent writers start together on a one-unit ceiling
 in an encrypted v25 store. Require one answer and one
@@ -164,6 +182,10 @@ in an encrypted v25 store. Require one answer and one
 Require the original usage ID and no second answer. After disabling, both old and fresh keys must report
 `policy_disabled` and the snapshot must stay unchanged. After a reviewed
 increase, two simultaneous copies of one request must share a single charge.
-The finite model checks 160 states and 1,920 generated edges. It excludes the
-scheduler and database locks. These synthetic checks exercise isolation and
-accounting. They cannot estimate correctness on customer questions.
+The workspace exercise additionally requires administrator-only access,
+preview before activation, unchanged state on invalid or tampered confirmation,
+the cited answer, an unavailable over-budget result and disablement in the
+browser flow. The finite model checks 160 states and 1,920 generated edges. It
+excludes the scheduler and database locks. These synthetic checks exercise
+isolation and accounting. They cannot estimate correctness on customer
+questions.
