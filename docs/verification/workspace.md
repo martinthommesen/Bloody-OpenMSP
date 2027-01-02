@@ -36,6 +36,8 @@ The finite proof does not cover the HTTP parser, provider code lookup, physical 
 
 ## Send files and browse records
 
+[Field visit exercise](../field-visits.md#reconnect-exercise) · [Command tests](../../tests/field_visits.blood) · [Device and workspace checks](../../tests/workspace/field_visits.blood). The [FieldVisits model](../../tests/state/field_visits.blood) requires exhaustive `Proved`, 40 states and 480 generated edges: sync or decision, first call or retry, with either no change or one of replacement, relocation, site edit, reassignment, audience change, expired shift, wrong role, other tenant or changed input. The real command boundary must refuse every changed case with identical company and directory state. Success requires one upload, no extra decisions and unchanged state on replay. This model does not prove browser behavior, encryption, parallel writers, arbitrary combined faults or a real customer's consent.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Attachment principals](../../tests/state/attachment_principal.blood) | 216 states and 3,240 transitions cover six principals, three audiences, pending and verified uploads, expiry and work access. [Command scenarios](../../tests/attachments_principal.blood) exercise grants, confirmation, removal and the workspace. [Response checks](../../tests/attachment_projection.blood) cover saved replies and public metadata. | Concurrent writers, external object stores and capacity limits |

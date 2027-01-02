@@ -1,0 +1,196 @@
+namespace openmsp
+
+priv const VISIT_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQmHAAAAJEAXEA+26AAAAAAElFTkSuQmCC"
+
+priv struct FieldTrip {
+    priv work: str
+    priv asset: Doc
+    priv spare: Doc
+    priv shift: Doc
+    priv grant: str
+}
+
+priv fn field_reviewer(actor: str = "erin") -> Principal {
+    Principal { tenant:"acme",role:.Client,actor:actor.clone() }
+}
+
+priv fn dispatch_visit(asset: Doc,work: str,shift: str,version: u64) -> Doc fails { Fault } {
+    let q = asset_selector(asset)?
+    q.number("asset_version",asset.num("version"))
+    q.set("assignment_id",shift)
+    q.set("work_item_id",work)
+    q.number("expected_work_version",1)
+    q.number("expected_site_version",1)
+    q.number("expected_version",version)
+    q
+}
+
+priv fn field_trip(mut t: Tx) -> FieldTrip fails { Fault } {
+    let site = site_fixture(mut t,"","dock")?
+    let pair = stock_pair(mut t,site)?
+    let asset = working_fixture(mut t,pair[0])?
+    let terms = assignment_terms(t.now)
+    let shift = assign_operator(mut t,terms)?
+    let grant = ""
+    for name in ["rowan","erin"] {
+        let input = site_permission(t,name,"site_id",site,["VIEW","SIGN_OFF"])
+        input.set("subject_role","client")
+        grant = scoped_call(mut t,"GrantSiteAccess",input)?.child("grant").require("id")?
+    }
+    let job = parse(r#"{"kind":"TROUBLE_TICKET","title":"Adjust line card","visibility":"TENANT_INTERNAL","assignee_pseudonym_id":"rowan"}"#)?
+    let work = scoped_call(mut t,"CreateWorkItem",job)?.child("work_item").require("id")?
+    let _ = scoped_call(mut t,"AssignFieldVisit",dispatch_visit(asset,work,shift.require("id")?,0)?)?
+    FieldTrip { work,asset,spare:pair[1].clone(),shift,grant }
+}
+
+priv fn visit_selection(work: str) -> Doc {
+    let selection = field("work_item_id",work)
+    selection.set("tenant_id","acme")
+    selection
+}
+
+priv fn field_review_input(mut t: Tx,work: str,upload: bool) -> Doc fails { Fault } {
+    t.who = if upload { assigned_responder() } else { field_reviewer() }
+    let q = visit_selection(work)
+    let review = commit_test(mut t,.GetFieldVisit,q)?
+    q.number("expected_version",review.read<u64>("version")?)
+    q.set("review_token",review.require("review_token")?)
+    if upload {
+        q.number("capture_until",review.read<u64>("capture_until")?)
+        q.set("identifier",review.child("unit").require("identifier")?)
+        q.set("summary","Reseated the card and checked link lights.")
+        q.set("filename","card.png")
+        q.set("content_type","image/png")
+        q.set("data",VISIT_PNG)
+    } else { q.set("decision","ACCEPT") }
+    q.set("idempotency_key","field-${review.num("version")}")
+    q
+}
+
+test "a replacement takes neither the old photo nor the vote and exact retries have one effect" {
+    let t = trial_tx()
+    let trip = field_trip(mut t)?
+    let first = field_review_input(mut t,trip.work,true)?
+    t.who = agreement_owner()
+    let swap = scoped_call(mut t,"SwapAssets",swap_fixture(trip.asset,trip.spare)?)?
+    let replacement = swap.read<Doc>("new_asset")?
+    t.who = assigned_responder()
+    assert refused_command(mut t,.SyncFieldVisit,first,409)
+    assert t.all("attachment").is_empty() && t.all("blob").is_empty() && t.all("field_decision").is_empty()
+    t.who = agreement_owner()
+    let next = dispatch_visit(replacement,trip.work,trip.shift.require("id")?,1)?
+    let _ = scoped_call(mut t,"AssignFieldVisit",next)?
+    let current = field_review_input(mut t,trip.work,true)?
+    assert current.text("identifier") == "B-13"
+    assert refused_command(mut t,.SyncFieldVisit,first,409)
+    let wrong = current.clone()
+    wrong.set("identifier",first.text("identifier"))
+    assert refused_command(mut t,.SyncFieldVisit,wrong,400)
+    let saved = commit_test(mut t,.SyncFieldVisit,current)?
+    assert saved.num("version") == 3 && !saved.has("data")
+    let before = std.json.encode(t.data)
+    assert commit_test(mut t,.SyncFieldVisit,current)?.ordered() == saved.ordered()
+    assert before == std.json.encode(t.data)
+    let changed = current.clone()
+    changed.set("summary","Other work")
+    assert refused_command(mut t,.SyncFieldVisit,changed,409)
+    changed.set("idempotency_key","different")
+    assert refused_command(mut t,.SyncFieldVisit,changed,409)
+    t.who = field_reviewer("rowan")
+    assert refused_command(mut t,.GetFieldVisit,visit_selection(trip.work),403)
+    let vote = field_review_input(mut t,trip.work,false)?
+    let stale = vote.clone()
+    stale.number("expected_version",2)
+    assert refused_command(mut t,.DecideFieldVisit,stale,409)
+    let accepted = commit_test(mut t,.DecideFieldVisit,vote)?
+    assert accepted.num("reviewed_version") == 3 && accepted.text("attachment_id") == saved.text("attachment_id")
+    let final_state = std.json.encode(t.data)
+    assert commit_test(mut t,.DecideFieldVisit,vote)?.ordered() == accepted.ordered()
+    t.who = assigned_responder()
+    assert commit_test(mut t,.SyncFieldVisit,current)?.ordered() == saved.ordered()
+    assert final_state == std.json.encode(t.data) && t.all("attachment").len() == 1 && t.all("blob").len() == 1
+    assert t.all("field_decision").len() == 1 && t.all("field_decision")[0].text("asset_id") == replacement.text("id")
+    t.who = agreement_owner()
+    let _ = site_revoke(mut t,trip.grant)?
+    t.who = field_reviewer()
+    assert refused_command(mut t,.DecideFieldVisit,vote,403)
+}
+
+test "a later dispatch withdraws access to earlier review forms and never inherits sign-off" {
+    let t = trial_tx()
+    let trip = field_trip(mut t)?
+    let sync = field_review_input(mut t,trip.work,true)?
+    let _ = commit_test(mut t,.SyncFieldVisit,sync)?
+    let vote = field_review_input(mut t,trip.work,false)?
+    let earlier = t.clone()
+    let _ = commit_test(mut t,.DecideFieldVisit,vote)?
+    for state in [earlier,t] {
+        let trial = state.clone()
+        trial.who = agreement_owner()
+        let swap = scoped_call(mut trial,"SwapAssets",swap_fixture(trip.asset,trip.spare)?)?
+        let revision = trial.get("field_visit",trip.work)?.num("version")
+        let replace = dispatch_visit(swap.child("new_asset"),trip.work,trip.shift.require("id")?,revision)?
+        let _ = scoped_call(mut trial,"AssignFieldVisit",replace)?
+        trial.who = field_reviewer()
+        assert refused_command(mut trial,.DecideFieldVisit,vote,403)
+        trial.who = assigned_responder()
+        let clean = commit_test(mut trial,.GetFieldVisit,visit_selection(trip.work))?
+        assert !clean.has("attachment_id") && !clean.has("decision") && !clean.has("summary")
+        assert refused_command(mut trial,.SyncFieldVisit,sync,409)
+    }
+}
+
+test "expired shift, deleted photo and changed visibility stop fresh work and receipt retries" {
+    let t = trial_tx()
+    let trip = field_trip(mut t)?
+    let sync = field_review_input(mut t,trip.work,true)?
+    let expired = t.clone()
+    expired.now += 900
+    assert refused_command(mut expired,.SyncFieldVisit,sync,409)
+    expired.now += 2700
+    assert refused_command(mut expired,.SyncFieldVisit,sync,403)
+    let saved = commit_test(mut t,.SyncFieldVisit,sync)?
+    let vote = field_review_input(mut t,trip.work,false)?
+    let hidden = t.clone()
+    hidden.who = agreement_owner()
+    let edit = field("work_item_id",trip.work)
+    edit.set("visibility","MSP_INTERNAL")
+    edit.number("expected_version",1)
+    let _ = scoped_call(mut hidden,"UpdateWorkItem",edit)?
+    hidden.who = field_reviewer()
+    assert refused_command(mut hidden,.DecideFieldVisit,vote,404)
+    hidden.who = assigned_responder()
+    assert refused_command(mut hidden,.SyncFieldVisit,sync,409)
+    t.who = assigned_responder()
+    let remove = saved.only("attachment_id")
+    remove.set("tenant_id","acme")
+    let _ = scoped_call(mut t,"DeleteAttachment",remove)?
+    assert refused_command(mut t,.SyncFieldVisit,sync,404)
+    t.who = field_reviewer()
+    assert refused_command(mut t,.DecideFieldVisit,vote,404)
+}
+
+test "a replacement support grant cannot renew a captured visit even at the same deadline" {
+    let t = trial_tx()
+    let trip = field_trip(mut t)?
+    elevation_case_tenant(mut t,.SelfServiceTicketVerified)
+    t.who = assigned_responder()
+    let request = support_request(mut t)?
+    let _ = commit_test(mut t,.RequestJitElevation,request)?
+    let stale = field_review_input(mut t,trip.work,true)?
+    assert stale.num("capture_until") == t.now+300
+    let revoke = own_support_access(mut t)?.only("withdrawal_token")
+    revoke.set("tenant_id","acme")
+    let _ = scoped_call(mut t,"RevokeJitElevation",revoke)?
+    assert refused_command(mut t,.SyncFieldVisit,stale,403)
+    request.set("idempotency_key","new-support")
+    let _ = commit_test(mut t,.RequestJitElevation,request)?
+    let current = field_review_input(mut t,trip.work,true)?
+    assert current.num("capture_until") == stale.num("capture_until")
+    assert refused_command(mut t,.SyncFieldVisit,stale,409)
+    let _ = commit_test(mut t,.SyncFieldVisit,current)?
+    let vote = field_review_input(mut t,trip.work,false)?
+    vote.set("decision","DECLINE")
+    let result = commit_test(mut t,.DecideFieldVisit,vote)?
+    assert result.text("decision") == "DECLINE" && result.num("reviewed_version") == 2
+}
