@@ -2,6 +2,8 @@
 
 Open an active incident and choose **Investigate incident**. This is a local read. It creates no execution, sends no text to an external service and gives no permission to dispatch a change. Reload to read current evidence. Use [the service view](service-map.md) to trace a failing input and [action review](actions.md) for any proposed intervention.
 
+This investigation works even with assistance disabled. For public tickets, an operations responder can separately request a [cited offline draft](incident-drafts.md) by command when the company has enabled it. Drafting consumes one simulation unit; it never posts a reply.
+
 ## Follow the evidence
 
 - On a service case, start with the current delivery. Open the service to inspect its requirements, possible causes and shared dependencies. A monitored case also shows the impact recorded by the last assessment. The two can disagree while recovery is being verified. A customer follow-up remains independent even if it refers to that case. Check the report with the customer.
