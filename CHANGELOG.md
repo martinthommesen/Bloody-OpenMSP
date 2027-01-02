@@ -10,6 +10,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Added
 
+- **MSP qualification map.** Contributors can trace the carrier-outage trial, six decisions and 34 delivery tickets against merged evidence, simulations and pending human steps in [docs/msp-qualification.md](docs/msp-qualification.md). ([#543](https://github.com/martinthommesen/Bloody-OpenMSP/issues/543))
 - **One-queue trial.** Service leads can [prepare paired synthetic exercises](docs/verification/queue-trial.md) and compare correct cases per staff hour, missed impacts and interventions for each provider. The offline scorecard withholds rates on a safety stop. ([#544](https://github.com/martinthommesen/Bloody-OpenMSP/issues/544), [#624](https://github.com/martinthommesen/Bloody-OpenMSP/issues/624))
 - **Recovery verification.** Contributors can check alarms, acknowledgement retries and pending deliveries on disposable PostgreSQL 17.12→18.7 and 18.7→18.7. The runner identifies failed control stages without printing database output. The application keeps store format v25. ([#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550), [#643](https://github.com/martinthommesen/Bloody-OpenMSP/issues/643))
 - **PostgreSQL incident drill.** Operators can interrupt a commit response, restart a disposable database and recover the exact incident result without duplicating deliveries. The drill reports changed records as unrelated teams grow; the service still uses v25. ([#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550))
