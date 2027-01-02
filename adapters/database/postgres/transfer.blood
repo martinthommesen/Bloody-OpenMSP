@@ -37,12 +37,23 @@ priv fn transfer_binding(secret: str) -> Purpose {
     record_binding(record_location(secret,"_provider",RecordKey { family:"transfer",id:"source" }),0)
 }
 
-priv fn read_transfer(mut db: openmsp.postgres.Session,secret: str)
+priv fn seal_transfer(secret: str,header: TransferHeader) -> str needs { std.sys.Random } fails { Fault } {
+    let random = std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable")
+    sealed_parameter(encrypt(secret,"_provider",transfer_binding(secret),header,random)?)?
+}
+
+priv fn read_transfer(mut db: openmsp.postgres.Session,secret: str,business: bool = false)
     -> Option<TransferHeader> needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
-    let rows = openmsp.postgres.query(mut db,c"SELECT sealed FROM work.source_snapshot WHERE singleton",[],1,1)?
+    let rows = if business {
+        openmsp.postgres.query(mut db,
+            c"SELECT sealed,business_identity,transfer_digest FROM work.source_snapshot WHERE singleton",[],3,1)?
+    } else { openmsp.postgres.query(mut db,c"SELECT sealed FROM work.source_snapshot WHERE singleton",[],1,1)? }
     if rows.is_empty() { return .None }
     let box = std.json.decode<Envelope>(rows[0][0]) ?? fail conflict("invalid transfer header")
-    .Some(decrypt<TransferHeader>(secret,"_provider",transfer_binding(secret),box)?)
+    let header = decrypt<TransferHeader>(secret,"_provider",transfer_binding(secret),box)?
+    if business { check_business_transfer(secret,header,rows[0][0],rows[0][1],rows[0][2])? }
+    else if header.schema == BUSINESS_SCHEMA { fail conflict("missing business identity") }
+    .Some(move header)
 }
 
 // The target has one immutable source. A failed transaction leaves no
@@ -52,16 +63,22 @@ priv fn begin_transfer(mut db: openmsp.postgres.Session,secret: str,report: Stor
     -> TransferPlan needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
     let schema = record_layout(profile)
     let expected = TransferHeader { schema,source:report.clone(),owners:owners.clone() }
-    let plan = transfer_plan(expected,read_transfer(mut db,secret)?)
+    let plan = transfer_plan(expected,read_transfer(mut db,secret,profile == .Business)?)
     match plan {
         .Refuse => fail conflict("database already contains another source snapshot")
         .Reconcile => return plan
         .Install => {
-            let random = std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable")
-            let box = encrypt(secret,"_provider",transfer_binding(secret),expected,random)?
+            let sealed = seal_transfer(secret,expected)?
+            if profile == .Business {
+                let identity = seal_business_identity(secret,expected,sealed)?
+                insert_business_source(mut db,sealed,identity)?
+                let stored = read_transfer(mut db,secret,true)? ?? fail conflict("missing business transfer")
+                if stored != expected { fail conflict("business transfer changed during import") }
+                return plan
+            }
             let rows = openmsp.postgres.query(mut db,
                 c"INSERT INTO work.source_snapshot (sealed) VALUES ($1) RETURNING singleton::text",
-                [sealed_parameter(box)?],1,1)?
+                [sealed],1,1)?
             if rows.len() != 1 || rows[0][0] != "true" { fail conflict("missing transfer header") }
         }
     }
