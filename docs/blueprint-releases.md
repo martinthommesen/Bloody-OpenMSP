@@ -2,9 +2,9 @@
 
 A [blueprint](../GLOSSARY.md) defines a catalog offering or process. Identify a revision by its owner, key and version pair, such as 1.2. A source lock names the team or repository controlling every revision of that owner's key. The lock has its own version number.
 
-Review a structured JSON file, compare it with the current catalog and publish exactly the reviewed change. OpenMSP never fetches a repository or executes the file.
+Review a structured JSON file, compare it with the current catalog and publish exactly the reviewed change. [Check company overrides, protect in-flight orders and rehearse withdrawal](blueprint-upgrades.md) before changing an existing service. OpenMSP never fetches a repository or executes the file.
 
-This workflow uses five owner-only directory commands. The [local CLI](../README.md#try-a-private-local-database), authenticated loopback RPC and [post-quantum gateway](transport.md) all use the same command handlers. Use `./openmsp methods --json` to discover the deployed access and retry policies.
+This workflow uses six owner-only directory commands, including [offline service workflow simulation](service-workflows.md). The [local CLI](../README.md#try-a-private-local-database), authenticated loopback RPC and [post-quantum gateway](transport.md) all use the same command handlers. Use `./openmsp methods --json` to discover the deployed access and retry policies.
 
 ## Try a release
 
@@ -54,12 +54,13 @@ The result should show an inactive source at version two. The lock version conti
 | Command | Input | Outcome |
 | --- | --- | --- |
 | `ValidateBlueprintManifest` | `manifest` and optionally `source_ref` | Normalized `manifest` and `manifest_sha256` without a write |
+| `SimulateBlueprintWorkflow` | `manifest`, `expected_manifest_sha256`, `scenario`, `example` | Ordered steps and outcome without a write or dispatch |
 | `PlanBlueprintRelease` | `manifest`, `source_ref` | Read-only comparison, decision and `plan_digest` |
 | `PublishBlueprintRelease` | The plan input plus `expected_plan_digest` | The accepted revision and current source, committed together |
 | `ExportBlueprintManifest` | `key`, optional `owner_tenant_id`, `major_version` and `minor_version` | Normalized manifest, digest and current source for that owner and key |
 | `ReleaseBlueprintSource` | `expected_source` copied from a recent export or plan | Clears ownership if the active source still matches |
 
-An omitted `owner_tenant_id` identifies a provider offering. Set it to a tenant slug for a private offering. These five commands take that selector inside the manifest, export lookup or source record. They reject a separate `tenant_id` selector. Export defaults to major 1 and the highest minor within it, including draft or deprecated revisions. Supply both version numbers for an exact lookup. An unmanaged export can contain schema constraints that you must change before validating the file for a managed release.
+An omitted `owner_tenant_id` identifies a provider offering. Set it to a tenant slug for a private offering. These commands take that selector inside the manifest, export lookup or source record. They reject a separate `tenant_id` selector. Export defaults to major 1 and the highest minor within it, including draft or deprecated revisions. Supply both version numbers for an exact lookup. An unmanaged export can contain schema constraints that you must change before validating the file for a managed release.
 
 A plan compares with the highest stored minor under the requested major. `current_blueprint_id` identifies that entry when present. `target_blueprint_id` identifies the requested revision. Inspect `changes` for the previous and proposed values at each JSON Pointer path. If the requested revision already exists below a newer minor, `target_changes` also compares with the exact revision you would modify. Objects compare by sorted member names and arrays compare as ordered units.
 
@@ -72,6 +73,8 @@ A plan compares with the highest stored minor under the requested major. `curren
 | `UNCHANGED` | Return the existing revision. If the target is older than the current minor, `in_sync` can still be false. |
 | `SOURCE_CONFLICT` | Another source owns the key. Resolve ownership before proceeding. |
 | `IMMUTABLE` | Choose a new version for the changed contract. |
+| `SAVE_DRAFT_FIRST` | Save this exact workflow as a draft before requesting publication. |
+| `INDEPENDENT_REVIEW` | Another owner must review and publish the saved workflow. |
 
 The manifest digest uses SHA-256 over [ordered Blood JSON](../kernel/record_json.blood) after applying defaults. It preserves exact numeric spellings, including numbers larger than the floating-point integer range. If a tool changes a number token after review, plan again. The opaque plan digest also covers the source label, lock version, action and every revision of the same owner and key, including other major versions. The publishing transaction validates the manifest again and recomputes this digest before saving anything.
 
@@ -87,6 +90,7 @@ Use the [namespace](../catalog/k8s.namespace.provision.json), [temporary role](.
 - Use the supported [schema constraints](catalog.md#restrict-tenant-inputs). A release schema can contain up to 128 named scalar fields and 64 KiB of ordered JSON. It accepts `title` and `description` annotations and up to 64 distinct choices per field. The release validator rejects unsupported constraints and checks that each choice satisfies its field. This is a subset of JSON Schema.
 - Each of up to 32 form sections needs a nonempty `title` and `fields` list. An optional `description` appears under the heading. Each declared field can appear at most once across all sections. The workspace adds ungrouped and tenant-defined controls after the sections. It escapes the labels as text.
 - Supply a [registered workflow](../domains/orders/types.blood) for an orderable catalog service. A workflow name alone cannot authorize a connector. Provider and tenant requirements still apply.
+- An optional [versioned `workflow_graph`](service-workflows.md) describes a `RUNBOOK_WORKFLOW` with autonomy disabled, not an orderable service. Its plan binds the reviewing actor too. A graph cannot be added to or removed from an existing edition.
 
 Rules use the [bounded catalog expression language](catalog.md#decide-priority-and-team). Validation checks both branches even when a condition is constant. Evaluation short-circuits. An omitted rule makes no decision.
 
@@ -105,4 +109,4 @@ Work rules can read `kind`, `priority`, `severity`, `environment`, `from_state`,
 blood test tests/blueprints tests/state/blueprints tests/catalog.blood tests/catalog_revision.blood tests/state/access.blood tests/operations.blood --engine native
 ```
 
-The [blueprint models](../tests/state/blueprints/) and command tests cover manifest validation, release planning, source ownership, rule agreement, reader visibility, grouped workspace forms and publication paths. All five operations use the existing [command boundary](commands.md). Each finite model requires an exhaustive `Proved` result; the models do not prove every possible expression, every interleaving of concurrent database writers or correctness of a remote fulfillment service. See the [verification index](verification/orders.md) and the [role matrix](catalog.md#choose-a-catalog-view).
+The [blueprint models](../tests/state/blueprints/) and command tests cover manifest validation, release planning, source ownership, rule agreement, reader visibility, grouped workspace forms and publication paths. All six operations use the existing [command boundary](commands.md). Each finite model requires an exhaustive `Proved` result; the models do not prove every possible expression, every interleaving of concurrent database writers or correctness of a remote fulfillment service. See the [verification index](verification/orders.md) and the [role matrix](catalog.md#choose-a-catalog-view).

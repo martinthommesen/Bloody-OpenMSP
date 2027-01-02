@@ -2,6 +2,8 @@
 
 An order requests one or more changes. Each line has its own [catalog offering](catalog.md), inputs and dependencies. OpenMSP admits at most one provider submission for each line and direction. A human checks uncertain effects before work can continue. Remote providers must keep their own durable operation records.
 
+New catalog releases leave accepted orders pinned. An owner can [review and move compatible unstarted additions](blueprint-upgrades.md#move-unstarted-work) without reopening completed steps.
+
 Use [site orders](site-orders.md) for a purchase that needs an explicit location, reviewed prices and a subscription. The same worker handles those orders. Staff can select **Cancel order** on the protected work page. The server checks the purchase and work revisions. Site-specific work stays out of company-wide order callbacks and service links.
 
 ## Run an order without an external account

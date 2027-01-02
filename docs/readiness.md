@@ -8,7 +8,7 @@ Use the [handover workspace](handover-workspace.md) to complete these steps in t
 
 ## Prepare the handover
 
-1. Create a [team](reference/organization.md#upsertteam) and add the people who will respond. Choose a minimum of 1 to 256 available members. A member whose directory account is disabled, removed or shredded does not count. This check verifies roster capacity. Use [on-call scheduling](on-call.md) for shift coverage.
+1. Create a [team](reference/organization.md#upsertteam) and add the people who will respond. Set `config.minimum_responders` to 1–256 available members or omit it for a minimum of 1. A member whose directory account is disabled, removed or shredded does not count. This check verifies roster capacity. Use [on-call scheduling](on-call.md) for shift coverage.
 2. Publish a company-local [runbook](knowledge.md) with `MSP_INTERNAL` visibility. Keep internal recovery steps in the runbook. Write a short customer-facing summary with contact instructions.
 3. Reconcile the equipment at the site. Every installed unit must be in service and mapped. Check each enabled source against fresh observations. Resolve discrepancies or obtain [explicit approval for an eligible temporary exception](exceptions.md). Changing the submitted list cannot exclude equipment at the site.
 4. Select critical [monitors](monitoring.md) and accepted [shared resources](sharing.md) at this site. You can choose up to 128 of each. A site with no installed assets needs at least one of these signals. Each one needs a fresh, healthy observation at submission and sign-off. A chart-only reading cannot establish that service works.
@@ -54,7 +54,7 @@ Check the returned `blockers`. A preview writes nothing. Resolve each blocker, t
 
 Approval verifies fresh matches. An accepted [temporary exception](exceptions.md) still shows the underlying discrepancy. Neither action starts support.
 
-As staff, send [SubmitSiteReadiness](reference/readiness.md#submitsitereadiness) with the approved `version` and its `handover_version` as shown below for a first submission. The server takes the exact terms from the lead-approved revision. It rechecks the evidence and the lead’s authority.
+As staff, send [SubmitSiteReadiness](reference/readiness.md#submitsitereadiness). Copy the approved draft’s `onboarding.version` into `onboarding_version` and `onboarding.handover_version` into `expected_version`. In this first submission the draft has reached revision 2 but the customer has no prior handover, so the two numbers differ. The server takes the exact terms from the lead-approved revision. It rechecks the evidence and the lead’s authority.
 
 ```json
 {
@@ -71,7 +71,7 @@ As staff, send [SubmitSiteReadiness](reference/readiness.md#submitsitereadiness)
 A different person must sign off. Use a company administrator or a client or requester with active `VIEW` and `SIGN_OFF` [rights at the site](sites.md). An owner or operator acting for the provider cannot accept on the customer's behalf. The preparer, lead and submitter cannot sign for the customer, even under a different role.
 
 1. Read [GetSiteReadiness](reference/readiness.md#getsitereadiness). Check the support summary, installed asset count, service signals and any listed exceptions with their safeguards and deadlines. Inspect the site inventory through [ListAssets](reference/assets.md#listassets) and health through [GetSiteHealth](reference/performance.md#getsitehealth). The customer view omits raw source reports, staff identities and internal procedures.
-2. Send [DecideSiteReadiness](reference/readiness.md#decidesitereadiness) with the version and review token. Give a reason and an opaque evidence reference. The server rechecks access, the proposal and its current evidence in one transaction. Rejection preserves the evidence and requires a new submission.
+2. Send [DecideSiteReadiness](reference/readiness.md#decidesitereadiness) with the version and review token. Give a [visible reason and an opaque evidence reference](operational-reviews.md#choose-a-field). The server rechecks access, the proposal and its current evidence in one transaction. Rejection preserves the evidence and requires a new submission.
 3. Confirm that the latest `GetSiteReadiness` returns `ready` as true. A retry receipt describes a prior action. It cannot establish current readiness.
 
 ```json

@@ -1,0 +1,157 @@
+namespace openmsp
+
+@derive(std.Json)
+priv struct CompanyCopy {
+    priv data: Partition
+    priv supply: Doc
+}
+
+priv fn custody_seal(key: str,address: Purpose,copy: CompanyCopy) -> Envelope needs { std.sys.Random } fails { Fault } {
+    let entropy = std.sys.Random.bytes(44) ?? fail conflict("test entropy unavailable")
+    encrypt(key,"acme",address,copy,entropy)?
+}
+
+priv fn custody_export(snapshot: str,generation: u64) -> Purpose {
+    .Record(RecordBinding { schema:"test/custody/1",collection:"backup",key:snapshot.clone(),revision:generation })
+}
+
+priv fn custody_target(checkpoint: str,path: str) -> Purpose {
+    .Record(RecordBinding {
+        schema:"test/custody/1",collection:"readback",key:encode_parts([checkpoint.clone(),path.clone()]),revision:1
+    })
+}
+
+priv struct CustodyPolicy {
+    priv approved: str
+    priv latest: str
+    priv generation: u64
+    priv held: bool = false
+    priv erased: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CustodyGate {
+    priv placed: bool = true
+    priv current: bool = true
+    priv available: bool = true
+    priv retired: bool = false
+    priv erased: bool = false
+    priv held: bool = false
+}
+
+priv fn custody_permit(g: CustodyGate) fails { Fault } {
+    if !g.placed { fail conflict("unapproved location") }
+    if g.held { fail conflict("retention hold") }
+    if g.erased { fail conflict("erased content") }
+    if !g.current { fail conflict("stale authority") }
+    if g.retired { fail conflict("retired generation") }
+    if !g.available { fail conflict("key unavailable") }
+}
+
+priv fn custody_access(policy: CustodyPolicy,path: str,checkpoint: str,generation: u64,available: bool) fails { Fault } {
+    custody_permit(CustodyGate {
+        placed:path == policy.approved,current:digest_text(policy.latest) && policy.latest == checkpoint,
+        available,retired:generation != policy.generation,held:policy.held,erased:policy.erased
+    })?
+}
+
+priv struct CustodyReview {
+    priv backup: str
+    priv current: str
+    priv expected: str
+    priv supply: Doc
+    priv assignment: Doc
+    priv event: Entry
+    priv added: Map<str,Receipt>
+}
+
+priv fn custody_fingerprint(data: Partition) -> str {
+    let ordered = data.clone()
+    let keys = data.receipts.keys()
+    keys.sort()
+    ordered.receipts = Map.new()
+    for id in keys {
+        if data.receipts.get_view(id) is .Some(value) { ordered.receipts.insert(id.clone(),value.to_owned()) }
+    }
+    let encoded = std.json.encode(ordered)
+    defer std.text.zeroize(mut encoded)
+    digest(encoded)
+}
+
+priv fn custody_review(before: CustodySnapshot,after: CustodySnapshot) -> CustodyReview fails { Fault } {
+    let a = after.acme
+    if a.journal.len() != before.acme.journal.len()+1 || a.receipts.len() != before.acme.receipts.len()+1 ||
+        !same_alarm_partition(before.west,after.west,true) { fail conflict("unexpected changes") }
+    let event = a.journal[before.acme.journal.len()]
+    let id = event.change.entity_id
+    let revoked = a.get("operator_assignment",id)?
+    let actor = revoked.require("operator_actor")?
+    let schedule = after.directory.get("operator_schedule",operator_index_id("acme",actor))?
+    if event.change.operation != Operation.RevokeOperatorAssignment.wire() || event.change.collection != "operator_assignment" ||
+        revoked.read<OperatorDecision>("decision")? != .Revoke || schedule.text("company") != "acme" ||
+        schedule.read<u64>("operator_epoch")? != revoked.read<u64>("operator_epoch")? ||
+        !schedule.read<Vec<AssignmentPeriod>>("periods")?.is_empty() {
+        fail conflict("missing withdrawal")
+    }
+    let added = Map.new<str,Receipt>()
+    for key in a.receipts.keys_view() {
+        if !before.acme.receipts.contains(key) { added.insert(key.clone(),a.receipts.get(key) ?? fail missing("receipt")) }
+    }
+    if added.len() != 1 { fail conflict("expected one withdrawal receipt") }
+    CustodyReview {
+        backup:before.checkpoint.clone(),current:after.checkpoint.clone(),expected:custody_fingerprint(a),
+        supply:custody_supply(after)?,assignment:revoked,event:event.clone(),added
+    }
+}
+
+priv fn custody_reconcile(mut copy: CompanyCopy,review: CustodyReview,now: u64) fails { Fault } {
+    if copy.supply.ordered() != review.supply.ordered() || share_status(copy.supply,now)? != .Accepted {
+        fail conflict("supply changed")
+    }
+    let event = review.event
+    let id = event.change.entity_id
+    let prior = copy.data.get("operator_assignment",id)?
+    if copy.data.journal.is_empty() || copy.data.archived.count != 0 || prior.read<OperatorDecision>("decision")? != .Approve ||
+        review.assignment.read<OperatorDecision>("decision")? != .Revoke ||
+        !matches_recorded_change("acme",event.change,review.assignment) ||
+        !valid_journal_link(event,"acme",copy.data.sequence()+1,copy.data.journal[copy.data.sequence()-1].hash) {
+        fail conflict("invalid withdrawal")
+    }
+    put_row(mut copy.data,"operator_assignment",id,review.assignment)
+    copy.data.journal.push(event.clone())
+    merge_source_page(mut copy.data,review.added.clone())?
+    copy.data.lookups = rebuilt_lookups(copy.data)
+    if custody_fingerprint(copy.data) != review.expected { fail conflict("unreconciled company history") }
+}
+
+priv fn custody_restore(box: Envelope,key: str,generation: u64,review: CustodyReview,policy: CustodyPolicy,
+    path: str,target_key: str) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    custody_access(policy,path,review.current,generation,!key.is_empty() && !target_key.is_empty())?
+    let copy = decrypt<CompanyCopy>(key,"acme",custody_export(review.backup,generation),box)?
+    custody_reconcile(mut copy,review,wall_seconds())?
+    let sealed = custody_seal(target_key,custody_target(review.current,path),copy)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,0o600) ?? fail conflict("target not fresh")
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,std.json.encode(sealed)) ?? fail conflict("write failed")
+}
+
+priv fn custody_read(path: str,key: str,policy: CustodyPolicy,review: CustodyReview)
+    -> CompanyCopy needs { std.sys.Fs,std.sys.Clock } fails { Fault } {
+    custody_access(policy,path,review.current,policy.generation,!key.is_empty())?
+    let wire = std.sys.Fs.read_regular_bounded_nofollow(path,1048576) ?? fail missing("restored copy")
+    let sealed = std.json.decode_bytes<Envelope>(wire) ?? fail conflict("invalid restored copy")
+    let copy = decrypt<CompanyCopy>(key,"acme",custody_target(review.current,path),sealed)?
+    if custody_fingerprint(copy.data) != review.expected || copy.supply.ordered() != review.supply.ordered() ||
+        share_status(copy.supply,wall_seconds())? != .Accepted {
+        fail conflict("unreconciled restored copy")
+    }
+    copy
+}
+
+priv fn custody_discard(policy: CustodyPolicy,approved_digest: str,mut key: str) needs { std.sys.Fs } fails { Fault } {
+    if policy.held { fail conflict("retention hold") }
+    let wire = std.sys.Fs.read_text(policy.approved) ?? fail missing("restored copy")
+    if digest(wire) != approved_digest { fail conflict("different restored copy") }
+    std.sys.Fs.remove(policy.approved) ?? fail conflict("copy removal failed")
+    std.text.zeroize(mut key)
+}

@@ -5,6 +5,7 @@ OpenMSP is a service management workspace for providers and enterprise teams. Re
 - **See what changed.** Read the [changelog](CHANGELOG.md) for features, fixes, security changes and breaking changes since the first commit. [Identify your build and rehearse a patch](docs/release-continuity.md).
 - **Explore the product.** Start with the [company overview](docs/overview.md), [service scenarios](docs/service-platform.md) and [glossary](GLOSSARY.md). [Review an accepted service](docs/service-decisions.md) with a customer, compare a change or renewal, rehearse an exit and check an outcome fee.
 - **Run a workspace.** [Choose a process](docs/runtime.md), [identify what to back up or reconnect](docs/dependencies.md) and [monitor a company](docs/operations-metrics.md). See [which duties stay with the MSP](docs/adr/0007-support-boundary.md) when evaluating advisory support.
+- **Plan a private server.** [Compare measured queue latency, upgrade and recovery times with a monthly budget](docs/deployment/single-server-reference.md) and repeat the Linux exercise with a second operator.
 - **Make a change.** [Propose work without repository access](CONTRIBUTING.md#propose-a-change-without-repository-access), [follow a transaction](docs/architecture.md) or [start a contributor branch](CONTRIBUTING.md#start-a-change).
 
 ## Build
@@ -36,7 +37,7 @@ Open [127.0.0.1:3000](http://127.0.0.1:3000/) and try the [four sample accounts]
 
 To check a build before selecting a store, run the [disposable runtime check](docs/deployment/verify-runtime.md). You can [stage a Linux release](docs/deployment/native.md) for a host without a compiler, [build a disconnected container](docs/deployment/oci.md) and [check it on Kubernetes](docs/deployment/kubernetes.md).
 
-To keep a workspace across restarts on Linux, [set up a private store, exchange a ticket and restore a separate copy](docs/private-install.md).
+On Linux, [keep a private workspace across restarts](docs/private-install.md) or [time a single-server installation, compatible upgrade and rollback](docs/deployment/single-server.md) with two staged builds.
 
 In Bash, start in the checkout root with a fresh shell. On Windows, follow the [same exercise in PowerShell](docs/development.md#try-a-private-store-in-powershell). Both examples create a disposable encrypted database for Acme and submit the same ticket twice. For a guide that needs an empty tenant, stop after `CreateTenant`.
 
@@ -62,7 +63,7 @@ ticket='{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Lost access","idemp
 ./openmsp call VerifyAuditChain '{"tenant_id":"acme"}'
 ```
 
-Both calls return `INC-1`. The second call replays the first receipt. Check for one ticket in `work_items` and `chain_intact` set to `true`. Local `call` has owner authority. Keep the random 32-byte key separate from the database. Losing it makes encrypted content unreadable. Choose a fresh path for an [unsupported store format](docs/architecture.md#storage-protection) and [verify any backup](docs/store-recovery.md) before using it.
+Both calls return `INC-1`. The second call replays the first receipt. Check for one ticket in `work_items` and `chain_intact` set to `true`. Local `call` has owner authority. Keep the random 32-byte key separate from the database. Losing it makes encrypted content unreadable. If the [store format is unsupported](docs/store-formats.md#when-the-format-check-fails), preserve the original and [verify a copy](docs/store-recovery.md) with its matching build and key. Use an unused path for a new installation.
 
 To open the ticket in your browser, stop the demo and keep this shell open. Generate a separate sign-in key for the Acme administrator. Have `TOKEN` ready to enter before starting the server. Keep it out of URLs, logs and screenshots.
 
@@ -73,7 +74,7 @@ export OPENMSP_KEYS="{\"$TOKEN\":{\"actor\":\"ada\",\"role\":\"admin\",\"tenant\
 
 Run `./openmsp serve 3000` in the same terminal. Enter the key in the [local sign-in form](http://127.0.0.1:3000/) and find `INC-1`. API clients can POST `{}` to `/rpc/ListWorkItems` with `Authorization: Bearer <token>`. Use the exact loopback address shown by the server. [Check sign-in and browser settings](docs/workspace.md#retry-a-private-sign-in) if the page returns to sign-in. Stop the server with Ctrl+C. Closing the shell clears its variables and leaves the disposable database on disk.
 
-Read the [work lifecycle guide](docs/work.md) for status changes, holds and reopening, or [process an order](docs/orders.md). [Reconcile usage](docs/usage.md) for a current or closed UTC month. [Find a command by task](docs/reference.md) or [inspect the registry](docs/commands.md) with `./openmsp methods --json`. To make a change, [trace the ticket and its retry](docs/commands.md#trace-a-request) from the route to the database, then run the focused tests. See [verification](docs/verification.md) for state models, full checks and counterexamples.
+Read the [work lifecycle guide](docs/work.md) for status changes, holds and reopening, [record an operational decision](docs/operational-reviews.md) or [process an order](docs/orders.md). [Reconcile usage](docs/usage.md) for a current or closed UTC month. [Find a command by task](docs/reference.md) or [inspect the registry](docs/commands.md) with `./openmsp methods --json`. To make a change, [trace the ticket and its retry](docs/commands.md#trace-a-request) from the route to the database, then run the focused tests. See [verification](docs/verification.md) for state models, full checks and counterexamples.
 
 ## Run background work
 
@@ -86,3 +87,5 @@ Read the [work lifecycle guide](docs/work.md) for status changes, holds and reop
 Use the [mutual TLS guide](docs/transport.md) to provision a gateway and client. The remote path requires ML-KEM-1024, ML-DSA-87 and AES-256-GCM. Use `./openmsp request client.json ListWorkItems` with `OPENMSP_TOKEN` on a provisioned client. Keep the local HTTP listener on trusted loopback.
 
 See the [service integration guide](docs/protocols.md) for SCIM 2.0 provisioning, CloudEvents alarm ingestion and TM Forum API projections.
+
+[Check the four connections](docs/interoperability.md) before planning a trial. Trace a synthetic carrier outage through Chrome to one simulated desk update and see which real installations remain untested.

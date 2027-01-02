@@ -10,17 +10,23 @@ Read · Access `owner` · Scope `directory` · Retry `read_only`
 
 Provide `manifest` with a native `schema` object and optional `source_ref`. Returns the normalized `manifest` and `manifest_sha256` without creating a revision. Review [the admitted schema and expression subset](../blueprint-releases.md#write-a-manifest).
 
+## SimulateBlueprintWorkflow
+
+Read · Access `owner` · Scope `directory` · Retry `read_only`
+
+Supply a [workflow manifest](../service-workflows.md), its `expected_manifest_sha256`, a typed `example` object and `scenario` (`APPROVED`, `REFUSED`, `TIMEOUT` or `FULFILLMENT_FAILED`). Returns visited `steps`, `outcome`, `scenario`, `example`, `manifest_sha256` and `live_effects: false`. A digest mismatch returns 409. The simulation never calls a provisioner.
+
 ## PlanBlueprintRelease
 
 Read · Access `owner` · Scope `directory` · Retry `read_only`
 
-Pass `manifest` and `source_ref`. Inspect `action`, `can_publish`, `in_sync`, `changes` and any `target_changes`. Keep `plan_digest` with the exact input you reviewed. This operation leaves source ownership unchanged.
+Pass `manifest` and `source_ref`. Inspect `action`, `can_publish`, `in_sync`, `changes` and any `target_changes`. Compare [company overrides and orders](../blueprint-upgrades.md) in `companies`. Keep `plan_digest` with the exact input you reviewed. This operation leaves source ownership unchanged.
 
 ## PublishBlueprintRelease
 
 Write · Access `owner` · Scope `directory` · Retry `replay`
 
-Repeat the reviewed input with `expected_plan_digest`. The server recomputes the plan, rejects drift and saves the edition and ownership together. Returns `blueprint`, `source`, `action` and `manifest_sha256`.
+Repeat the reviewed input with `expected_plan_digest`. The server recomputes the plan, rejects drift or incompatible publication and saves the edition and ownership together. Returns `blueprint`, `source`, `action` and `manifest_sha256`. Existing orders never move with a publication.
 
 ## ExportBlueprintManifest
 
@@ -50,7 +56,7 @@ Supply `blueprint_id` as an exact revision ID or key. Owners, administrators and
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Read a page of `blueprints`, optionally filtered by `kind`. For clients and requesters the page contains only current effective offerings. Owners, administrators and operators see the original definitions, including drafts and deprecated editions. Use `ResolveEffectiveCatalog` for a list of offers under the reader’s current role.
+Read a page of `blueprints`, optionally filtered by `kind` and the boolean `has_workflow_graph`. Set it to `true` for graph-bearing definitions, `false` for definitions without a graph, or omit it for both. Filters apply before counting and paging. For clients and requesters the page contains only current effective offerings. Owners, administrators and operators see the original definitions, including drafts and deprecated editions. Use `ResolveEffectiveCatalog` for a list of offers under the reader’s current role.
 
 ## ResolveEffectiveCatalog
 
@@ -107,6 +113,18 @@ As the original dispatch worker send `operation_id`, `connector_binding_id`, `co
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
 Send the four original dispatch fields from [GetOrderDispatchProgress](#getorderdispatchprogress), both returned revisions at the top level, and a `receipt` as in [ReportOrderStep](#reportorderstep). The receipt must be definitive. Omit the lease and idempotency key. A successful call returns `action=review`, `order_work_item_id` and `operation_id`. An exact duplicate under the unchanged review is safe. A different answer, stale version or completed decision is rejected.
+
+## PreviewOrderUpgrade
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Pass `tenant_id`, `order_work_item_id`, exact `target_blueprint_id` and a short, single-line `reason`. Inspect `order_version`, `from_blueprint_id`, `target_blueprint_id`, `from_plan`, `to_plan`, effective `changes`, `source`, `reviewer`, `completed`, `move_items` and `plan_digest`. Only [compatible additions between steps](../blueprint-upgrades.md#move-unstarted-work) qualify.
+
+## ApproveOrderUpgrade
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+As the same owner, repeat the preview fields with `approved: true`, `expected_plan_digest` and a fresh `idempotency_key`. On success check `upgrade_id`, `order_work_item_id`, `order_version` and `blueprint_id`. Retry a lost reply with the identical request and key. The [order journal](#getorderjournal) includes `upgrades` after a move.
 
 ## GetOrderJournal
 

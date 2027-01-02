@@ -34,6 +34,16 @@ For example, a reading observed at 09:59 but received at 10:05 is absent from **
 
 Each metric retains its configured number of readings (up to 256). A shared source retains up to 64 changed publications while available, not the supplier's topology or raw readings. Its receipt time is the directory publication time. A revoked, superseded or no longer verifiable connection cannot supply earlier evidence. Prior alias values and shared publications are retained as changes occur; the feature cannot recover discarded records. The read loads the company journal, including archived segments, to distinguish a missing historical alias from a resource that had no alias. A missing segment stops the read. Look for **Outside retained history** rather than assuming the nearest current reading held in the past. A missing reading has no measured age. See the [finite checks and exclusions](verification/topology.md#change-a-service-map).
 
+## Follow an outage
+
+In **Map history**, enter the UTC time of the failure, choose **Compare**, then **Outage timeline**. Provider staff can start at the carrier resource to see which deliveries depended on it then. Use each delivery’s map link to check the paths and readings. Exposure is not the same as service lost. A working second path can preserve service; a missing standby reading can leave the result unknown.
+
+Under **Recorded updates**, follow the dated assessments, case and notice permissions, and actual inbox notices separately. The assessment numbers distinguish changes in the same second and link each investigation to the finding that prompted it. Open the case to read updates and expand each duty to check its clock. A recovered monitoring case does not resolve a customer’s private report, a supplier deadline or an outstanding investigation. If monitoring was not enrolled or no assessment covers that time, the map alone cannot tell you what response took place.
+
+Open **Period review** for the evidence, buyer response, resolution and revisions. A provider owner can follow a credit to the frozen statement line, see later reductions separately and check the supplier event against its own filing deadline. The amounts are never netted. An accepted accounting entry is not a settlement. [Follow the three-site exercise](verification/decision-carrier.md#follow-the-money) for a worked example.
+
+Customers start at their own delivery. **Download timeline (JSON)** reruns the [same read](reference/service-map.md#getoutagetimeline) with current rights. It is not a pinned copy of the open page. No timeline view or download sends a notice, changes an invoice or moves money.
+
 ## Forecast a loss
 
 Open **Services** and choose **Loss forecast**. Alternatively, choose **Forecast loss** on a resource or delivery. Add inputs one by one across sites, then compare live and projected outcomes. Use **Remove** to test an alternative plan. The selection is in the page link. **Recalculate** reloads the inputs using current signals and permissions.

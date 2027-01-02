@@ -1,0 +1,171 @@
+namespace openmsp
+
+priv fn fixture_selection(limit: u64 = 1,version: u64 = 0,kinds: Vec<str> = ["runbook"]) -> Doc {
+    let settings = field("model_id","local-quote")
+    settings.set("model_version","1")
+    settings.put("evidence_types",kinds)
+    settings.number("usage_ceiling",limit)
+    let q = field("settings",settings)
+    q.number("expected_version",version)
+    q
+}
+
+priv fn reviewed_model_selection(q: Doc,review: Doc) -> Doc fails { Fault } {
+    let input = q.clone()
+    input.toggle("enabled",true)
+    input.set("preview_token",review.require("preview_token")?)
+    input.set("idempotency_key","enable-${review.num("version")}")
+    input
+}
+
+priv fn enable_fixture(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let review = commit_test(mut t,.PreviewLocalModelPolicy,q)?
+    commit_test(mut t,.SetLocalModelPolicy,reviewed_model_selection(q,review)?)?
+}
+
+priv fn disable_fixture(version: u64 = 1) -> Doc {
+    let q = field("enabled",false)
+    q.number("expected_version",version)
+    q.set("idempotency_key","disable-$version")
+    q
+}
+
+priv fn fixture_question(key: str,question: str = "router") -> Doc {
+    let q = field("question",question)
+    q.set("idempotency_key",key)
+    q
+}
+
+priv fn question_refused(mut t: Tx,q: Doc,code: str) -> bool {
+    model_refused(mut t,.AskLocalKnowledgeQuestion,q,code)
+}
+
+priv fn model_refused(mut t: Tx,op: Operation,q: Doc,code: str,status: u64 = 0) -> bool {
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let actor = t.who.clone()
+    let tenant = t.tenant.clone()
+    let prior = t.op
+    let result = try commit_test(mut t,op,q)
+    result is .Err(e) && e.code == code && (status == 0 || e.status == status) &&
+        t.who == actor && t.tenant == tenant && t.op == prior &&
+        before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+}
+
+test "model settings require a current company and reviewer, exact preview and explicit opt-in" {
+    let t = trial_tx()
+    let before = std.json.encode(t.data)
+    let off = commit_test(mut t,.GetLocalModelPolicy,Doc {})?
+    assert off.text("status") == "disabled" && !off.flag("enabled") && !off.has("settings")
+    assert off.read<u64>("version")? == 0 && off.items("approved_models").len() == 3
+    assert question_refused(mut t,fixture_question("initial"),"policy_disabled")
+    let q = fixture_selection()
+    let effect = commit_test(mut t,.PreviewLocalModelPolicy,q)?
+    assert effect.flag("simulated") && effect.flag("enabled") && effect.num("version") == 1
+    assert effect.num("remaining_units") == 1 && effect.num("units_per_question") == 1
+    assert effect.child("settings").ordered() == q.child("settings").ordered()
+    let command = reviewed_model_selection(q,effect)?
+    let altered = command.clone()
+    altered.put("settings",fixture_selection(2).child("settings"))
+    assert refused_command(mut t,.SetLocalModelPolicy,altered,409)
+    altered.remove("preview_token")
+    assert refused_command(mut t,.SetLocalModelPolicy,altered,400)
+    t.who.actor = "another"
+    assert refused_command(mut t,.SetLocalModelPolicy,command,409)
+    t.who.role = .Operator
+    assert refused_command(mut t,.GetLocalModelPolicy,Doc {},403)
+    assert refused_command(mut t,.PreviewLocalModelPolicy,q,403)
+    assert refused_command(mut t,.SetLocalModelPolicy,command,403)
+    t.who = trial_tx().who
+    assert before == std.json.encode(t.data)
+    let saved = commit_test(mut t,.SetLocalModelPolicy,command)?
+    assert saved.text("status") == "available" && !saved.has("preview_token")
+    assert commit_test(mut t,.SetLocalModelPolicy,command)?.ordered() == saved.ordered()
+    assert refused_command(mut t,.PreviewLocalModelPolicy,q,409)
+    let next = fixture_selection(2,1)
+    let stale = reviewed_model_selection(next,commit_test(mut t,.PreviewLocalModelPolicy,next)?)?
+    let _ = save_article(mut t,article_input("Router","Check the cable."))?
+    let _ = commit_test(mut t,.AskLocalKnowledgeQuestion,fixture_question("once"))?
+    assert refused_command(mut t,.SetLocalModelPolicy,stale,409)
+    let stopped = commit_test(mut t,.SetLocalModelPolicy,disable_fixture())?
+    assert !stopped.flag("enabled") && stopped.num("units_used") == 1
+    assert question_refused(mut t,fixture_question("once"),"policy_disabled")
+    let resumed = enable_fixture(mut t,fixture_selection(1,2))?
+    assert resumed.text("status") == "usage_ceiling_reached" && resumed.num("units_used") == 1
+    assert question_refused(mut t,fixture_question("again"),"usage_ceiling_reached")
+    let expanded = enable_fixture(mut t,fixture_selection(2,3))?
+    assert expanded.num("remaining_units") == 1
+}
+
+test "unapproved settings and unavailable stored models cannot fall back, retrieve or charge" {
+    let t = trial_tx()
+    let _ = save_article(mut t,article_input("Router","Check the cable."))?
+    for q in [fixture_selection(0),fixture_selection(1,0,[]),fixture_selection(1,0,["faq","faq"]),
+        fixture_selection(1,0,["ticket"])] {
+        assert refused_command(mut t,.PreviewLocalModelPolicy,q,400)
+    }
+    for name in ["model_id","model_version","endpoint","execution","usage_ceiling"] {
+        let q = fixture_selection()
+        let settings = q.child("settings")
+        settings.set(name,"unapproved")
+        q.put("settings",settings)
+        let status = if name == "model_id" || name == "model_version" { 409u64 } else { 400u64 }
+        assert refused_command(mut t,.PreviewLocalModelPolicy,q,status)
+        q.toggle("enabled",true)
+        q.set("preview_token","invented")
+        q.set("idempotency_key","altered")
+        assert refused_command(mut t,.SetLocalModelPolicy,q,status)
+    }
+    let _ = enable_fixture(mut t,fixture_selection())?
+    let unsupported = fixture_selection().child("settings")
+    unsupported.set("model_version","retired")
+    let policy = field("enabled",true)
+    policy.put("settings",unsupported)
+    let _ = t.save("local_model_policy","current",policy)
+    assert commit_test(mut t,.GetLocalModelPolicy,Doc {})?.text("status") == "model_unavailable"
+    assert question_refused(mut t,fixture_question("missing"),"model_unavailable")
+    let _ = commit_test(mut t,.SetLocalModelPolicy,disable_fixture(2))?
+    assert question_refused(mut t,fixture_question("missing"),"policy_disabled")
+}
+
+test "only a current assignment admits a question or a receipt lookup" {
+    for infer in [false,true] {
+        let t = trial_tx()
+        let _ = enable_fixture(mut t,if infer { passage_selection(3) } else { fixture_selection(3) })?
+        let _ = save_article(mut t,article_input("Router","Internal router procedure.","MSP_INTERNAL"))?
+        let terms = assignment_terms(t.now)
+        let grant = assign_operator(mut t,terms)?
+        t.who = assigned_responder()
+        let q = fixture_question("question")
+        q.set("tenant_id","acme")
+        let reply = commit_test(mut t,.AskLocalKnowledgeQuestion,q)?
+        assert reply.text("answer") == "Internal router procedure."
+        let _ = end_assignment(mut t,grant)?
+        t.who = assigned_responder()
+        assert question_refused(mut t,q,"permission_denied")
+        q.set("idempotency_key","new")
+        assert question_refused(mut t,q,"permission_denied")
+        assert local_units_used(t) == 1
+    }
+}
+
+test "invalid questions and attempts to widen evidence never reserve the question key" {
+    let t = trial_tx()
+    let _ = enable_fixture(mut t,fixture_selection())?
+    let _ = save_article(mut t,article_input("Router","Check the cable."))?
+    let key = "correctable"
+    let q = fixture_question(key)
+    assert question_refused(mut t,field("question","router"),"invalid_argument")
+    assert question_refused(mut t,field("idempotency_key",key),"invalid_argument")
+    assert question_refused(mut t,fixture_question(key,"  "),"invalid_argument")
+    let long = "x"
+    for _ in 0..10 { long = "$long$long" }
+    assert question_refused(mut t,fixture_question(key,"$long!"),"invalid_argument")
+    for name in ["model_id","model_version","evidence_types","visibility","retrieval","usage_ceiling","endpoint"] {
+        let extra = q.clone()
+        extra.set(name,"not allowed")
+        assert question_refused(mut t,extra,"invalid_argument")
+    }
+    assert commit_test(mut t,.AskLocalKnowledgeQuestion,q)?.text("status") == "simulated"
+    assert local_units_used(t) == 1
+}

@@ -1,0 +1,210 @@
+namespace openmsp
+
+priv fn checked_report_query(site: EligibilitySite) -> Doc {
+    let q = eligibility_request(site,"report").only("site_id service_id service_version duty")
+    q.toggle("check_intake",true)
+    q
+}
+
+test "checked coverage distinguishes unavailable customer targets from a malformed duty" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("customer-targets")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("support.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()-60
+        let site = eligibility_fixture(mut t)?.first
+        eligibility_snapshot_zone(mut t,site.customer_agreement,site.customer_calendar,"Etc/Unavailable")?
+        eligibility_persist(s,t)?
+        let before = std.json.encode(eligibility_partition(s)?)
+        let directory = stored_text(s.path,"_provider")?
+        let lee = site_principal("lee")
+        let q = checked_report_query(site)
+        let ordinary = q.only("site_id service_id duty")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.GetSupportCoverage,ordinary),
+            400,"invalid_argument","invalid time zone")
+        let bad = q.clone()
+        bad.set("duty","Bad Duty")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.GetSupportCoverage,bad),
+            400,"invalid_argument",ELIGIBILITY_DUTY_ERROR)
+        let checked = try run_command(s.path,s.secret,lee,.GetSupportCoverage,q)
+        assert checked is .Err(e) && e.status == 503 && e.code == "coverage_unavailable" && !e.message.contains("Etc/")
+        assert std.json.encode(eligibility_partition(s)?) == before && stored_text(s.path,"_provider")? == directory
+    }
+}
+
+test "intake checks reject the wrong reporter, delivery, revision and duty before loading current zones" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("coverage-precedence")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("support.db")?)?
+        let t = trial_tx()
+        t.now = wall_seconds()-60
+        let sites = eligibility_fixture(mut t)?
+        eligibility_bad_calendar_zone(mut t,sites.first.supplier_calendar,"Etc/Nowhere")?
+        eligibility_persist(s,t)?
+        let before = std.json.encode(eligibility_partition(s)?)
+        let directory = stored_text(s.path,"_provider")?
+        let lee = site_principal("lee")
+        let pat = site_principal("pat")
+        let q = checked_report_query(sites.first)
+        let ordinary = q.only("site_id service_id duty")
+        let files = ZoneFiles { portable:std.os.windows() }
+        let .Err(zone) = try named_zone(mut files,"Etc/Nowhere") else { fail conflict("expected missing zone") }
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.GetSupportCoverage,ordinary),zone.status,zone.code,zone.message)
+        assert eligibility_error(try run_command(s.path,s.secret,pat,.GetSupportCoverage,q),403,"permission_denied","access denied")
+        for id in ["missing",sites.second.service.clone()] {
+            let bad = q.clone()
+            bad.set("service_id",id)
+            assert eligibility_error(try run_command(s.path,s.secret,lee,.GetSupportCoverage,bad),403,"permission_denied","access denied")
+        }
+        let stale = q.clone()
+        stale.number("service_version",sites.first.service_version+1)
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.GetSupportCoverage,stale),409,"aborted","review the current service")
+        let invalid = q.clone()
+        invalid.set("duty","Bad Duty")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.GetSupportCoverage,invalid),
+            400,"invalid_argument",ELIGIBILITY_DUTY_ERROR)
+        invalid.set("check_intake","true")
+        assert eligibility_error(try run_command(s.path,s.secret,lee,.GetSupportCoverage,invalid),400,"invalid_argument","invalid check_intake")
+        let admitted = try run_command(s.path,s.secret,lee,.GetSupportCoverage,q)
+        assert admitted is .Err(e) && e.status == 503 && e.code == "coverage_unavailable" && !e.message.contains("Etc/")
+        assert std.json.encode(eligibility_partition(s)?) == before && stored_text(s.path,"_provider")? == directory
+        eligibility_bad_calendar_zone(mut t,sites.first.supplier_calendar,"UTC")?
+        eligibility_persist(s,t)?
+        assert run_command(s.path,s.secret,lee,.GetSupportCoverage,q)?.child("coverage").read<bool>("report_available")?
+    }
+}
+
+test "only a reporter can check one current service before composing a support request" {
+    let t = trial_tx()
+    let sites = eligibility_fixture(mut t)?
+    let q = checked_report_query(sites.first)
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let provider = q.clone()
+    provider.set("tenant_id",t.tenant)
+    assert refused_command(mut t,.GetSupportCoverage,provider,403)
+    t.who = site_principal("pat")
+    assert refused_command(mut t,.GetSupportCoverage,q,403)
+    let ordinary = q.only("site_id service_id duty")
+    let view = commit_test(mut t,.GetSupportCoverage,ordinary)?.child("coverage")
+    assert !view.has("report_available")
+    t.who = site_principal("lee")
+    let checked = commit_test(mut t,.GetSupportCoverage,q)?.child("coverage")
+    assert checked.read<bool>("report_available")?
+    checked.remove("report_available")
+    assert checked.ordered() == view.ordered()
+    let stale = q.clone()
+    stale.number("service_version",sites.first.service_version+1)
+    assert refused_command(mut t,.GetSupportCoverage,stale,409)
+    for id in ["absent",sites.second.service.clone()] {
+        stale.set("service_id",id)
+        assert refused_command(mut t,.GetSupportCoverage,stale,403)
+    }
+    for key in ["check_intake","service_version","service_id"] {
+        let bad = q.clone()
+        bad.remove(key)
+        assert refused_command(mut t,.GetSupportCoverage,bad,400)
+    }
+    q.toggle("check_intake",false)
+    assert refused_command(mut t,.GetSupportCoverage,q,400)
+    assert before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+}
+
+test "withdrawn sign-off stops a report opened earlier, without exposing the private draft" {
+    let t = trial_tx()
+    let sites = eligibility_fixture(mut t)?
+    let _ = eligibility_grant(mut t,sites.first.site,"other",["VIEW","SUPPORT"])?
+    let q = checked_report_query(sites.first)
+    t.who = site_principal("other")
+    assert commit_test(mut t,.GetSupportCoverage,q)?.child("coverage").flag("report_available")
+    t.who = agreement_owner()
+    let withdraw = field("site_id",sites.first.site)
+    withdraw.number("expected_version",t.get("site_readiness",sites.first.site)?.read<u64>("version")?)
+    withdraw.set("reason","Routing changed")
+    let _ = scoped_call(mut t,"WithdrawSiteReadiness",withdraw)?
+    t.who = site_principal("other")
+    let checked = commit_test(mut t,.GetSupportCoverage,q)?.child("coverage")
+    assert !checked.read<bool>("report_available")?
+    let submit = eligibility_request(sites.first,"after-revocation")
+    assert refused_command(mut t,.RequestServiceSupport,submit,409)
+    assert t.all("service_case_message").is_empty() && t.all("service_case").is_empty()
+}
+
+test "an unavailable supplier clock disables only its report and never appears in customer terms" {
+    let t = trial_tx()
+    let sites = eligibility_fixture(mut t,true)?
+    t.who = site_principal("lee")
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let q = checked_report_query(sites.first)
+    let first = commit_test(mut t,.GetSupportCoverage,q)?.child("coverage")
+    assert !first.read<bool>("report_available")?
+    assert !first.ordered().contains("Nowhere") && !first.ordered().contains(sites.first.supplier_party)
+    assert first.items("targets").len() == 1
+    let other = commit_test(mut t,.GetSupportCoverage,checked_report_query(sites.second))?
+    assert other.child("coverage").flag("report_available")
+    assert refused_command(mut t,.RequestServiceSupport,eligibility_request(sites.first,"retry"),400)
+    assert before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+    t.zones.insert("Etc/Nowhere",time.TimeZone.utc())
+    assert commit_test(mut t,.GetSupportCoverage,q)?.child("coverage").flag("report_available")
+    let call = eligibility_request(sites.first,"retry")
+    let receipt = commit_test(mut t,.RequestServiceSupport,call)?
+    let _ = t.zones.remove("Etc/Nowhere")
+    assert commit_test(mut t,.RequestServiceSupport,call)?.ordered() == receipt.ordered()
+    assert t.all("service_case").len() == 1
+}
+
+test "the private report form pins the checked duty and keeps a related case through submission" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(306)
+        std.sim.ClockCtrl.set_wall_base(1800000006000000000)
+        let s = office_server()?
+        service_desk_users(mut s)
+        let d = support_desk(s)?
+        provide { Web(s.clone()) } {
+            let account = office_login("lee")?
+            let path = "$CASES_URL&site=${d.site}&tab=report&service=${d.service}&related=${d.incident}"
+            let obsolete = visit("$path&duty=withdrawn",account).body_text()?
+            assert !obsolete.contains("open_report") && obsolete.contains("no longer available")
+            let page = visit(path,account).body_text()?
+            assert hidden_value(page,"duty")? == "repair" && !page.contains(d.supplier)
+            let fields = help_payload(page,"open_report")?
+            let body = "$fields&subject=Water+detected&message=Near+the+entrance"
+            let link = case_location(office_post(account,body,CASE_ROUTE))?
+            assert case_location(office_post(account,body,CASE_ROUTE))? == link
+            let response = visit(link,account).body_text()?
+            assert response.contains("Near the entrance") && response.contains(d.incident)
+            assert !response.contains(d.supplier) && !response.contains(d.work)
+        }
+    }
+}
+
+test "an unavailable customer calendar still lets a reporter choose another duty on the same delivery" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(307)
+        std.sim.ClockCtrl.set_wall_base(1800000006000000000)
+        let s = office_server()?
+        service_desk_users(mut s)
+        let t = trial_tx()
+        let d = eligibility_fixture(mut t)?.first
+        let offer = eligibility_duty_offer(d.customer_party,d.site,"dispatch","second-duty")
+        let _ = scoped_call(mut t,"PublishAgreement",offer)?
+        eligibility_snapshot_zone(mut t,d.customer_agreement,d.customer_calendar,"Etc/Unavailable")?
+        save_office_company(s,t)?
+        provide { Web(s.clone()) } {
+            let account = office_login("lee")?
+            let path = "$CASES_URL&site=${d.site}&tab=report&service=${d.service}"
+            let options = visit(path,account).body_text()?
+            assert options.contains("Check available support") && !options.contains("open_report")
+            let unavailable = visit("$path&duty=repair",account).body_text()?
+            assert unavailable.contains("Change duty") && unavailable.contains("could not check")
+            assert !unavailable.contains("Unavailable") && !unavailable.contains("open_report")
+            let selected = visit("$path&duty=dispatch",account).body_text()?
+            assert hidden_value(selected,"duty")? == "dispatch"
+            let fields = help_payload(selected,"open_report")?
+            assert office_post(account,"$fields&subject=Monitor&message=Check+equipment",CASE_ROUTE).status == 303
+        }
+    }
+}

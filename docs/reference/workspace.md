@@ -12,6 +12,36 @@ Rehearse [one synthetic incident queue](../incident-queue.md) with an explicit `
 
 Each entry in `preview.held` gives the one-based data `row`, first `reason` and suggested `action`. It includes `source_id` only for an exact match in the manifest. Repeated IDs and incident numbers hold every copy. Use `row` in the current export to distinguish copies or locate a hold without an ID.
 
+## ReviewIncidentQueueImport
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Check the [synthetic export and content](../incident-queue.md#transfer-a-synthetic-queue) with the preview fields plus `content`. `review` includes current teams, accepted mappings, archived count, holds, exclusions, reconciliation, unmatched content and verified byte count. Only a reconciled selection returns a `selection_digest`. Neither a review nor a preview imports a ticket.
+
+## StageIncidentQueueImport
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Resubmit the complete reviewed input, its `queue_id`, `selection_digest` and `expected_version` (0 for a new queue). Each call stores the next `batch_size` incidents privately (1–16, default 16). Check `queue.stage.staged`, `ready` and `queue.version` before resuming. `restart: true` explicitly replaces pending content after a fresh review, never active work.
+
+## ConfirmIncidentQueueImport
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+After freezing the synthetic source, supply `source_frozen: true`, the complete reviewed input, `queue_id`, `selection_digest` and the ready queue's `expected_version`. The command rechecks the selection, team versions and stored content and publishes the complete batch or nothing. `queue.active` reports applied and repeated incidents, transferred totals, cutover position and actor. [Later exports](../incident-queue.md#apply-a-later-export-or-return-the-queue) use the same review, stage and confirm steps.
+
+## GetIncidentQueueImport
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Supply `tenant_id` and `queue_id` (`source/company/queue`). Read `queue.writer`, `version`, `checkpoint`, any pending `stage`, the `active` or `returned` transfer and `bindings`. Source history is read-only. Match `bindings[].source.files` to `attachment_ids` by position; use [ListAttachments](#listattachments) for authorized local files. Returned bindings are historical, not live file links. Pending bodies are never in the response.
+
+## RollbackIncidentQueueImport
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Supply `tenant_id`, `queue_id`, `expected_version`, the **active** `selection_digest` and `source_ready: true`. Only an unchanged cutover can return to the original service. Removes this queue's local tickets and file bytes, retains the read-only source record and records `returned_by` and `returned_at`. No external writer is contacted or changed.
+
 ## PreviewProblemLink
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
@@ -34,6 +64,12 @@ Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Pass `id_or_display_key` to read one visible `work_item`. Running timers reflect the read time. This call does not record deadline events.
 
+## GetIncidentProcessView
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Pass `window_from` and `window_to` for a half-open period of up to 365 days. Supply both `compare_from` and `compare_to` for a second period. Optional `assigned_team_id` (current team) and `work_item_id` (ID or display key) apply to both. Returns `window`, `filters`, `summary`, up to ten ranked `incidents`, `paths_truncated` and optional `comparison`. Only visible incidents and authorized evidence contribute. Narrow a selection over 256 incidents. See [Incident delays](../incident-process.md) for wall-time buckets, local service clocks, incomplete histories and evidence limits.
+
 ## ListWorkItems
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
@@ -50,6 +86,10 @@ Write · Access `staff` · Scope `tenant` · Retry `replay`
 
 Pass `work_item_id`, `expected_version` and the fields to edit, such as `title`, `description_md`, `priority` or `assigned_team_id`. Set `update_impacted_cfs_uris` to Boolean `true` and provide `replace_impacted_cfs_uris` as a string array to replace the service list. The replacement list is validated whenever supplied, even when the flag is omitted or `false`; it is applied only with a `true` flag, which also requires the list. Returns the revised `work_item`. Accepted order inputs are immutable.
 
+Set `require_available_assignee` to Boolean `true` with `assignee_pseudonym_id` to require a current choice from [ListTeams](organization.md#listteams) in the writer transaction. An unavailable responder returns 409 without changing the ticket. This guard applies to new assignments, not authorized replay of an existing receipt. Omit it for ordinary edits.
+
+Changing an incident's team, assignee or SLA policy here or in `TransitionWorkItem` records a single `work_handoff` timeline entry in the same commit. It is for staff and remains provider-only if either work revision is provider-only. Unchanged assignments, rejected edits and exact retries do not create another handoff.
+
 Each supplied work field uses the same typed rules as creation and is validated before permissions, version conflicts and storage; malformed `update_impacted_cfs_uris`, missing or wrong-typed replacement lists, malformed `description_md`, mixed valid/invalid edits, and requester-restricted values return 400/403 before any field, revision, journal, notification or delivery changes. Type errors return 400 before requester restrictions or stale-version conflicts. Requester field restrictions apply on edit as well as creation; authorized operator changes and valid requester edits remain allowed. A rejected keyed edit does not consume its key: the corrected request can reuse it once and exact replay returns the saved reply.
 
 ## TransitionWorkItem
@@ -62,13 +102,13 @@ Supply `work_item_id`, `expected_version` and `target_lifecycle_state`. Include 
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-Pass `work_item_id`, `body_md` and `visibility`. The service assigns the author, tokenizes the body and returns `entry`. Optional `email_message_id`, `email_in_reply_to` and `external_chat_thread_id` preserve thread references.
+Pass `work_item_id`, `body_md` and `visibility`. The service assigns the author, tokenizes the body and returns `entry`. For incident comments it records the ticket's current `work_version` at posting, independent of any version in the text or request. Optional `email_message_id`, `email_in_reply_to` and `external_chat_thread_id` preserve thread references.
 
 ## ListTimelineEntries
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Pass `work_item_id` for a page of visible `entries`, newest first. The service filters notes by audience before pagination and preserves reverse posting order for equal timestamps.
+Pass `work_item_id` for a page of visible `entries`, newest first. The service filters notes by audience before pagination and preserves reverse posting order for equal timestamps. Supply the optional exact `entry_id` to select a particular source without relying on its page. A nonexistent entry, a different parent or a hidden entry returns 404.
 
 ## LinkWorkItems
 

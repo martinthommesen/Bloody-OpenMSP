@@ -1,0 +1,99 @@
+namespace openmsp
+
+priv fn load_receipts(s: Server,data: Partition,company: u64,samples: Vec<LoadSample>,tier: LoadTier,concentrated: bool)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let tenant = load_tenant(company)
+    let requester = Principal { tenant:tenant.clone(),actor:"client-$tenant",role:.Requester }
+    let work = run_command(s.path,s.secret,requester,.GetWorkItem,field("id_or_display_key","INC-1"))?.child("work_item")
+    let q = field("work_item_id",work.require("id")?)
+    q.put("page",field("page_size",500u64))
+    let entries = run_command(s.path,s.secret,requester,.ListTimelineEntries,q)?.items("entries")
+    let visible = Map.new<str,str>()
+    for entry in entries { visible.insert(entry.require("id")?,entry.ordered()) }
+    let count = entries.len()
+    if visible.len() != count || data.all("timeline").len() != count || data.receipts.len() != 3*load_shape(tier).sites+count {
+        fail conflict("unexplained stored or hidden reply")
+    }
+    for sample in samples {
+        if sample.tenant != tenant || sample.operation != "AppendTimelineEntry" { continue }
+        let intent = load_intent(sample.id,concentrated || tier == .Small,[])
+        let tx = Tx { tenant:tenant.clone(),who:intent.who.clone(),op:intent.op,secret:s.secret.clone(),now:0 }
+        let identity = request_identity(tx,intent.input,"")? ?? fail missing("reply identity")
+        let receipt = data.receipts.get_view(identity.key) ?? {
+            if sample.result == .Refused { continue }
+            fail missing("reply receipt")
+        }
+        check_retry_input(receipt,identity)?
+        let entry = receipt.result.child("entry")
+        if sample.result != .Verified || !load_expected(intent,receipt.result) || entry.text("id") != sample.entry ||
+            entry.text("work_item_id") != work.text("id") || entry.text("visibility") != "PUBLIC_REQUESTER" ||
+            data.get("timeline",sample.entry)?.ordered() != entry.ordered() ||
+            (visible.remove(sample.entry) ?? "") != entry.ordered() { fail conflict("reply not reconciled") }
+    }
+    if !visible.is_empty() { fail conflict("unmatched visible reply") }
+}
+
+priv fn load_check(s: Server,tier: LoadTier,samples: Vec<LoadSample>,concentrated: bool)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let saved = inspect_store(s.path,s.secret,"")?
+    let source = open_verified_source(s.path,s.secret,saved.snapshot_id)?
+    defer close_verified_source(move source)
+    let companies = 0u64
+    while next_source_partition(mut source)? is .Some(part) {
+        if part.owner == "_provider" { continue }
+        if part.owner != load_tenant(companies) { fail conflict("unexpected company") }
+        verify_load_inventory(part.data,tier,companies)?
+        load_receipts(s,part.data,companies,samples,tier,concentrated)?
+        companies += 1
+    }
+    if companies != load_shape(tier).companies || inspect_store(s.path,s.secret,"")? != saved {
+        fail conflict("changed workload snapshot")
+    }
+}
+
+priv fn load_busy(s: Server,intent: LoadIntent) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,Fault } {
+    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+    let writer = bsqlite.Database.open_rw_with_key(s.path,key)?
+    defer bsqlite.Database.close(move writer)
+    let _ = writer.exec("BEGIN IMMEDIATE")?
+    let blocked = try run_command(s.path,s.secret,intent.who,intent.op,intent.input,StoreBudget { nanos:0 })
+    let _ = writer.exec("ROLLBACK")?
+    blocked is .Err(e) && e.status == 503 && e.code == "store_busy"
+}
+
+test "stored commands reconcile a replay once and refuse cross-company changes and missing evidence" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("stored-controls")?
+        defer dir.close_quiet()
+        let path = dir.join("control.db")?
+        for tier in [LoadTier.Medium,.Reference,.Stress] {
+            assert (try load_fixture(path,tier)) is .Err(e) && e.status == 400 && !store_exists(path)?
+        }
+        let s = load_fixture(path,.Pilot)?
+        let purchases = load_orders(s,.Pilot)?
+        let first = load_intent(0,false,purchases)
+        let other = first.input.clone()
+        other.set("tenant_id",load_tenant(1))
+        let before = inspect_store(path,s.secret,"")?
+        assert (try run_command(path,s.secret,first.who,first.op,other)) is .Err(e) && e.status == 403
+        assert inspect_store(path,s.secret,"")? == before
+        assert load_busy(s,first)? && inspect_store(path,s.secret,"")? == before
+        let samples: Vec<LoadSample> = []
+        for id in 0..10 {
+            let intent = load_intent(id,false,purchases)
+            let sample = load_execute(s,intent,std.sys.Clock.now())
+            if sample.result != .Verified { fail conflict("unexpected ${sample.operation}: ${sample.error}") }
+            samples.push(sample)
+        }
+        let total = load_progress(samples,std.sys.Clock.now(),"all")?
+        assert total.offered == 10 && total.accepted == 10 && total.by_cutoff == 10 && total.retries == 1
+        load_check(s,.Pilot,samples,false)?
+        let after = inspect_store(path,s.secret,"")?
+        assert after.receipts == before.receipts+2
+        assert (try load_check(s,.Pilot,[],false)).is_err()
+        samples[0].entry = samples[1].entry.clone()
+        assert (try load_check(s,.Pilot,samples,false)).is_err()
+        assert inspect_store(path,s.secret,"")? == after
+    }
+}

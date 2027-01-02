@@ -1,0 +1,201 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DelayScenario { Boundary, Reopen, Transfers, PrivateHold, MissingClock, Approval }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum DelayWindow { Full, Tail, Inverted }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DelayCase {
+    priv scenario: DelayScenario
+    priv role: Role = .Admin
+    priv window: DelayWindow = .Full
+    priv compare: bool = false
+    priv filter: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DelayStep { Viewer, Window, Compare, Team }
+
+priv fn delay_fixture(scenario: DelayScenario) -> Tx fails { Fault } {
+    let t = trial_tx()
+    let start = exact_second("2026-11-02T08:50:00Z")?
+    t.now = start
+    let alpha = delay_team(mut t,"alpha")?
+    if scenario == .Boundary {
+        let _ = delay_boundary(mut t,alpha)?
+        return t
+    }
+    let policy = if scenario == .Approval { "" } else { delay_policy(mut t,"All hours","",[.Held])? }
+    let work = delay_work(mut t,alpha,policy)?
+    match scenario {
+        .Boundary => fail conflict("already prepared")
+        .Reopen => {
+            t.now += 300
+            let _ = request_move(mut t,"INC-1","RESOLVED","Restored")?
+            t.now += 300
+            let _ = request_move(mut t,"INC-1","OPEN","Fault returned")?
+            let _ = request_move(mut t,"INC-1","IN_PROGRESS","")?
+        }
+        .Transfers => {
+            let beta = delay_team(mut t,"beta")?
+            t.now += 240
+            let _ = request_move(mut t,"INC-1","HELD","")?
+            t.now += 60
+            let _ = delay_change(mut t,field("assigned_team_id",beta))?
+            t.now += 120
+            let _ = delay_change(mut t,field("assigned_team_id",alpha))?
+            t.now += 180
+            let _ = delay_change(mut t,field("assigned_team_id",beta))?
+            t.now += 360
+            let _ = request_move(mut t,"INC-1","IN_PROGRESS","")?
+        }
+        .PrivateHold => {
+            t.now += 300
+            let change = field("target_lifecycle_state","HELD")
+            change.set("comment_visibility","MSP_INTERNAL")
+            change.set("status_change_reason","Provider-only evidence")
+            let _ = delay_change(mut t,change)?
+            t.now += 600
+            let _ = request_move(mut t,"INC-1","IN_PROGRESS","")?
+        }
+        .MissingClock => {
+            t.now += 300
+            let broken = request_move(mut t,"INC-1","IN_PROGRESS","")?
+            broken.remove("status_changed_at")
+            t.data.rows.insert("work_item/${work.text("id")}",broken)
+        }
+        .Approval => {
+            elevation_case_tenant(mut t,.ClientCustomerLockbox)
+            t.who.role = .Operator
+            t.now += 120
+            let _ = request_elevation(mut t)?
+        }
+    }
+    t.now = start+1200
+    t
+}
+
+priv fn delay_expected(report: Doc,s: DelayCase,earlier: bool) -> bool fails { Fault } {
+    let summary = report.child("summary")
+    let d = summary.read<ProcessDurations>("durations")?
+    let clocks = summary.read<ProcessClocks>("clocks")?
+    if s.filter && s.scenario == .Transfers {
+        return summary.num("incidents") == 0 && report.items("incidents").is_empty() &&
+            d == ProcessDurations {} && clocks == ProcessClocks {}
+    }
+    if summary.num("incidents") != 1 || report.items("incidents").len() != 1 { return false }
+    let path = report.items("incidents")[0]
+    let full = !earlier && s.window == .Full
+    let span = if full { 1200u64 } else { 600u64 }
+    if path.read<ProcessDurations>("durations")? != d || path.read<ProcessClocks>("clocks")? != clocks ||
+        d.observed_seconds+d.terminal_seconds != span ||
+        d.active_seconds+d.waiting_team_seconds+d.customer_wait_seconds+d.calendar_excluded_seconds+d.unclassified_seconds != d.observed_seconds {
+        return false
+    }
+    let unknown = s.scenario == .MissingClock || (s.scenario == .PrivateHold && s.role == .Client)
+    if unknown {
+        return d.unclassified_seconds == span && clocks == ProcessClocks {} && summary.num("incomplete_histories") == 1 &&
+            summary.num("open_incidents") == 0 && path.value("open_at_end").is_null() && path.items("intervals").is_empty() &&
+            path.items("observations").is_empty() && !path.flag("history_complete")
+    }
+    let open = s.scenario != .Reopen || !earlier
+    if !path.flag("history_complete") || path.flag("open_at_end") != open ||
+        summary.num("open_incidents") != (if open { 1 } else { 0 }) { return false }
+    match s.scenario {
+        .Boundary => {
+            let wait = if full { 600u64 } else { 300u64 }
+            let active = if earlier || full { 300u64 } else { 0u64 }
+            let outside = if earlier { 0u64 } else { 300u64 }
+            d.customer_wait_seconds == wait && d.active_seconds == active && d.calendar_excluded_seconds == outside &&
+                clocks == ProcessClocks { first_response_seconds:active,resolution_seconds:active,paused_seconds:wait,wait_outside_calendar_seconds:outside }
+        }
+        .Reopen => {
+            let active = if earlier { 300u64 } else if full { 900u64 } else { 600u64 }
+            let response = if earlier || full { 300u64 } else { 0u64 }
+            d.active_seconds == active && d.terminal_seconds == span-active &&
+                path.num("reopen_count") == (if earlier { 0 } else { 1 }) &&
+                clocks == ProcessClocks { first_response_seconds:response,resolution_seconds:active }
+        }
+        .Transfers => {
+            let wait = if full { 720u64 } else { 360u64 }
+            let response = if earlier || full { 240u64 } else { 0u64 }
+            let count = if full { 3u64 } else if earlier { 2u64 } else { 1u64 }
+            d.waiting_team_seconds == wait && d.active_seconds == span-wait && summary.num("handoffs") == count &&
+                summary.num("repeated_transfer_incidents") == (if count >= 2 { 1 } else { 0 }) &&
+                summary.num("unexplained_pause_incidents") == 1 &&
+                clocks == ProcessClocks { first_response_seconds:response,resolution_seconds:span-wait,paused_seconds:wait }
+        }
+        .PrivateHold => {
+            let active = span/2
+            let response = if earlier || full { 300u64 } else { 0u64 }
+            d.waiting_team_seconds == active && d.active_seconds == active &&
+                clocks == ProcessClocks { first_response_seconds:response,resolution_seconds:active,paused_seconds:active }
+        }
+        .MissingClock => false
+        .Approval => {
+            let wait = if earlier { 480u64 } else if full { 900u64 } else { 420u64 }
+            let approval = path.items("approvals").get(0) ?? return false
+            d.active_seconds == span && clocks == ProcessClocks {} && summary.num("approvals") == 1 &&
+                approval.num("wait_seconds") == wait && approval.text("status") == (if earlier { "PENDING" } else { "EXPIRED" })
+        }
+    }
+}
+
+priv fn delay_case(s: DelayCase) -> bool fails { Fault } {
+    let t = delay_fixture(s.scenario)?
+    t.who = Principal { tenant:"acme",actor:s.role.label(),role:s.role }
+    let from = match s.window { .Full => t.now-1200, .Tail => t.now-600, .Inverted => t.now+1 }
+    let q = delay_query(from,t.now)
+    if s.filter { q.set("assigned_team_id",t.find("team","slug","alpha")?.require("id")?) }
+    if s.compare {
+        q.set("compare_from",stamp(t.now-1200))
+        q.set("compare_to",stamp(t.now-600))
+    }
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let attempt = try commit_test(mut t,.GetIncidentProcessView,q)
+    if std.json.encode(t.data) != before || std.json.encode(t.directory) != directory { return false }
+    if s.role == .Requester { return attempt is .Err(e) && e.status == 403 }
+    if s.window == .Inverted { return attempt is .Err(e) && e.status == 400 }
+    let report = attempt.ok() ?? return false
+    report.has("comparison") == s.compare && !report.ordered().contains("Provider-only evidence") &&
+        delay_expected(report,s,false)? && (!s.compare || delay_expected(report.child("comparison"),s,true)?)
+}
+
+@derive(Copy)
+priv struct IncidentDelayModel {}
+
+impl verify.Named<DelayStep> for IncidentDelayModel {
+    fn action_name(_m: Self,a: DelayStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<DelayCase,DelayStep> for IncidentDelayModel {
+    fn init(_m: Self,mut out: Vec<DelayCase>) {
+        for scenario in DelayScenario.values() { out.push(DelayCase { scenario }) }
+    }
+    fn actions(_m: Self,_s: DelayCase,mut out: Vec<DelayStep>) {
+        for step in DelayStep.values() { out.push(step) }
+    }
+    fn step(_m: Self,s: DelayCase,a: DelayStep) -> Option<DelayCase> {
+        let next = s
+        match a {
+            .Viewer => next.role = match s.role { .Admin => .Client, .Client => .Requester, _ => .Admin }
+            .Window => next.window = match s.window { .Full => .Tail, .Tail => .Inverted, .Inverted => .Full }
+            .Compare => next.compare = !s.compare
+            .Team => next.filter = !s.filter
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: DelayCase,mut errors: Vec<verify.FailureId>) {
+        if !(delay_case(s) ?? false) { errors.push(verify.FailureId.invariant("Incident delays",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: incident periods reconcile with independent timelines without writing or broadening authority" {
+    let spec = verify.spec<IncidentDelayModel,DelayCase,DelayStep>(IncidentDelayModel {})
+    let run = spec.try_explore(.{ name:"Incident delays",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 216 && run.space.generated_edges() == 864
+}

@@ -1,0 +1,146 @@
+namespace openmsp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct LocalModelSettings {
+    priv model_id: str
+    priv model_version: str
+    priv evidence_types: Vec<LocalEvidenceKind>
+    priv usage_ceiling: u64
+}
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum LocalModelEngine { QuoteSimulation, PassageRanker }
+
+@derive(std.Json)
+priv struct LocalModelProfile {
+    priv model_id: str
+    priv model_version: str
+    priv engine: LocalModelEngine
+    priv max_candidates: u64
+    priv max_citations: u64
+}
+
+priv fn approved_local_models() -> Vec<LocalModelProfile> {
+    [
+        LocalModelProfile { model_id:"local-quote",model_version:"1",engine:.QuoteSimulation,max_candidates:1,max_citations:1 },
+        LocalModelProfile { model_id:"local-quote",model_version:"2",engine:.QuoteSimulation,max_candidates:3,max_citations:3 },
+        LocalModelProfile { model_id:"local-passage",model_version:"1",engine:.PassageRanker,max_candidates:8,max_citations:1 }
+    ]
+}
+
+priv fn local_model_profile(settings: LocalModelSettings) -> LocalModelProfile fails { Fault } {
+    if settings.usage_ceiling == 0 || settings.evidence_types.is_empty() || settings.evidence_types.len() > LocalEvidenceKind.values().len() {
+        fail invalid("Choose eligible evidence types and a positive question ceiling.")
+    }
+    for i in 0..settings.evidence_types.len() {
+        for j in 0..i {
+            if settings.evidence_types[i] == settings.evidence_types[j] { fail invalid("Duplicate evidence type.") }
+        }
+    }
+    for profile in approved_local_models() {
+        if profile.model_id != settings.model_id || profile.model_version != settings.model_version { continue }
+        if profile.engine == .PassageRanker && local_article_types(settings.evidence_types).len() != settings.evidence_types.len() {
+            fail invalid("Choose only knowledge article types for local-passage.")
+        }
+        if settings.evidence_types.contains(.IncidentRecovery) && profile.max_citations < 3 {
+            fail invalid("Incident recovery requires room for the ticket and two observations. Choose local-quote version 2.")
+        }
+        if settings.evidence_types.contains(.ServiceRecurrence) &&
+            (profile.model_id != "local-quote" || profile.model_version != "2") {
+            fail invalid("Choose local-quote version 2 for service recurrence analysis.")
+        }
+        return profile.clone()
+    }
+    fail Fault { status:409,code:"model_unavailable",message:"The selected local model or version is unavailable." }
+}
+
+priv fn stored_local_policy(t: Tx) -> Doc {
+    t.get("local_model_policy","current") ?? field("enabled",false)
+}
+
+priv fn local_units_used(t: Tx) -> u64 {
+    let used = 0u64
+    t.data.visit("local_model_usage") { _ => used += 1 }
+    used
+}
+
+priv fn local_policy_view(t: Tx,policy: Doc) -> Doc fails { Fault } {
+    let used = local_units_used(t)
+    let view = policy.only("enabled settings")
+    view.set("tenant_id",t.tenant)
+    view.number("version",policy.num("version"))
+    view.set("budget_scope","company_lifetime")
+    view.number("units_per_question",1)
+    view.number("units_used",used)
+    view.number("remaining_units",0)
+    view.set("status","disabled")
+    if policy.flag("enabled") {
+        let settings = policy.read<LocalModelSettings>("settings")?
+        if (try local_model_profile(settings)).ok() is .Some(profile) {
+            view.put("engine",profile.engine)
+            view.toggle("simulated",profile.engine == .QuoteSimulation)
+            view.number("max_candidates",profile.max_candidates)
+            view.number("max_citations",profile.max_citations)
+            if used >= settings.usage_ceiling { view.set("status","usage_ceiling_reached") }
+            else {
+                view.set("status","available")
+                view.number("remaining_units",settings.usage_ceiling-used)
+            }
+        } else { view.set("status","model_unavailable") }
+    }
+    view
+}
+
+priv fn review_local_model(t: Tx,current: Doc,q: Doc) -> Doc fails { Fault } {
+    let settings = q.read<LocalModelSettings>("settings")?
+    let _ = local_model_profile(settings)?
+    let proposal = field("settings",settings)
+    proposal.toggle("enabled",true)
+    proposal.number("version",current.num("version")+1)
+    let review = local_policy_view(t,proposal)?
+    let basis = encode_parts([t.epoch(),std.json.encode(t.who),review.ordered()])
+    review.set("preview_token",t.sign("local-model-preview",basis))
+    review
+}
+
+priv fn local_model_commands(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    if t.op == .AskLocalKnowledgeQuestion { return ask_local_question(mut t,q)? }
+    if t.op == .DraftIncidentReply { return draft_incident_reply(mut t,q)? }
+    if t.op == .ReviewIncidentReply { return review_incident_reply(t,q)? }
+    if t.op == .ForecastServiceRecurrence { return forecast_service_recurrence(mut t,q)? }
+    if t.op == .GetServiceRecurrenceForecast { return recurrence_report(t,q)? }
+    if t.op == .ReviewServiceRecurrence { return review_recurrence(mut t,q)? }
+    let current = stored_local_policy(t)
+    if t.op == .GetLocalModelPolicy {
+        declared_members(q,"tenant_id consistency")?
+        let view = local_policy_view(t,current)?
+        view.put("approved_models",approved_local_models())
+        return view
+    }
+    let version = current.num("version")
+    if q.read<u64>("expected_version")? != version { fail conflict("Review the current model policy.") }
+    checked_next_change(t,version)?
+    if t.op == .PreviewLocalModelPolicy {
+        declared_members(q,"tenant_id consistency expected_version settings")?
+        return review_local_model(t,current,q)?
+    }
+    if t.op != .SetLocalModelPolicy { fail missing("model policy method") }
+    let enabled = q.read<bool>("enabled")?
+    let next = field("enabled",enabled)
+    if enabled {
+        service_input(q,"expected_version enabled settings preview_token")?
+        let review = review_local_model(t,current,q)?
+        if !std.crypto.ct_eq(q.read<str>("preview_token")?,review.require("preview_token")?) {
+            fail conflict("Review the settings and remaining units again.")
+        }
+        next.merge(review,"settings")
+    } else {
+        service_input(q,"expected_version enabled")?
+        if !current.flag("enabled") { fail conflict("The local model policy is already disabled.") }
+        next.merge(current,"settings")
+    }
+    let saved = t.save("local_model_policy","current",next)
+    local_policy_view(t,saved)?
+}

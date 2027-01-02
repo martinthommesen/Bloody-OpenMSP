@@ -15,6 +15,19 @@ An operator's site role covers support and viewing only, so operators cannot ope
 
 Customers need an active site grant with `VIEW` and `BILLING`. Revoking it blocks further reads and downloads, including old links. Holding `SUBSCRIPTIONS` or belonging to a team does not give billing access. Customer statements omit purchase references, internal reviewers, import destinations and external receipts.
 
+## Review a software renewal
+
+Use the [renewal commands](reference/finance.md#importrenewalreview) as a provider owner. This is a private review of one vendor product, not a customer bill, a margin entry or a change to [subscription entitlements](entitlements.md). It never contacts a supplier, revokes access or cancels a purchase. Use synthetic statements and opaque IDs, not names or credentials.
+
+1. Match one line per purchased seat, including vacancies, to the vendor statement. Name the two company deliveries and the cloud driver. The owner importing the review accepts responsibility for both deliveries for this review. Save the returned `review_id`; use `GetRenewalReview` to check the allocations and current `version`.
+2. Check exceptions before proposing any reclaim. In the [April example](../tests/finance/renewal/fixtures.blood), seven seats at 400 minor units cost 2,800. Six are assigned, two to the same person. One of those two was used yesterday; a duplicate alone is not grounds to reclaim. A duty seat is exempt. Missing activity data is **unknown**, not evidence of inactivity.
+3. Use `DecideRenewalSeat` to retain a seat or propose reclaiming it. The proposed saving is 400, confirmed saving zero. Check the vendor's usage again after the proposal and submit `RecordRenewalUsage`. New use blocks approval even if you submit the latest version. A fresh unchanged observation permits approval but still confirms **zero**.
+4. On or after renewal, match the next statement and remaining seat IDs with `ReconcileRenewalStatement`. If only the approved seat disappeared and the rate stayed fixed, six seats cost 2,400 and the confirmed reduction is 400. A missing seat with no valid approval is an unattributed reduction. Do not count either amount as a supplier payment or add the old estimate to the confirmation.
+
+For a charge of 1,001 minor units and 2:1 core-hours, the exact shares are 667⅓ and 333⅔. Flooring leaves one minor unit. Give it to the larger fractional remainder: **667 + 334 = 1,001**. Unit costs are 333½ and 334 minor units per core-hour. With no activity, **0 + 0 + 1,001 unallocated = 1,001**. Neither delivery has a unit cost.
+
+The [native scenarios](../tests/finance/renewal/) and [bounded model](verification/finance.md) use offline evidence. Verify references, activity and prices against that evidence yourself. A unique reference cannot detect a second copy with different identifiers. The review does not verify a vendor's records or replace the actual renewal process.
+
 ## Review usage and the next period
 
 1. In **Periods**, check the earliest unissued month for each currency. For a future estimate, select another month and choose **Preview bill**. A preview includes scheduled changes, activation and already recorded charges. It makes no prediction about unreported consumption.
@@ -76,6 +89,31 @@ A USD 25.00 credit starts with 2,500 minor units outstanding. Applying 1,200 uni
 The positive side measures the maximum further credit OpenMSP can associate with that statement. Obtain the actual amount due from accounting. Applications require both accepted statements in the same company, site, currency and accounting system. The time on the external receipt must follow or equal both acceptances. Credits held against an external account without a matching OpenMSP bill require separate accounting reconciliation and stay outstanding here. Never represent those as refunds.
 
 [Read the credit API](reference/finance.md#getsitebillcredit). [Native scenarios](../tests/finance/credits/) cover competing applications, receipt identity, time checks, retries and customer visibility.
+
+## Reconcile delivery margin
+
+After issue, a provider owner can use [GetDeliveryMargin](reference/finance.md#getdeliverymargin) for one company, delivery, closed UTC month and currency. Use the delivery ID, not its display name. The report verifies the issued statement against the same evidence as **Compare**. It never issues a bill, changes a credit or creates an accounting transfer. Only the owner can import, read or [export](reference/finance.md#exportdeliverymargin) these internal figures.
+
+The report uses the accepted assignment and active contract at the last second of the month. An accepted assignment must still cover the same purchase scope and quantity. Later changes, including a release at midnight, do not move the earlier revenue. Multiple purchased items on that delivery count the subscription's lines once. A purchase shared with another delivery needs allocation: its lines are omitted and the report is incomplete. Check `missing_inputs` before using the result. An unknown cost is not zero.
+
+Use [ImportDeliveryMargin](reference/finance.md#importdeliverymargin) to record a complete cost snapshot. For example, suppose the February statement contains 100,000 minor units before a 5,000 credit. Replace the sample IDs with the company and installed delivery from the statement's purchase:
+
+```json
+{
+  "tenant_id": "acme", "service_id": "delivery-id",
+  "billing_period": "2026-02", "currency": "NOK",
+  "source_version": 1, "idempotency_key": "feb-costs-1",
+  "facts": [
+    {"kind":"LABOR","source_reference":"timesheet/22","currency":"NOK","hours_millis":7500,"cost_rate_minor":4000},
+    {"kind":"INCLUDED","source_reference":"terms/5","currency":"NOK","hours_millis":6000},
+    {"kind":"SUPPLIER_CHARGE","source_reference":"private-invoice/16","currency":"NOK","amount_minor":20000}
+  ]
+}
+```
+
+The 7.5 hours cost 30,000 at the full rate. The 1.5 hours over the allowance are informational: only usage already billed counts as revenue, and it is included in the gross amount. Realized margin is **100,000 − 5,000 − 30,000 − 20,000 = 45,000**. A proposed 2,000 supplier claim leaves that unchanged. Disputed and uncollected amounts also stay separate. After collection, replace the proposal with its collected status and receipt in the next snapshot. The margin is **47,000**, including after an exact retry. Use `import_id` from `history` to check the previous facts and total. Never add revisions together.
+
+When available, the import retains the newest matching renewal decision (by opening time, then ID), revision and option. The comparison uses the planned supplier quantity or the eligible **Keep** forecast. `gross_supplier_margin_minor` subtracts supplier cost from the renewal offer, not labor or other realized costs. The difference is a comparison, not an additional charge. This offline report trusts the supplied timekeeping and collection evidence; it does not infer payment from an approved proposal or contact an external ledger.
 
 ## Cut over an existing account
 

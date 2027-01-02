@@ -1,6 +1,11 @@
 namespace openmsp
 
 priv fn retained_result(op: Operation, result: Doc) -> Doc {
+    if op is .AskLocalKnowledgeQuestion | .DraftIncidentReply | .ForecastServiceRecurrence {
+        let receipt = result.only("usage_id units simulated forecast_id consistency audit_seal")
+        receipt.set("status","already_charged")
+        return receipt
+    }
     let copy = result.clone()
     if op.route().retry == .OmitSecret && copy.has("plaintext_bearer_token") {
         copy.remove("plaintext_bearer_token")
@@ -55,9 +60,13 @@ priv fn replay_result(t: Tx,q: Doc,saved: Doc,removed: Option<RemovalAuthority>)
         .Elevation => { if t.op == .RequestJitElevation { check_elevation_retry(t,q,saved)? } }
         .SupplierChanges => { if t.op == .RequestSupplierChange { check_supplier_retry(t,q,saved)? } }
         .Assurance => match t.op {
+            .SetCaseChannelConsent | .SimulateCaseDelivery => replay_case_channel(t,q,saved)?
             .RequestServiceSupport | .PostServiceCaseMessage | .ResolveReportedCase => {
-                let id = saved.child("case").require("id")?
-                let _ = accessible_case(t,assurance_site(t,q,true)?,id)?
+                if q.has("offline_reply") { replay_case_channel(t,q,saved)? }
+                else {
+                    let id = saved.child("case").require("id")?
+                    let _ = accessible_case(t,assurance_site(t,q,true)?,id)?
+                }
             }
             .AcknowledgeServiceNotice => { let _ = permitted_notice(t,q)? }
             .ProposeServiceNoticeRoute | .DecideServiceNoticeRoute | .RevokeServiceNoticeRoute |
@@ -68,6 +77,13 @@ priv fn replay_result(t: Tx,q: Doc,saved: Doc,removed: Option<RemovalAuthority>)
             if t.op is .BindWorkAgreement | .AddSupplierDuties | .TransitionSupplierDuty { check_duty_retry(t,q,saved)? }
         }
         .Knowledge => return replay_knowledge(t,q,saved,removed)?
+        .ModelPolicy => {
+            if t.op == .AskLocalKnowledgeQuestion { let _ = active_local_model(t)? }
+            if t.op == .DraftIncidentReply { let _ = draft_incident(t,q,active_local_model(t)?)? }
+            if t.op is .ForecastServiceRecurrence | .ReviewServiceRecurrence {
+                let _ = checked_forecast(t,saved.require("forecast_id")?)?
+            }
+        }
         .Intelligence => {
             if t.op == .EvaluateAgentAction { return replay_evaluation(t,q,saved)? }
             check_work_retry(t,q,saved)?
@@ -89,6 +105,61 @@ priv fn replay_result(t: Tx,q: Doc,saved: Doc,removed: Option<RemovalAuthority>)
         .Usage => {}
     }
     saved.clone()
+}
+
+/// Outcome of checking both operation-scoped TMF PATCH receipt keys in one
+/// snapshot. Conflicts and ambiguous duplicates fail directly; replay checks
+/// current visibility through replay_result.
+priv enum TmfPatchReceiptCheck { Proceed, Replay(Doc) }
+
+priv fn require_tmf_patch_target(t: Tx) fails { Fault } {
+    let .Some(binding) = t.context.tmf_patch else {
+        fail invalid("missing TM Forum patch context")
+    }
+    let _ = work_by_ref(t,binding.work_item_id)?
+}
+
+/// Check both operation keys symmetrically. One exact matching receipt
+/// replays; changed input conflicts only after current target visibility is
+/// checked. Two alternate receipts are ambiguous unless both carry the exact
+/// matching fingerprint and the same saved result, in which case the exact
+/// external request replays without another write.
+priv fn check_tmf_patch_receipts(t: Tx,q: Doc,first: RequestIdentity,second: RequestIdentity,
+    first_saved: Option<Receipt>,second_saved: Option<Receipt>) -> TmfPatchReceiptCheck fails { Fault } {
+    match first_saved {
+        .Some(a) => {
+            match second_saved {
+                .Some(b) => {
+                    let both_match = std.crypto.ct_eq(a.fingerprint,first.fingerprint) &&
+                        std.crypto.ct_eq(b.fingerprint,second.fingerprint)
+                    if both_match && b.removed.is_none() && a.result.ordered() == b.result.ordered() {
+                        return .Replay(replay_result(t,q,a.result,a.removed)?)
+                    }
+                    require_tmf_patch_target(t)?
+                    fail conflict("ambiguous alternate receipts for idempotency key")
+                }
+                .None => {
+                    if std.crypto.ct_eq(a.fingerprint,first.fingerprint) {
+                        return .Replay(replay_result(t,q,a.result,a.removed)?)
+                    }
+                    require_tmf_patch_target(t)?
+                    fail conflict("idempotency key reused with different input")
+                }
+            }
+        }
+        .None => {
+            match second_saved {
+                .Some(b) => {
+                    if std.crypto.ct_eq(b.fingerprint,second.fingerprint) {
+                        return .Replay(replay_result(t,q,b.result,b.removed)?)
+                    }
+                    require_tmf_patch_target(t)?
+                    fail conflict("idempotency key reused with different input")
+                }
+                .None => .Proceed
+            }
+        }
+    }
 }
 
 priv fn replay_work(t: Tx, id: str) fails { Fault } {
@@ -119,7 +190,7 @@ priv fn check_work_retry(t: Tx,q: Doc,saved: Doc) fails { Fault } {
             let approval = saved.child("approval")
             if approval.has("work_item_id") { replay_work(t,approval.require("work_item_id")?)? }
         }
-        .ReconcileOrderStep => replay_work(t,q.require("order_work_item_id")?)?
+        .ReconcileOrderStep | .ApproveOrderUpgrade => replay_work(t,q.require("order_work_item_id")?)?
         _ => {}
     }
 }

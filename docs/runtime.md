@@ -14,7 +14,10 @@ Run `./openmsp --help` for the forms the executable recognizes. In the table, om
 | `methods [--json]` | Print exact names, one per line. Add `--json` for [access, scope, domain and retry metadata](commands.md). |
 | `generate-key` | Print 32 random bytes as 64 lowercase hex digits. Capture the output privately. Use a different value for each purpose. |
 | `verify-runtime` | [Check the installed runtime](deployment/verify-runtime.md) with a disposable encrypted store and the Oslo time zone. This leaves your selected store unopened. |
+| `verify-release --expect SHA` | [Check the installed Linux executable and files](deployment/verify-release.md) against the separately recorded SHA-256 of `SHA256SUMS`, then check the disposable runtime. |
+| `rehearse-repair [FILE [simulate\|JSON\|-]]` | [Preview one disabled repair](repair.md) offline. Use `simulate` with a new absolute `.repair` filename, then pass one JSON step directly or via `-` for standard input. Use the filename alone to inspect status without resending. |
 | `demo [PORT]` | Start the [sample workspace](workspace.md) on loopback with no external accounts or database credentials. |
+| `rehearse-supplier [JSON\|-]` | [Preview two synthetic sites](supplier-rollout.md) without credentials or a database. Pass a JSON list of steps directly or via `-` for standard input. Omit the list to preview without taking any steps. |
 | `init-store` | Create and check an encrypted provider directory at an unused filename. Run once for a [new installation](#select-a-database). |
 | `status` | [Check readiness](#check-readiness) and print the store format and a fingerprint of the resolved pathname. |
 | `verify-store [--expect ID]` | [Inspect the complete snapshot](store-recovery.md), optionally comparing it with a trusted checkpoint. |
@@ -27,7 +30,7 @@ Run `./openmsp --help` for the forms the executable recognizes. In the table, om
 | `worker PROFILE [--once]` | Process [one tenant](worker.md) on the database host and print a JSON summary each cycle. |
 | `edge PROFILE [--once]` | Pull [reviewed actions for one zone](edge.md) through the gateway. This process needs no local store. |
 
-To pass a JSON object on standard input, use `-` in the body position. Omission supplies `{}`. For local commands, the CLI validates `OPENMSP_SECRET` before resolving the method or reading the body: a missing or invalid secret returns the 400 secret fault even for an unknown method. With a valid secret, local `call` resolves the method before reading the body and applies the [shared command body limits](commands.md#check-command-bodies) before decoding. `request` resolves the method, profile and `OPENMSP_TOKEN` before reading the body, applies the same default preflight to the body it sends, and keeps gateway reply and error decoding unchanged. The CLI reads up to 4 MiB from standard input. An individual transport or domain can impose a smaller limit. For example, with the private sample tenant configured, read the queue with the following command.
+For `call` and `request`, use `-` in the body position to pass a JSON object on standard input. Omission supplies `{}`. For local commands, the CLI validates `OPENMSP_SECRET` before resolving the method or reading the body: a missing or invalid secret returns the 400 secret fault even for an unknown method. With a valid secret, local `call` resolves the method before reading the body and applies the [shared command body limits](commands.md#check-command-bodies) before decoding. `request` resolves the method, profile and `OPENMSP_TOKEN` before reading the body, applies the same default preflight to the body it sends, and keeps gateway reply and error decoding unchanged. The CLI reads up to 4 MiB from standard input. An individual transport or domain can impose a smaller limit. For example, with the private sample tenant configured, read the queue with the following command.
 
 ```sh
 printf '%s\n' '{"tenant_id":"acme"}' | ./openmsp call ListWorkItems -
@@ -91,9 +94,58 @@ For the application workspace and gateway, `GET /livez` returns 200 while the pr
 
 The probe creates no files or directories. After initialization or recovery the next successful probe returns 200 without a restart. Changing process settings requires a restart. Readiness does not reserve disk space, test future write access or verify every tenant.
 
+## Stop a private Linux listener
+
+For a configured Linux `serve` process with no `OPENMSP_RUNTIME_PROFILE`,
+stop routing new traffic before sending `SIGTERM` or pressing Ctrl+C.
+The listener uses the HTTP package’s signal-aware polling loop. When
+it observes the signal it stops accepting connections and releases idle
+keep-alives. It allows up to five seconds for pending network activity,
+including a first request on a connection it already accepted. A client
+can still connect to the listening socket’s backlog until shutdown.
+
+Give the process enough time to finish any synchronous handler and close
+the store. The five seconds cover the network drain and cannot interrupt
+a running database call. A clean exit does not prove that every client
+received a reply. Reconcile any uncertain command using [its retry
+policy](commands.md#retry-a-command). Check the original key and
+[checkpoint](store-recovery.md#record-a-checkpoint) before restarting.
+This procedure excludes `demo`, paired runtime metrics, `gateway`,
+workers and other operating systems.
+
+### Verify shutdown on a disposable installation
+
+Use a new isolated [Linux lab](deployment/single-server.md#1-receive-two-selected-builds)
+with one separately [staged build](deployment/native.md#stage-on-the-build-host),
+a private memory-backed `/dev/shm`, an unused loopback port 3000 and no
+inherited OpenMSP settings. Set `volume` to a canonical absolute directory
+with at least 64 MiB free. Use the independently recorded build selection.
+Keep the [exercise](../evidence/private-install/drain.py) beside its
+[installation helper](../evidence/private-install/rehearse.py).
+
+```bash
+set -euo pipefail
+umask 077
+lab=$(mktemp -d "${volume:?select the lab volume}/drain.XXXXXXXX")
+printf 'Private lab %s\n' "$lab"
+python3 -I -B evidence/private-install/drain.py "$lab" \
+  --stage "${STAGE:?}" "${REVISION:?}" "${EXE_SHA:?}" "${MANIFEST_SHA:?}"
+```
+
+The exercise signals only its own child. It starts a readiness request
+and waits for a response on another connection before each signal. Require
+the idle connection to close and the pending request to return 200 and
+close for both signals. The final trial times the unfinished connection
+from signal to end of stream. It allows 4.9 to 5.5 seconds for the
+five-second drain, including local scheduling delay. After each connection
+closes, the exercise waits up to ten more seconds for exit zero. Require
+three matching checkpoints and unchanged database bytes. On failure
+retain the lab and keys privately and investigate before returning to service.
+
 ## Read the result
 
 - `call` and `request` print a JSON object on success. A command fault normally exits with status 1 and writes a JSON error to standard error. Inspect `code` and `message`. A version conflict needs a fresh read before editing. A [gateway error](transport.md#recover-from-capacity-limits) with `unexpected gateway response` can leave a write’s outcome uncertain.
+- `rehearse-supplier` exits 1 for a refused step but prints `refused_step`, `reason` and `unchanged` on **standard output**. Inspect the last accepted state before revising the list. A malformed document can fail before replay, with a fault on standard error instead.
 - After a lost or ambiguous reply, or a `503 commit_unknown` fault, check the command’s [retry policy](commands.md#retry-a-command). For a replayable write sent with an `idempotency_key`, use the same principal, tenant, command, body and key only after confirming the outcome. For an unkeyed write (including `replay`/`omit_secret` sent without an `idempotency_key`) or a `no_receipt` command, check the record, action or lease before acting again. Never automatically retry an uncertain write and never generate or change a key to resolve an uncertain outcome; do not resend a committed command with a fresh key. For `init-store`, a `503 commit_unknown` means the creation outcome is unknown: stop writers, preserve the selected file and check read-only `status` with the original key; do not delete the file or automatically repeat initialization.
 - `worker` and `edge` repeat until stopped unless `--once` is present. With `--once`, status 2 means the cycle returned a summary with conditions requiring attention. See [worker counters](worker.md) and [edge results](edge.md). A zero exit can still leave pending work. Inspect the counters and the affected record.
 - A session table at capacity refuses new logins with HTTP 503. Expired sessions free space. Restarting the process ends all browser sessions. Restart also reloads static credentials and profile settings.

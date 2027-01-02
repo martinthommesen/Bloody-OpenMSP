@@ -1,0 +1,184 @@
+namespace openmsp
+
+test "a charge cannot be allocated twice and neither assignment nor delivery can cross companies" {
+    let m = renewal_example()?
+    let west = finance_tx()
+    west.tenant = "west"
+    west.directory.rows.insert("tenant/west",field("status","ACTIVE"))
+    let person = parse(r#"{"external_idp_subject":"other","email":"other@example.test"}"#)?
+    let outsider = scoped_call(mut west,"UpsertSubject",person)?.require("subject_pseudonym_id")?
+    let site = site_fixture(mut west,"","other")?
+    let node = map_resource(mut west,site,"compute")?
+    let foreign = map_branch(mut west,site,"records",node)?.require("id")?
+    let independent = std.json.encode(west.data)
+    let saved = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+    let before = read_review(mut m.t,saved)?.ordered()
+    let next = m.input.clone()
+    next.set("idempotency_key","another-import")
+    assert commerce_rejection(mut m.t,"ImportRenewalReview",next,409)
+    let statement = next.child("statement")
+    statement.set("statement_ref","inv-other")
+    statement.set("product","imaging")
+    next.put("statement",statement)
+    assert commerce_rejection(mut m.t,"ImportRenewalReview",next,409)
+    let cloud = next.child("cloud")
+    cloud.set("charge_ref","other-42")
+    next.put("cloud",cloud)
+    let seats = next.items("seats")
+    seats[0].set("subject_pseudonym_id",outsider)
+    next.put("seats",seats)
+    assert commerce_rejection(mut m.t,"ImportRenewalReview",next,403)
+    next.put("seats",m.input.items("seats"))
+    let activity = cloud.items("deliveries")
+    activity[1].set("service_id",foreign)
+    cloud.put("deliveries",activity)
+    next.put("cloud",cloud)
+    assert commerce_rejection(mut m.t,"ImportRenewalReview",next,403)
+    assert commerce_rejection(mut west,"GetRenewalReview",saved.only("review_id"),403)
+    assert read_review(mut m.t,saved)?.ordered() == before && independent == std.json.encode(west.data)
+    assert m.t.all("renewal_review").len() == 1
+}
+
+test "strict counts, monetary limits, evidence and seat decisions refuse unchanged" {
+    let m = renewal_example()?
+    let bad = m.input.clone()
+    let source = bad.child("statement")
+    source.number("seat_total_minor",2801)
+    bad.put("statement",source)
+    assert commerce_rejection(mut m.t,"ImportRenewalReview",bad,409)
+    source.number("purchased_seats",6)
+    source.number("seat_total_minor",2400)
+    bad.put("statement",source)
+    assert commerce_rejection(mut m.t,"ImportRenewalReview",bad,409)
+    source.number("seat_price_minor",std.u64.MAX)
+    bad.put("statement",source)
+    assert commerce_rejection(mut m.t,"ImportRenewalReview",bad,400)
+    bad = m.input.clone()
+    let cloud = bad.child("cloud")
+    cloud.set("currency","GBP")
+    bad.put("cloud",cloud)
+    assert commerce_rejection(mut m.t,"ImportRenewalReview",bad,409)
+    cloud.set("currency","USD")
+    let drivers = cloud.items("deliveries")
+    drivers[0].number("units",1000000001)
+    cloud.put("deliveries",drivers)
+    bad.put("cloud",cloud)
+    assert commerce_rejection(mut m.t,"ImportRenewalReview",bad,400)
+    drivers[0].set("units","2")
+    cloud.put("deliveries",drivers)
+    bad.put("cloud",cloud)
+    assert commerce_rejection(mut m.t,"ImportRenewalReview",bad,400)
+    bad = m.input.clone()
+    let seats = bad.items("seats")
+    seats[1].set("seat_id","idle")
+    bad.put("seats",seats)
+    assert commerce_rejection(mut m.t,"ImportRenewalReview",bad,409)
+    seats[1].set("seat_id","primary")
+    seats[0].set("last_used_at",stamp(m.t.now+1))
+    bad.put("seats",seats)
+    assert commerce_rejection(mut m.t,"ImportRenewalReview",bad,400)
+    let saved = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+    for id in ["active","duty","gap","primary"] {
+        assert commerce_rejection(mut m.t,"DecideRenewalSeat",seat_decision(saved,"PROPOSE",id),409)
+    }
+    for decision in ["REVOKE","CANCEL","CHANGE_CONTRACT"] {
+        assert commerce_rejection(mut m.t,"DecideRenewalSeat",seat_decision(saved,decision),400)
+    }
+    let stale = seat_decision(saved,"PROPOSE")
+    stale.set("expected_version","1")
+    assert commerce_rejection(mut m.t,"DecideRenewalSeat",stale,400)
+    m.t.who = commerce_reviewer()
+    assert commerce_rejection(mut m.t,"DecideRenewalSeat",seat_decision(saved,"PROPOSE"),403)
+    m.t.who = finance_tx().who
+    let proposal = scoped_call(mut m.t,"DecideRenewalSeat",seat_decision(saved,"PROPOSE"))?
+    assert commerce_rejection(mut m.t,"RecordRenewalUsage",recheck_input(proposal,m.t.now),409)
+    assert commerce_rejection(mut m.t,"RecordRenewalUsage",recheck_input(proposal,m.t.now+1),409)
+    m.t.now += 2
+    assert commerce_rejection(mut m.t,"RecordRenewalUsage",recheck_input(proposal,m.t.now,FEB_1),409)
+    let observed = scoped_call(mut m.t,"RecordRenewalUsage",recheck_input(proposal,m.t.now))?
+    assert commerce_rejection(mut m.t,"RecordRenewalUsage",recheck_input(observed,m.t.now),409)
+    m.t.now = CLOSE_MAY
+    assert commerce_rejection(mut m.t,"DecideRenewalSeat",seat_decision(observed,"APPROVE"),409)
+    for key in ["statement_ref","vendor","currency","product","seat_price_minor","issued_at"] {
+        let next = next_software_bill(m.input,observed)
+        let bill = next.child("statement")
+        match key {
+            "statement_ref" => bill.set(key,"inv-april")
+            "currency" => bill.set(key,"GBP")
+            "issued_at" => bill.set(key,stamp(CLOSE_MAY-1))
+            "seat_price_minor" => {
+                bill.number(key,500)
+                bill.number("seat_total_minor",3000)
+            }
+            _ => bill.set(key,"wrong")
+        }
+        next.put("statement",bill)
+        assert commerce_rejection(mut m.t,"ReconcileRenewalStatement",next,if key == "issued_at" { 400u64 } else { 409u64 })
+    }
+    for id in ["extra","invented"] {
+        let next = next_software_bill(m.input,observed)
+        let ids = next.strings("remaining_seat_ids")
+        ids[0] = id.clone()
+        next.put("remaining_seat_ids",ids)
+        assert commerce_rejection(mut m.t,"ReconcileRenewalStatement",next,409)
+    }
+}
+
+test "only owners can inspect a renewal and a complete review changes no access, purchase, bill or agreement" {
+    let m = renewal_example()?
+    let plan = configured_plan(mut m.t,"connect","USD",2800)?
+    let _ = sold_contract(mut m.t,subscription_order(m.site,plan,1,FEB_1,"order-1"))?
+    let preview = quote_month(mut m.t,bill_period(m.site,"2026-02"))?
+    let bill = issued_month(mut m.t,bill_issuance(preview))?
+    let _ = publish_duty(mut m.t,m.site,true,"","upstream")?
+    let _ = commerce_grant(mut m.t,"customer",m.site,["VIEW","BILLING","SUBSCRIPTIONS"])?
+    let directory = std.json.encode(m.t.directory)
+    let original = m.t.data.rows.clone()
+    let start = m.t.data.journal.len()
+    let receipt = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+    let actor = m.t.who.clone()
+    for role in [Role.Admin,Role.Operator,Role.Requester] {
+        m.t.who = Principal { actor:"customer",role,tenant:"acme" }
+        for method in ["GetRenewalReview","ImportRenewalReview","DecideRenewalSeat","RecordRenewalUsage","ReconcileRenewalStatement"] {
+            assert commerce_rejection(mut m.t,method,receipt.only("review_id"),403)
+        }
+    }
+    let read = field("site_id",m.site)
+    read.set("service_id",m.service)
+    let view = scoped_call(mut m.t,"GetServiceDelivery",read)?
+    let copy = scoped_call(mut m.t,"ExportSiteBill",bill_export(bill,"JSON"))?
+    for key in ["compute-42","inv-april","seat_price_minor","subject_pseudonym_id"] {
+        assert !copy.ordered().contains(key) && !view.ordered().contains(key)
+    }
+    m.t.who = actor
+    let proposal = scoped_call(mut m.t,"DecideRenewalSeat",seat_decision(receipt,"PROPOSE"))?
+    m.t.now += 10
+    let observed = scoped_call(mut m.t,"RecordRenewalUsage",recheck_input(proposal,m.t.now))?
+    let approved = scoped_call(mut m.t,"DecideRenewalSeat",seat_decision(observed,"APPROVE"))?
+    m.t.now = CLOSE_MAY
+    let _ = scoped_call(mut m.t,"ReconcileRenewalStatement",next_software_bill(m.input,approved))?
+    assert m.t.data.rows.len() == original.len()+1 && m.t.data.journal.len() == start+5
+    for key in original.keys_view() {
+        assert std.json.encode(m.t.data.rows.get(key)?) == std.json.encode(original.get(key)?)
+    }
+    for i in start..m.t.data.journal.len() { assert m.t.data.journal[i].change.collection == "renewal_review" }
+    assert std.json.encode(m.t.directory) == directory
+    assert scoped_call(mut m.t,"ReconcileSiteBill",bill_query(bill))?.child("reconciliation").flag("reconciled")
+    assert verify_journal(m.t).flag("chain_intact")
+    map_suspend(mut m.t,m.site,true)?
+    assert commerce_rejection(mut m.t,"GetRenewalReview",receipt.only("review_id"),403)
+    assert commerce_rejection(mut m.t,"ImportRenewalReview",m.input,403)
+}
+
+test "at the signed limit the extra minor unit follows the stable service ID even when input order changes" {
+    let m = renewal_example(1000000000,1000000000,9223372036854775807)?
+    let source = m.input.child("cloud")
+    let allocation = allocate_renewal_cloud(m.t,source,"USD")?
+    let rows = allocation.items("deliveries")
+    assert rows[0].text("service_id") < rows[1].text("service_id")
+    assert rows[0].num("allocated_minor") == 4611686018427387904 && rows[1].num("allocated_minor") == 4611686018427387903
+    let reversed = source.items("deliveries")
+    reversed.reverse()
+    source.put("deliveries",reversed)
+    assert allocation.ordered() == allocate_renewal_cloud(m.t,source,"USD")?.ordered()
+}

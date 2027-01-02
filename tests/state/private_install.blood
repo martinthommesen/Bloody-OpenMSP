@@ -1,0 +1,105 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct PrivateInstallModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RestoreInput { Current, Earlier, NoKey, OtherKey, OtherCheckpoint }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecoveryRead {
+    priv edited: bool = false
+    priv input: RestoreInput = .Current
+}
+
+priv fn recovered_incident(path: str,who: Principal,id: str,edited: bool)
+    -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let q = field("id_or_display_key","INC-1")
+    let item = run_command(path,STORE_TEST_KEY,who,.GetWorkItem,q)?.child("work_item")
+    item.text("id") == id && item.text("display_key") == "INC-1" && item.text("tenant_id") == "acme" &&
+        item.text("title") == (if edited { "Lost access at reception" } else { "Lost access" }) &&
+        item.num("version") == (if edited { 2 } else { 1 })
+}
+
+priv fn private_install_holds(s: RecoveryRead) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.sys.IoError } {
+    let server = transport_fixture("/lab/live.db")?
+    let requester = Principal { actor:"river",role:.Requester,tenant:"acme" }
+    let q = field("title","Lost access")
+    q.set("kind","TROUBLE_TICKET")
+    q.set("idempotency_key","first")
+    let item = run_command(server.path,server.secret,requester,.CreateWorkItem,q)?.child("work_item")
+    let id = item.require("id")?
+    let earlier = std.sys.Fs.read(server.path)?
+    if s.edited {
+        let edit = field("work_item_id",id)
+        edit.number("expected_version",1)
+        edit.set("title","Lost access at reception")
+        let _ = test_owner(server,.UpdateWorkItem,edit)?
+    }
+    let current = std.sys.Fs.read(server.path)?
+    let checkpoint = inspect_store(server.path,server.secret,"")?
+    if !recovered_incident(server.path,requester,id,s.edited)? { return false }
+    let copy = "/lab/backup.db"
+    let stale = s.edited && s.input == .Earlier
+    let image = if stale { earlier } else { current.clone() }
+    std.sys.Fs.write(copy,image)?
+    if !store_status(copy,server.secret)?.ready || !recovered_incident(copy,requester,id,s.edited && !stale)? {
+        return false
+    }
+    let key = match s.input {
+        .NoKey => ""
+        .OtherKey => OTHER_TEST_KEY
+        _ => server.secret.clone()
+    }
+    let expected = if s.input == .OtherCheckpoint { digest("other") } else { checkpoint.snapshot_id.clone() }
+    let result = try {
+        validate_root_key(key)?
+        inspect_store(copy,key,expected)?
+    }
+    if !stale && (s.input is .Current | .Earlier) {
+        if !(result is .Ok(report) && report == checkpoint) { return false }
+    } else if s.input == .NoKey {
+        if !(result is .Err(e) && e.status == 400 && e.message.contains("restore the original key")) { return false }
+    } else if stale || s.input == .OtherCheckpoint {
+        if !(result is .Err(e) && e.status == 409 && e.message.contains("reconcile later writes")) { return false }
+    } else {
+        if !(result is .Err(e) && e.status == 409) { return false }
+    }
+    let restored = "/lab/restored.db"
+    std.sys.Fs.write(restored,current)?
+    inspect_store(restored,server.secret,checkpoint.snapshot_id)? == checkpoint &&
+        recovered_incident(restored,requester,id,s.edited)? &&
+        std.sys.Fs.read(copy)? == image && std.sys.Fs.read(server.path)? == current &&
+        std.sys.Fs.read(restored)? == current
+}
+
+impl verify.Named<RestoreInput> for PrivateInstallModel {
+    fn action_name(_m: Self,a: RestoreInput) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecoveryRead,RestoreInput> for PrivateInstallModel {
+    fn init(_m: Self,mut out: Vec<RecoveryRead>) {
+        out.push(RecoveryRead {})
+        out.push(RecoveryRead { edited:true })
+    }
+    fn actions(_m: Self,_s: RecoveryRead,mut out: Vec<RestoreInput>) {
+        for input in RestoreInput.values() { out.push(input) }
+    }
+    fn step(_m: Self,s: RecoveryRead,a: RestoreInput) -> Option<RecoveryRead> {
+        .Some(RecoveryRead { edited:s.edited,input:a })
+    }
+    fn check(_m: Self,s: RecoveryRead,mut errors: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            private_install_holds(s) ?? false
+        }
+        if !ok { errors.push(verify.FailureId.invariant("private recovery",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a ready earlier incident can be stale; verified return preserves both copies and the accepted revision" {
+    let spec = verify.spec<PrivateInstallModel,RecoveryRead,RestoreInput>(PrivateInstallModel {})
+    let run = spec.try_explore(.{ name:"private recovery",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 10 && run.space.generated_edges() == 50
+}

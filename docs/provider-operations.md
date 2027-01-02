@@ -1,16 +1,38 @@
 # Triage work across companies
 
-Open **Organizations → Service operations** as a provider owner. Start with failed services and overdue deadlines. Open the company’s work queue to assign a responder, or use the links next to a count to review its evidence.
+As a provider owner, open **Organizations → Service operations**. As a [provider operator](administration.md#assign-a-provider-operator), open **Assigned companies → Service operations** under **Shift**. Start with failed services and overdue deadlines. Open the company’s overview or work queue to investigate. Operators see counts for deadlines, unconfirmed actions and orders, but need an owner to review those details.
 
 ## Find a company
 
-Search by name or ID. Select a company group to see its direct members. Select **Independent companies** for companies with no group. A group grants no access. For a long list, enter part of the group name or code and choose **Find options** before setting the filters. An existing selection outside this search stays selected. Each group in [Structure](administration.md#explore-a-reporting-line) also links to its direct members in operations.
+Search by name or ID. Owners can select a company group to see its direct members or **Independent companies** for companies with no group. For a long list, enter part of the group name or code and choose **Find options** before setting the filters. An existing selection outside this search stays selected. Each group in [Structure](administration.md#explore-a-reporting-line) also links to its direct members in operations. A group grants no access. Operators see only active assignments, without group controls.
 
-The directory selects active companies, applies filters, orders by company ID and returns up to eight at a time. Within that page, companies with service failures come first, followed by breached commitments, unconfirmed actions or unresolved orders.
+The workspace filters active companies, ranks the entire matching selection and then shows eight rows at a time. Ties use ascending company ID. With eight healthy companies and a failure in the ninth, the ninth appears first and the last healthy company moves to page two. The same order applies inside a group.
 
-Read the coverage above the filters before triaging the list. **Checked** counts reports available on this page, including reports with unknown service health. **Reports unavailable** counts companies shown without a report. **Outside this page** counts matching companies on both earlier and later pages. With nine matches and one unavailable report on the first page, seven reports are checked and one company is outside the page. The last page shows one company and leaves eight outside. Use **Previous**, **Next** or a narrower filter to check for other urgent work.
+The first matching condition sets a company’s position:
 
-Every company has its own observation time and authorization check. A name can remain visible in the directory while a suspension or missing temporary elevation prevents a read. An unavailable row has no operational counts. Refresh after an access change or when a deadline is near.
+1. Failed service.
+2. Breached deadline, unconfirmed action or unresolved order review.
+3. Impaired service, unclaimed investigation or response needing attention.
+4. Deadline needing attention or unacknowledged alert.
+5. Unknown health, reduced backup, missing monitor data or blocked handover.
+6. Reply, order approval or handover sign-off needed.
+7. Report unavailable.
+8. No urgent condition reported.
+
+**Previous** and **Next** repeat the reads. The links carry a digest of the caller, filters, IDs in rank order, priorities and freshness, not a saved list of company details. If that selection changes or a page link is invalid, the workspace shows the first page of the current results with a notice. Start again there rather than appending it to the previous list.
+
+## Check coverage
+
+The counts above the filters cover **all matches**, not just the visible rows. They add up to the number of matching companies:
+
+- **Checked** — a fresh report, even if the underlying monitor evidence is missing or stale.
+- **Stale** — a report observed more than 300 seconds before the final directory check. Its counts still determine urgency. Refresh before acting.
+- **Unavailable** — no report, for example because temporary ticket access is required. The row has no service counts. Check access rather than assuming the company is healthy.
+- **Still unchecked** — more than 64 companies matched. The workspace reads no company reports and shows no ranking or pager. Narrow the selection by name or ID, or by group as an owner.
+
+**Outside this page** is a separate count of matching companies not shown here. With nine fresh reports, both pages say nine checked. The first leaves one outside the page and the second leaves eight.
+
+Each report shows its own observation time in UTC. These reads are not one simultaneous snapshot. The workspace rechecks the directory after collecting reports. If the matching entries change during the read, it withholds the list and asks you to refresh. Every refresh and company link checks current access. A suspended company or expired or revoked assignment drops out of the selection. The workspace retains no report cache and sends `Cache-Control: no-store`. Refresh an already open page to see changes.
 
 ## Interpret the counts
 
@@ -25,12 +47,13 @@ The page performs reads only. It does not acknowledge alerts, assess new inciden
 
 ## Automate the same reads
 
-1. Call [ListAuthorizedTenants](reference/organization.md#listauthorizedtenants) with `active_only: true`, optional `search` and optional `company_group_id`. Follow the directory’s page token.
-2. For each company, call [GetCompanyOperations](reference/organization.md#getcompanyoperations) with a single `tenant_id` and optional `window_seconds`. Keep each `operations.as_of` time with its results. Handle denied or unavailable reads separately from zero counts.
-3. Compare `operations.customer` and `operations.supplier` with [ListAgreementDeadlines](reference/agreements.md#listagreementdeadlines) using the same window. A later call can include newer observations and decisions.
+1. Call [ListAuthorizedTenants](reference/organization.md#listauthorizedtenants) with `active_only: true`, `page.page_size: 64`, optional `search` and, for owners only, optional `company_group_id`. Narrow the filters if `page.total_count` exceeds 64.
+2. For each match, call [GetCompanyOperationsSummary](reference/organization.md#getcompanyoperationssummary) with one `tenant_id` and optional `window_seconds`. Keep each `operations.as_of` time. Treat 403, 404 and 409 as unavailable. A busy store or an inconsistent selection stops the page.
+3. Repeat the directory read. Discard the results if the entries or total changed. Compare each observation with the final directory’s `as_of` before ranking. The report budget limits company reads, not the number of records in the directory or any one company.
+4. Owners can compare `operations.customer` and `operations.supplier` with [ListAgreementDeadlines](reference/agreements.md#listagreementdeadlines) using the same window. A later call can include newer observations and decisions.
 
-Use [company metrics](operations-metrics.md) to collect the totals from one company over time. Its `operations.backlog` counts reflect recorded page and delivery states. Compare `journal_sequence` and `sealed_through` when scheduling a journal seal.
+Use [company metrics](operations-metrics.md) to collect the totals from one company over time. The owner-only [GetCompanyOperations](reference/organization.md#getcompanyoperations) includes `operations.backlog` for recorded page and delivery states. Compare `journal_sequence` and `sealed_through` when scheduling a journal seal.
 
 ## Verify
 
-Run `blood test tests/provider tests/state/provider --engine native`. The tests cover group membership, search, paging, authorization, suspension, elevation, evidence ageing, deadline agreement and the browser route, using synthetic companies and simulated or temporary storage.
+Run `blood test tests/provider tests/state/provider tests/operator_assignments tests/state/operator_assignments tests/workspace/operator_assignments --engine native`. The [nine-company scenario](../tests/provider/ranking.blood) checks the tie across pages, direct group filter, assigned and unassigned sessions, exact shift end, saved links and unchanged partitions. See the [finite models and their limits](verification/organization.md#delegate-support).
