@@ -41,11 +41,11 @@ With `simulation: "timeout"` the reply is also uncertain but no note was written
 
 ## For integration authors
 
-The [typed peer](../domains/integrations/desk_peer.blood) takes a `DeskUpdate` and an exact `DeskTarget`. Both IDs use 1 to 64 lowercase ASCII letters, digits or hyphens with no leading or trailing hyphen. Use a single unpadded line of 1 to 256 UTF-8 bytes for the note. The peer stores one `DeskReceipt` per request ID, including both target and payload. The [sandbox](../domains/integrations/sandbox.blood) permits one outstanding update per company and checks the pin before queue and dispatch.
+The [typed peer](../domains/integrations_desk_peer.blood) takes a `DeskUpdate` and an exact `DeskTarget`. Both IDs use 1 to 64 lowercase ASCII letters, digits or hyphens with no leading or trailing hyphen. Use a single unpadded line of 1 to 256 UTF-8 bytes for the note. The peer stores one `DeskReceipt` per request ID, including both target and payload. The [sandbox](../domains/integrations_sandbox.blood) permits one outstanding update per company and checks the pin before queue and dispatch.
 
 With the right binding revision and a pending request, a malformed `request_id` returns `400 invalid_argument`. A valid ID that differs from the pending request returns `409 aborted`. Neither refusal consumes the retry key.
 
-For another reviewed version, change the [compiled catalog](../domains/integrations/connector_catalog.blood) in source review. Give changed behavior a new version and update the suite identifier when the checks change. Do not repoint an old entry or interpret manifest fields as commands. The local suite runs success, duplicate, timeout, lost acknowledgement, lookup and revoked-access cases against the same peer used by dispatch.
+For another reviewed version, change the [compiled catalog](../domains/integrations_connector_catalog.blood) in source review. Give changed behavior a new version and update the suite identifier when the checks change. Do not repoint an old entry or interpret manifest fields as commands. The local suite runs success, duplicate, timeout, lost acknowledgement, lookup and revoked-access cases against the same peer used by dispatch.
 
 ```sh
 blood test tests/integrations/connector_catalog.blood tests/state/integrations/connector_catalog.blood --engine native

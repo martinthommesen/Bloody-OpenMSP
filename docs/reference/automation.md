@@ -46,7 +46,7 @@ Write · Access `worker` · Scope `tenant` · Retry `replay`
 
 For a running `agent_execution_id`, send 1 to 128 `frames` with `frame_id`, `phase` and `summary`. OpenMSP trims the ID and phase first. Both must be nonempty, at most 160 and 80 bytes respectively. Replace any ID beginning with `openmsp.recovery/` or phase beginning with `RECOVERY_` and retry the rejected batch. For a new frame, a supplied `step_index` must be next in sequence. A repeated ID must describe the [same observation](../actions.md#observe-a-decision). Keep `tokenized_detail_json` redacted and within [monthly limits](../usage.md#read-the-counters). The append returns the execution head as `latest_step_index`. After the execution ends, an exact keyed retry returns the saved reply; a new append returns 409.
 
-The [limits](../../domains/actions/trace.blood) are cumulative for one execution:
+The [limits](../../domains/actions_trace.blood) are cumulative for one execution:
 
 | Evidence | Distinct frames | Encoded bytes |
 | --- | ---: | ---: |
@@ -109,7 +109,7 @@ Read a page of `actions`. Supply exact nonempty strings for the filters you want
 | --- | --- |
 | `agent_action_id`, `agent_execution_id` | Exact ID without surrounding spaces |
 | `work_item_id` | Exact work ID or display key without surrounding spaces or line breaks |
-| `mcp_tool_name` | Registered [tool name](../../domains/actions/tools.blood) |
+| `mcp_tool_name` | Registered [tool name](../../domains/actions_tools.blood) |
 | `execution_plane` | `LOCAL`, `CONTROL_PLANE`, `EDGE_MTLS` |
 | `status` | `PENDING`, `READY`, `LEASED`, `SUCCEEDED`, `FAILED`, `CANCELLED`, `EXPIRED`, `REJECTED`, `REVIEW` |
 
@@ -121,7 +121,7 @@ Provider staff see `restoration` on a confirmed supplier action. `AVAILABLE` mea
 
 Read · Access `worker` · Scope `tenant` · Retry `read_only`
 
-Use `agent_action_id` for the current `action` after a proposal, lost reply or lease timeout. A worker must be the recorded proposer or the assigned worker in the active tenant. The [response type](../../domains/actions/worker_view.blood) exposes `id`, `agent_execution_id`, `version`, `mcp_tool_name`, `execution_plane`, `policy.outcome`, effective `status`, `expires_at`, `payload_digest` and any approval, connector and active lease fields described above. A lookup never renews a lease or grants permission to send.
+Use `agent_action_id` for the current `action` after a proposal, lost reply or lease timeout. A worker must be the recorded proposer or the assigned worker in the active tenant. The [response type](../../domains/actions_worker_view.blood) exposes `id`, `agent_execution_id`, `version`, `mcp_tool_name`, `execution_plane`, `policy.outcome`, effective `status`, `expires_at`, `payload_digest` and any approval, connector and active lease fields described above. A lookup never renews a lease or grants permission to send.
 
 ## ClaimAgentAction
 

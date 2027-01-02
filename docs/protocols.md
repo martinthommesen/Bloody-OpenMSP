@@ -18,7 +18,7 @@ On a successful POST, the `Location` header and `meta.location` in the body cont
 
 ### Read only the fields you need
 
-For either a detail or a collection GET, use one of the following query parameters. Omitting both returns the full [core representation](../domains/directory/scim.blood). Combining them returns HTTP 400.
+For either a detail or a collection GET, use one of the following query parameters. Omitting both returns the full [core representation](../domains/directory_scim.blood). Combining them returns HTTP 400.
 
 | Example | Fields in each resource |
 | --- | --- |
@@ -27,13 +27,13 @@ For either a detail or a collection GET, use one of the following query paramete
 | `GET /scim/v2/Groups?attributes=displayName` | `id`, `schemas` and the group label |
 | `GET /scim/v2/Groups?excludedAttributes=members` | Default group fields except members |
 
-The [field selector](../domains/directory/read.blood) accepts comma-separated core paths up to 4,096 UTF-8 bytes. Names ignore ASCII case. You can qualify a path with its core User or Group schema. An empty or unsupported path returns 400. Every resource includes `id` and `schemas`, even if excluded. Select `emails.type` to receive the address type without its value. Select `name` to receive all stored name parts. Empty projected objects and arrays are omitted.
+The [field selector](../domains/directory_read.blood) accepts comma-separated core paths up to 4,096 UTF-8 bytes. Names ignore ASCII case. You can qualify a path with its core User or Group schema. An empty or unsupported path returns 400. Every resource includes `id` and `schemas`, even if excluded. Select `emails.type` to receive the address type without its value. Select `name` to receive all stored name parts. Empty projected objects and arrays are omitted.
 
 ### Filter and page a collection
 
 Lists use one-based `startIndex`, `count` capped at 500 and an optional `filter`. Negative counts request zero items. A start below one begins at one. Filtering sees the complete resource even when you omit the comparison field from the response. `totalResults` counts every match before pagination. Field selection affects only the returned resources.
 
-Omit `filter` for an unfiltered list. An empty, blank or malformed expression returns HTTP 400 with `scimType` set to `invalidFilter`, even for an empty collection. The [filter compiler](../domains/directory/scim_filter.blood) limits the decoded expression to 4,096 UTF-8 bytes including whitespace. Parentheses and negation consume up to 32 nesting levels. A chain of `and` or `or` terms consumes none. Negation binds first, then `and`, then `or`.
+Omit `filter` for an unfiltered list. An empty, blank or malformed expression returns HTTP 400 with `scimType` set to `invalidFilter`, even for an empty collection. The [filter compiler](../domains/directory_scim_filter.blood) limits the decoded expression to 4,096 UTF-8 bytes including whitespace. Parentheses and negation consume up to 32 nesting levels. A chain of `and` or `or` terms consumes none. Negation binds first, then `and`, then `or`.
 
 Compare `id` and `externalId` exactly, including letter case. Name and email filters ignore case. String comparisons support `eq`, `ne`, `sw`, `ew`, `co` and `pr`. Each `emails.value` comparison, including `ne`, needs a matching element. To find people without an address use `not (emails.value pr)`.
 
@@ -59,7 +59,7 @@ On SCIM routes, a duplicate or unsupported resource field returns 400 `invalidVa
 
 The [directory adapter](../adapters/scim_http.blood) supports the SCIM 2.0 core user and group subset. There is no bulk endpoint, password storage, nested groups or general extension processing. A configuration probe validates a scoped token and active company from the read-only provider and tenant snapshot without opening profiles.
 
-The [PATCH interpreter](../domains/directory/patch.blood) checks each of up to 256 operations against the result of the previous one. If any step is invalid, no profile, role, team or journal change commits. Attribute names, including those inside PATCH values, ignore ASCII case. Submitting the same name twice with different capitalization returns 400.
+The [PATCH interpreter](../domains/directory_patch.blood) checks each of up to 256 operations against the result of the previous one. If any step is invalid, no profile, role, team or journal change commits. Attribute names, including those inside PATCH values, ignore ASCII case. Submitting the same name twice with different capitalization returns 400.
 
 A PATCH to `name.givenName`, `name.familyName` or the corresponding fields of a `name` object keeps omitted components. Adding the stored value again preserves the label, `name.formatted`, profile version and modification time. A genuine change recomposes the label, falling back to the login when both parts are gone. An explicit formatted name or display name can override the label. A PUT replaces the profile. Both components support string filters and remain inside the encrypted profile.
 
@@ -79,7 +79,7 @@ Renaming a live user changes only that live subject and never transfers another 
 
 User names are independent of primary email addresses. Only an explicit `emails` attribute supplies contact information. Omitting it in a PUT, replacing it with an empty list or removing `emails` with PATCH clears the address. Adding a secondary address with or without a path preserves the current primary. An explicit new primary demotes the old one. A replacement supplies the complete set. With no primary, the first address becomes primary. An exact repeat after case folding keeps its place. A user can have up to 64 addresses. Only the primary is indexed for subject lookups. Secondary addresses remain inside the encrypted profile and are visible through SCIM.
 
-[Address edits](../domains/directory/email_paths.blood) accept `emails.value` for the primary, `emails[primary eq true].value` or `emails[type eq "home"].value` for one matching address. Filtered remove and replace require one match. A valid selector with no match returns 400 with `scimType` set to `noTarget`. A malformed or ambiguous selector rejects the patch. An add can supply a new label. Removing the selected primary promotes the first remaining address. Removing unfiltered `emails.value` clears the list.
+[Address edits](../domains/directory_email_paths.blood) accept `emails.value` for the primary, `emails[primary eq true].value` or `emails[type eq "home"].value` for one matching address. Filtered remove and replace require one match. A valid selector with no match returns 400 with `scimType` set to `noTarget`. A malformed or ambiguous selector rejects the patch. An add can supply a new label. Removing the selected primary promotes the first remaining address. Removing unfiltered `emails.value` clears the list.
 
 ### Maintain groups
 
@@ -93,10 +93,10 @@ A group owns a team and optionally a role mapping. Only active users inherit mem
 
 To clear a group's optional external ID, PATCH its `meta.location` with `{"Operations":[{"op":"remove","path":"externalId"}]}`. The group ID, display name and membership remain intact. You can assign another external ID later in the same PATCH. Removing the required `displayName` rejects the entire batch.
 
-The [resource table](../domains/directory/resource.blood) maps each collection to its commands. The [route checks](../tests/scim/routes.blood) compare it with the command registry. The [HTTP model](../tests/state/scim/routing.blood) follows creation, search, retrieval, replacement, partial edits and deletion through simulated storage.
+The [resource table](../domains/directory_resource.blood) maps each collection to its commands. The [route checks](../tests/scim/routes.blood) compare it with the command registry. The [HTTP model](../tests/state/scim/routing.blood) follows creation, search, retrieval, replacement, partial edits and deletion through simulated storage.
 
 ```sh
-blood test domains/directory/scim_filter.blood tests/scim tests/state/scim tests/state/directory.blood tests/transport.blood --engine native
+blood test domains/directory_scim_filter.blood tests/scim tests/state/scim tests/state/directory.blood tests/transport.blood --engine native
 ```
 
 ## Report an alarm
@@ -149,7 +149,7 @@ To acknowledge an active alarm, send `AcknowledgeAlarm` with `alarm_id`, `expect
 
 For a saved platform usage revision or every revision in one UTC month, follow the [TMF635 export guide](usage.md#tmf635). CSV uses a dedicated, verified response. The page and field selectors below apply to JSON.
 
-Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute any code below for `TMF621`. `info.version` identifies the OpenMSP profile; `info.x-tmf-reference-version` identifies the **comparison** specification. Neither the route version nor the comparison implies conformance. See the [versioned evidence and gaps](verification/service-standards.md). Each [resource](../domains/integrations/resources.blood) supports GET on the collection and a single item. The [write rules](../adapters/tmf/resources.blood) apply to POST on the collection and PATCH on an item. A hub supports subscriptions to that resource's events.
+Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute any code below for `TMF621`. `info.version` identifies the OpenMSP profile; `info.x-tmf-reference-version` identifies the **comparison** specification. Neither the route version nor the comparison implies conformance. See the [versioned evidence and gaps](verification/service-standards.md). Each [resource](../domains/integrations_resources.blood) supports GET on the collection and a single item. The [write rules](../adapters/tmf/resources.blood) apply to POST on the collection and PATCH on an item. A hub supports subscriptions to that resource's events.
 
 | API code | Collection path after `/tmf-api/` | Writes | Hub |
 | --- | --- | --- | --- |
@@ -221,9 +221,9 @@ For read-only TMF638 and TMF639 detail responses, keep the entire `ETag` as an o
 
 Use `IngestAssertions` to report a node or relationship. Send `NODE_UPSERT` or `NODE_RETIRE` for a node. Send `EDGE_UPSERT` or `EDGE_RETIRE` for a relationship and repeat the predicate and both endpoints. An unsupported kind rejects the entire batch.
 
-The [graph projection](../domains/assertions/projection.blood) and [usage reader](../domains/usage/resources.blood) interpret each kind after trimming surrounding whitespace. `ListNodeAssertions` retains the exact spelling for audit, including earlier accepted rows. A retirement withdraws only the reporting source's contribution. Use `GetNode` and `GetServiceSubgraph` to see which facts remain after combining sources.
+The [graph projection](../domains/assertions_projection.blood) and [usage reader](../domains/usage_resources.blood) interpret each kind after trimming surrounding whitespace. `ListNodeAssertions` retains the exact spelling for audit, including earlier accepted rows. A retirement withdraws only the reporting source's contribution. Use `GetNode` and `GetServiceSubgraph` to see which facts remain after combining sources.
 
-Use the [registered layers and predicates](../domains/assertions/commands.blood) with the exact uppercase spelling. For example, a shop can report that its checkout service depends on a payment terminal. If you already registered the service, this [command](reference/context.md#ingestassertions) adds the terminal and its relationship. The example uses a local owner and a company named `acme`.
+Use the [registered layers and predicates](../domains/assertions_commands.blood) with the exact uppercase spelling. For example, a shop can report that its checkout service depends on a payment terminal. If you already registered the service, this [command](reference/context.md#ingestassertions) adds the terminal and its relationship. The example uses a local owner and a company named `acme`.
 
 ```json
 {

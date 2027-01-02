@@ -79,7 +79,7 @@ Supply credentials through a trusted launcher. The OpenBao URI identifies a secr
 ## Provider contract
 
 - Require mutual TLS and an opaque bearer (24 to 1024 characters). Accept JSON via POST for add, PATCH for modify and DELETE for removal. Every request includes the stable operation ID in the body and `X-OpenMSP-Idempotency-Key`. Record that ID durably before applying a change. Only the order payload leaves the host. Leases stay local.
-- Return a [typed receipt](../domains/orders/journal.blood) of at most 16 KiB with the exact operation ID. A 2xx response must carry `applied` or `partial` with a nonempty reference. An explicit 4xx `rejected` confirms no change. Example success body follows.
+- Return a [typed receipt](../domains/orders_journal.blood) of at most 16 KiB with the exact operation ID. A 2xx response must carry `applied` or `partial` with a nonempty reference. An explicit 4xx `rejected` confirms no change. Example success body follows.
 
 ```json
 {"operation_id":"replace-with-operation-id","outcome":"applied","reference":"request-487"}
@@ -134,6 +134,6 @@ The delay is the base multiplied by the square of the attempt number, capped at 
 
 ## Trace a worker cycle
 
-Follow [delivery attempts](../worker/delivery.blood) from response classification to the [retry and cancellation rules](../domains/deliveries/commands.blood). The [receiver checks](verification/worker-outcomes.md) show how to compare delivery IDs, reported statuses and leases after a restart.
+Follow [delivery attempts](../worker/delivery.blood) from response classification to the [retry and cancellation rules](../domains/deliveries_commands.blood). The [receiver checks](verification/worker-outcomes.md) show how to compare delivery IDs, reported statuses and leases after a restart.
 
 The [worker proofs](verification/actions.md#trace-activity-and-control-usage) cover cycle counts, routing, feed polling, tool dispatch and delivery retries. See [collection checks](verification/collection.md#collect-from-workers-and-peers) for polling leases and network behavior.

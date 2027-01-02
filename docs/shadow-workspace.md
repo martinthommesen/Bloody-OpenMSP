@@ -55,7 +55,7 @@ A local pass cannot authorize production cutover. Verify [customer impact and re
 
 When two or more workers supply eligible measurements, **Match two workers** can fill a draft in one step. Choose the candidate, the reference and one collection interval. Optionally paste an exact resource URI to narrow the selection. Choose **Match measurements**.
 
-A proposed pair needs one measurement on each side with the same resource URI and metric key, distinct feeds and [compatible thresholds](../domains/shadow/workflow/bindings.blood). Duplicate keys for one resource on either side exclude that pair. Review the unmatched counts. A count covers only the eligible measurements at the selected cadence and scope. More than 32 pairs requires a narrower selection or a manual plan.
+A proposed pair needs one measurement on each side with the same resource URI and metric key, distinct feeds and [compatible thresholds](../domains/shadow_workflow_bindings.blood). Duplicate keys for one resource on either side exclude that pair. Review the unmatched counts. A count covers only the eligible measurements at the selected cadence and scope. More than 32 pairs requires a narrower selection or a manual plan.
 
 Inspect the resource, metric rules, revisions and workers in the draft. Give each condition a recognizable name. For different key names, additional pairs or a reported reference, choose **Edit measurements**. Only **Schedule comparison** reserves the feeds. OpenMSP checks the selected revisions again at that point.
 

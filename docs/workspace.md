@@ -252,7 +252,7 @@ Open **Directory** to set the portal name and color, change approval rules, orga
 
 1. The request must pass the origin, session and submitted-token checks. The screen's form rules set the field count, byte limit and upload type; navigation checks access to the screen and selected company. See [workspace checks](verification/workspace.md).
 2. The work form submits `UpdateWorkItem` with the session actor, selected company and submitted action key. Authority is checked before replay, then record visibility and revision. The change commits with its receipt and journal entry or rolls back. See [workspace command checks](../tests/state/workspace_commands.blood), [command retries](../tests/state/retry.blood) and the [execution path](architecture.md#from-caller-to-commit).
-3. A 303 response sends the browser to a fresh read. [The queue](../domains/work/queue.blood) computes counts **after** visibility and search filters, **before** slicing the current page. Select **Mine** to see the newly assigned work.
+3. A 303 response sends the browser to a fresh read. [The queue](../domains/work_queue.blood) computes counts **after** visibility and search filters, **before** slicing the current page. Select **Mine** to see the newly assigned work.
 
 The [screen handler](../workspace/http/screens.blood) keeps submissions, attachments and report downloads separate from rendering. Only a page read can redirect a responder to **Support access** after the server confirms that the company requires a ticket. A failed download or update keeps its error.
 

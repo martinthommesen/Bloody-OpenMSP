@@ -47,7 +47,7 @@ The [three proposal commands](reference/model-policy.md#draftblueprintworkflow) 
 
 ## Versioned handoff
 
-Use the [release commands](blueprint-releases.md#command-contracts) with `owner_tenant_id` inside the manifest or export lookup. `workflow_graph` is optional and absent for ordinary blueprints. Version **1** requires `kind: RUNBOOK_WORKFLOW`, `max_autonomy_tier: DISABLED`, no live binding, layout sections or rules, and `entry: check`. `version` inside the graph is independent of the blueprint's major/minor pair. Both views use the same [validation](../domains/blueprints/workflow.blood).
+Use the [release commands](blueprint-releases.md#command-contracts) with `owner_tenant_id` inside the manifest or export lookup. `workflow_graph` is optional and absent for ordinary blueprints. Version **1** requires `kind: RUNBOOK_WORKFLOW`, `max_autonomy_tier: DISABLED`, no live binding, layout sections or rules, and `entry: check`. `version` inside the graph is independent of the blueprint's major/minor pair. Both views use the same [validation](../domains/blueprints_workflow.blood).
 
 Use visible, single-line labels, instructions and comparison strings without control characters. Spaces in a comparison string count, including leading and trailing spaces. Enter `true` or `false` for a boolean condition and its example. Only a published workflow can be deprecated. To list just these workflows, pass `kind: RUNBOOK_WORKFLOW` and `has_workflow_graph: true` to [ListBlueprints](reference/fulfillment.md#listblueprints).
 
@@ -55,7 +55,7 @@ Use visible, single-line labels, instructions and comparison strings without con
 | --- | --- |
 | `check` | Equality against the sole required field of a closed schema. Use `string`, `boolean` (`true`/`false`), `integer` or `number`. The scalar `equals` and example must be typed. Exact catalog numbers are compared without floating-point conversion. A match requires approval. |
 | `approve` | `independent: true`, team slug and `deadline_seconds` from 1 to 2,592,000. Only `on_approved` can reach Fulfill. Non-match, refusal and timeout choose Recover, Close or Decline. These are labels and example decisions, not directory membership checks. |
-| `fulfill` | A [registered operation](../domains/orders/types.blood) by name only. Success goes to Close and failure to Recover. |
+| `fulfill` | A [registered operation](../domains/shared/orders_types.blood) by name only. Success goes to Close and failure to Recover. |
 | `recover` | A one-line instruction and an exit to Close or Decline. Recovery does not erase the reason the path stopped. |
 | `close`, optionally `decline` | Terminal labels. All destinations must exist, move forward and be reachable. |
 

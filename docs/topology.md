@@ -2,7 +2,7 @@
 
 A branch depends on a power supply and at least one of two access routes. Both routes use the same carrier. If one route fails, the other can still serve the branch. If the carrier fails, neither route can carry traffic. A cold store using just the same power supply keeps working. The [service scenarios](../tests/topology/service.blood) exercise both outcomes.
 
-The Blood module `openmsp.topology` evaluates a single company's directed dependency graph at a supplied instant. The [existing topology reader](../domains/topology/commands.blood) follows assertions to find related entities. Reachability alone cannot decide whether a backup meets a service's minimum. Thresholds count distinct declared members. If a contract requires physically independent routes, check that requirement separately against the accepted topology. Keep physical adjacency, cable loops and termination points in their own inventory, consistent with [RFC 8345](https://www.rfc-editor.org/rfc/rfc8345#section-3). Only include directed service requirements in the evaluation.
+The Blood module `openmsp.topology` evaluates a single company's directed dependency graph at a supplied instant. The [existing topology reader](../domains/topology_commands.blood) follows assertions to find related entities. Reachability alone cannot decide whether a backup meets a service's minimum. Thresholds count distinct declared members. If a contract requires physically independent routes, check that requirement separately against the accepted topology. Keep physical adjacency, cable loops and termination points in their own inventory, consistent with [RFC 8345](https://www.rfc-editor.org/rfc/rfc8345#section-3). Only include directed service requirements in the evaluation.
 
 Use the [service map](service-map.md) to store definitions and evaluate them against monitored equipment. The rest of this guide describes the underlying Blood evaluator.
 
@@ -10,7 +10,7 @@ To compare what two enrolled endpoints report, use [observed connections](observ
 
 ## Build the graph
 
-Use the [input types](../domains/topology/input.blood). A `Graph` has a `company_id` and `nodes`. Each node has a unique `id`, matching `company_id`, a `kind` of `SERVICE` or `RESOURCE` and zero or more named `requirements`. All requirements of a node apply. Each requirement names distinct members and the `minimum` count needed to serve. List a dependency once in a group. Reuse it in other groups or services when the equipment is shared.
+Use the [input types](../domains/shared/topology_input.blood). A `Graph` has a `company_id` and `nodes`. Each node has a unique `id`, matching `company_id`, a `kind` of `SERVICE` or `RESOURCE` and zero or more named `requirements`. All requirements of a node apply. Each requirement names distinct members and the `minimum` count needed to serve. List a dependency once in a group. Reuse it in other groups or services when the equipment is shared.
 
 ```json
 {
@@ -52,7 +52,7 @@ Expect `report.nodes.get("branch")` to contain `REDUNDANCY_LOST`, with `a` suppo
 
 ## Interpret the result
 
-[Each node](../domains/topology/results.blood) retains its direct observation, a flag for its own expiry, evaluated requirements, oldest measurement and earliest expiry across its entire dependency tree. The evaluator considers both the best and worst capacity still supported by the evidence. Unknown inputs can range from healthy to failed. For a minimum of two, the second best member sets capacity. Combine all required groups and the direct reading by taking the lowest capacity. The two bounds propagate separately through each layer.
+[Each node](../domains/topology_results.blood) retains its direct observation, a flag for its own expiry, evaluated requirements, oldest measurement and earliest expiry across its entire dependency tree. The evaluator considers both the best and worst capacity still supported by the evidence. Unknown inputs can range from healthy to failed. For a minimum of two, the second best member sets capacity. Combine all required groups and the direct reading by taking the lowest capacity. The two bounds propagate separately through each layer.
 
 | Status | Meaning |
 | --- | --- |
@@ -79,7 +79,7 @@ The report's eligibility index is private. The caller can project node results, 
 
 ## Bounds and verification
 
-IDs and names must fit [one exact line](../kernel/identifier.blood) of 1 to 256 UTF-8 bytes without outer whitespace. Comparisons preserve case and punctuation. Requirement names are unique within a node. The [validator](../domains/topology/validation.blood) enforces both local and company limits.
+IDs and names must fit [one exact line](../kernel/identifier.blood) of 1 to 256 UTF-8 bytes without outer whitespace. Comparisons preserve case and punctuation. Requirement names are unique within a node. The [validator](../domains/topology_validation.blood) enforces both local and company limits.
 
 | Scope | Limit |
 | --- | --- |
@@ -87,7 +87,7 @@ IDs and names must fit [one exact line](../kernel/identifier.blood) of 1 to 256 
 | Direct requirements | 512 groups and 2,048 membership entries per node, 8,192 groups and 32,768 entries overall |
 | Upstream dependencies | 255 distinct other nodes per node and 131,072 ordered pairs across the graph |
 
-For example, two services using one power supply contribute two pairs. Each service counts the power supply once even if two routes reach it. The [path calculation](../domains/topology/paths.blood) counts indirect and backup dependencies too. Admission and evaluation both check these limits. A large fan-out at one supplier can fit when a long chain or densely connected graph of the same size would exceed an explanation budget.
+For example, two services using one power supply contribute two pairs. Each service counts the power supply once even if two routes reach it. The [path calculation](../domains/topology_paths.blood) counts indirect and backup dependencies too. Admission and evaluation both check these limits. A large fan-out at one supplier can fit when a long chain or densely connected graph of the same size would exceed an explanation budget.
 
 ```sh
 blood test tests/topology tests/state/topology tests/topology.blood --engine native

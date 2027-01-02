@@ -12,7 +12,7 @@ The [model](../../tests/state/alarm_index.blood) checks each combination of a st
 
 For each state the model checks [ListAlarms](../reference/incidents.md#listalarms) queries. Work can be omitted, match or differ. The resource can be omitted, match directly, match through a padded alias or differ. The expected result comes from literal string comparisons and membership in the requested state list.
 
-The [selector](../../domains/alarms/filter.blood), the alarm's index addresses and the command must agree on whether that row belongs in the result. The model checks the complete row, total count and unchanged tenant and directory data.
+The [selector](../../domains/alarms_filter.blood), the alarm's index addresses and the command must agree on whether that row belongs in the result. The model checks the complete row, total count and unchanged tenant and directory data.
 
 ## Why an alarm has at most sixteen addresses
 

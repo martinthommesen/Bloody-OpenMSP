@@ -16,7 +16,7 @@ Supply a single-line text fingerprint. Surrounding whitespace is trimmed. Omissi
 
 Invalid identities return 400 without consuming a retry key, unknown bindings return 404 and disabled bindings return 409. Omit a target on an update to retain it. An active fingerprint cannot move to another target connector or resource (409). An exact keyed retry returns the saved reply even after the connector is disabled.
 
-Use the [CloudEvents endpoint](../protocols.md#report-an-alarm) for structured events. It sets `cloud_condition` with `source`, `subject` and `fallback_type` and pairs the event ID with a delivery key. The [resolver](../../domains/alarms/condition.blood) checks those fields separately from direct fingerprints and connector bindings. Combining the two modes returns 400.
+Use the [CloudEvents endpoint](../protocols.md#report-an-alarm) for structured events. It sets `cloud_condition` with `source`, `subject` and `fallback_type` and pairs the event ID with a delivery key. The [resolver](../../domains/alarms_condition.blood) checks those fields separately from direct fingerprints and connector bindings. Combining the two modes returns 400.
 
 ## GetAlarm
 

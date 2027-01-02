@@ -62,11 +62,11 @@ The forecast uses one snapshot of the company's active services. It treats the c
 
 With two working links and a minimum of one, losing a single link leaves the service operating with less redundancy. Losing both interrupts it. The same calculation applies to power supplies for a cold store. If both supplies use the same switchboard, withdrawing that one shared input can also interrupt service.
 
-The [forecast](../domains/topology/forecast.blood) produces no live evidence. It cannot send notices, open a case, confirm recovery or reserve a maintenance window. It only covers the active paths represented in the selected company. It cannot infer traffic, physical capacity or a downstream customer's impact from a shared supply agreement. Check the actual signals again when the work starts.
+The [forecast](../domains/topology_forecast.blood) produces no live evidence. It cannot send notices, open a case, confirm recovery or reserve a maintenance window. It only covers the active paths represented in the selected company. It cannot infer traffic, physical capacity or a downstream customer's impact from a shared supply agreement. Check the actual signals again when the work starts.
 
 ### Check suspended paths
 
-A suspended intermediate site breaks a path. A delivery that also uses a selected input through an active detour still appears once. The [reverse lookup](../domains/service_map/queries.blood) collects distinct consumers of all selected inputs from the same evaluation. It checks active dependencies at most once per candidate when a site is unavailable. The [path model](../tests/state/service_map/forecast_paths.blood) covers explicit selections and suspended endpoints.
+A suspended intermediate site breaks a path. A delivery that also uses a selected input through an active detour still appears once. The [reverse lookup](../domains/service_map_queries.blood) collects distinct consumers of all selected inputs from the same evaluation. It checks active dependencies at most once per candidate when a site is unavailable. The [path model](../tests/state/service_map/forecast_paths.blood) covers explicit selections and suspended endpoints.
 
 The [large shared-input forecast test](../tests/service_map/forecast.blood) covers 60 direct deliveries across 32 inputs, a bridge at another site, the suspended-site and single-input counts, and an unchanged audit sequence.
 
@@ -186,7 +186,7 @@ The server matches targeted `SUPPRESS_ALARMS` windows to the monitor's canonical
 
 A `gap/` observation names the node, version and time when assessment found missing evidence. It can only report `UNKNOWN`. A `monitor/` observation identifies an actual snapshot. One current availability failure is decisive even if another metric expired. A current performance fault still establishes impairment when another performance metric expires. If an availability signal has expired, the service might instead be unavailable. In that case the status stays `UNKNOWN` until more evidence arrives. A healthy verdict requires every relevant metric to be current.
 
-To assess recovery, supply `recovery_after` as unsigned Unix seconds. The effective cutoff is the later of that instant and the newest revision anywhere on that path. Every contributing observation, including each backup, must be healthy, current and strictly newer. The flag advises the operator at `as_of`. For a decision, authorize the target and recompute [evaluate_service_map](../domains/service_map/assessment.blood) inside the committing transaction. Pass the effective cutoff to `openmsp.topology.can_recover` on its typed report. [Track interruptions](impacts.md) for an operator review queue and configurable recovery interval. Apply entitlement and sign-off checks separately.
+To assess recovery, supply `recovery_after` as unsigned Unix seconds. The effective cutoff is the later of that instant and the newest revision anywhere on that path. Every contributing observation, including each backup, must be healthy, current and strictly newer. The flag advises the operator at `as_of`. For a decision, authorize the target and recompute [evaluate_service_map](../domains/service_map_assessment.blood) inside the committing transaction. Pass the effective cutoff to `openmsp.topology.can_recover` on its typed report. [Track interruptions](impacts.md) for an operator review queue and configurable recovery interval. Apply entitlement and sign-off checks separately.
 
 ## Limits and checks
 

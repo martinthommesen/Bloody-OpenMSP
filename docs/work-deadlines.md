@@ -42,7 +42,7 @@ The token binds the current actor, role, company, path, agreement and clause rev
 
 Only supply relevant IDs. Use the verified path for this incident. The current terms must authorize support without unresolved exclusions or conflicting accountability. A support grant can exist without a timed target. In that case `GetWorkDeadlines` returns an empty `deadlines` list. Binding starts at the current transaction second. It does not infer elapsed time before approval or grant permission to send a message.
 
-When creating a case automatically, independently verify current impact and readiness. Resolve the relevant duty in that same transaction. Use `bind_work_obligations(mut t,work,coverage)?` with the stored open incident and the trusted coverage result. [The binder](../domains/duties/binding.blood) enforces explicit automatic case permission for that path. A failed check aborts the whole transaction. Never accept a serialized decision from a caller.
+When creating a case automatically, independently verify current impact and readiness. Resolve the relevant duty in that same transaction. Use `bind_work_obligations(mut t,work,coverage)?` with the stored open incident and the trusted coverage result. [The binder](../domains/duties_binding.blood) enforces explicit automatic case permission for that path. A failed check aborts the whole transaction. Never accept a serialized decision from a caller.
 
 ## Follow live promises
 
@@ -51,7 +51,7 @@ When creating a case automatically, independently verify current impact and read
 | [GetWorkAgreement](reference/agreements.md#getworkagreement) | The provider owner can inspect terms, individual clocks, supplier state and event history. |
 | [GetWorkDeadlines](reference/agreements.md#getworkdeadlines) | A reader who can see the incident and has a live site grant sees customer deadlines only. |
 
-A read projects elapsed time without advancing a stored cursor. The [timer engine](../domains/sla/clock.blood) counts business seconds and honors each promise's own pause states. A clock reaching its target is in breach. Progress into `IN_PROGRESS` completes first response. A terminal state completes any remaining clocks for that duty. Reopening resumes resolution with the consumed time intact. First response stays complete.
+A read projects elapsed time without advancing a stored cursor. The [timer engine](../domains/sla_clock.blood) counts business seconds and honors each promise's own pause states. A clock reaching its target is in breach. Progress into `IN_PROGRESS` completes first response. A terminal state completes any remaining clocks for that duty. Reopening resumes resolution with the consumed time intact. First response stays complete.
 
 Customer duties follow the incident's authorized transitions, including an explicit recovery or coordinated resolution. Supplier duties move independently. Use [TransitionSupplierDuty](reference/agreements.md#transitionsupplierduty) only with evidence of what happened. Choose the supplier record's `id` as `duty_id` and its current `version` as `expected_version`. Use an opaque evidence reference and a short reason free of personal data. Supplier status follows the same transition rules as an incident. Recording a supplier update never changes the customer's work item.
 

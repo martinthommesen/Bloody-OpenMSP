@@ -24,7 +24,7 @@ Even without a hub, repeating the current acknowledgement with a new key saves a
 
 ## Why an HTTP body can fit and a delivery can fail
 
-The [outbox](../../domains/deliveries/outbox.blood) serializes the alarm into an event. The [delivery](../../domains/deliveries/queue.blood) stores that event as a JSON string. Quotes and backslashes need another escape. An alarm with 800,000 backslashes in `probable_cause` can fit both its own sealed field and the [4 MiB body limit](../../transport/policy/payload.blood). Its encrypted delivery can exceed 4 MiB.
+The [outbox](../../domains/deliveries_outbox.blood) serializes the alarm into an event. The [delivery](../../domains/deliveries_queue.blood) stores that event as a JSON string. Quotes and backslashes need another escape. An alarm with 800,000 backslashes in `probable_cause` can fit both its own sealed field and the [4 MiB body limit](../../transport/policy/payload.blood). Its encrypted delivery can exceed 4 MiB.
 
 The complete alarm can expand to twice its encoded length when quoted. At 1,504 KiB this leaves 32 KiB within the 3,040 KiB limit for the event wrapper and delivery fields. Another 28 KiB separates the two delivery limits. The [record envelope](../../kernel/encryption.blood) adds a 16-byte authentication tag before standard base64 encoding and 167 bytes of JSON framing, format, salt and nonce. A 3,068 KiB document therefore occupies at most 4,189,031 bytes, below the 4,194,304-byte limits in the [SQL schema](../../adapters/database/postgres/schema.sql) and [libpq adapter](../../adapters/database/postgres/client/results.blood). Each input or output batch still has an 8 MiB text budget.
 

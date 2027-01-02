@@ -26,7 +26,7 @@ This [research recommendation](https://github.com/martinthommesen/Bloody-OpenMSP
 
 [Berkeley](https://facilities.berkeley.edu/operating-units/customer-service-center/maintenance-requests) distinguishes dispatch from repair and lists noisy air handlers as non-immediate work. The [Home Office](https://www.find-tender.service.gov.uk/Notice/116075-2026) measures permanent resolution against deadlines. [Ohio University](https://www.ohio.edu/facilities/facilities-management-work-order-flow) separates technician finish from manager closure.
 
-**What would have to change:** [Intake](../domains/assurance/support_intake.blood) currently assigns priority 3 and `MAJOR` even to the rattle. Add routine triage for this workflow only. [Operator access](../domains/sites/authority.blood) is broader than a named assignment. Restrict visit details to authorized participants and require a different reviewer to approve the current site, equipment, finding and work revision. Recheck after reassignment or equipment replacement. Neither a note nor a status of `RESOLVED` enforces that review.
+**What would have to change:** [Intake](../domains/assurance_support_intake.blood) currently assigns priority 3 and `MAJOR` even to the rattle. Add routine triage for this workflow only. [Operator access](../domains/sites_authority.blood) is broader than a named assignment. Restrict visit details to authorized participants and require a different reviewer to approve the current site, equipment, finding and work revision. Recheck after reassignment or equipment replacement. Neither a note nor a status of `RESOLVED` enforces that review.
 
 Exclude emergencies, safety certification, preventive schedules, route planning, offline visits, live building controls, quotes and new parts orders.
 
@@ -38,13 +38,13 @@ Purchasing issues the order in finance. Receiving [records one serial](assets.md
 
 ### Equip one new starter
 
-Assume HR operations and IT jointly sponsor the process. [Austin Community College](https://acchelp.austincc.edu/TDClient/277/Portal/KB/Article/20216/How-to-submit-an-Employee-Onboarding-Request) has managers request equipment and access after HR confirms a hire. Here the manager requests a laptop and read-only access. The application owner approves the person, scope and date. The existing [grant receipt](../domains/orders/observations.blood) checks the requester, not a separate starter.
+Assume HR operations and IT jointly sponsor the process. [Austin Community College](https://acchelp.austincc.edu/TDClient/277/Portal/KB/Article/20216/How-to-submit-an-Employee-Onboarding-Request) has managers request equipment and access after HR confirms a hire. Here the manager requests a laptop and read-only access. The application owner approves the person, scope and date. The existing [grant receipt](../domains/orders_observations.blood) checks the requester, not a separate starter.
 
 IT records [device custody](assets.md#move-one-unit) and verifies access with the starter. Close the support task only after recording both confirmations. On cancellation, stop fulfillment, reconcile the device and verify removal of grants and sessions. HR retains payroll, identity documents and cancellation reasons; IT needs a scoped worker reference and timing.
 
 ## Check the recommendation
 
-[Replay the three repairs](verification/repair-replay.md) against the [paired outage](service-platform.md#run-the-synthetic-scenarios). Radio protected the warehouse when fibre failed. The cold store needed fresh power and service evidence after fibre returned. All three private reports stayed open through recovery. At the office, a second delivery with no monitor or dependencies failed [readiness](../domains/assurance/readiness_service_inputs.blood) even at the signed site. A generic ticket did not confer coverage. Never invent telemetry to pass this check.
+[Replay the three repairs](verification/repair-replay.md) against the [paired outage](service-platform.md#run-the-synthetic-scenarios). Radio protected the warehouse when fibre failed. The cold store needed fresh power and service evidence after fibre returned. All three private reports stayed open through recovery. At the office, a second delivery with no monitor or dependencies failed [readiness](../domains/assurance_readiness_service_inputs.blood) even at the signed site. A generic ticket did not confer coverage. Never invent telemetry to pass this check.
 
 All three used the same private request. Keep room and trade on the visit, budget rules in finance, worker attributes in HR and sensor details on the [service map](adr/0003-service-boundaries.md). Making any of these mandatory on every request would exclude unrelated services.
 

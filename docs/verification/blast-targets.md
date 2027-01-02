@@ -8,7 +8,7 @@ blood test tests/blast_targets.blood tests/state/blast_targets.blood --engine na
 
 Require five passing tests, no skips or refusals and an exhaustive `Proved` result with 26 states and 676 transitions.
 
-The model compares the [string reader](../../kernel/document.blood) and the [topology command](../../domains/topology/commands.blood) on an empty tenant graph. Every state can switch to any input, including itself.
+The model compares the [string reader](../../kernel/document.blood) and the [topology command](../../domains/topology_commands.blood) on an empty tenant graph. Every state can switch to any input, including itself.
 
 - Modeled inputs cover a missing field, `null`, a string, an object, a string followed by `null` in an array and an empty array.
 - Modeled arrays combine 1, 2, 127, 128 or 129 entries with a final string of 0, 511, 512 or 513 bytes. Earlier entries repeat one padded URI.

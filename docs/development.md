@@ -262,7 +262,7 @@ On Linux and macOS, run `./openmsp demo 3000`. On Windows, run `.\openmsp.exe de
 
 To run a test file from either package, use the [active file task or its terminal command](editors.md#run-tests-for-the-file-youre-editing).
 
-Work from the application root in Bash or PowerShell. After a fresh checkout, run `blood pkg fetch` and `blood check` once. To change [order dispatch](../domains/orders/decision.blood), start with [its state model](../tests/state/orders/decision.blood).
+Work from the application root in Bash or PowerShell. After a fresh checkout, run `blood pkg fetch` and `blood check` once. To change [order dispatch](../domains/orders_decision.blood), start with [its state model](../tests/state/orders/decision.blood).
 
 ```sh
 blood test tests/state/orders/decision.blood --list
@@ -274,7 +274,7 @@ The first lists without running, the second explores on the native engine, and t
 
 Run `blood test --last` in the same package to read the previous report. After a fix, `blood test --failed` reruns just those failures. Save the failing command and any [replay token](verification.md) before starting another selection.
 
-Pointing `blood test` at an implementation file can select many callers. If Blood refuses a selection over 500 tests, choose a test file or directory. To inspect the wider set first, run `blood test domains/orders/decision.blood --all-reaching --list`. Use the [verification guide](verification.md#what-the-proofs-cover) for other areas.
+Pointing `blood test` at an implementation file can select many callers. If Blood refuses a selection over 500 tests, choose a test file or directory. To inspect the wider set first, run `blood test domains/orders_decision.blood --all-reaching --list`. Use the [verification guide](verification.md#what-the-proofs-cover) for other areas.
 
 ## Verify the local binary
 
