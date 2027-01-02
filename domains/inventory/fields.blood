@@ -1,0 +1,174 @@
+namespace openmsp
+
+priv struct FieldFeed {
+    priv header: Doc
+    priv positions: Map<str,str>
+    priv equipment: Map<str,openmsp.discovery.Equipment> = Map.new()
+    priv identities: Set<openmsp.assets.AssetIdentity> = Set.new()
+}
+
+priv struct FieldEvidence {
+    priv site: Doc
+    priv company: IdentityIndex
+    priv feeds: Map<str,FieldFeed> = Map.new()
+}
+
+priv fn field_evidence(t: Tx,site: str) -> FieldEvidence fails { Fault } {
+    FieldEvidence { site:t.get("site",site)?,company:company_identities(t)? }
+}
+
+priv fn field_feed(t: Tx,site: Doc,id: str) -> FieldFeed fails { Fault } {
+    let source = t.get("inventory_source",id)?
+    if source.require("site_id")? != site.require("id")? { fail denied() }
+    let manifest = t.get("inventory_manifest",id) ?? Doc {}
+    let row = field("source_id",id)
+    row.number("current_source_version",source.read<u64>("version")?)
+    row.number("current_manifest_version",manifest.num("version"))
+    row.number("stale_after_secs",source.read<u64>("stale_after_secs")?)
+    let feed = FieldFeed { header:Doc {},positions:field_positions(manifest,site.require("id")?)? }
+    let latest = t.get("inventory_latest",id) ?? Doc {}
+    if latest.has("id") {
+        row.merge(latest,"source_version manifest_version sequence evidence_revision observed_at payload_hash actor")
+        let at = latest.read<u64>("observed_at")?
+        let snapshot = observed_inventory(t,id,latest.read<u64>("sequence")?) ?? Doc {}
+        if !snapshot.has("id") {
+            row.set("problem","UNAVAILABLE")
+        } else {
+            for item in snapshot.read<Vec<openmsp.discovery.Equipment>>("equipment")? {
+                let seen = openmsp.assets.asset_identity(item.manufacturer,item.serial) ?? fail conflict("missing observed identity")
+                let _ = feed.identities.insert(seen)
+                feed.equipment.insert(item.source_key.clone(),item.clone())
+            }
+        }
+        if latest.num("source_version") != source.num("version") || latest.num("manifest_version") != manifest.num("version") ||
+            (site.has("resumed_at") && at <= site.time("resumed_at")?) {
+            row.set("problem","REVISION")
+        } else if at > t.now || t.now-at >= source.read<u64>("stale_after_secs")? { row.set("problem","EXPIRED") }
+    } else { row.set("problem","UNOBSERVED") }
+    if !source.read<bool>("enabled")? { row.set("problem","DISABLED") }
+    row.toggle("fresh",!row.has("problem"))
+    feed.header = move row
+    feed
+}
+
+priv fn field_observation(feed: FieldFeed,company: IdentityIndex,asset: Doc,binding: InventoryFieldSource)
+    -> Doc fails { Fault } {
+    let row = feed.header.clone()
+    row.set("source_key",binding.source_key)
+    row.number("bound_source_version",binding.source_version)
+    let expected = openmsp.assets.asset_identity(asset.text("manufacturer"),asset.text("serial")) ?? fail conflict("missing installed identity")
+    let ambiguous = !field_position_matches(feed.positions,binding.source_key,asset)
+    if feed.equipment.get_view(binding.source_key) is .Some(item) {
+        row.set("manufacturer",item.manufacturer)
+        row.set("model",item.model)
+        row.set("serial",item.serial)
+        let seen = openmsp.assets.asset_identity(item.manufacturer,item.serial) ?? fail conflict("missing observed identity")
+        if seen != expected && (company.serials.contains(seen) || feed.identities.contains(expected)) { ambiguous = true }
+    } else if feed.identities.contains(expected) { ambiguous = true }
+    // A spare can only be attributed to a position the observation covers.
+    // A changed binding, installation or manifest takes priority over identity.
+    if row.has("sequence") && row.text("problem") != "DISABLED" &&
+        (row.num("current_source_version") != binding.source_version || row.num("observed_at") <= asset.time("updated_at")?) {
+        row.set("problem","REVISION")
+    }
+    if ambiguous && (!row.has("problem") || row.text("problem") == "EXPIRED") {
+        row.set("problem","AMBIGUOUS")
+    } else if !row.has("problem") && !row.has("manufacturer") { row.set("problem","MISSING_POSITION") }
+    row
+}
+
+priv fn rank_inventory_field(policy: Doc,asset: Doc,key: str,sources: Vec<InventoryFieldSource>,observations: Vec<Doc>)
+    -> Doc fails { Fault } {
+    let baseline = asset.require(key)?
+    let accepted = inventory_key(baseline)?
+    let candidates: Vec<Doc> = []
+    let problem = ""
+    let differs = false
+    let tied = false
+    let best: u64 = 0
+    for i in 0..sources.len() {
+        let candidate = observations[i].clone()
+        candidate.remove("manufacturer")
+        candidate.remove("model")
+        candidate.remove("serial")
+        let rank = match key {
+            "manufacturer" => sources[i].manufacturer_rank
+            "model" => sources[i].model_rank
+            _ => sources[i].serial_rank
+        }
+        candidate.number("rank",rank)
+        if observations[i].has(key) {
+            let value = observations[i].require(key)?
+            candidate.set("value",value)
+            if inventory_key(value)? != accepted { differs = true }
+        }
+        if candidate.has("problem") && problem.is_empty() { problem = candidate.require("problem")? }
+        if i == 0 || rank < candidates[best].num("rank") { best = i; tied = false }
+        else if rank == candidates[best].num("rank") { tied = true }
+        candidates.push(move candidate)
+    }
+    if policy.num("asset_version") != asset.num("version") { problem = "ASSET_CHANGED" }
+    if problem.is_empty() && tied { problem = "TIE" }
+    let result = field("baseline",baseline)
+    result.put("candidates",candidates)
+    if problem.is_empty() {
+        result.set("status",if differs { "DISCREPANCY" } else { "AGREED" })
+        result.set("reason","PRECEDENCE")
+        result.put("winner",candidates[best])
+    } else {
+        result.set("status","REVIEW")
+        result.set("reason",problem)
+    }
+    let proof = policy.only("tenant_id site_id asset_id version")
+    proof.number("asset_version",asset.read<u64>("version")?)
+    proof.put(key,result)
+    result.set("evidence_digest",digest(proof.ordered()))
+    result
+}
+
+priv fn inventory_fields(t: Tx,policy: Doc,asset: Doc,mut evidence: FieldEvidence) -> Doc fails { Fault } {
+    let bindings = policy.read<Vec<InventoryFieldSource>>("sources")?
+    let observations: Vec<Doc> = []
+    for binding in bindings {
+        if !evidence.feeds.contains(binding.source_id) {
+            evidence.feeds.insert(binding.source_id.clone(),field_feed(t,evidence.site,binding.source_id)?)
+        }
+        let feed = evidence.feeds.get_view(binding.source_id) ?? fail missing("field source")
+        observations.push(field_observation(feed,evidence.company,asset,binding)?)
+    }
+    let fields = Doc {}
+    for key in ["manufacturer","model","serial"] {
+        fields.put(key,rank_inventory_field(policy,asset,key,bindings,observations)?)
+    }
+    fields
+}
+
+priv fn get_inventory_fields(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id asset_id")?
+    let asset = field_policy_asset(t,q,.View)?
+    let id = asset.require("id")?
+    let site = asset.require("site_id")?
+    let policy = t.get("inventory_field_policy","$site/$id")?
+    let evidence = field_evidence(t,site)?
+    let fields = inventory_fields(t,policy,asset,mut evidence)?
+    let result = field("policy",policy)
+    result.number("asset_version",asset.read<u64>("version")?)
+    result.set("status","AGREED")
+    for key in ["manufacturer","model","serial"] {
+        let data = fields.read<Doc>(key)?
+        let review = t.get("inventory_field_review","$site/$id/$key") ?? Doc {}
+        // Viewer-specific projection. Keep the evidence and saved finding
+        // independent of the person asking for this comparison.
+        data.toggle("current_assignee",current_field_assignee(t,review)?)
+        if review.has("id") {
+            if review.text("status") == "RESOLVED" && review.text("resolved_evidence") != data.text("evidence_digest") {
+                review.set("status","INVALIDATED")
+            }
+            data.put("review",review)
+        }
+        if data.text("status") != "AGREED" || review.text("status") == "OPEN" { result.set("status","REVIEW") }
+        fields.put(key,data)
+    }
+    result.put("fields",fields)
+    result
+}
