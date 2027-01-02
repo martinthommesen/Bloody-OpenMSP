@@ -1,15 +1,38 @@
 namespace openmsp
 
-priv fn creation_context(mut q: Doc,body: Doc) fails { Fault } {
+priv fn ticket_customer(party: Doc) -> str fails { Fault } {
+    let ref = if party.has("partyOrPartyRole") || party.has("@type") {
+        if party.has("id") || party.has("href") || party.has("@referredType") ||
+            party.read<str>("@type")? != "RelatedPartyRefOrPartyRoleRef" {
+            fail invalid("expected one related customer reference")
+        }
+        let nested = party.read<Doc>("partyOrPartyRole")?
+        if nested.read<str>("@type")? != "PartyRef" { fail invalid("expected a customer PartyRef") }
+        nested
+    } else { party.clone() }
+    let id = ref.read<str>("id")?
+    if !valid_slug(id) ||
+        (ref.has("@referredType") && ref.read<str>("@referredType")? != "Organization") ||
+        (ref.has("href") && ref.read<str>("href")? != organization_href(id)) {
+        fail invalid("expected a local Organization PartyRef")
+    }
+    id
+}
+
+priv fn creation_context(mut q: Doc,body: Doc,collection: PublishedCollection) fails { Fault } {
     if body.has("tenantId") {
         let selected = body.require("tenantId")?
         if q.has("tenant_id") && q.text("tenant_id") != selected { fail denied() }
         q.set("tenant_id", selected)
     }
+    let ticket = collection == .Work(.TroubleTicket)
     let parties: Vec<Doc> = if body.has("relatedParty") { body.read<Vec<Doc>>("relatedParty")? } else { [] }
     for party in parties {
-        if !party.has("role") || std.text.lower(party.read<str>("role")?) != "customer" { continue }
-        let customer = party.require("id")?
+        if !ticket && !party.has("role") { continue }
+        let role = party.read<str>("role")?
+        if ticket && (role.is_empty() || role != role.trim()) { fail invalid("invalid related party role") }
+        if std.text.lower(role) != "customer" { continue }
+        let customer = if ticket { ticket_customer(party)? } else { party.require("id")? }
         if q.has("tenant_id") && q.text("tenant_id") != customer { fail denied() }
         q.set("tenant_id", customer)
     }
@@ -54,7 +77,7 @@ priv fn tmf_create(s: Server,who: Principal,a: TmfResource,req: http.Request,mov
     tmf_tenant_precheck(s,who,tenant)?
     check_document(req.body_bytes(),s.document_limits)?
     let body = req.json<Doc>() ?? fail invalid("expected resource")
-    creation_context(mut q,body)?
+    creation_context(mut q,body,a.collection)?
     // An assigned operator must name the company in the query. The
     // directory identity is not a company and a body cannot select one.
     if who.role == .ProviderOperator && tenant.is_none() && q.has("tenant_id") { fail denied() }
@@ -94,6 +117,20 @@ priv fn tmf_edit_command(kind: WorkKind,q: Doc,patch: Doc,id: str,version: u64) 
     (op,input)
 }
 
+/// Several distinct waits read as held or pending. Echoing that projection
+/// with another edit must not start a different wait or reset its clock.
+priv fn keep_ticket_wait(work: Doc,current: Doc,input: Doc) -> bool fails { Fault } {
+    let target = input.text("target_lifecycle_state")
+    if !(target is "HELD" | "PENDING") || target == work.text("lifecycle_state") ||
+        std.text.lower(target) != current.text("status") { return false }
+    if input.has("status_change_reason") { fail conflict("A reason requires a different ticket status.") }
+    for key in ["title","priority","severity"] {
+        if input.has(key) && input.value(key) != work.value(key) { return true }
+    }
+    if input.has("description_md") && input.value("description_md") != current.value("description") { return true }
+    fail conflict("The ticket is already waiting. Choose a different status or edit another field.")
+}
+
 priv fn tmf_edit(s: Server,who: Principal,a: TmfResource,req: http.Request,move q: Doc,id: str) -> http.Response
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
     if !who.allows(Operation.UpdateWorkItem.route().access) { fail denied() }
@@ -113,7 +150,7 @@ priv fn tmf_edit(s: Server,who: Principal,a: TmfResource,req: http.Request,move 
         body_fingerprint: tmf_patch_fingerprint(req),
     }
     if q.has("idempotency_key") {
-        if !matches_entity_tag(tag,"",.AnyStrongRevision) {
+        if !matches_entity_tag(tag,"",.AnyStrongRevision(kind)) {
             fail Fault { status:412, code:"failed_precondition", message:"stale ETag" }
         }
         let probe_context = CommandContext { tmf_patch:.Some(binding.clone()) }
@@ -123,10 +160,11 @@ priv fn tmf_edit(s: Server,who: Principal,a: TmfResource,req: http.Request,move 
             .Missing => {}
         }
     }
-    if !matches_entity_tag(tag,"\"$version\"",.Strong) {
+    if !matches_entity_tag(tag,work_entity_tag(kind,version),.Strong) {
         fail Fault { status:412, code:"failed_precondition", message:"stale ETag" }
     }
-    let plan = tmf_patch(req,tmf_view(a,w),s.document_limits)?
+    let current = tmf_view(a,w)
+    let plan = tmf_patch(req,current,s.document_limits)?
     let .Edit(patch) = move plan else {
         if !q.has("idempotency_key") { return tmf_entity(a,w,200) }
         let (op,input) = tmf_edit_command(kind,q,Doc {},work_id,version)?
@@ -135,6 +173,10 @@ priv fn tmf_edit(s: Server,who: Principal,a: TmfResource,req: http.Request,move 
         return tmf_entity(a,result.child("work_item"),200)
     }
     let (op,input) = tmf_edit_command(kind,q,patch,work_id,version)?
+    if kind == .TroubleTicket && op == .TransitionWorkItem && keep_ticket_wait(w,current,input)? {
+        input.remove("target_lifecycle_state")
+        op = .UpdateWorkItem
+    }
     let context = CommandContext { tmf_patch:.Some(binding), verified_only:false }
     let result = run_command(s.path,s.secret,who,op,input,StoreBudget {},.None,.None,context)?
     tmf_entity(a,result.child("work_item"),200)
