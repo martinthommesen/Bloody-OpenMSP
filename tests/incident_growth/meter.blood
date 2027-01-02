@@ -1,0 +1,185 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum GrowthOp { Queue, Detail, Reply, Worker }
+
+@derive(std.Json)
+priv struct GrowthSample {
+    priv elapsed: u64 = 0
+    priv heap: u64 = 0
+    priv opens: u64 = 0
+    priv file_opens: u64 = 0
+    priv retries: u64 = 0
+    priv retry_ns: u64 = 0
+    priv reader_ns: u64 = 0
+    priv writer_ns: u64 = 0
+    priv admit_ns: u64 = 0
+    priv load_ns: u64 = 0
+    priv command_ns: u64 = 0
+    priv commit_ns: u64 = 0
+    priv open_bytes: u64 = 0
+    priv load_bytes: u64 = 0
+    priv read_bytes: u64 = 0
+    priv written_bytes: u64 = 0
+    priv dispatch_ns: u64 = 0
+}
+
+@derive(Copy)
+priv struct GrowthSpan {
+    priv opening: u64 = 0
+    priv exclusive: u64 = 0
+    priv pinned: u64 = 0
+    priv loaded: u64 = 0
+    priv sealing: u64 = 0
+    priv closed: u64 = 0
+}
+
+priv struct GrowthMeter {
+    priv armed: bool = false
+    priv valid: bool = true
+    priv span: GrowthSpan = GrowthSpan {}
+    priv reads: u64 = 0
+    priv writes: u64 = 0
+    priv sample: GrowthSample = GrowthSample {}
+}
+
+priv fn growth_close_span(mut meter: GrowthMeter,snapshot_end: u64 = 0) {
+    let p = meter.span
+    if p.opening == 0 { return }
+    let writing = p.sealing != 0
+    let loaded = if snapshot_end != 0 { p.closed } else { p.loaded }
+    let selected = if snapshot_end != 0 { snapshot_end } else if writing { p.sealing } else { p.closed }
+    if p.pinned <= p.opening || loaded <= p.pinned || selected <= loaded ||
+        (snapshot_end != 0 && (writing || p.loaded != 0)) ||
+        (writing && (p.closed <= p.sealing || p.exclusive <= p.opening || p.exclusive >= p.pinned)) ||
+        (!writing && p.exclusive != 0) {
+        meter.valid = false
+        return
+    }
+    if writing {
+        meter.sample.writer_ns += p.exclusive-p.opening
+        meter.sample.admit_ns += p.pinned-p.exclusive
+        meter.sample.commit_ns += p.closed-p.sealing
+        meter.writes += 1
+    } else {
+        meter.sample.reader_ns += p.pinned-p.opening
+        meter.reads += 1
+    }
+    meter.sample.load_ns += loaded-p.pinned
+    meter.sample.command_ns += selected-loaded
+    meter.span = GrowthSpan {}
+}
+
+priv layer GrowthDraws(meter: std.sync.Mutex<GrowthMeter>): std.sys.Random needs { std.sys.Random,std.sim.TapeCtrl } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        if n == 64 || n == 24 {
+            return provide { std.sim.SimRandom } { std.sys.Random.bytes(n)? }
+        }
+        std.sync.Mutex.with<GrowthMeter,()>(meter,|mut m: GrowthMeter| {
+            if m.armed {
+                if n == 16 {
+                    growth_close_span(mut m)
+                    m.sample.opens += 1
+                    m.span.opening = std.perf.now_ns()
+                } else if n == 44 && m.span.pinned > 0 {
+                    if m.span.loaded == 0 { m.span.loaded = std.perf.now_ns() }
+                    else if m.span.sealing == 0 { m.span.sealing = std.perf.now_ns() }
+                } else { m.valid = false }
+            }
+        })
+        std.sys.Random.bytes(n)?
+    }
+}
+
+priv layer GrowthClock(meter: std.sync.Mutex<GrowthMeter>): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp {
+        std.sync.Mutex.with<GrowthMeter,()>(meter,|mut m: GrowthMeter| {
+            if m.armed && m.span.opening != 0 && m.span.pinned == 0 { m.span.pinned = std.perf.now_ns() }
+        })
+        std.sys.Clock.wall()
+    }
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        std.sync.Mutex.with<GrowthMeter,()>(meter,|mut m: GrowthMeter| {
+            if m.armed {
+                let now = std.perf.now_ns()
+                if m.span.opening == 0 || m.span.pinned != 0 || now <= m.span.opening { m.valid = false }
+                else {
+                    m.sample.retry_ns += now-m.span.opening
+                    m.sample.opens += 1
+                    m.sample.retries += 1
+                    m.span = GrowthSpan { opening:now }
+                }
+            }
+        })
+    }
+    ..
+}
+
+priv layer GrowthFiles(store: str,meter: std.sync.Mutex<GrowthMeter>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str,how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path,how)?
+        if path == store {
+            std.sync.Mutex.with<GrowthMeter,()>(meter,|mut m: GrowthMeter| {
+                if m.armed { m.sample.file_opens += 1 }
+            })
+        }
+        move fd
+    }
+    fn lock(fd: std.os.Fd,how: std.os.FlockMode) fails { std.sys.IoError } {
+        if (how is .RangeExclusive { start:0x40000000,len:512 }) {
+            std.sync.Mutex.with<GrowthMeter,()>(meter,|mut m: GrowthMeter| {
+                if m.armed && m.span.pinned == 0 && m.span.exclusive == 0 { m.span.exclusive = std.perf.now_ns() }
+            })
+        }
+        std.sys.Fs.lock(fd,how)?
+    }
+    fn read_at(fd: std.os.Fd,at: u64,len: u64,mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd,at,len,mut into)?
+        std.sync.Mutex.with<GrowthMeter,()>(meter,|mut m: GrowthMeter| {
+            if m.armed {
+                m.sample.read_bytes += n
+                if m.span.pinned == 0 { m.sample.open_bytes += n }
+                else if m.span.loaded == 0 { m.sample.load_bytes += n }
+            }
+        })
+        n
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn write_at(fd: std.os.Fd,at: u64,bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.write_at_non_append_fd(fd,at,bytes)?
+        std.sync.Mutex.with<GrowthMeter,()>(meter,|mut m: GrowthMeter| {
+            if m.armed { m.sample.written_bytes += n }
+        })
+        n
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        std.sync.Mutex.with<GrowthMeter,()>(meter,|mut m: GrowthMeter| {
+            if m.armed && m.span.pinned != 0 { m.span.closed = std.perf.now_ns() }
+        })
+    }
+    ..
+}
+
+priv fn growth_sample(mut meter: GrowthMeter,op: GrowthOp,start: u64,end: u64,heap: u64,dispatch: u64)
+    -> GrowthSample fails { Fault } {
+    if end <= start { fail conflict("invalid incident interval") }
+    let elapsed = end-start
+    growth_close_span(mut meter,if op == .Detail { end } else { 0 })
+    let s = meter.sample.clone()
+    let writes = match op { .Queue | .Detail => 0u64, .Reply => 1u64, .Worker => 2u64 }
+    let expected = if op == .Detail { 1u64 } else { 2u64 }
+    if !meter.valid || heap == 0 || meter.reads != expected-writes || meter.writes != writes ||
+        s.opens != expected+s.retries || (s.retry_ns > 0) != (s.retries > 0) ||
+        s.file_opens < s.opens || (writes == 0 && s.file_opens != s.opens) ||
+        s.open_bytes == 0 || s.load_bytes == 0 || s.read_bytes < s.open_bytes+s.load_bytes ||
+        (writes > 0) != (s.written_bytes > 0) || (op == .Worker) != (dispatch > 0) || dispatch > elapsed ||
+        s.reader_ns+s.writer_ns+s.admit_ns+s.retry_ns+s.load_ns+s.command_ns+s.commit_ns > elapsed {
+        fail conflict("incomplete incident measurements")
+    }
+    s.elapsed = elapsed
+    s.heap = heap
+    s.dispatch_ns = dispatch
+    s
+}

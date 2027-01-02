@@ -94,7 +94,7 @@ Supply `work_item_id`, `expected_version` and `target_lifecycle_state`. Include 
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-Pass `work_item_id`, `body_md` and `visibility`. The service assigns the author, tokenizes the body and returns `entry`. Optional `email_message_id`, `email_in_reply_to` and `external_chat_thread_id` preserve thread references.
+Pass `work_item_id`, `body_md` and `visibility`. The service assigns the author, tokenizes the body and returns `entry`. For incident comments it records the ticket's current `work_version` at posting, independent of any version in the text or request. Optional `email_message_id`, `email_in_reply_to` and `external_chat_thread_id` preserve thread references.
 
 ## ListTimelineEntries
 

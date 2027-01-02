@@ -1,0 +1,143 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct CaseChannelsModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CaseEnvelope { Verified, OtherSender, OtherAudience, NoLink }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CaseAuthorityChange { Keep, Withdraw, Renew, Revoke, ReplaceGrant, Expire, ResumeSite }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CaseChannelTrial {
+    priv chat: bool = false
+    priv retry: bool = false
+    priv envelope: CaseEnvelope = .Verified
+    priv access: CaseAuthorityChange = .Keep
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CaseChannelStep { Peer, Retry, Receive(CaseEnvelope), Access(CaseAuthorityChange) }
+
+impl verify.Named<CaseChannelStep> for CaseChannelsModel {
+    fn action_name(_m: Self,a: CaseChannelStep) -> str { std.text.show(a) }
+}
+
+priv fn change_case_authority(mut t: Tx,d: SupportedDelivery,view: Doc,peer: str,change: CaseAuthorityChange) fails { Fault } {
+    match change {
+        .Keep => {}
+        .Withdraw | .Renew => {
+            t.who = site_principal("lee")
+            let _ = scoped_call(mut t,"SetCaseChannelConsent",case_opt_in(view,peer,1,false))?
+            if change == .Renew { let _ = scoped_call(mut t,"SetCaseChannelConsent",case_opt_in(view,peer,2))? }
+        }
+        .Revoke | .ReplaceGrant => {
+            let _ = site_revoke(mut t,d.grant)?
+            if change == .ReplaceGrant {
+                let grant = site_permission(t,"lee","site_id",d.item.site,["VIEW","SUPPORT"])
+                let _ = scoped_call(mut t,"GrantSiteAccess",grant)?
+            }
+        }
+        .Expire => t.now += 3600
+        .ResumeSite => {
+            let input = field("site_id",d.item.site)
+            input.set("reason","Temporary site closure")
+            for status in ["SUSPENDED","ACTIVE"] {
+                input.set("status",status)
+                input.number("expected_version",t.get("site",d.item.site)?.num("version"))
+                let _ = scoped_call(mut t,"UpdateSite",input)?
+            }
+        }
+    }
+}
+
+priv fn check_case_channels(s: CaseChannelTrial) -> bool fails { Fault } {
+    let t = trial_tx()
+    let d = supported_delivery(mut t)?
+    let site = d.item.site
+    t.who = site_principal("lee")
+    let id = scoped_call(mut t,"RequestServiceSupport",request_for(d))?.child("case").require("id")?
+    let view = conversation(site,id)
+    let peer = if s.chat { "OFFLINE_CHAT" } else { "OFFLINE_EMAIL" }
+    let consent = case_opt_in(view,peer)
+    let link = scoped_call(mut t,"SetCaseChannelConsent",consent)?.child("channel_link")
+    let old = view.clone()
+    old.put("channel_link",link)
+    let q = simulated_reply(view,link,1,"Private dispatch information")
+    let reply = q.child("offline_reply")
+    match s.envelope {
+        .Verified => {}
+        .OtherSender => reply.set("sender","sam")
+        .OtherAudience => reply.set("audience","COMPANY")
+        .NoLink => reply.remove("token")
+    }
+    q.put("offline_reply",reply)
+    let first = scoped_call(mut t,"PostServiceCaseMessage",q)?
+    let accepted = s.envelope == .Verified
+    if first.text("status") != (if accepted { "ACCEPTED" } else { "HELD" }) { return false }
+    let version = if accepted { 2u64 } else { 1u64 }
+    let snapshot = std.json.encode(t.data)
+    if first.ordered() != scoped_call(mut t,"PostServiceCaseMessage",q)?.ordered() ||
+        snapshot != std.json.encode(t.data) { return false }
+    let copy = q.clone()
+    copy.set("idempotency_key","second-delivery")
+    let seq = t.seq()
+    let _ = scoped_call(mut t,"PostServiceCaseMessage",copy)?
+    let read = scoped_call(mut t,"GetServiceCase",old)?
+    if seq != t.seq() || t.all("case_inbound").len() != 1 || read.items("messages").len() != version ||
+        read.ordered().contains("Private dispatch information") != accepted { return false }
+    t.who = trial_tx().who
+    let _ = scoped_call(mut t,"PostServiceCaseMessage",case_message(site,id,version,"We will call."))?
+    let delivery = t.all("case_dispatch")[0].clone()
+    if s.retry {
+        let attempt = case_attempt(view,delivery,"UNAVAILABLE")
+        delivery = scoped_call(mut t,"SimulateCaseDelivery",attempt)?.child("delivery")
+        if delivery.text("status") != "RETRY" || delivery.num("attempts") != 1 { return false }
+    }
+    change_case_authority(mut t,d,view,peer,s.access)?
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    t.who = site_principal("lee")
+    let allowed = s.access == .Keep
+    if !allowed && (!refused_command(mut t,.GetServiceCase,old,403) ||
+        !refused_command(mut t,.SetCaseChannelConsent,consent,403) ||
+        !refused_command(mut t,.PostServiceCaseMessage,q,403)) { return false }
+    if allowed && scoped_call(mut t,"GetServiceCase",old)?.items("messages").len() != version+1 { return false }
+    t.who = trial_tx().who
+    let send = case_attempt(view,delivery)
+    let result = scoped_call(mut t,"SimulateCaseDelivery",send)?.child("delivery")
+    let log = t.all("case_peer_log")
+    if !allowed { return log.is_empty() && result.text("status") == "CANCELLED" && result.num("attempts") == delivery.num("attempts") }
+    log.len() == 1 && log[0].only("site_id case_id channel_link").ordered() == old.ordered() &&
+        result.text("status") == "DELIVERED" && result.num("attempts") == delivery.num("attempts")+1
+}
+
+impl verify.Model<CaseChannelTrial,CaseChannelStep> for CaseChannelsModel {
+    fn init(_m: Self,mut out: Vec<CaseChannelTrial>) { out.push(CaseChannelTrial {}) }
+    fn actions(_m: Self,_s: CaseChannelTrial,mut out: Vec<CaseChannelStep>) {
+        out.push(.Peer)
+        out.push(.Retry)
+        for envelope in CaseEnvelope.values() { out.push(.Receive(envelope)) }
+        for access in CaseAuthorityChange.values() { out.push(.Access(access)) }
+    }
+    fn step(_m: Self,s: CaseChannelTrial,a: CaseChannelStep) -> Option<CaseChannelTrial> {
+        let next = s
+        match a {
+            .Peer => next.chat = !s.chat
+            .Retry => next.retry = !s.retry
+            .Receive(value) => next.envelope = value
+            .Access(value) => next.access = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CaseChannelTrial,mut errors: Vec<verify.FailureId>) {
+        if !(check_case_channels(s) ?? false) { errors.push(verify.FailureId.invariant("CaseChannels",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: held case replies, peer deduplication and live authority on delivery and link use after reload" {
+    let spec = verify.spec<CaseChannelsModel,CaseChannelTrial,CaseChannelStep>(CaseChannelsModel {})
+    let run = spec.try_explore(.{ name:"CaseChannels",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 112 && run.space.generated_edges() == 1456
+}
