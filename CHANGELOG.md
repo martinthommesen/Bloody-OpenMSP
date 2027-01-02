@@ -176,6 +176,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 - **Enterprise journeys.** Contributors can [check site edit recovery, navigation context, service order views and high-volume inventory](docs/verification/enterprise-journeys.md) across roles, contexts and lists, with automated checks separated from unmeasured human acceptance. ([#650](https://github.com/martinthommesen/Bloody-OpenMSP/issues/650))
 - **Linux key delivery.** Operators can supply the [store key](docs/runtime.md#select-the-store-key) through a private file and verify the same encrypted store after switching sources. Unset the inline key before selecting the file. [#649](https://github.com/martinthommesen/Bloody-OpenMSP/issues/649)
 - **Platform assessment.** Review the [repository-side assessment](docs/assessment.md) of main-branch outcomes, bounded evidence, open issues and the human and external checks that remain unverified. ([#640](https://github.com/martinthommesen/Bloody-OpenMSP/issues/640))
+- **Blood upgrade qualification.** Maintainers can [compare portable incident and carrier outcomes](docs/verification/blood-upgrade-qualification.md), rehearse rejection and return to a verified baseline, and review component ownership decisions; an independent second-engineer rehearsal remains pending. ([#632](https://github.com/martinthommesen/Bloody-OpenMSP/issues/632))
 
 ### Changed
 

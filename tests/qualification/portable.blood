@@ -1,0 +1,240 @@
+namespace openmsp
+
+priv fn qualification_lost_reply_example() -> Doc needs { std.sys.Fs,std.test.Asserts } fails { Fault } {
+    let path = "tests/qualification/fixtures/incident_lost_reply_v1.json"
+    let example = parse(std.sys.Fs.read_text(path) ?? fail missing(path))?
+    assert example.require("schema")? == "openmsp.incident.lost-reply.v1"
+    let setup = example.read<Doc>("setup")?
+    assert example.read<u64>("resolve_after_secs")? == INCIDENT_STORAGE_ACTIVE_SECONDS
+    assert example.read<u64>("retry_after_secs")? == 60
+    assert setup.time("at")? == INCIDENT_STORAGE_INITIAL_TIME && setup.strings("tenants") == ["acme","west"]
+    for tenant in setup.strings("tenants") {
+        assert incident_storage_staff(tenant).actor == setup.require("operator")?
+        assert incident_storage_other_staff(tenant).actor == setup.require("other_operator")?
+        assert incident_storage_create_request(tenant,"").text("kind") == setup.require("kind")?
+        assert incident_storage_hub_request(tenant).text("tmf_api_code") == setup.require("subscription")?
+        let rules = incident_storage_policy_request(tenant).items("target_rules")
+        assert rules[0].read<u64>("resolution_target_secs")? == setup.read<u64>("resolution_target_secs")?
+    }
+    example
+}
+
+priv fn qualification_lost_reply_status(result: Result<Doc,Fault>) -> u64 {
+    match result {
+        .Ok(_) => 200
+        .Err(e) => e.status
+    }
+}
+
+priv fn qualification_lost_reply_values(before: IncidentStorageBaseline,after: IncidentStorageObservation,incident: str) -> Doc {
+    let result = field("tenant_id",after.tenant)
+    result.toggle("same_incident",after.incident_id == incident && after.new_delivery.event_incident_id == incident)
+    result.number("version",after.version)
+    result.set("state",after.lifecycle_state)
+    result.set("resolved_at",after.resolved_at)
+    result.number("active_secs",after.resolution_active_secs)
+    result.toggle("clock_running",after.resolution_running)
+    result.number("timeline_entries",after.timeline_entries)
+    result.set("visibility",after.latest_visibility)
+    result.put("journal_delta",after.journal_delta)
+    result.toggle("creation_retained",after.creation_delivery == before.creation_delivery)
+    result.number("delivery_count",after.delivery_count)
+    result.number("resolution_deliveries",after.new_delivery_count)
+    result.set("resolution_delivery_status",after.new_delivery.status)
+    result.number("resolution_attempts",after.new_delivery.attempt_count)
+    result.toggle("resolution_event_matches",after.new_event_id_matches)
+    result
+}
+
+priv fn qualification_compare_lost_reply(expected: Doc,observed: Doc) fails { Fault } {
+    for key in expected.fields.keys_view() {
+        let want = expected.value(key).encode()
+        let got = if observed.has(key) { observed.value(key).encode() } else { "absent" }
+        if want != got { fail conflict("incident.$key: expected $want, observed $got") }
+    }
+    for key in observed.fields.keys_view() {
+        if !expected.has(key) { fail conflict("incident.$key: missing expectation") }
+    }
+}
+
+test "the lost reply comparison identifies an incorrect count and rejects missing fields" {
+    let actual = field("delivery_count",2u64)
+    let wrong = try qualification_compare_lost_reply(field("delivery_count",3u64),actual)
+    assert wrong is .Err(e) && e.message == "incident.delivery_count: expected 3, observed 2"
+    assert (try qualification_compare_lost_reply(actual,Doc {})).is_err()
+    assert (try qualification_compare_lost_reply(Doc {},actual)).is_err()
+    assert (try qualification_compare_lost_reply(field("delivery_count","2"),actual)).is_err()
+}
+
+test "the portable incident lost reply fixture matches business values after a discarded reply and retries" {
+    let example = provide { std.sys.Host } { qualification_lost_reply_example()? }
+    let values = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(INCIDENT_STORAGE_WALL_BASE.to_i64())
+        let f = incident_storage_fixture("/incident-storage/qualification-lost-reply.db")?
+        let acme_before = incident_storage_baseline(f,"acme",f.acme_incident)?
+        let west_before = incident_storage_baseline(f,"west",f.west_incident)?
+        assert incident_storage_initial_baseline_holds(acme_before,"acme",f.acme_incident)
+        assert incident_storage_initial_baseline_holds(west_before,"west",f.west_incident)
+        let setup = example.read<Doc>("setup")?
+        assert acme_before.lifecycle_state == setup.require("initial_state")?
+        assert acme_before.version == setup.read<u64>("initial_version")?
+        assert acme_before.deliveries == setup.read<u64>("initial_deliveries")?
+        let acme_bytes = stored_text(f.path,"acme")?
+        let west_bytes = stored_text(f.path,"west")?
+        let provider_bytes = stored_text(f.path,"_provider")?
+        let store_before = inspect_store(f.path,f.secret,"")?
+        assert store_before.receipts == 0 && store_before.receipt_pages == 0
+        let failed = incident_storage_transition_request("acme",f.acme_incident,1,"CLOSED",
+            "Premature close","failed-close")
+        let failed_result = try run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,failed)
+        assert failed_result is .Err(e) && e.status == 409
+        assert inspect_store(f.path,f.secret,"")? == store_before
+        assert stored_text(f.path,"acme")? == acme_bytes && stored_text(f.path,"west")? == west_bytes &&
+            stored_text(f.path,"_provider")? == provider_bytes
+        assert incident_storage_tenant_unchanged(f,"acme",f.acme_incident,acme_before)?
+        assert incident_storage_tenant_unchanged(f,"west",f.west_incident,west_before)?
+
+        std.sim.ClockCtrl.advance(example.read<u64>("resolve_after_secs")?*1000000000)
+        let request = example.read<Doc>("request")?
+        request.set("work_item_id",f.acme_incident)
+        assert request.ordered() == incident_storage_transition_request("acme",f.acme_incident,1,"RESOLVED",
+            "Verified service recovery","resolve-incident").ordered()
+        // The caller discards the reply. Only the server's durable receipt survives.
+        let original = run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,request)?
+        let after_commit = inspect_store(f.path,f.secret,"")?
+        assert after_commit.receipts == store_before.receipts+1 &&
+            after_commit.receipt_pages == store_before.receipt_pages+1 &&
+            after_commit.journal_entries == store_before.journal_entries+3
+        // Reopen the adapter after commit: the receipt must be a closed page, not an open row.
+        let acme_closed = incident_storage_partition(f.path,f.secret,"acme")?
+        assert acme_closed.receipts.is_empty() && acme_closed.receipt_pages.len() == 1
+        let west_closed = incident_storage_partition(f.path,f.secret,"west")?
+        assert west_closed.receipts.is_empty() && west_closed.receipt_pages.len() == 0
+        let expected = incident_storage_resolved_expectation("acme",f.acme_incident,acme_before,
+            INCIDENT_STORAGE_RESOLUTION_TIME,INCIDENT_STORAGE_ACTIVE_SECONDS,acme_before.receipts+1)
+        let observed = incident_storage_observe(f,"acme",f.acme_incident,acme_before)?
+        assert incident_storage_observation_matches(observed,expected)
+        assert stored_text(f.path,"west")? == west_bytes && stored_text(f.path,"_provider")? == provider_bytes
+        assert incident_storage_tenant_unchanged(f,"west",f.west_incident,west_before)?
+
+        let acme_after = stored_text(f.path,"acme")?
+        let west_request = incident_storage_transition_request("west",f.west_incident,1,"RESOLVED",
+            "Verified service recovery","west-resolve")
+        assert west_request.require("idempotency_key")? == example.require("west_key")?
+        let west_original = run_command(f.path,f.secret,f.west_staff,.TransitionWorkItem,west_request)?
+        assert stored_text(f.path,"acme")? == acme_after && stored_text(f.path,"_provider")? == provider_bytes
+        let west_expected = incident_storage_resolved_expectation("west",f.west_incident,west_before,
+            INCIDENT_STORAGE_RESOLUTION_TIME,INCIDENT_STORAGE_ACTIVE_SECONDS,after_commit.receipts+1)
+        let west_observed = incident_storage_observe(f,"west",f.west_incident,west_before)?
+        assert incident_storage_observation_matches(west_observed,west_expected)
+        let after_both = inspect_store(f.path,f.secret,"")?
+        assert after_both.receipts == after_commit.receipts+1 &&
+            after_both.receipt_pages == after_commit.receipt_pages+1 &&
+            after_both.journal_entries == after_commit.journal_entries+3
+        let west_closed_after = incident_storage_partition(f.path,f.secret,"west")?
+        assert west_closed_after.receipts.is_empty() && west_closed_after.receipt_pages.len() == 1
+
+        std.sim.ClockCtrl.advance(example.read<u64>("retry_after_secs")?*1000000000)
+        // Each run_command opens, decrypts and closes the SQLite store.
+        let replay = run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,request)?
+        assert replay.ordered() == original.ordered()
+        assert inspect_store(f.path,f.secret,"")? == after_both
+        let acme_reopened = incident_storage_partition(f.path,f.secret,"acme")?
+        assert acme_reopened.receipts.is_empty() && acme_reopened.receipt_pages.len() == 1
+        let west_replay = run_command(f.path,f.secret,f.west_staff,.TransitionWorkItem,west_request)?
+        assert west_replay.ordered() == west_original.ordered()
+        assert inspect_store(f.path,f.secret,"")? == after_both
+
+        let stale = incident_storage_transition_request("acme",f.acme_incident,1,"RESOLVED",
+            "Verified service recovery","stale-incident")
+        let stale_result = try run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,stale)
+        assert stale_result is .Err(e) && e.status == 409
+        assert inspect_store(f.path,f.secret,"")? == after_both
+        let conflict = incident_storage_transition_request("acme",f.acme_incident,2,"RESOLVED",
+            "Different resolution reason","resolve-incident")
+        let conflict_result = try run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,conflict)
+        assert conflict_result is .Err(e) && e.status == 409
+        assert inspect_store(f.path,f.secret,"")? == after_both
+        let other = incident_storage_other_staff("acme")
+        let other_result = try run_command(f.path,f.secret,other,.TransitionWorkItem,request)
+        assert other_result is .Err(e) && e.status == 409
+        assert inspect_store(f.path,f.secret,"")? == after_both
+        let foreign = incident_storage_transition_request("west",f.west_incident,1,"RESOLVED",
+            "Verified service recovery","foreign")
+        let foreign_result = try run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,foreign)
+        assert foreign_result is .Err(e) && e.status == 403
+        assert inspect_store(f.path,f.secret,"")? == after_both
+        let final = incident_storage_observe(f,"acme",f.acme_incident,acme_before)?
+        let settled = observed.clone()
+        settled.receipt_count = after_both.receipts
+        assert final == settled
+        let report = qualification_lost_reply_values(acme_before,final,f.acme_incident)
+        report.number("receipts_before_west",observed.receipt_count)
+        report.number("receipts_after_both_retries",final.receipt_count)
+        report.toggle("same_reply",replay.ordered() == original.ordered())
+        report.toggle("same_west_reply",west_replay.ordered() == west_original.ordered())
+        report.number("premature_close_status",qualification_lost_reply_status(failed_result))
+        report.number("stale_version_status",qualification_lost_reply_status(stale_result))
+        report.number("changed_request_status",qualification_lost_reply_status(conflict_result))
+        report.number("other_operator_status",qualification_lost_reply_status(other_result))
+        report.number("cross_tenant_status",qualification_lost_reply_status(foreign_result))
+        report
+    }
+    provide { std.sys.Host } {
+        qualification_compare_lost_reply(example.read<Doc>("expected")?,values) catch { e => {
+            std.sys.Stdio.eprintln(e.message)
+            fail e
+        } }
+        std.sys.Stdio.write_out("OPENMSP_INCIDENT ${values.ordered()}\n")?
+    }
+}
+
+test "the portable carrier outage fixture matches the independent answer key" {
+    provide { std.sys.Host } {
+        let fixture = parse(std.sys.Fs.read_text("tests/qualification/fixtures/carrier_outage_v1.json") ?? fail missing("carrier fixture"))?
+        assert fixture.require("schema")? == "openmsp.carrier-outage.portable.v1"
+        let expected = fixture.read<Doc>("expected")?
+        let baseline = expected.child("carrier")
+        let changed = expected.child("carrier_changed")
+        assert baseline.child("warehouse").text("status") == "CLOSED_NO_REMEDY"
+        let warehouse = baseline.child("warehouse").child("selected")
+        assert warehouse.num("eligible") == 43200 && warehouse.num("unavailable") == 0 &&
+            warehouse.text("availability") == "100.0000%" && warehouse.flag("target_met") &&
+            warehouse.num("proposed_minor") == 0
+        let warehouse_finance = baseline.child("warehouse").items("finance")
+        assert warehouse_finance.len() == 1 && warehouse_finance[0].text("kind") == "SUPPLIER_CLAIM" &&
+            warehouse_finance[0].num("amount_minor") == 3500 &&
+            warehouse_finance[0].text("status") == "PROPOSED"
+        let store = baseline.child("store")
+        assert store.text("status") == "CREDIT_PROPOSED" && store.text("comparison") == "MATCHED"
+        let store_selected = store.child("selected")
+        assert store_selected.num("eligible") == 43200 && store_selected.num("unavailable") == 60 &&
+            store_selected.text("availability") == "99.8611%" && !store_selected.flag("target_met") &&
+            store_selected.num("proposed_minor") == 10000
+        let store_finance = store.items("finance")
+        assert store_finance.len() == 1 && store_finance[0].text("kind") == "CUSTOMER_CREDIT" &&
+            store_finance[0].num("amount_minor") == 10000 &&
+            store_finance[0].text("status") == "PROPOSED"
+        assert baseline.child("clinic").text("status") == "UNRESOLVED" &&
+            baseline.child("clinic").text("comparison") == "MISSING_BOTH" &&
+            baseline.child("clinic").items("finance").is_empty()
+        assert baseline.child("depot").text("status") == "UNRESOLVED" &&
+            baseline.child("depot").text("comparison") == "NOT_INDEPENDENT" &&
+            baseline.child("depot").items("finance").is_empty()
+        let mismatches = baseline.child("mismatches")
+        assert !mismatches.flag("warehouse") && !mismatches.flag("store") &&
+            !mismatches.flag("clinic") && !mismatches.flag("depot") && baseline.num("bills") == 0
+        let disputed = changed.child("store")
+        assert disputed.text("status") == "UNRESOLVED" && disputed.text("comparison") == "CONTRADICTORY" &&
+            disputed.items("finance").is_empty()
+        let changed_mismatches = changed.child("mismatches")
+        assert !changed_mismatches.flag("warehouse") && changed_mismatches.flag("store") &&
+            !changed_mismatches.flag("clinic") && !changed_mismatches.flag("depot") &&
+            changed.num("bills") == 0
+        let checks = fixture.child("business_checks")
+        for category in ["identities","authorization","clocks","evidence","notices","balances","retries"] {
+            assert checks.has(category)
+        }
+        assert fixture.strings("untested").len() > 0
+    }
+}
