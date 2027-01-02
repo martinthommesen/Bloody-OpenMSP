@@ -30,7 +30,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Map a delivery, reconstruct an incident, explain a failure or check recovery evidence | [Service inventory and impact](reference/service-map.md) |
 | Resolve identifiers or explain which services a change affects | [Service context and impact](reference/context.md) |
 | Refresh a view, inspect a journal or verify monthly usage | [Discovery, synchronization and evidence](reference/evidence.md) |
-| Find, edit or share a runbook or suggest a service | [Knowledge and intent](reference/knowledge.md) |
+| Find, cite, review or share a runbook or suggest a service | [Knowledge and intent](reference/knowledge.md) |
 | Collect measurements, inspect equipment health or acknowledge alerts | [Monitoring and performance](reference/performance.md) |
 | Compare installed equipment with enrolled reports | [Inventory observations and reconciliation](reference/inventory.md) |
 | Compare independent monitoring streams and review their evidence | [Parallel monitoring](reference/shadow.md) |

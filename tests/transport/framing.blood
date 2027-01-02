@@ -1,0 +1,89 @@
+namespace openmsp.transport
+
+priv layer FrameProbe(calls: std.sync.Atomic<u64>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post,"/echo",1,http.RoutePolicy { max_body:.Some(6) })?
+        b.add(.Get,"/large",2)?
+        b.add(.Post,"/large",3)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let _ = calls.fetch_add(1,.Relaxed)
+        if req.route_id == 1 { return http.Response.ok(std.text.from_utf8_slice(req.body_bytes()) ?? "invalid") }
+        if req.route_id == 2 { return http.Response.ok("${std.text.repeat("é",BODY_LIMIT/2)}!") }
+        http.Response.bytes(200,std.bytes.of_str(std.text.repeat("x",BODY_LIMIT+1)))
+    }
+}
+
+priv fn raw_request(e: Endpoint,head: str,tail: str) -> http.Reply
+    needs { NativeTls,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs } fails { Problem } {
+    let until = deadline_at(std.sys.Clock.now(),e.timeout_ms)?
+    let ctx = context(e.identity,.Client)?
+    defer ctx.close()
+    let fd = std.sys.Net.connect(e.destination()?,std.sys.poll_timespec(time_left_ns(std.sys.Clock.now(),until))) ?? fail Problem.Socket
+    let socket = http.Socket.from_fd(move fd) ?? fail Problem.Socket
+    defer socket.close_before(until)
+    let c = channel(ctx)?
+    defer end_channel(move c)
+    establish(mut c,mut socket,until)?
+    let rx = std.bytes.Bytes.new()
+    defer rx.zeroize()
+    send_bytes(mut c,mut socket,until,head)?
+    if !tail.is_empty() {
+        if !read_bytes(mut c,mut socket,until,mut rx)? || (rx.to_str() ?? "") != "HTTP/1.1 100 Continue\r\n\r\n" {
+            fail Problem.Protocol
+        }
+        rx.zeroize()
+        send_bytes(mut c,mut socket,until,tail)?
+    }
+    while read_bytes(mut c,mut socket,until,mut rx)? {}
+    if head.starts_with("HEAD ") && (rx.len() < 4 || !rx.view_range(rx.len()-4,rx.len()).eq(b"\r\n\r\n")) {
+        fail Problem.Protocol
+    }
+    http.parse_reply_bounded(rx.view_of(),head.starts_with("HEAD "),BODY_LIMIT) ?? fail Problem.Protocol
+}
+
+priv fn framed_exchange(dir: str,listener: std.os.Fd,client: Endpoint,calls: std.sync.Atomic<u64>,head: str,tail: str = "")
+    -> http.Reply needs { std.sys.Host,NativeTls,std.tasks.Tasks } fails { Problem } {
+    let (served,received) = scope {
+        let task = fork { try raw_request(client,head,tail) }
+        let served = provide { FrameProbe(calls) } { try accept_for_test(dir,listener,1) }
+        (served,std.tasks.Task.join_ok<Result<http.Reply,Problem>>(move task))
+    }
+    served?
+    received?
+}
+
+test "the single-request codec preserves interim responses, route limits and bodyless replies across TLS records" {
+    provide { std.sys.Host,NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gateway-framing")?
+        defer dir.close_quiet()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        let base = "POST /echo HTTP/1.1\r\nHost: server.test\r\n"
+        let chunked = "${base}Transfer-Encoding: chunked\r\n"
+        let head = "${chunked}Expect: 100-continue\r\n\r\n3\r\nab"
+        let body = "c\r\n3\r\ndef\r\n0\r\nX-Checked: yes\r\n\r\nGET /large HTTP/1.1\r\nHost: server.test\r\n\r\n"
+        let ok = framed_exchange(dir.path(),listener,client,calls,head,body)?
+        assert ok.status == 200 && std.text.from_utf8(ok.body)? == "abcdef"
+        assert (http.reply_header(ok,"Connection") ?? "") == "close" && calls.load(.Relaxed) == 1
+        let long = "POST https://server.test/echo?q=1 HTTP/1.1\r\nHost: server.test\r\nExpect: 100-continue\r\nContent-Length: 7\r\n\r\n"
+        assert framed_exchange(dir.path(),listener,client,calls,long)?.status == 413
+        assert framed_exchange(dir.path(),listener,client,calls,"$chunked\r\n7\r\nabcdefg\r\n0\r\n\r\n")?.status == 413
+        assert framed_exchange(dir.path(),listener,client,calls,"$chunked\r\nX\r\n")?.status == 400
+        let bad_head = "HEAD /large HTTP/1.1\r\nHost: server.test\r\nContent-Length: 4194305\r\n\r\n"
+        assert framed_exchange(dir.path(),listener,client,calls,bad_head)?.status == 413
+        assert framed_exchange(dir.path(),listener,client,calls,"OPTIONS * HTTP/1.1\r\nHost: server.test\r\n\r\n")?.status == 204
+        assert calls.load(.Relaxed) == 1
+        let resource = "/large HTTP/1.1\r\nHost: server.test\r\n\r\n"
+        let info = framed_exchange(dir.path(),listener,client,calls,"HEAD $resource")?
+        assert info.status == 200 && info.body.is_empty() && http.reply_header(info,"Content-Length")? == "4194305"
+        let read = framed_exchange(dir.path(),listener,client,calls,"GET $resource")?
+        assert read.status == 422 && read.body.len() < 128
+        let dispatched = framed_exchange(dir.path(),listener,client,calls,"POST $resource")?
+        assert dispatched.status == 503 && dispatched.body.len() < 128 &&
+            std.text.from_utf8(dispatched.body)?.contains("Outcome unknown") && calls.load(.Relaxed) == 4
+    }
+}

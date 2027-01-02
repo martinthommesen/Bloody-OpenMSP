@@ -1,0 +1,163 @@
+namespace openmsp
+
+priv fn record_credit_position(t: Tx,generation: u64) -> RecordPosition fails { Fault } {
+    RecordPosition {
+        sequence:t.seq(),head:t.head(),first:t.data.first_hash(),generation,
+        rows:t.data.rows.len(),receipts:t.data.receipts.len(),credit:.Some(credit_inventory(t.data)?)
+    }
+}
+
+test "credit qualification bounds the whole dependency set and rejects missing or replaced terms" {
+    let t = period_base()
+    let f = credit_sample(mut t)?
+    let before = credit_inventory(t.data)?
+    assert before.identity.paths.len() == 8 && before.terms.paths.len() == 29 && before.stock.paths.len() == 4
+    let original = std.json.encode(t.data)
+    let partial = t.clone()
+    drop_row(mut partial.data,"service_delivery",f.service)
+    assert (try qualified_content(partial.data,before.terms.paths)).is_err()
+    let altered = t.clone()
+    let row = altered.get("service_delivery",f.service)?
+    row.number("version",row.num("version")+1)
+    put_row(mut altered.data,"service_delivery",f.service,row)
+    assert qualified_content(altered.data,before.terms.paths)? != before.terms.content
+    let missing = t.clone()
+    drop_row(mut missing.data,"service_decision_event",publication_key(f.approve.require("decision_id")?,4))
+    assert (try credit_inventory(missing.data)).is_err()
+    let larger = t.clone()
+    for _ in 0..64 { let _ = larger.add("team",Doc {}) }
+    assert credit_inventory(larger.data)? == before
+    let _ = larger.add("subscription",Doc {})
+    assert (try credit_inventory(larger.data)).is_err()
+    let full = t.clone()
+    for _ in 0..23 { let _ = full.add("site_grant",Doc {}) }
+    assert credit_inventory(full.data)?.identity.paths.len() == 31
+    let _ = full.add("site_grant",Doc {})
+    assert (try credit_inventory(full.data)).is_err()
+    let unkeyed = f.approve.clone()
+    unkeyed.remove("idempotency_key")
+    assert (try credit_scope(t.who,.AuthorizeDecisionExport,unkeyed)).is_err()
+    assert (try credit_scope(t.who,.RecordDecisionSettlement,f.approve)).is_err()
+    let transfer = f.assign.clone()
+    transfer.set("action","TRANSFER")
+    assert (try credit_scope(t.who,.TransitionAsset,transfer)).is_err()
+    assert std.json.encode(t.data) == original
+}
+
+@derive(Copy)
+priv struct RecordCreditModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordCreditStep { Approve, Rollback, Changed, Expired, Suspended, Stale, Observe, Replay }
+
+@derive(Eq,Hash,Show)
+priv struct RecordCreditState {
+    priv data: str
+    priv input: str
+    priv line: str
+    priv receipt: str = ""
+    priv observed: bool = false
+    priv broken: bool = false
+}
+
+priv fn credit_step(s: RecordCreditState,a: RecordCreditStep) -> RecordCreditState fails { Fault } {
+    let next = s.clone()
+    let t = period_base()
+    t.data = std.json.decode<Partition>(s.data) ?? fail conflict("invalid credit image")
+    t.op = .AuthorizeDecisionExport
+    t.who = decision_financier()
+    t.now = if a == .Expired { 1830000000u64 } else { 1809129607u64 }
+    let original = parse(s.input)?
+    let q = match a {
+        .Changed => stale_credit(original)
+        .Stale => finance_request(original,"second-authorization")
+        _ => original.clone()
+    }
+    let p = record_credit_position(t,if s.receipt.is_empty() { 1u64 } else { 2u64 })?
+    let journal = t.data.journal.clone()
+    t.data.journal = []
+    t.data.archived = record_prefix(p)
+    let before = std.json.encode(t.data)
+    if a == .Suspended {
+        t.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+        if !((try authorize_command(t,q)) is .Err(e) && e.status == 403) { fail conflict("suspended company admitted") }
+        return next
+    }
+    let intent = match a {
+        .Observe => IncidentIntent.Observe
+        .Replay => IncidentIntent.Replay
+        _ => IncidentIntent.Submit
+    }
+    let plan = authorize_command(t,q)?
+    let attempt = try apply_credit_change(mut t,p,q,move plan,intent)
+    if a is .Approve | .Rollback {
+        let (reply,key) = attempt?
+        let predicted = credit_effects(t,p,q)?
+        if key.is_none() || t.data.receipts.len() != p.receipts+1 || t.seq() != p.sequence+2 ||
+            reply.child("audit_seal").text("entry_hash_sha256") != t.head() { fail conflict("missing credit evidence") }
+        for entry in t.data.journal { journal.push(entry.clone()) }
+        t.data.journal = move journal
+        t.data.archived = JournalPrefix {}
+        if predicted.credit != .Some(credit_inventory(t.data)?) { fail conflict("credit index changed") }
+        trial_balance(read_site_bill_line(t,parse(s.line)?)?)?
+        if a == .Approve {
+            next.data = std.json.encode(t.data)
+            next.receipt = reply.ordered()
+        }
+    } else {
+        if std.json.encode(t.data) != before { fail conflict("credit rejection or replay mutated state") }
+        if a is .Observe | .Replay {
+            if s.receipt.is_empty() {
+                if !(attempt is .Err(e) && e.code == "commit_unknown") { fail conflict("missing receipt dispatched") }
+            } else {
+                let (reply,key) = attempt?
+                if reply.ordered() != s.receipt || key.is_some() { fail conflict("changed credit reply") }
+                next.observed = true
+            }
+        } else if !(attempt is .Err(e) && e.status == 409) { fail conflict("review not refused") }
+    }
+    next
+}
+
+impl verify.Named<RecordCreditStep> for RecordCreditModel {
+    fn action_name(_m: Self,a: RecordCreditStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordCreditState,RecordCreditStep> for RecordCreditModel {
+    fn init(_m: Self,mut out: Vec<RecordCreditState>) {
+        let t = period_base()
+        let f = credit_sample(mut t) ?? return
+        out.push(RecordCreditState { data:std.json.encode(t.data),input:f.approve.ordered(),line:f.line.ordered() })
+    }
+    fn actions(_m: Self,s: RecordCreditState,mut out: Vec<RecordCreditStep>) {
+        out.push(.Suspended)
+        out.push(.Changed)
+        out.push(.Observe)
+        if s.receipt.is_empty() {
+            out.push(.Replay)
+            out.push(.Approve)
+            out.push(.Rollback)
+            out.push(.Expired)
+        } else {
+            out.push(.Stale)
+            if s.observed { out.push(.Replay) }
+        }
+    }
+    fn step(_m: Self,s: RecordCreditState,a: RecordCreditStep) -> Option<RecordCreditState> {
+        let failed = s.clone()
+        failed.broken = true
+        .Some(credit_step(s,a) ?? failed)
+    }
+    fn check(_m: Self,s: RecordCreditState,mut errors: Vec<verify.FailureId>) {
+        if s.broken || (s.observed && s.receipt.is_empty()) {
+            errors.push(verify.FailureId.invariant("RecordCredit",.Custom("reservation, authority or receipt differs")))
+        }
+    }
+}
+
+test "model: credit approval reserves the reviewed balance once under current authority" {
+    let spec = verify.spec<RecordCreditModel,RecordCreditState,RecordCreditStep>(RecordCreditModel {})
+    let run = spec.try_explore(.{ name:"record credit",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 3 && run.space.generated_edges() == 16
+}
