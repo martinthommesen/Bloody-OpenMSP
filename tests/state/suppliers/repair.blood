@@ -1,0 +1,134 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SingleRepairModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RepairVariant {
+    Exact, Target, FromProfile, ToProfile, Revision, Binding, Condition, ReadingTarget, ReadingRevision, ReadingTime,
+    ReadingReference, StaleReading, Policy, Approval, Budget, Lease, LeaseDeadline, ExpiredLease, ExpiredPolicy,
+    WrongHolder, Stop, HigherImpact, Revoked, Reserved, Lost, Timeout, Reconciled, Healthy, Failed, Deteriorated
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RepairTrial { priv variant: RepairVariant = .Exact, priv restart: bool = false }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RepairMove { Choose(RepairVariant), Restart }
+
+impl verify.Named<RepairMove> for SingleRepairModel {
+    fn action_name(_m: Self,a: RepairMove) -> str { std.text.show(a) }
+}
+
+priv fn check_repair_variant(trial: RepairTrial) -> bool fails { Fault } {
+    let worker = simulate_repair()?
+    let supplier = RolloutController {}
+    advance_repair(mut worker,supplier,repair_vote())?
+    let send = repair_send(worker)
+    let current = worker.grant.clone() ?? return false
+    let status: u64 = 409
+    let eligible = false
+    match trial.variant {
+        .Target => current.change.target_uri = "sid:device:b-primary"
+        .FromProfile => current.change.from_profile = "other"
+        .ToProfile => current.change.to_profile = "other"
+        .Revision => current.revision = "rev-20"
+        .Binding => current.binding_version += 1
+        .Condition => current.condition.signal = .Healthy
+        .ReadingTarget => current.condition.target_uri = "sid:device:b-primary"
+        .ReadingRevision => current.condition.revision = "rev-18"
+        .ReadingTime => current.condition.observed_at = 101
+        .ReadingReference => current.condition.reference = "other"
+        .StaleReading => send.at = 114
+        .Policy => current.policy_version += 1
+        .Approval => current.approval_version += 1
+        .Budget => current.remaining = 0
+        .Lease => current.lease = "other"
+        .LeaseDeadline => current.lease_until += 1
+        .ExpiredLease => send.at = 110
+        .ExpiredPolicy => send.at = 130
+        .WrongHolder => { send.actor = .Reviewer; status = 403 }
+        .Stop => {
+            advance_repair(mut worker,supplier,RepairStep { actor:.Owner,action:.Stop,at:101 })?
+            status = 403
+        }
+        .HigherImpact => worker.rollout.site_a.preview.scope.deliveries.push(RolloutDelivery { service_id:"extra" })
+        .Revoked => { worker.rollout.site_a.dispatch_approved = false; status = 403 }
+        .Exact | .Reserved | .Lost | .Timeout | .Reconciled | .Healthy | .Failed | .Deteriorated => eligible = true
+    }
+    send.dispatch = .Some(current)
+    if !eligible {
+        if trial.restart { worker = std.json.decode<RepairWorker>(std.json.encode(worker)) ?? return false }
+        return repair_refusal(mut worker,supplier,send,status) && worker.reserved_at == 0 && supplier.calls == 0
+    }
+    if trial.variant is .Lost | .Reconciled { send.delivery = .Lost }
+    if trial.variant == .Timeout { send.delivery = .Timeout }
+    advance_repair(mut worker,supplier,send)?
+    if trial.variant != .Reserved { send_reserved_repair(mut worker,mut supplier,send)? }
+    if trial.restart {
+        worker = std.json.decode<RepairWorker>(std.json.encode(worker)) ?? return false
+        supplier = std.json.decode<RolloutController>(std.json.encode(supplier)) ?? return false
+    }
+    if !repair_refusal(mut worker,supplier,send,409) { return false }
+    let expected = RepairMetrics { attempts:1 }
+    let result: RolloutRecovery = match trial.variant {
+        .Exact => .VerifyService
+        .Reserved | .Lost | .Timeout => {
+            if !repair_refusal(mut worker,supplier,repair_probe(.Healthy),409) { return false }
+            .ReconcileEffect
+        }
+        .Healthy | .Reconciled | .Deteriorated => {
+            if trial.variant == .Reconciled {
+                advance_repair(mut worker,supplier,repair_reconcile())?
+                if worker.rollout.site_a.recovery != .VerifyService { return false }
+                expected.human_interventions = 1
+            }
+            advance_repair(mut worker,supplier,repair_probe(.Healthy))?
+            if trial.variant == .Deteriorated {
+                advance_repair(mut worker,supplier,repair_probe(.Failed,104))?
+                expected.false_recoveries = 1
+                .InvestigateUnhealthy
+            } else {
+                expected.successful_recoveries = 1
+                .VerifiedHealthy
+            }
+        }
+        .Failed => {
+            advance_repair(mut worker,supplier,repair_probe(.Failed))?
+            .InvestigateUnhealthy
+        }
+        _ => return false
+    }
+    let report = repair_report(worker,supplier)
+    report.read<RolloutRecovery>("recovery")? == result && report.read<RepairMetrics>("metrics")? == expected &&
+        !report.flag("enabled") && !report.flag("can_continue") && worker.rollout.site_b.calls == 0 &&
+        supplier.calls == (if trial.variant == .Reserved { 0 } else { 1 })
+}
+
+impl verify.Model<RepairTrial,RepairMove> for SingleRepairModel {
+    fn init(_m: Self,mut out: Vec<RepairTrial>) { out.push(RepairTrial {}) }
+    fn actions(_m: Self,_s: RepairTrial,mut out: Vec<RepairMove>) {
+        for choice in RepairVariant.values() { out.push(.Choose(choice)) }
+        out.push(.Restart)
+    }
+    fn step(_m: Self,s: RepairTrial,a: RepairMove) -> Option<RepairTrial> {
+        let next = s
+        match a {
+            .Choose(choice) => next.variant = choice
+            .Restart => next.restart = !s.restart
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RepairTrial,mut errors: Vec<verify.FailureId>) {
+        if !(check_repair_variant(s) ?? false) {
+            errors.push(verify.FailureId.invariant("SingleRepair",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: one scoped repair spends its attempt before the call and needs independent health after restart" {
+    let spec = verify.spec<SingleRepairModel,RepairTrial,RepairMove>(SingleRepairModel {})
+    let run = spec.try_explore(.{ name:"SingleRepair",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 60 && run.space.generated_edges() == 1860
+}

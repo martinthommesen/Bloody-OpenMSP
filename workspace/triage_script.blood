@@ -1,0 +1,490 @@
+namespace openmsp
+
+priv const TRIAGE_SCRIPT: str = r#"(() => {
+  'use strict';
+  const el = id => document.getElementById(id);
+  const {actor, tenant, scope, csrf, ttl} = el('triage').dataset;
+  const savedKey = `triage:${scope}`;
+  const selected = new Map();
+  const palette = el('palette'), review = el('review'), reply = el('reply');
+  const responder = el('responder'), view = el('view'), priority = el('priority');
+  let rows = new Map(), active = '', offset = 0, opening = false;
+  let timer, reader, stopped = false, stale = true, writing = false, findFirst = false;
+  let activity = '', replyKey = '', pendingReply, outcomeIds = [];
+  let paused = false;
+  const text = (node, value) => {
+    if (node.textContent !== value) node.textContent = value;
+  };
+  const note = message => text(el('changes'), message);
+  const node = (tag, value) => {
+    const item = document.createElement(tag);
+    item.textContent = value;
+    return item;
+  };
+  const facts = w => `${w.state} · ${w.assignee_pseudonym_id || 'Unassigned'} · ${w.deadline}`;
+  const title = w => `${w.display_key} · ${w.title}`;
+  const focusedRow = () => document.activeElement.closest('[data-work]')?.dataset.work;
+  const keep = () => [...new Set([...selected.keys(), ...outcomeIds, active, focusedRow()].filter(Boolean))];
+  const available = () => !stopped && !stale && !writing;
+  const selection = () => text(el('selection'), `${selected.size} selected`);
+  const clearResults = () => {
+    text(el('results'), '');
+    outcomeIds = [];
+  };
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    clearTimeout(timer);
+    reader?.abort();
+    selected.clear();
+    rows.clear();
+    outcomeIds = [];
+    pendingReply = null;
+    active = activity = replyKey = reply.value = '';
+    document.title = 'Sign in';
+    const link = node('a', 'Return to sign in');
+    link.href = '/';
+    const message = node('p', 'Access ended. ');
+    message.setAttribute('role', 'alert');
+    message.append(link);
+    document.body.replaceChildren(message);
+    link.focus();
+  }
+
+  async function send(fields, control = new AbortController()) {
+    const timeout = setTimeout(() => control.abort(), 10000);
+    try {
+      const response = await fetch('/app/queue', {
+        method: 'POST', cache: 'no-store', signal: control.signal,
+        body: new URLSearchParams({tenant, csrf, ...fields})
+      });
+      if (stopped) throw new Error();
+      if (response.status === 401 || response.status === 403 ||
+          (response.ok && !response.headers.get('content-type')?.includes('application/json'))) {
+        stop();
+        throw new Error();
+      }
+      if (!response.ok) {
+        const fault = await response.json().catch(() => ({}));
+        throw new Error(fault.code || String(response.status));
+      }
+      return await response.json();
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  function writeControls() {
+    el('resume').hidden = !paused;
+    el('resume').disabled = stale || writing;
+    el('preview').disabled = paused || stale || !responder.value;
+    responder.disabled = paused;
+    el('compose').querySelector('button').disabled = paused || stale || !replyKey;
+  }
+
+  function pauseWrites(unknown) {
+    paused = true;
+    text(el('recovery'), unknown ?
+      'Commit outcome unknown. Stop writers and preserve the store. Ask the operator to inspect it with the original key. Confirm the outcome before any retry.' :
+      'Reply not confirmed. Check the activity before sending another reply. Retrying unchanged uses the original key.');
+    writeControls();
+  }
+
+  el('resume').onclick = () => {
+    if (!available()) return;
+    paused = false;
+    text(el('recovery'), '');
+    writeControls();
+  };
+  responder.onchange = writeControls;
+
+  function disconnect() {
+    if (stopped) return;
+    stale = true;
+    review.close();
+    palette.close();
+    el('connection').className = 'stale';
+    text(el('connection'), 'Stale · Checking access again. Assignments and replies paused.');
+    el('confirm').disabled = true;
+    writeControls();
+    clearTimeout(timer);
+    timer = setTimeout(poll, 3000);
+  }
+
+  function choose(id) {
+    if (!available() || paused) return;
+    palette.close();
+    if (id !== active && reply.value) {
+      note('Post or clear the current draft before opening another item.');
+      reply.focus();
+      return;
+    }
+    if (active !== id) {
+      clearDetail();
+      active = id;
+    }
+    opening = true;
+    poll();
+  }
+
+  function rowElement(id) {
+    const box = document.createElement('div');
+    box.dataset.work = id;
+    const check = document.createElement('input');
+    check.type = 'checkbox';
+    check.onchange = () => {
+      const w = rows.get(id);
+      if (!writing && !paused && !check.checked) selected.delete(id);
+      else if (available() && !paused && w.offer && selected.size < 25) {
+        clearResults();
+        selected.set(id, {revision: w.revision, offer: w.offer});
+      } else {
+        check.checked = selected.has(id);
+        note(paused ? 'Check the last outcome before changing the selection.' : 'Select up to 25 incidents while connected.');
+      }
+      selection();
+    };
+    const button = document.createElement('button');
+    button.append(node('code', ''), node('strong', ''), node('small', ''));
+    button.onclick = () => choose(id);
+    box.append(check, button);
+    return box;
+  }
+
+  function renderRows() {
+    const list = el('incidents');
+    const focus = document.activeElement;
+    const existing = new Map([...list.children].map(box => [box.dataset.work, box]));
+    for (const [id, box] of existing) if (!rows.has(id)) box.remove();
+    let index = 0;
+    for (const [id, w] of rows) {
+      const box = existing.get(id) || rowElement(id);
+      const [check, button] = box.children;
+      check.setAttribute('aria-label', `Select ${title(w)}`);
+      check.checked = selected.has(id);
+      check.disabled = !w.offer && !check.checked;
+      button.setAttribute('aria-current', String(active === id));
+      button.dataset.priority = w.priority;
+      text(button.children[0], `${w.display_key} · P${w.priority}${w.pinned ? ' · Outside page' : ''}`);
+      text(button.children[1], w.title);
+      text(button.children[2], facts(w));
+      if (list.children[index] !== box) list.insertBefore(box, list.children[index] || null);
+      index++;
+    }
+    if (!rows.size) list.append(node('p', 'No matching incidents.'));
+    if (focus.isConnected && focus !== document.activeElement) focus.focus({preventScroll: true});
+    if (list.contains(focus)) focus.scrollIntoView({block: 'nearest'});
+    if (!focus.isConnected) view.focus();
+  }
+
+  function clearDetail() {
+    active = reply.value = replyKey = activity = '';
+    pendingReply = null;
+    el('compose').reset();
+    el('full-item').removeAttribute('href');
+    for (const key of ['subject', 'facts', 'description', 'related', 'activity']) text(el(key), '');
+    el('ticket').hidden = true;
+    el('prompt').hidden = false;
+  }
+
+  function detail(data, updates) {
+    if (!active) return;
+    const w = rows.get(active);
+    if (!w || !data) {
+      clearDetail();
+      updates.push('Work no longer available. Draft removed.');
+      view.focus();
+      return;
+    }
+    text(el('subject'), title(w));
+    text(el('facts'), `P${w.priority} · ${facts(w)} · v${w.revision}`);
+    text(el('description'), data.description_tokenized_md || '');
+    const related = [data.primary_resource_uri, ...(data.impacted_cfs_uris || [])].filter(Boolean);
+    text(el('related'), related.length ? `Related: ${related.join(', ')}` : '');
+    const audience = el('compose').elements.visibility;
+    if (data.provider_only) audience.value = 'MSP_INTERNAL';
+    audience.disabled = data.provider_only;
+    text(el('compose').querySelector('button'), data.provider_only ? 'Post internal note' : 'Post reply');
+    el('full-item').href = data.url;
+    const latest = data.entries.map(entry => entry.id).join(',');
+    if (latest !== activity || opening) {
+      if (!opening) updates.push(`New activity on ${w.display_key}.`);
+      activity = latest;
+      el('activity').replaceChildren(...data.entries.map(entry =>
+        node('p', `${entry.author_pseudonym_id} · ${entry.visibility.replaceAll('_', ' ')}\n${entry.body_tokenized_md || entry.to_lifecycle_state}`)
+      ));
+    }
+    replyKey = data.reply_key;
+    el('ticket').hidden = false;
+    el('prompt').hidden = true;
+    if (opening) el('subject').focus();
+    opening = false;
+  }
+
+  function matches(items) {
+    const list = el('matches');
+    text(el('found'), el('needle').value ? `${items.length} shown · up to 10 work items and 10 services` : '');
+    if (list.dataset.items === JSON.stringify(items)) return;
+    list.dataset.items = JSON.stringify(items);
+    const focused = list.contains(document.activeElement);
+    list.replaceChildren(...items.map(item => {
+      if (item.url) {
+        const link = node('a', `Service · ${item.code} · ${item.name}`);
+        link.href = item.url;
+        return link;
+      }
+      const button = node('button', title(item));
+      button.onclick = () => choose(item.id);
+      return button;
+    }));
+    if (focused) el('needle').focus();
+  }
+
+  function render(data) {
+    const updates = [];
+    const next = new Map(data.rows.map(w => [w.id, w]));
+    for (const [id, w] of next) {
+      const old = rows.get(id);
+      if (old && old.revision !== w.revision) updates.push(`${w.display_key} changed.`);
+      if (!old && !stale && !w.pinned) updates.push(`New in view: ${w.display_key}, P${w.priority}.`);
+    }
+    stale = false;
+    if ([...rows.keys()].some(id => !next.has(id))) note('');
+    rows = next;
+    for (const id of selected.keys()) {
+      if (rows.has(id)) continue;
+      selected.delete(id);
+      review.close();
+      updates.push('Selection removed: no longer available.');
+    }
+    if (outcomeIds.some(id => !rows.has(id))) clearResults();
+    if (review.open && !data.responders.includes(responder.value)) review.close();
+    if (JSON.stringify([...responder.options].map(option => option.value)) !== JSON.stringify(data.responders)) {
+      const current = responder.value;
+      responder.replaceChildren(...data.responders.map(name => new Option(name, name)));
+      responder.value = data.responders.includes(current) ? current : actor;
+    }
+    const count = data.page.total_count;
+    text(el('count'), `${count} matching · ${data.totals.open} open · ${data.totals.mine} mine · ${data.totals.unassigned} unassigned`);
+    el('previous').disabled = offset === 0;
+    el('next').disabled = !data.page.next_page_token;
+    el('pages').hidden = !offset && !data.page.next_page_token;
+    el('desk').hidden = false;
+    el('connection').className = '';
+    text(el('connection'), 'Live · Checks every 5 seconds');
+    el('confirm').disabled = false;
+    renderRows();
+    selection();
+    detail(data.detail, updates);
+    writeControls();
+    if (updates.length) note(updates.join(' '));
+    if (review.open && updates.length) text(el('review-status'), updates.join(' '));
+    if (palette.open && data.matches) {
+      matches(data.matches);
+      if (findFirst) {
+        findFirst = false;
+        el('matches').firstElementChild?.click();
+      }
+    }
+  }
+
+  function cancelPoll() {
+    clearTimeout(timer);
+    reader?.abort();
+    reader = null;
+  }
+
+  async function poll() {
+    cancelPoll();
+    if (stopped || writing) return;
+    const control = reader = new AbortController();
+    const input = {action: 'triage_poll', view: view.value, priority: priority.value,
+      offset, id: active, keep: JSON.stringify(keep())};
+    if (palette.open) input.find = el('needle').value;
+    try {
+      const data = await send(input, control);
+      if (stopped || control !== reader) return;
+      if (input.keep !== JSON.stringify(keep()) && keep().some(id => !data.rows.some(row => row.id === id))) {
+        return poll();
+      }
+      render(data);
+      if (control === reader) timer = setTimeout(poll, 5000);
+    } catch (error) {
+      if (control === reader) disconnect();
+    }
+  }
+
+  async function preview() {
+    if (!available() || paused || !responder.value || review.open || palette.open) return;
+    if (!selected.size) {
+      note('Select at least one incident to assign.');
+      return;
+    }
+    cancelPoll();
+    writing = true;
+    const assignee = responder.value;
+    const offers = JSON.stringify([...selected.values()].map(choice => choice.offer));
+    let assignments;
+    try {
+      ({assignments} = await send({action: 'triage_preview', assignee, offers}));
+    } catch (error) {
+      if (!stopped) note('Preview unavailable. Check the selection and responder.');
+      return;
+    } finally {
+      writing = false;
+      if (!stopped) poll();
+    }
+    if (!available() || responder.value !== assignee) return;
+    text(el('review-title'), `Assign ${selected.size} to ${assignee}?`);
+    el('targets').replaceChildren(...[...selected].map(([id, choice]) => {
+      const w = rows.get(id);
+      const revision = w.revision === choice.revision ? '' : ` · Changed to v${w.revision}`;
+      return node('li', `${title(w)} · selected v${choice.revision}${revision}`);
+    }));
+    el('confirm').onclick = () => assign(assignee, assignments);
+    review.showModal();
+  }
+
+  review.onclose = () => {
+    if (stopped) return;
+    el('targets').replaceChildren();
+    text(el('review-title'), '');
+    text(el('review-status'), '');
+    el('confirm').onclick = null;
+  };
+  el('preview').onclick = preview;
+  async function assign(assignee, assignments) {
+    if (!available() || paused || !review.open) return;
+    cancelPoll();
+    writing = true;
+    review.close();
+    const results = [];
+    outcomeIds = [];
+    for (const [index, id] of [...selected.keys()].entries()) {
+      if (stopped || stale) break;
+      const key = rows.get(id).display_key;
+      try {
+        const {result} = await send(assignments[index]);
+        if (stopped) return;
+        if (result === 'unavailable') {
+          results.push(`Item ${index + 1} not assigned: access or responder unavailable.`);
+        } else {
+          outcomeIds.push(id);
+          results.push(result === 'assigned' ? `${key} assigned to ${assignee}.` :
+            `${key} conflict: changed since selection. Review and select again.`);
+        }
+        selected.delete(id);
+      } catch (error) {
+        if (stopped) return;
+        outcomeIds.push(id);
+        if (error.message === 'commit_unknown') pauseWrites(true);
+        const reason = error.message === 'store_busy' ? 'Store busy. Not assigned.' :
+          error.message === 'refused' ? 'Assignment refused.' : 'could not confirm. Check the queue before retrying.';
+        results.push(`${key}: ${reason} ${selected.size - 1} not attempted.`);
+        break;
+      }
+    }
+    text(el('results'), results.join(' '));
+    writing = false;
+    selection();
+    poll();
+  }
+
+  el('compose').onsubmit = async event => {
+    event.preventDefault();
+    if (!available() || paused || !replyKey || !reply.value.trim()) return;
+    cancelPoll();
+    writing = true;
+    const body_md = reply.value, visibility = event.target.elements.visibility.value;
+    if (!pendingReply || pendingReply.body_md !== body_md || pendingReply.visibility !== visibility) {
+      pendingReply = {action: 'triage_reply', work_item_id: active, action_key: replyKey, body_md, visibility};
+    }
+    replyKey = '';
+    writeControls();
+    try {
+      await send(pendingReply);
+      if (stopped) return;
+      if (reply.value === body_md && event.target.elements.visibility.value === visibility) reply.value = '';
+      pendingReply = null;
+      note('Reply posted.');
+    } catch (error) {
+      if (stopped) return;
+      if (error.message === 'store_busy') note('Store busy. Reply not posted. Retry the same reply.');
+      else if (error.message === 'refused') note('Reply refused. Review the draft before sending.');
+      else pauseWrites(error.message === 'commit_unknown');
+    }
+    writing = false;
+    poll();
+  };
+
+  function find() {
+    if (!available() || review.open || palette.open) return;
+    palette.showModal();
+  }
+  el('triage-find').onclick = find;
+  palette.onclose = () => {
+    if (stopped) return;
+    findFirst = false;
+    el('needle').value = '';
+    matches([]);
+  };
+  el('needle').oninput = () => {
+    findFirst = false;
+    matches([]);
+    cancelPoll();
+    timer = setTimeout(poll, 200);
+  };
+  document.addEventListener('keydown', event => {
+    if (event.isComposing || event.keyCode === 229 || stopped) return;
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      find();
+    }
+    if (event.altKey && event.shiftKey && event.code === 'KeyA') {
+      event.preventDefault();
+      preview();
+    }
+    if (palette.open && event.key === 'Enter' && event.target === el('needle')) {
+      event.preventDefault();
+      const first = el('matches').firstElementChild;
+      if (first) first.click();
+      else {
+        findFirst = true;
+        poll();
+      }
+    }
+  });
+  el('return-row').onclick = () => {
+    const row = [...el('incidents').children].find(box => box.dataset.work === active);
+    (row?.querySelector('button') || view).focus();
+  };
+  function page(start) {
+    offset = start;
+    clearResults();
+    note('');
+    poll();
+  }
+  view.onchange = priority.onchange = () => page(0);
+  el('previous').onclick = () => page(Math.max(0, offset - 25));
+  el('next').onclick = () => page(offset + 25);
+  el('save-filter').onclick = () => {
+    try {
+      localStorage.setItem(savedKey, `${view.value}:${priority.value}`);
+      note('Filter saved on this device for this account and company.');
+    } catch {
+      note('Storage unavailable. Filter applies to this visit only.');
+    }
+  };
+  try {
+    const filter = localStorage.getItem(savedKey);
+    if (/^(open|mine|unassigned):[0-5]$/.test(filter)) [view.value, priority.value] = filter.split(':');
+  } catch {}
+  addEventListener('offline', () => { cancelPoll(); disconnect(); });
+  addEventListener('online', poll);
+  addEventListener('pagehide', stop);
+  addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+  setTimeout(stop, Number(ttl) * 1000);
+  poll();
+})();"#

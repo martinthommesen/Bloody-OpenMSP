@@ -1,0 +1,173 @@
+namespace openmsp
+
+priv const GROWTH_SEED: u64 = 627554
+priv const GROWTH_START: u64 = 1800000000
+priv const GROWTH_NOW: u64 = GROWTH_START+24
+priv const GROWTH_ITEM: str = "INC-25"
+priv const GROWTH_DETAIL: str = "/app/item?tenant=acme&id=INC-25"
+priv const GROWTH_REPLY: str = "The link is still down."
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum GrowthCase { Baseline, Selected24, Selected48, Selected95, Idle, Busy, History, Attachments }
+
+@derive(Copy,Eq,Show,std.Json)
+priv struct GrowthSize {
+    priv acme: u64 = 0
+    priv west: u64 = 0
+    priv history: u64 = 0
+    priv attachments: u64 = 0
+    priv points: u64 = 0
+}
+
+priv fn growth_size(c: GrowthCase,large: bool) -> GrowthSize {
+    let count = if large { 95u64 } else { 1u64 }
+    let points = if large { 24u64 } else { 2u64 }
+    match c {
+        .Baseline => GrowthSize {}
+        .Selected24 => GrowthSize { acme:if large { 24 } else { 1 },points }
+        .Selected48 => GrowthSize { acme:if large { 48 } else { 2 },points }
+        .Selected95 => GrowthSize { acme:if large { 95 } else { 3 },points }
+        .Idle | .Busy => GrowthSize { west:count,points }
+        .History => GrowthSize { history:count }
+        .Attachments => GrowthSize { attachments:count }
+    }
+}
+
+priv fn growth_command(mut t: Tx,op: Operation,q: Doc) -> Doc fails { Fault } {
+    t.op = op
+    if op.route().retry == .RequireKey {
+        let keyed = q.clone()
+        keyed.set("idempotency_key","growth-${t.seq()}")
+        return execute(mut t,keyed)?
+    }
+    execute(mut t,q)?
+}
+
+priv fn growth_populate(mut t: Tx,size: GrowthSize) fails { Fault } {
+    let n = if t.tenant == "acme" { size.acme } else { size.west }
+    if size.acme > 95 || size.west > 95 || size.points > 24 || size.history > 95 || size.attachments > 95 ||
+        (size.acme+size.west > 0) != (size.points > 0) || (size.acme > 0 && size.west > 0) ||
+        (size.history > 0 && size.attachments > 0) || (size.points > 0 && size.history+size.attachments > 0) {
+        fail invalid("incident growth fixture exceeds its limit")
+    }
+    let id = growth_command(mut t,.RegisterSite,site_input("","branch"))?.child("site").require("id")?
+    let monitors: Vec<str> = []
+    for i in 0..n {
+        let q = monitor_definition(id,"link-$i","DECLARED")?
+        let profile = q.child("profile")
+        let measures = profile.items("measures")
+        let policy = measures[0].child("policy")
+        policy.number("history_limit",32)
+        policy.number("stale_after_secs",300)
+        measures[0].put("policy",policy)
+        profile.put("measures",measures)
+        q.put("profile",profile)
+        let monitor = growth_command(mut t,.RegisterMonitor,q)?.child("monitor").require("id")?
+        let resource = map_input(id,"resource-$i")
+        map_binding(mut resource,monitor)
+        let row = growth_command(mut t,.RegisterServiceResource,resource)?.child("resource")
+        let service = map_input(id,"service-$i")
+        map_links(mut service,[row],1)?
+        let _ = growth_command(mut t,.RegisterServiceDelivery,service)?
+        monitors.push(monitor)
+    }
+    t.who = Principal { tenant:t.tenant.clone(),role:.Worker,actor:"source-1" }
+    for i in 0..size.points {
+        t.now = GROWTH_START+i+1
+        for monitor in monitors {
+            let q = sample_input(t,monitor,"DECLARED",true)?
+            let _ = growth_command(mut t,.RecordMonitorSnapshot,q)?
+        }
+    }
+    t.now = GROWTH_NOW
+    t.who = incident_storage_staff(t.tenant)
+    if t.tenant != "acme" { return }
+    for i in 0..size.history {
+        let q = field("work_item_id",GROWTH_ITEM)
+        q.set("visibility","MSP_INTERNAL")
+        q.set("body_md","Private history $i")
+        let _ = growth_command(mut t,.AppendTimelineEntry,q)?
+    }
+    for i in 0..size.attachments {
+        let q = field("work_item_id","INC-${25-i/32}")
+        q.set("visibility","MSP_INTERNAL")
+        q.set("filename","private-$i.txt")
+        q.set("content_type","text/plain")
+        q.set("data",std.enc.base64_str(b"Incident growth attachment payload.",.Standard))
+        let _ = growth_command(mut t,.UploadAttachment,q)?
+    }
+}
+
+priv fn growth_contents(mut t: Tx,size: GrowthSize) -> bool fails { Fault } {
+    let selected = t.tenant == "acme"
+    let n = if selected { size.acme } else { size.west }
+    let monitors = growth_command(mut t,.ListMonitors,Doc {})?.items("monitors")
+    if monitors.len() != n ||
+        growth_command(mut t,.ListServiceResources,Doc {})?.items("resources").len() != n ||
+        growth_command(mut t,.ListServiceDeliveries,Doc {})?.items("deliveries").len() != n { return false }
+    for monitor in monitors {
+        let q = field("monitor_id",monitor.require("id")?)
+        q.set("metric_key","ready")
+        let history = growth_command(mut t,.GetPerformanceHistory,q)?
+        if history.items("points").len() != size.points { return false }
+    }
+    let item = if selected { GROWTH_ITEM } else { "INC-1" }
+    let q = field("work_item_id",item)
+    let notes = growth_command(mut t,.ListTimelineEntries,q)?.items("entries")
+    let files = growth_command(mut t,.ListAttachments,q)?.child("page").read<u64>("total_count")?
+    let count = if selected { size.attachments } else { 0u64 }
+    notes.len() == (if selected { size.history } else { 0 }) &&
+        files == std.num.min(count,32u64) && t.all("attachment").len() == count && t.all("blob").len() == count
+}
+
+priv struct GrowthStore {
+    priv server: Server
+    priv worker: Worker
+    priv work: Doc
+    priv event: Doc
+    priv inspection: StoreInspection
+}
+
+priv fn growth_ticket(title: str,priority: u64) -> Doc {
+    let q = field("kind","TROUBLE_TICKET")
+    q.set("title",title)
+    q.number("priority",priority)
+    q
+}
+
+priv fn growth_store(path: str,size: GrowthSize) -> GrowthStore
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    provide { GatewayTime(GROWTH_START) } {
+        let s = transport_fixture(path)?
+        let west = field("slug","west")
+        west.set("display_name","West")
+        let _ = test_owner(s,.CreateTenant,west)?
+        let requester = site_principal("client")
+        let _ = run_command(path,s.secret,incident_storage_staff("west"),.CreateWorkItem,growth_ticket("West incident",2))?
+        for i in 0..24 {
+            let _ = run_command(path,s.secret,requester,.CreateWorkItem,growth_ticket("Other request $i",5))?
+        }
+        let worker = boundary_worker(s)?
+        let work = run_command(path,s.secret,requester,.CreateWorkItem,growth_ticket("Growth target incident",2))?.child("work_item")
+        let events = incident_storage_partition(path,s.secret,"acme")?.all("delivery")
+        if work.text("display_key") != GROWTH_ITEM || events.len() != 1 ||
+            incident_storage_delivery(events[0])?.event_incident_id != work.require("id")? {
+            fail conflict("missing target incident or creation event")
+        }
+        for tenant in ["acme","west"] {
+            let t = Tx {
+                tenant:tenant.clone(),op:.ListSites,secret:s.secret.clone(),now:GROWTH_START,
+                who:Principal { tenant:tenant.clone(),actor:"admin",role:.Admin },
+                data:incident_storage_partition(path,s.secret,tenant)?,
+                directory:incident_storage_partition(path,s.secret,"_provider")?
+            }
+            growth_populate(mut t,size)?
+            save_office_company(s,t)?
+            t.data = incident_storage_partition(path,s.secret,tenant)?
+            if !growth_contents(mut t,size)? { fail conflict("unexpected stored incident growth counts") }
+        }
+        let inspection = inspect_store(path,s.secret,"")?
+        if inspection.receipts != 2+3*(size.acme+size.west) { fail conflict("unexpected fixture receipts") }
+        GrowthStore { server:s,worker,work,event:events[0].clone(),inspection }
+    }
+}

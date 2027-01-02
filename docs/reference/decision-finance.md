@@ -66,3 +66,5 @@ Provider staff identify an `ACCEPTED` or `SETTLED` customer credit or fee by `pr
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
 An independent customer with `VIEW`, `SIGN_OFF`, `APPROVE` and `BILLING` gives the reduction's `proposal_id`, `decision` of `APPROVE` or `DECLINE` and `reason`. Approval makes this separate proposal available for a new finance decision. The finance owner must be independent of both the proposer and the buyer. Both the original amount and subsequent corrections remain in history.
+
+Changing roles does not make the buyer or proposer an independent owner, even for a decline. A valid vote whose grant has since expired permits an independent owner to decline, not authorize. A missing or invalid vote permits neither. The live finance view reports `can_decline` and `can_authorize` separately; both are false at the ordinary revision limit.
