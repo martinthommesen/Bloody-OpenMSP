@@ -1,0 +1,87 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum CaseDispatchStatus { Pending, Retry, Delivered, Cancelled }
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum OfflineCaseOutcome { Accepted, Unavailable }
+
+priv fn queue_case_updates(mut t: Tx,report: Doc,note: Doc) fails { Fault } {
+    for peer in CasePeer.values() {
+        let .Some(channel) = current_case_channel(t,report,peer)? else { continue }
+        let dispatch = note.only("case_id")
+        dispatch.number("position",report.read<u64>("version")?)
+        dispatch.put("peer",peer)
+        dispatch.set("message_id",note.require("id")?)
+        dispatch.number("channel_version",channel.read<u64>("version")?)
+        dispatch.number("sequence",t.seq()+1)
+        dispatch.number("attempts",0)
+        dispatch.put("status",CaseDispatchStatus.Pending)
+        let key = case_channel_key(note.require("id")?,peer)
+        let _ = t.save("case_dispatch",key,dispatch)
+    }
+}
+
+priv fn case_dispatch_view(row: Doc) -> Doc {
+    row.only("id version peer message_id position status attempts created_at updated_at")
+}
+
+priv fn case_channel_activity(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id case_id page")?
+    let id = channel_case(t,q,true)?.require("id")?
+    let activity: Vec<Doc> = []
+    t.data.visit("case_inbound") { record =>
+        if record.text("case_id") == id && record.has("held_message") {
+            let held = record.only("id peer reason held_message created_at sequence")
+            held.set("status","HELD")
+            activity.push(held)
+        }
+    }
+    t.data.visit("case_dispatch") { dispatch =>
+        if dispatch.text("case_id") == id {
+            let view = case_dispatch_view(dispatch)
+            view.merge(dispatch,"sequence")
+            activity.push(view)
+        }
+    }
+    activity.sort_by { a,b => b.num("sequence").cmp(a.num("sequence")) }
+    page("activity",activity,q)?
+}
+
+priv fn send_case_link(mut t: Tx,channel: Doc,mut dispatch: Doc,outcome: OfflineCaseOutcome) fails { Fault } {
+    t.data.visit("case_dispatch") { prior =>
+        if prior.text("case_id") == dispatch.text("case_id") && prior.text("peer") == dispatch.text("peer") &&
+            prior.num("channel_version") == dispatch.num("channel_version") && prior.num("position") < dispatch.num("position") &&
+            prior.read<CaseDispatchStatus>("status")? is .Pending | .Retry { fail conflict("deliver the earlier update first") }
+    }?
+    dispatch.number("attempts",dispatch.read<u64>("attempts")?+1)
+    if outcome == .Unavailable {
+        dispatch.put("status",CaseDispatchStatus.Retry)
+        return
+    }
+    let link = channel.only("site_id case_id")
+    link.put("channel_link",case_channel_link(t,channel)?)
+    let _ = t.save("case_peer_log",dispatch.require("id")?,link)
+    dispatch.put("status",CaseDispatchStatus.Delivered)
+}
+
+priv fn simulate_case_delivery(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id case_id delivery_id expected_version outcome")?
+    let report = channel_case(t,q,true)?
+    let id = service_id_field(q,"delivery_id")?
+    let outcome = q.read<OfflineCaseOutcome>("outcome")?
+    let dispatch = t.get("case_dispatch",id)?
+    if dispatch.text("case_id") != report.text("id") { fail missing("case delivery") }
+    service_revision(dispatch,q)?
+    if !(dispatch.read<CaseDispatchStatus>("status")? is .Pending | .Retry) { fail conflict("delivery has ended") }
+    let peer = dispatch.read<CasePeer>("peer")?
+    let channel = current_case_channel(t,report,peer)? ?? Doc {}
+    if !channel.has("id") || channel.num("version") != dispatch.read<u64>("channel_version")? {
+        dispatch.put("status",CaseDispatchStatus.Cancelled)
+    } else {
+        send_case_link(mut t,channel,mut dispatch,outcome)?
+    }
+    field("delivery",case_dispatch_view(t.save("case_dispatch",id,dispatch)))
+}

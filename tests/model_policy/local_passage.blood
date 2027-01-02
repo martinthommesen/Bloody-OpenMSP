@@ -1,0 +1,145 @@
+namespace openmsp
+
+priv fn passage_selection(limit: u64 = 1,version: u64 = 0,kinds: Vec<str> = ["runbook"]) -> Doc {
+    let q = fixture_selection(limit,version,kinds)
+    let settings = q.child("settings")
+    settings.set("model_id","local-passage")
+    q.put("settings",settings)
+    q
+}
+
+test "the reviewed local model selects a supported passage over a title match and charges once" {
+    let t = trial_tx()
+    let _ = save_article(mut t,article_input("Router indicators","Annual maintenance times."))?
+    let chosen = save_article(mut t,article_input("Hardware","Check the router indicators before calling."))?
+    let _ = save_article(mut t,article_input("Router indicators","Internal router indicators.","MSP_INTERNAL"))?
+    let _ = save_article(mut t,article_input("Router indicators","Excluded router indicators.","PUBLIC_REQUESTER","faq"))?
+    let q = passage_selection()
+    let preview = commit_test(mut t,.PreviewLocalModelPolicy,q)?
+    assert !preview.read<bool>("simulated")? && preview.text("engine") == "passage_ranker"
+    assert preview.num("max_candidates") == 8 && preview.num("max_citations") == 1
+    let changed = reviewed_model_selection(fixture_selection(),preview)?
+    assert refused_command(mut t,.SetLocalModelPolicy,changed,409)
+    let _ = commit_test(mut t,.SetLocalModelPolicy,reviewed_model_selection(q,preview)?)?
+    t.who.role = .Requester
+    let ask = fixture_question("lamp","Which router indicators should I check?")
+    let answer = commit_test(mut t,.AskLocalKnowledgeQuestion,ask)?
+    assert answer.text("status") == "answered" && !answer.read<bool>("simulated")?
+    assert answer.text("model_id") == "local-passage" && answer.text("model_version") == "1"
+    assert answer.text("answer") == "Check the router indicators before calling."
+    let hits = answer.items("citations")
+    assert hits.len() == 1 && hits[0].text("id") == chosen && hits[0].num("version") == 1
+    assert hits[0].text("snippet_md") == answer.text("answer") && hits[0].num("snippet_end_byte") == answer.text("answer").len()
+    assert !answer.ordered().contains("Internal") && !answer.ordered().contains("Excluded")
+    let saved = std.json.encode(t.data)
+    let replay = commit_test(mut t,.AskLocalKnowledgeQuestion,ask)?
+    assert replay.text("status") == "already_charged" && !replay.read<bool>("simulated")?
+    assert !replay.has("answer") && !replay.has("citations") && replay.text("usage_id") == answer.text("usage_id")
+    assert !saved.contains("Which router") && !std.json.encode(t.data.receipts).contains("before calling")
+    assert saved == std.json.encode(t.data) && local_units_used(t) == 1
+}
+
+test "an exact title cannot authorize an unrelated excerpt or consume a question" {
+    let t = trial_tx()
+    let _ = enable_fixture(mut t,passage_selection())?
+    let _ = save_article(mut t,article_input("Router indicators","Annual maintenance times."))?
+    let question = fixture_question("reusable","Router indicators")
+    assert question_refused(mut t,question,"no_permitted_evidence")
+    assert local_units_used(t) == 0
+    let id = save_article(mut t,article_input("Hardware","Inspect the router indicators."))?
+    let reply = commit_test(mut t,.AskLocalKnowledgeQuestion,question)?
+    assert reply.text("answer") == "Inspect the router indicators." && reply.items("citations")[0].text("id") == id
+    assert local_units_used(t) == 1
+}
+
+test "a clipped word cannot spend the last unit or take the key from a complete word" {
+    let t = trial_tx()
+    let _ = enable_fixture(mut t,passage_selection())?
+    let prefix = "portal ${std.text.repeat("note ",61)}the "
+    let _ = save_article(mut t,article_input("Port","${prefix}portal"))?
+    let ask = fixture_question("port-question","port")
+    assert question_refused(mut t,ask,"no_permitted_evidence") && local_units_used(t) == 0
+    let body = "${prefix}port."
+    let id = save_article(mut t,article_input("Port",body))?
+    let answer = commit_test(mut t,.AskLocalKnowledgeQuestion,ask)?
+    let quote = answer.items("citations")[0]
+    assert quote.text("id") == id && answer.text("answer") == quote.text("snippet_md")
+    assert body[quote.num("snippet_start_byte")..quote.num("snippet_end_byte")] == answer.text("answer")
+    assert answer.text("answer").ends_with("the port.") && local_units_used(t) == 1
+}
+
+test "a passage starting in a multibyte word cannot score just its suffix" {
+    let t = trial_tx()
+    let _ = enable_fixture(mut t,passage_selection())?
+    let body = "åirport ${std.text.repeat("note ",19)}the warnings ${std.text.repeat("note ",55)}"
+    let _ = save_article(mut t,article_input("Warning",body))?
+    let ask = fixture_question("clipped","port warning")
+    assert question_refused(mut t,ask,"no_permitted_evidence") && local_units_used(t) == 0
+}
+
+test "local inference abstains on spelling alone, weak support, competing passages or a truncated candidate set" {
+    let t = trial_tx()
+    let _ = enable_fixture(mut t,passage_selection())?
+    let _ = save_article(mut t,article_input("Router","Check the router lamp."))?
+    for question in ["routers","router account expiry","what should I do"] {
+        assert question_refused(mut t,fixture_question("unanswered",question),"no_permitted_evidence")
+    }
+    let _ = save_article(mut t,article_input("Router","Check the router cable."))?
+    assert question_refused(mut t,fixture_question("unanswered"),"ambiguous_evidence")
+    for i in 0..7 {
+        let _ = save_article(mut t,article_input("Router unit $i","Open the inventory."))?
+    }
+    assert question_refused(mut t,fixture_question("unanswered"),"evidence_limit_exceeded")
+    assert local_units_used(t) == 0
+}
+
+test "the local ranker never sees a requester's hidden match over authenticated RPC" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("local-rpc")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("company.db")?)?
+        let admin = "synthetic-local-ranker-admin-credential"
+        s.keys.insert(admin.clone(),Principal { actor:"manager",tenant:"acme",role:.Admin })
+        let _ = test_owner(s,.UpsertKnowledgeEntry,article_input("Router guide","Use the public router procedure."))?
+        let _ = test_owner(s,.UpsertKnowledgeEntry,article_input("Router","Private router guide.","MSP_INTERNAL"))?
+        provide { Web(s.clone()) } {
+            let selection = passage_selection(2)
+            selection.set("tenant_id","acme")
+            let _ = exchange(http.TestReq.post("/rpc/PreviewLocalModelPolicy").json(selection),403,TEST_CLIENT)
+            let review = exchange(http.TestReq.post("/rpc/PreviewLocalModelPolicy").json(selection),200,admin).json<Doc>()?
+            let enable = reviewed_model_selection(selection,review)?
+            let _ = exchange(http.TestReq.post("/rpc/SetLocalModelPolicy").json(enable),200,admin)
+            let ask = fixture_question("same-key","router guide")
+            ask.set("tenant_id","acme")
+            let staff = exchange(http.TestReq.post("/rpc/AskLocalKnowledgeQuestion").json(ask),200,admin).json<Doc>()?
+            assert staff.text("answer") == "Private router guide." && staff.text("status") == "answered"
+            let reader = exchange(http.TestReq.post("/rpc/AskLocalKnowledgeQuestion").json(ask),200,TEST_CLIENT).json<Doc>()?
+            assert reader.text("answer") == "Use the public router procedure." && !reader.ordered().contains("Private")
+            assert reader.require("usage_id")? != staff.require("usage_id")?
+            let view = exchange(http.TestReq.post("/rpc/GetLocalModelPolicy").json(field("tenant_id","acme")),200,admin).json<Doc>()?
+            assert view.num("units_used") == 2 && view.text("status") == "usage_ceiling_reached"
+        }
+    }
+}
+
+test "switching to passage selection retires incident drafts and keeps their charge" {
+    let t = trial_tx()
+    let _ = commit_test(mut t,.CreateWorkItem,draft_ticket_input())?
+    let _ = save_article(mut t,article_input("Hardware","Check the router indicators before calling."))?
+    let _ = enable_fixture(mut t,incident_draft_selection(2))?
+    let draft = commit_test(mut t,.DraftIncidentReply,draft_request())?
+    let selection = passage_selection(2,1)
+    let review = commit_test(mut t,.PreviewLocalModelPolicy,selection)?
+    for settings in [passage_selection(2,1,["incident_recovery"]),passage_selection(2,1,["runbook","incident_recovery"])] {
+        assert refused_command(mut t,.PreviewLocalModelPolicy,settings,400)
+        assert refused_command(mut t,.SetLocalModelPolicy,reviewed_model_selection(settings,review)?,400)
+    }
+    let saved = commit_test(mut t,.SetLocalModelPolicy,reviewed_model_selection(selection,review)?)?
+    assert saved.num("remaining_units") == 1
+    assert refused_command(mut t,.DraftIncidentReply,draft_request(),409)
+    assert refused_command(mut t,.DraftIncidentReply,draft_request("INC-1","fresh"),409)
+    assert refused_command(mut t,.ReviewIncidentReply,draft_review(draft),409)
+    let answer = commit_test(mut t,.AskLocalKnowledgeQuestion,fixture_question("last","Which router indicators should I check?"))?
+    assert answer.text("status") == "answered" && answer.text("answer") == "Check the router indicators before calling."
+    assert local_units_used(t) == 2
+}

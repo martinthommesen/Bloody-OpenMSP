@@ -41,12 +41,15 @@ Each tenant has a separate active SQLite row and [sealed journal segments](#jour
 | Connect [shared infrastructure](sharing.md) | Write consent with the local connection. Publish expiring readings alongside source changes. Receivers use their own resource and the authorized projection. |
 | Publish shared knowledge | Write the provider copy and the source tenant's promotion record together. A later edit to the source leaves the published copy unchanged. |
 | Coordinate a [major incident](work.md#coordinate-a-major-incident) | The owner can load a master ticket's participating tenants. The adapter checks each child tenant before committing membership and affected peer changes. |
+| Review a [blueprint upgrade](blueprint-upgrades.md) | The directory transaction reads affected company overrides and order pins in the same snapshot. Publication rechecks the review and writes only to the directory. Moving pending lines requires a separate company transaction. |
 
 A failed local transaction can discard provisional writes, but cannot undo a request already sent to a provider. The [worker](worker.md) closes the transaction before making a network call and records the result in a separate command. Uncertain changes need [reconciliation](orders.md).
 
 ## Read a collection
 
 [Secondary indexes](../kernel/lookups.blood) narrow a search to candidate records. Each read still depends on the current caller’s visibility. A [selection](../kernel/selection.blood) belongs to one snapshot. A later request can see different data and a different order.
+
+The [provider contracts and work index exercise](infrastructure.md) distinguish disposable search data from authenticated records that must be restored together.
 
 ## Storage protection
 

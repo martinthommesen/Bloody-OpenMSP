@@ -1,0 +1,155 @@
+namespace openmsp
+
+priv fn trace_download(s: Server,warehouse: CarrierBranch,store: CarrierBranch,clinic: CarrierBranch,carrier: Doc,at: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,std.Malformed,bsqlite.Error } {
+    let server = s.clone()
+    server.keys.insert("warehouse-access",warehouse.buyer.clone())
+    let query = incident_query(warehouse.delivery,at)
+    let comparison = run_command(s.path,s.secret,warehouse.buyer,.ReconstructServiceMap,query)?
+    let report = run_command(s.path,s.secret,warehouse.buyer,.GetOutageTimeline,query)?.child("timeline")
+    assert report.items("deliveries").len() == 1
+    let row = trace_delivery(report,warehouse)?
+    for phase in ["known","revised","current"] { assert row.child(phase).ordered() == comparison.child(phase).ordered() }
+    assert row.items("periods")[0].child("selected").text("availability") == "100.0000%"
+    let when = utc_input_text(query,"at")?
+    let path = "/app/services?tenant=acme&site=${warehouse.site}&id=${warehouse.delivery.text("id")}&goal=timeline&at=$when"
+    let owner_path = "/app/services?tenant=acme&site=${carrier.text("site_id")}&id=${carrier.text("id")}&tab=resources&goal=timeline&at=$when"
+    provide { Web(server) } {
+        let customer = desk_login("warehouse-access")?
+        let owner = desk_login(TEST_OWNER)?
+        let page = visit(path,customer)
+        let download = visit("$path&download=timeline",customer)
+        assert page.status == 200 && download.status == 200 && parse(download.body_text()?)?.ordered() == report.ordered()
+        assert page.body_text()?.contains("Service preserved") && page.body_text()?.contains("Download timeline")
+        let text = "${page.body_text()?}${download.body_text()?}"
+        for hidden in [store.site.clone(),store.period.clone(),clinic.site.clone(),clinic.period.clone(),carrier.text("id"),
+            "SUPPLIER_CLAIM","supplier_id","carrier-break-14","private/permission","file_before","remedies","cost_minor","evidence_reference"] {
+            assert !text.contains(hidden)
+        }
+        assert visit("$owner_path&download=timeline",customer).status == 403
+        let wrong_site = "/app/services?tenant=acme&site=${warehouse.site}&id=${store.delivery.text("id")}&goal=timeline&at=$when"
+        assert visit("$wrong_site&download=timeline",customer).status == 403
+        assert visit("$path&download=timeline&include_cost=1",customer).status == 400
+        let staff = visit(owner_path,owner)
+        assert staff.status == 200
+        for visible in ["GBP 100.00","GBP 35.00","Frozen 2027-04 bill","Service lost","Insufficient evidence","No settlement recorded"] {
+            assert staff.body_text()?.contains(visible)
+        }
+        let grant = reopen_segment_fixture(s.path,.Complete)?.all("site_grant")
+        let id = for item in grant {
+            if item.text("subject") == warehouse.buyer.actor && item.text("site_id") == warehouse.site { break item.require("id")? }
+        } else { fail missing("warehouse grant") }
+        let revoke = field("grant_id",id)
+        revoke.number("expected_version",1)
+        revoke.set("reason","Access ended")
+        revoke.set("idempotency_key","end-warehouse-access")
+        let _ = test_owner(s,.RevokeSiteAccess,revoke)?
+        let before = std.json.encode(reopen_segment_fixture(s.path,.Complete)?)
+        assert visit(path,customer).status == 403 && visit("$path&download=timeline",customer).status == 403
+        let refused = try run_command(s.path,s.secret,warehouse.buyer,.GetOutageTimeline,query)
+        assert refused is .Err(e) && e.status == 403
+        assert std.json.encode(reopen_segment_fixture(s.path,.Complete)?) == before
+    }
+}
+
+test "notices, a monitoring case and a linked private case have separate recovery and visibility" {
+    let t = trial_tx()
+    let d = supported_delivery(mut t,true,true,3)?
+    let _ = apply_reviewed_policy(mut t,action_configuration(d.item))?
+    let _ = site_delegate(mut t,"pat",d.item.site)?
+    response_sample(mut t,d.item,false)?
+    let query = incident_query(d.item.service,t.now)
+    let opened = t.all("service_case")[0].require("id")?
+    t.who = site_principal("lee")
+    let call = request_for(d)
+    call.set("related_case_id",opened)
+    let private_id = scoped_call(mut t,"RequestServiceSupport",call)?.child("case").require("id")?
+    response_sample(mut t,d.item,true)?
+    let waiting = scoped_call(mut t,"GetOutageTimeline",query)?.child("timeline")
+    assert waiting.items("deliveries")[0].items("cases").len() == 2 && !waiting.ordered().contains("RESOLVED")
+    response_sample(mut t,d.item,true,3)?
+    let customer = scoped_call(mut t,"GetOutageTimeline",query)?.child("timeline")
+    assert customer.ordered().contains(private_id) && customer.ordered().contains("RESOLVED")
+    assert customer.ordered().split("INBOX_NOTICE").len() == 3 && !customer.ordered().contains("supplier")
+    t.who = site_principal("pat")
+    let other = scoped_call(mut t,"GetOutageTimeline",query)?.child("timeline")
+    assert !other.ordered().contains(private_id) && other.items("deliveries")[0].items("cases").len() == 1
+    assert refused_command(mut t,.GetOutageTimeline,incident_query(d.item.node,query.num("at")),403)
+    t.who = agreement_owner()
+    let before = std.json.encode(t.data)
+    let provider = scoped_call(mut t,"GetOutageTimeline",query)?.child("timeline")
+    let rows = provider.items("deliveries")[0].items("cases")
+    assert rows.len() == 2 && provider.ordered().contains("VERIFYING") && provider.ordered().contains("RECOVERED")
+    for row in rows {
+        assert row.text("lifecycle_state") == (if row.text("id") == private_id { "OPEN" } else { "RESOLVED" })
+        assert row.items("supplier")[0].text("state") == "OPEN"
+    }
+    assert t.all("service_notice").len() == 2 && std.json.encode(t.data) == before
+    let work = t.get("service_case",opened)?.require("work_item_id")?
+    let duty = scoped_call(mut t,"GetWorkAgreement",field("work_item_id",work))?.items("supplier")[0]
+    let progress = field("work_item_id",work)
+    progress.set("duty_id",duty.require("id")?)
+    progress.number("expected_version",duty.read<u64>("version")?)
+    progress.set("target_lifecycle_state","IN_PROGRESS")
+    progress.set("reason","Carrier acknowledged its own incident")
+    progress.set("evidence_reference","offline/carrier-update")
+    let _ = scoped_call(mut t,"TransitionSupplierDuty",progress)?
+    let updated = scoped_call(mut t,"GetOutageTimeline",query)?.child("timeline")
+    assert updated.ordered().contains("SUPPLIER_PROGRESS") && updated.ordered().contains("offline/carrier-update")
+    t.who = site_principal("lee")
+    assert scoped_call(mut t,"GetOutageTimeline",query)?.child("timeline").ordered() == customer.ordered()
+}
+
+test "only incident-time dependencies select deliveries; a missing revision cannot prove exposure" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","exchange")?
+    let source = map_resource(mut t,site,"circuit")?
+    let other = map_resource(mut t,site,"other")?
+    let branch = map_branch(mut t,site,"last-mile",source)?
+    let q = map_input(site,"network")
+    map_links(mut q,[branch.clone(),source.clone()],1)?
+    let service = scoped_call(mut t,"RegisterServiceDelivery",q)?.child("delivery")
+    let at = t.now
+    t.now += 1
+    let edit = map_edit(service)?
+    map_links(mut edit,[other.clone()],1)?
+    let _ = scoped_call(mut t,"UpdateServiceDelivery",edit)?
+    t.who = period_owner()
+    let query = incident_query(source,at)
+    let past = scoped_call(mut t,"GetOutageTimeline",query)?.child("timeline")
+    assert past.items("deliveries").len() == 2 && past.ordered().contains(service.text("id")) && past.ordered().contains(branch.text("id"))
+    let now = t.now
+    let live = scoped_call(mut t,"GetOutageTimeline",incident_query(source,now))?.child("timeline")
+    assert live.items("deliveries").len() == 1 && live.items("deliveries")[0].text("service_id") == branch.text("id")
+    assert scoped_call(mut t,"GetOutageTimeline",incident_query(other,at))?.child("timeline").items("deliveries").is_empty()
+    assert refused_command(mut t,.GetOutageTimeline,incident_query(source,now+1),400)
+    let rename = map_edit(source)?
+    rename.set("name","Current name")
+    let _ = scoped_call(mut t,"UpdateServiceResource",rename)?
+    let prior = for revision in t.all("service_revision") {
+        if revision.child("node").text("id") == source.text("id") { break revision.require("id")? }
+    } else { fail missing("original resource") }
+    t.delete("service_revision",prior)?
+    let gap = scoped_call(mut t,"GetOutageTimeline",query)?.child("timeline")
+    assert gap.child("incident").text("gap") == "DEFINITION" && gap.items("deliveries").is_empty()
+}
+
+test "a report opened during monitoring stays visible from within that episode but does not create one" {
+    let t = trial_tx()
+    let d = supported_delivery(mut t,false,false,3)?
+    response_sample(mut t,d.item,false)?
+    t.who = site_principal("lee")
+    let id = scoped_call(mut t,"RequestServiceSupport",request_for(d))?.child("case").require("id")?
+    response_sample(mut t,d.item,true)?
+    let during = incident_query(d.item.service,t.now)
+    response_sample(mut t,d.item,true,3)?
+    let after = incident_query(d.item.service,t.now)
+    let another = request_for(d)
+    another.set("idempotency_key","unrelated")
+    let later = scoped_call(mut t,"RequestServiceSupport",another)?.child("case").require("id")?
+    let episode = scoped_call(mut t,"GetOutageTimeline",during)?.child("timeline")
+    assert episode.ordered().contains(id) && !episode.ordered().contains(later)
+    assert scoped_call(mut t,"GetOutageTimeline",after)?.child("timeline").items("deliveries")[0].items("cases").is_empty()
+    t.now += 3600
+    assert refused_command(mut t,.GetOutageTimeline,during,403)
+}

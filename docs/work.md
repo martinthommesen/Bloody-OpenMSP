@@ -6,6 +6,16 @@ For an incident with a verified connector and a single primary target, [request 
 
 Use `ListWorkItems` to filter the queue. Supply `kinds` and `lifecycle_states` as arrays of strings. For example, `{"kinds":["TROUBLE_TICKET"],"lifecycle_states":["OPEN","ACKNOWLEDGED"]}` selects visible tickets in either state. Omit a filter or pass `[]` to leave that field unrestricted. A scalar, `null` or a non-string list element returns 400.
 
+## Page through open incidents
+
+```sh
+./openmsp call ListWorkItems '{"tenant_id":"acme","queue":"open","kinds":["TROUBLE_TICKET"],"sort":"priority","page":{"page_size":25}}'
+```
+
+Lower priority numbers come first, then the earliest running deadline (undated last), then ticket ID. `totals` counts all matching work visible to you across Open, Mine, Unassigned and Closed. Pass `page.next_page_token` back as `page.page_token` with the same filters. The token is a position, not a saved snapshot. A later request checks your access again and may see new work or a changed clock. Restart from page one after a change.
+
+The [indexed selection](verification/incident-queue.md) covers small priority pages for staff and requesters, including the default workspace queue when all their work is incidents. Other views still work through the full selection. Opening the encrypted company remains proportional to its size, including attachments.
+
 ## Complete and reopen an incident
 
 Each command below uses the version returned by the last one in a fresh tenant.
@@ -55,6 +65,10 @@ Choose a corrective change with a primary resource. If the problem names a resou
 For structured follow-up, select an existing [work extension](blueprint-releases.md#write-a-manifest) with `blueprint_id` at problem creation. Staff can see the assignee, planned end and declared `WORK_ITEM_EXTENSION` values on the problem. Use `UpdateWorkItem` or `TransitionWorkItem` with the current `expected_version` and complete `custom_fields_json` to record the review. The [synthetic example](../tests/problem_links.blood) defines keep, revise and stop choices and a verification reference. These fields and its transition guard belong to that example.
 
 Check for recurrence separately from incident recovery and change completion. If an eligible job ran without samples, keep the finding inconclusive and retain the assignee and next check. With complete observations, limit the finding to that window.
+
+## Compare slow incident paths
+
+Open **Work queue → Incident delays** to [reconcile a company’s incident history](incident-process.md). Compare two periods with the same team or incident filter, expand a path and follow its source events. The view separates time working, waiting and outside service hours. It flags unusual patterns without treating them as policy violations.
 
 ## Read activity
 

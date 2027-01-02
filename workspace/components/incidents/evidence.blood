@@ -1,0 +1,218 @@
+namespace openmsp
+
+priv fn handoff_label(event: Doc,teams: Doc) -> str {
+    let changes: Vec<str> = []
+    for key in ["team_id","assignee_pseudonym_id","sla_policy_id"] {
+        let before = param(event,"from_$key","None")
+        let after = param(event,"to_$key","None")
+        if before == after { continue }
+        let label = if key == "team_id" {
+            before = param(teams,before,before)
+            after = param(teams,after,after)
+            "Team"
+        } else if key == "assignee_pseudonym_id" { "Assignee" } else { "SLA policy" }
+        changes.push("$label: $before → $after")
+    }
+    std.text.join(changes," · ")
+}
+
+priv fn incident_delay_source(c: ViewContext,key: str,work_id: str) -> html.Html needs { WorkspaceQueries } fails { Fault } {
+    let link = queue_item(c,key)
+    let source = if c.query.has("entry_id") {
+        if c.query.has("approval_id") { fail invalid("Choose one source.") }
+        let query = field("work_item_id",work_id)
+        query.set("entry_id",service_id_field(c.query,"entry_id")?)
+        let result = WorkspaceQueries.get(c.tenant,.ListTimelineEntries,query)?
+        let entry = result.items("entries").get(0) ?? fail missing("timeline")
+        let teams = if entry.text("entry_type") == "work_handoff" { incident_team_names(c)? } else { Doc {} }
+        let version = if entry.has("work_version") { " · Work version ${entry.num("work_version")}" } else { "" }
+        html"<small>Source <code>${entry.text("id")}</code>$version</small>${activity(entry,teams)}"
+    } else {
+        let id = service_id_field(c.query,"approval_id")?
+        let query = field("approval_request_id",id)
+        let row = WorkspaceQueries.get(c.tenant,.GetApprovalRequest,query)?.child("approval")
+        if row.text("work_item_id") != work_id { fail missing("approval") }
+        let decision = if row.has("resolved_at") { html"<p>Decided ${display_timestamp(row,"resolved_at")}</p>" }
+            else { html.Html.empty() }
+        html"""
+            <article>
+              <strong>${decision_subject(row)} · ${human(row.text("status"))}</strong>
+              <p>Approval <code>$id</code> · Requested ${display_timestamp(row,"created_at")}</p>
+              <p>Expires ${display_timestamp(row,"expires_at")}</p>$decision
+            </article>
+            """
+    }
+    html"""
+        <section aria-labelledby="activity-title" tabindex="0">
+          <h2 class="section-title" id="activity-title">Selected activity</h2>
+          $source <a href="$link#activity-title">All activity</a>
+        </section>
+        """
+}
+
+priv fn delay_event_label(event: Doc,teams: Doc) -> str {
+    match event.text("entry_type") {
+        "created" => "Created"
+        "work_handoff" => handoff_label(event,teams)
+        "sla_threshold" => {
+            let metric = human(event.text("metric"))
+            let threshold = human(event.text("threshold"))
+            "$metric · $threshold · ${duty_elapsed(event.num("active_seconds"))} of ${duty_elapsed(event.num("target_seconds"))}"
+        }
+        _ => {
+            let to = if event.flag("reopen") { "Reopened" } else { human(event.text("to")) }
+            "${human(event.text("from"))} → $to"
+        }
+    }
+}
+
+priv fn delay_evidence(work: str,path: Doc,teams: Doc) -> html.Html {
+    let rows: Vec<html.Html> = []
+    for event in path.items("events") {
+        let label = delay_event_label(event,teams)
+        let link = if event.text("entry_type") == "created" { html"<a href='$work'>$label</a>" }
+            else {
+                let href = app_param(work,"entry_id",event.text("entry_id"))
+                html"<a href='$href#activity-title'>$label</a>"
+            }
+        let due = if event.text("due").is_empty() { html.Html.empty() }
+            else { html"<small>Due ${display_timestamp(event,"due")}</small>" }
+        rows.push(html"<li><small>${display_timestamp(event,"at")}</small>$link $due</li>")
+    }
+    for review in path.items("approvals") {
+        let href = app_param(work,"approval_id",review.text("approval_id"))
+        let end = if review.has("resolved_at") { "Decided ${display_timestamp(review,"resolved_at")}" }
+            else { "Expires ${display_timestamp(review,"expires_at")}" }
+        rows.push(html"""
+            <li><small>Requested ${display_timestamp(review,"requested_at")}</small>
+              <a href="$href#activity-title">Approval · ${human(review.text("status"))} · ${duty_elapsed(review.num("wait_seconds"))}</a>
+              <small>$end · Wait may overlap other intervals</small>
+            </li>
+            """)
+    }
+    if rows.is_empty() { return html"<p>No visible events in this period.</p>" }
+    html"<h3>Source events</h3><ul class='delay-events'>$rows</ul>"
+}
+
+priv fn delay_patterns(work: str,path: Doc) -> html.Html {
+    let rows: Vec<html.Html> = []
+    for observation in path.items("observations") {
+        let links: Vec<html.Html> = []
+        let kind = human(observation.text("kind"))
+        for id in observation.strings("evidence_entry_ids") {
+            let href = app_param(work,"entry_id",id)
+            let label = "$kind · Event ${links.len()+1}"
+            links.push(html"<a href='$href#activity-title'>$label</a>")
+        }
+        if links.is_empty() { links.push(html"<a href='$work'>$kind · Creation</a>") }
+        let seconds = observation.num("seconds")
+        let length = if seconds == 0 { "" } else { duty_elapsed(seconds) }
+        rows.push(html"<div class='actions'>$links $length</div>")
+    }
+    if rows.is_empty() { return html.Html.empty() }
+    html"<section class='delay-patterns'><h3>Unusual patterns, not policy violations</h3>$rows</section>"
+}
+
+priv fn delay_interval(work: str,interval: Doc,teams: Doc) -> html.Html {
+    let schedule = interval.child("schedule")
+    let team = if interval.has("assigned_team_id") { param(interval,"assigned_team_id","No team") } else { "Team unknown" }
+    let state = human(interval.text("state"))
+    let seconds = interval.num("seconds")
+    let outside = interval.num("outside_calendar_seconds")
+    let category = match interval.text("category") {
+        "waiting_team" => "Waiting for a team"
+        "terminal" => "Terminal · Not counted"
+        "active" => if outside == seconds { "Outside service hours" } else { "Active" }
+        _ => human(interval.text("category"))
+    }
+    let duration = if interval.text("category") == "active" && outside < seconds { seconds-outside } else { seconds }
+    let source = interval.text("source_entry_id")
+    let activity = if source.is_empty() { html"<span>$state</span>" } else {
+        let href = app_param(work,"entry_id",source)
+        html"<a href='$href#activity-title'>$state</a>"
+    }
+    let overlap = if outside == 0 || (interval.text("category") == "active" && outside == seconds) { html.Html.empty() } else {
+        let meaning = if interval.text("category") == "active" { "excluded" } else { "already in wait" }
+        html"<small>${duty_elapsed(outside)} outside hours · $meaning</small>"
+    }
+    let pause = if interval.flag("clock_paused") { " · Clock paused" } else { "" }
+    let policy = if schedule.text("sla_policy_id").is_empty() { html.Html.empty() } else {
+        let calendar = if schedule.has("calendar_id") {
+            html"<small>Calendar: ${schedule.text("calendar_name")} v${schedule.num("calendar_version")} · ${schedule.text("iana_timezone")}</small>"
+        } else { html"<small>All hours</small>" }
+        let basis = if interval.text("category") == "unclassified" {
+            html"<small>Timing known only from ${display_timestamp(schedule,"timing_since")}</small>"
+        } else { html.Html.empty() }
+        html"$basis<small>Policy: ${schedule.text("sla_policy_name")} v${schedule.num("sla_policy_version")}</small>$calendar"
+    }
+    let hours = if interval.has("service_from") {
+        html"<small>In hours: ${display_timestamp(interval,"service_from")} to ${display_timestamp(interval,"service_until")}</small>"
+    } else { html.Html.empty() }
+    html"""
+        <li>
+          <small>${display_timestamp(interval,"started_at")} to ${display_timestamp(interval,"ended_at")}</small>
+          <strong>$category · ${duty_elapsed(duration)}</strong>$pause
+          <div>$activity · ${param(teams,team,team)}</div>
+          $overlap $hours $policy
+        </li>
+        """
+}
+
+priv fn delay_clocks(path: Doc) -> html.Html {
+    let targets = path.child("targets")
+    let unknown = targets.fields.is_empty() && path.strings("incomplete_reasons").contains("assignment_history_unavailable")
+    if unknown || path.value("open_at_end").is_null() || path.text("classification") == "unclassified" {
+        return html"<p>Clock history unavailable.</p>"
+    }
+    if targets.fields.is_empty() { return html"<p>No service targets in this period.</p>" }
+    let clocks = path.child("clocks")
+    let totals: Vec<str> = []
+    for key in ["first_response","resolution"] {
+        let field_name = "${key}_seconds"
+        if !targets.has(field_name) { continue }
+        totals.push("${human(key)} ${duty_elapsed(clocks.num(field_name))} (target ${duty_elapsed(targets.num(field_name))})")
+    }
+    totals.push("Paused ${duty_elapsed(clocks.num("paused_seconds"))}")
+    let done = if targets.has("first_response_completed_at") {
+        html"<small>First response completed ${display_timestamp(targets,"first_response_completed_at")}</small>"
+    } else { html.Html.empty() }
+    html"<p>Clocks in this period: ${std.text.join(totals," · ")}$done</p>"
+}
+
+priv fn delay_path(c: ViewContext,path: Doc,teams: Doc) -> html.Html {
+    let work = queue_item(c,path.text("work_item_id"))
+    let key = path.text("display_key")
+    let state = if path.value("open_at_end").is_null() { "End state unknown" }
+        else if path.flag("open_at_end") { "Open at end" } else { "Terminal at end" }
+    let gaps = if path.flag("history_complete") { html.Html.empty() } else {
+        let reasons: Vec<str> = []
+        for reason in path.strings("incomplete_reasons") { reasons.push(human(reason)) }
+        html"<p class='delay-incomplete'>Incomplete history: ${std.text.join(reasons,", ")}.</p>"
+    }
+    let d = path.child("durations")
+    let intervals: Vec<html.Html> = []
+    for interval in path.items("intervals") { intervals.push(delay_interval(work,interval,teams)) }
+    let history = if intervals.is_empty() { html.Html.empty() } else {
+        html"<h3>Time breakdown</h3><ol class='delay-events'>$intervals</ol>"
+    }
+    let flags: Vec<str> = []
+    if !path.flag("history_complete") { flags.push("Incomplete history") }
+    for observation in path.items("observations") {
+        let kind = human(observation.text("kind"))
+        if !flags.contains(kind) { flags.push(kind) }
+    }
+    html"""
+        <details class="delay-path">
+          <summary>
+            <strong>$key · ${duty_elapsed(d.num("observed_seconds"))}</strong> · $state
+            <span>${path.text("title")}</span> <small>${std.text.join(flags," · ")}</small>
+          </summary>
+          <div class="delay-body">
+            <a href="$work">Open $key</a> $gaps
+            <p>Active ${duty_elapsed(d.num("active_seconds"))} · Team wait ${duty_elapsed(d.num("waiting_team_seconds"))} · Customer wait ${duty_elapsed(d.num("customer_wait_seconds"))} · Excluded ${duty_elapsed(d.num("calendar_excluded_seconds"))} · Unclassified ${duty_elapsed(d.num("unclassified_seconds"))}</p>
+            ${delay_clocks(path)}
+            ${delay_patterns(work,path)} $history ${delay_evidence(work,path,teams)}
+          </div>
+        </details>
+        """
+}

@@ -22,6 +22,12 @@ Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Supply `site_id`. Returns `onboarding` with a separate `version`, current `status` and the available `lead` if appointed. Version 0 means no draft. A saved scope includes `handover_version`, the preparer, terms, evidence, blockers and `recorded_status`. Compare these with the current status (`PROVISIONAL`, `APPROVED`, `REJECTED` or `SUPERSEDED`). Only the [designated operator](organization.md#grantsiteaccess) receives a `review_token` for a provisional draft.
 
+For the [first-site guide](../first-site.md), add `template` (`managed_network` or `cold_storage`) and optionally a `service_id` from this site. A delivery selector without a template is invalid. The separate `guide` object reports current `handover`, unit counts (`equipment`, `installed`), readiness `blockers` and, for a blocking inventory review, the `discrepancy` kind and `review_position`, preferring unexpected equipment. Without a delivery, `service_id` is empty and `repair` is `MISSING` (not assessed). With one, `repair` uses the [support coverage](agreements.md#getsupportcoverage) outcome.
+
+`next` suggests an action: `APPOINT`, `IMPORT`, `INSTALL`, `MAP`, `DELIVERY`, `COVERAGE`, `PREPARE`, `LEAD_REVIEW`, `SUBMIT`, `RESTORE`, `WITHDRAW`, `SIGN_OFF`, `INPUTS`, `ACTIVATION` or `REQUEST`. The guide is advisory; no template, contact or review is saved by this read.
+
+`lead` identifies the appointed operator. Only owners, company administrators and that lead can see suggested `signatory` and `requester` actor IDs. These are individual current site or company grant contacts, not a directory or proof of an account. Empty fields mean no suggestion is available to this reader. The case and decision commands check live authority independently.
+
 A saved draft also returns `onboarding.installation_comparison`. It pairs the evidence retained for this exact onboarding revision with the current assessment in the same authorized read. The additional field is absent at version 0, in write replies and retries, in history and in customer readiness.
 
 When `state` is `COMPLETE`, compare `recorded_version`, `recorded_checked_at` and `current_checked_at`. Times are UTC seconds. The `rows` array lists the union of sources in ascending `source_id` order. A site with no installations returns an empty array.
