@@ -22,6 +22,8 @@ Staging requires a new absolute directory under a canonical mode 0700 parent. It
 
 ## Verify without Blood
 
+For a signed evaluation bundle, [verify its provenance and assessment offline](release-evidence.md) **before running the executable**. Use a separate verifier, not a program from the bundle. The checks below cover a local stage; they do not establish provenance or independent assurance.
+
 On the receiving host match the tested build's CPU features and runtime. Provision the ELF loader, a threaded OpenSSL 3.x installation at version 3.5 or later, the other direct libraries in `RELEASE.json` and their dependencies. Include libpq when linked. Linux reads named zones from system tzdata. Use an unprivileged account, Bash, coreutils and jq. Keep the files together in a new private directory on a trusted local filesystem that permits execution. Preserve the modes.
 
 Start a clean Bash shell without credentials or shell tracing. Set `release` to the absolute directory and `MANIFEST_SHA256` to the separately saved digest. Verify before executing the copy.

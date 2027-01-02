@@ -62,6 +62,37 @@ python3 evidence/monitor-restart/check.py
 
 It creates a private encrypted SQLite store, fresh identities and two synthetic monitors. The first loopback server accepts a push reading and grants a poll lease. After that process exits, the second rejects another worker, preserves the exact push retry and the live lease, accepts the original worker's report and raises the alarm on the second low sample. A third server rejects another use of the spent lease. The exercise compares database bytes on no-ops and denials, inspects the store between runs and checks history and poll status with the CLI. It exercises HTTP and reopening after completed commands. It excludes power loss during commit, concurrent collectors, device failures and deployment failover.
 
+## Replace local workers
+
+After [checking the Linux release](../deployment/verify-release.md), run the [handoff exercise](../../evidence/worker-handoff/check.py) as an unprivileged user on a disposable host. Use Python 3.11 or later, readable Linux procfs for the child process, a stable clock and a private local temporary directory. Start from a shell without OpenMSP settings. Allow loopback traffic only. From the trusted source root, point the command at the installed executable.
+
+```sh
+env -i PATH=/usr/bin:/bin python3 -IB evidence/worker-handoff/check.py /absolute/release/openmsp
+```
+
+The exercise starts three successive servers over one encrypted test store. Before sending a worker credential it checks that the child owns only the expected IPv4 loopback listener. It generates fresh keys for two synthetic companies. There is no argument for a store, key or remote system. Expect to wait for one 32-second lease.
+
+1. **Keep the observations.** Write three readings into a two-point history. A new key for the same collector can retry the last reading without a write. A retired key, the other company, an old observation, a 129-reading frame and a superseded monitor revision must all fail. Check that the two retained points survive both restarts and the new revision starts with a separate history. The evicted reading is gone.
+2. **Locate the interrupted attempt.** An isolated RPC client claims a TMF621 event and stops before dispatch. A second worker cannot claim during the lease. After expiry, compare the delivery ID, payload digest, saved revision and attempt number. The printed interval measures interruption confirmation through replacement claim, including restart and the remaining lease.
+3. **Reconcile completion.** The only simulated destination is an exclusive local receipt file. The client records a 202 result and discards the response body. After restarting with a new key for the same worker, retry the exact completion command and compare the verified store snapshot. Retire the route with another ticket waiting. Expect one delivered event with two attempts and one cancelled event with zero attempts.
+
+Stop on any discrepancy. Check the selected binary, clock, active worker identity, monitor revision, route version and remaining lease. Rerun in a fresh lab. With a real destination, reconcile its durable receipt before retrying any uncertain effect. A missing response alone cannot establish whether it ran.
+
+The [delivery revision](../../tests/state/delivery_revision.blood), [monitor revision](../../tests/state/monitor_revisions.blood) and [frame](../../tests/state/monitoring/frame.blood) models require Proved over 16 states and 256 edges, 40 and 320, and 60 and 1,020 respectively. Run them separately with the pinned toolchain.
+
+```sh
+blood test tests/state/delivery_revision.blood tests/state/monitor_revisions.blood tests/state/monitoring/frame.blood --engine native
+```
+
+This checks the [worker command contract](../reference/delivery.md#claimdelivery) and [push history](../reference/performance.md#getperformancehistory) on one host. The foreground client has worker credentials. The fixture sends no webhook and makes no claim about supplier deduplication, TLS delivery, remote collectors, a standby database or cluster failover.
+
+On 1 January 2027, three runs on the optimized [0a0f04ec executable](https://github.com/martinthommesen/Bloody-OpenMSP/commit/0a0f04ec17e9c38dc6c845b3b16157765577e5d4) passed in a disconnected Debian 13 x86-64 container. Each used a fresh store and credentials. Time from the confirmed stop to the second claim was 31.526, 31.784 and 32.190 seconds. The full runs took 42.78, 44.84 and 44.66 seconds respectively. These observations include a deliberate lease wait and local startup time. Measure a real destination separately.
+
+| Installed input | SHA-256 |
+| --- | --- |
+| Executable | `3204bd94e20e0c5befde458fc896a8ab14fa993cec0d4b26d0ecf6f6108af95d` |
+| Seven-file manifest | `9439d3574b7fcd36ef2ed8632bdc03dfef8277ed70e0b09e52a06535f4e63c80` |
+
 ## Check supplier evidence
 
 | Model | States / edges | Observed contract |
