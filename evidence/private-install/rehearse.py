@@ -92,7 +92,7 @@ class Release:
         if refusal:
             need(result.returncode == 1 and not result.stdout, STORE)
             fault = json.loads(result.stderr)
-            need(fault["status"] == refusal, STORE)
+            need(isinstance(fault, dict) and type(fault.get("status")) is int and fault["status"] == refusal, STORE)
             return fault
         need(result.returncode == 0 and not result.stderr, action)
         return result.stdout
@@ -203,6 +203,34 @@ def closed(db):
     need(list(db.parent.iterdir()) == [db], "Stop all writers and preserve every file. Use a consistent SQLite backup.")
     private(db)
     return digest(db)
+
+
+def check_checkpoint(parent, checkpoint):
+    record = parent / "checkpoint"
+    private(record)
+    need(record.read_bytes() == checkpoint.encode() + b"\n", STORE)
+
+
+def record_checkpoint(parent, checkpoint):
+    need(hex64(checkpoint), STORE)
+    with (parent / "checkpoint").open("x") as handle:
+        handle.write(checkpoint + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    check_checkpoint(parent, checkpoint)
+
+
+def require_mismatch(build, db, keys, previous):
+    fault = build.run("verify-store", "--expect", previous, env=environment(db, keys), refusal=409)
+    # Newer builds append recovery advice after the same first sentence.
+    message = fault.get("message")
+    need(fault.get("code") == "aborted" and isinstance(message, str) and
+         message.partition(".")[0].lower() == "store does not match the expected snapshot", STORE)
 
 
 def copy(source, name, expected):
@@ -468,9 +496,7 @@ def rehearse(parent, old, new, pauses, processes):
         original_read = read_incident(keys, ticket)
     image = closed(live)
     checkpoint = old.store(live, keys, "verify-store")["snapshot_id"]
-    need(hex64(checkpoint), STORE)
-    with (parent / "checkpoint").open("x") as handle:
-        handle.write(checkpoint + "\n")
+    record_checkpoint(parent, checkpoint)
     backup = copy(live, "backup", image)
     old.verify(backup, keys, checkpoint)
     upgraded = copy(backup, "upgraded", image)
@@ -490,7 +516,7 @@ def rehearse(parent, old, new, pauses, processes):
     need(all(closed(db) == image for db in [live, backup, upgraded, restored]), STORE)
     old.run("status", env={"OPENMSP_DB": str(restored)}, refusal=400)
     need(closed(restored) == image, STORE)
-    old.run("verify-store", "--expect", sha256(b"other").hexdigest(), env=environment(restored, keys), refusal=409)
+    require_mismatch(old, restored, keys, sha256(b"other").hexdigest())
     need(closed(restored) == image, STORE)
     old.verify(restored, keys, checkpoint)
     need(all(closed(db) == image for db in [live, backup, upgraded, restored]), STORE)
@@ -508,6 +534,7 @@ def rehearse(parent, old, new, pauses, processes):
     if processes:
         report["process_exercise"] = exercise_processes(new, backup, keys, ticket, checkpoint, image)
         need(all(closed(db) == image for db in [live, backup, upgraded, restored]), STORE)
+    check_checkpoint(parent, checkpoint)
     print(json.dumps(report, indent=2))
 
 
