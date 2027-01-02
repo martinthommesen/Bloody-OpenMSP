@@ -34,6 +34,8 @@ The [incident drill](../verification/record-incident.md) reuses the record envel
 
 An unpartitioned trial saw a serialization abort at the supposed winner's commit while another company posted a reply. The incident profile splits the record heap and indexes by a hash of the opaque company scope. These two companies must occupy different partitions; that is not a guarantee for arbitrary companies. Keep serializable isolation, check committed inventory independently and require receipt reconciliation after shutdown and restart. Socket readiness alone establishes no outcome.
 
+For [incident failover qualification](../verification/incident-failover.md), keep both delivery identities in order even after completion. Import only untouched jobs. A lease alone cannot tell a replacement whether an external request left the process. Before dispatch, lock the checkpoint, verify the live lease and commit its exact slot as the one possible send for that company. Do not send without confirmation. A known result updates the delivery, journal and checkpoint together. Keep the slot on ambiguity and refuse automatic takeover, including after restart. This can hold an unsent task for review, but avoids repeating a possibly accepted one. This restriction belongs to the incident trial, not to ordinary v25 webhook retry policy.
+
 ## Protect records
 
 The [schema](../../adapters/database/postgres/schema.sql) separates records from ordered membership. The application role has no database ownership or schema creation rights. Row policies restrict queries to the transaction's selected scopes. The adapter supplies those scopes, so the policies cannot authenticate an end user or protect against an untrusted application role with arbitrary SQL access.

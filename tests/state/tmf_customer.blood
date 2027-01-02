@@ -1,0 +1,109 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TicketCustomerRef {
+    Flat, Nested, Foreign, Mixed, Conflict, RoleRef, WrongTarget, WrongLink, NoId, NoRole, Padded, MissingType,
+    WrongFlatLink, PaddedRole
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TicketCustomerCase {
+    priv form: TicketCustomerRef = .Nested
+    priv provider: bool = false
+    priv explicit: bool = true
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TicketCustomerStep { Reference(TicketCustomerRef), Caller, Selector }
+
+@derive(Copy)
+priv struct TicketCustomerModel {}
+
+priv fn ticket_customer_case(s: TicketCustomerCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let server = tmf_entry_fixture("/tmf/customer")?
+    let body = profile_incident(if s.form == .Foreign { "west" } else { "acme" })
+    let customer = body.items("relatedParty")[0].clone()
+    let ref = customer.child("partyOrPartyRole")
+    match s.form {
+        .Nested | .Foreign | .Conflict => {}
+        .Flat | .WrongFlatLink => {
+            customer.remove("@type")
+            customer.set("id","acme")
+            if s.form == .WrongFlatLink { customer.set("href","$TMF_READONLY_API/west") }
+        }
+        .Mixed => customer.set("id","west")
+        .RoleRef => ref.set("@type","PartyRoleRef")
+        .WrongTarget => ref.set("@referredType","Individual")
+        .WrongLink => ref.set("href","$TMF_READONLY_API/west")
+        .NoId => ref.remove("id")
+        .NoRole => customer.remove("role")
+        .PaddedRole => customer.set("role"," customer ")
+        .Padded => ref.set("id"," acme ")
+        .MissingType => ref.remove("@type")
+    }
+    if s.form is .Flat | .WrongFlatLink { customer.remove("partyOrPartyRole") }
+    else { customer.put("partyOrPartyRole",ref) }
+    let parties: Vec<Doc> = [customer]
+    if s.form == .Conflict { parties.push(profile_incident("west").items("relatedParty")[0].clone()) }
+    body.put("relatedParty",parties)
+    let token = if s.provider { "tmf-provider" } else { TEST_CLIENT }
+    let path = if s.explicit { "$TICKET_API?tenantId=acme" } else { TICKET_API }
+    let req = http.TestReq.post(path).header("Idempotency-Key","caller").json(body)
+    let before = tmf_orders_snapshot(server)?
+    let inspection = inspect_store(server.path,server.secret,"")?
+    let reply = provide { Web(server) } { http.call_req(req.bearer(token)) }
+    let expected: u16 = match s.form {
+        .Flat | .Nested => if s.provider && !s.explicit { 403 } else { 201 }
+        .Foreign | .Conflict => 403
+        _ => 400
+    }
+    if reply.error.is_some() || reply.status != expected { return false }
+    let after = inspect_store(server.path,server.secret,"")?
+    if expected != 201 {
+        let code = if expected == 403 { "permission_denied" } else { "invalid_argument" }
+        return reply.json<Fault>()?.code == code && before == tmf_orders_snapshot(server)? && inspection == after
+    }
+    let ticket = reply.json<Doc>()?
+    let work = order_storage(server)?.all("work_item")
+    ticket.text("ticketType") == "incident" && ticket.items("relatedParty").len() == 1 &&
+        ticket.items("relatedParty")[0].ordered() == profile_incident("acme").items("relatedParty")[0].ordered() &&
+        work.len() == 1 && work[0].text("id") == ticket.text("id") && work[0].text("kind") == "TROUBLE_TICKET" &&
+        order_storage(server,"west")?.all("work_item").is_empty() && after.receipts == inspection.receipts + 1
+}
+
+impl verify.Named<TicketCustomerStep> for TicketCustomerModel {
+    fn action_name(_m: Self,a: TicketCustomerStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<TicketCustomerCase,TicketCustomerStep> for TicketCustomerModel {
+    fn init(_m: Self,mut out: Vec<TicketCustomerCase>) { out.push(TicketCustomerCase {}) }
+    fn actions(_m: Self,_s: TicketCustomerCase,mut out: Vec<TicketCustomerStep>) {
+        out.push(.Caller)
+        out.push(.Selector)
+        for form in TicketCustomerRef.values() { out.push(.Reference(form)) }
+    }
+    fn step(_m: Self,s: TicketCustomerCase,a: TicketCustomerStep) -> Option<TicketCustomerCase> {
+        let next = s
+        match a {
+            .Caller => next.provider = !s.provider
+            .Selector => next.explicit = !s.explicit
+            .Reference(form) => next.form = form
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TicketCustomerCase,mut errors: Vec<verify.FailureId>) {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            if !(ticket_customer_case(s) ?? false) {
+                errors.push(verify.FailureId.invariant("TicketCustomer",.Custom(std.text.show(s))))
+            }
+        }
+    }
+}
+
+test "model: TMF621 customer references cannot change the authorized company" {
+    let spec = verify.spec<TicketCustomerModel,TicketCustomerCase,TicketCustomerStep>(TicketCustomerModel {})
+    let run = spec.try_explore(.{ name:"TicketCustomer",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 56 && run.space.generated_edges() == 896
+}
