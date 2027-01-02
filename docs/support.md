@@ -29,6 +29,25 @@ Use [PostServiceCaseMessage](reference/assurance.md#postservicecasemessage) with
 
 Cases with origin `MONITORING` are site-wide status records for authorized support readers. To discuss one privately, open a separate report with `related_case_id`. The related case must be visible and cover the same site and service. Use the same process to follow up after resolution.
 
+## Try email and chat offline
+
+Use synthetic data in a fresh disposable store. This exercise uses the existing authenticated requester and provider commands. The peer receives an **authenticated pointer**, not a notification, transcript, internal ticket or file. No mailbox, chat account, callback or delivery worker is involved.
+
+| Channel | What works in this exercise | Verified external interoperability |
+| --- | --- | --- |
+| Workspace and command API | Same private case, message order and reader-relative attribution on loopback | Not a remote peer test |
+| `OFFLINE_EMAIL` | Authenticated sender, consent, repeated deliveries, review and simulated link delivery | None. SMTP, IMAP and hosted mail are unavailable. |
+| `OFFLINE_CHAT` | Same checks with an independent peer identity, consent and delivery history | None. Live chat services and bots are unavailable. |
+| Other peers or weaker profiles | Refused. There is no URL, credential or downgrade option. | None. Require verified sender and recipient authentication, private audience enforcement, confidentiality and [post-quantum key exchange and authentication](transport.md) before enabling any remote channel. |
+
+1. Open a private request in **Cases and notices** and send a follow-up. As the same reporter, call [SetCaseChannelConsent](reference/assurance.md#setcasechannelconsent) once per simulated peer. Keep each returned link separate. Do not put the token in a URL or log.
+2. Submit [PostServiceCaseMessage](reference/assurance.md#postservicecasemessage) with the email link, the exact sender and private audience. Repeat the same delivery with a fresh command key. For chat, use its own link and an ambiguous sender. An identifier or subject alone never establishes who wrote a reply.
+3. Refresh the portal and compare [GetServiceCase](reference/assurance.md#getservicecase) as the reporter. Expect one **Simulated email** message, no chat message and the original conversation in the same order. As provider staff, inspect [ListCaseChannelActivity](reference/assurance.md#listcasechannelactivity) for the held chat. Do not copy unverified text into a customer reply.
+4. Send a provider reply. Only future provider messages and resolutions queue links. As staff, [simulate](reference/assurance.md#simulatecasedelivery) an unavailable email peer. The staff case page shows the failure and retry count. An accepted retry records only the case pointer in the local peer log. Other peers have separate queues.
+5. Queue another update. As the reporter, disable email with its current channel version. A delivery attempt now records cancellation without adding to the peer log. Opening the old `channel_link` through `GetServiceCase` fails. A separate authorized portal visit still works. Revoking the site grant stops both. Restoring site access, resuming the site or granting fresh consent cannot revive the old link.
+
+The [native exercise and finite model](verification/agreements.md#support-customers-and-deliver-notices) check the peer log and refused operations. They do not certify a remote integration.
+
 ## Respond as the provider
 
 The assigned team receives a private trouble ticket with priority 3 and major severity. Use its internal timeline for work notes. Put customer-facing updates in the case. A first reply moves work into progress and settles the first-response clock. Internal notes or assignments cannot count as that reply.

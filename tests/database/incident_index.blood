@@ -1,0 +1,97 @@
+namespace openmsp
+
+priv fn opened_incidents(s: Server,who: Principal) -> Tx
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+    let db = acquire_store(s.path,key,false,StoreBudget {})?
+    defer bsqlite.Database.close(move db)
+    let now = wall_seconds()
+    let directory = read_partition(mut db,s.secret,"_provider",.Current)?
+    if who.role == .ProviderOperator && assigned_period(directory,"acme",who.actor,now)?.is_none() { fail denied() }
+    let data = read_partition(mut db,s.secret,"acme",journal_read(.ListWorkItems))?
+    let _ = db.exec("COMMIT")?
+    Tx { op:.ListWorkItems,tenant:"acme",who:who.clone(),secret:s.secret.clone(),now,data,directory }
+}
+
+priv fn reopened_incident_page(s: Server,who: Principal) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let q = incident_page_request()
+    let t = opened_incidents(s,who)?
+    if t.data.incidents.is_empty() || t.data.incidents != rebuilt_incidents(t.data) {
+        fail conflict("index changed after restart")
+    }
+    let cost = QueueCost {}
+    let expected = incident_reference(t,q,mut cost)?
+    let page = run_command(s.path,s.secret,who,.ListWorkItems,q)?
+    page.remove("consistency")
+    if page.ordered() != expected.ordered() { fail conflict("wrong saved page") }
+    page
+}
+
+test "a refused v25 write, competing edits, reassignment, reopen and shift revocation never publish a partial queue" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("incident-index")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("tickets.db")?)?
+        let admin = Principal { role:.Admin,actor:"company",tenant:"acme" }
+        let vote = shift_vote(s,admin)?
+        let _ = run_command(s.path,s.secret,admin,.DecideOperatorAssignment,vote)?
+        let owner = incident_storage_owner()
+        let responder = assigned_responder()
+        let requester = Principal { role:.Requester,actor:"client",tenant:"acme" }
+        let create = audit_incident(1)
+        create.set("requester_pseudonym_id","client")
+        create.set("assignee_pseudonym_id","rowan")
+        let id = test_owner(s,.CreateWorkItem,create)?.child("work_item").require("id")?
+        let _ = test_owner(s,.CreateWorkItem,audit_incident(2))?
+        let before = inspect_store(s.path,s.secret,"")?
+        let bytes = stored_text(s.path,"acme")?
+        let original = reopened_incident_page(s,responder)?
+        assert original.child("totals").num("mine") == 1
+        assert reopened_incident_page(s,requester)?.child("totals").num("open") == 1
+        let edit = field("work_item_id",id)
+        edit.set("tenant_id","acme")
+        edit.number("expected_version",1)
+        edit.set("assignee_pseudonym_id","client")
+        edit.set("idempotency_key","handoff")
+        edit.number("priority",1)
+        reject_shift_write(s.path,true)?
+        let failed = try test_owner(s,.UpdateWorkItem,edit)
+        assert failed is .Err(e) && e.status == 500
+        reject_shift_write(s.path,false)?
+        assert stored_text(s.path,"acme")? == bytes && inspect_store(s.path,s.secret,"")? == before
+        assert reopened_incident_page(s,responder)?.ordered() == original.ordered()
+        let active = opened_incidents(s,responder)?
+        let q = incident_page_request()
+        let plan = authorize_command(active,q)?
+        let accepted = test_owner(s,.UpdateWorkItem,edit)?
+        let old = execute_authorized(mut active,q,move plan)?
+        old.remove("consistency")
+        assert old.ordered() == original.ordered()
+        assert test_owner(s,.UpdateWorkItem,edit)?.ordered() == accepted.ordered()
+        let at_commit = inspect_store(s.path,s.secret,"")?
+        edit.set("idempotency_key","competing")
+        edit.set("assignee_pseudonym_id","rowan")
+        let stale = try run_command(s.path,s.secret,responder,.UpdateWorkItem,edit)
+        assert stale is .Err(e) && e.status == 409 && inspect_store(s.path,s.secret,"")? == at_commit
+        assert reopened_incident_page(s,responder)?.child("totals").num("mine") == 0
+        assert reopened_incident_page(s,requester)?.child("totals").num("mine") == 1
+        assert reopened_incident_page(s,owner)?.items("work_items")[0].text("id") == id
+        let revision = 2u64
+        for state in ["RESOLVED","CLOSED","OPEN"] {
+            let request = incident_storage_transition_request("acme",id,revision,state,"Verified handoff",state)
+            let _ = test_owner(s,.TransitionWorkItem,request)?
+            revision += 1
+            let page = reopened_incident_page(s,responder)?
+            assert page.child("totals").num("closed") == (if state == "OPEN" { 0 } else { 1 })
+        }
+        let stop = vote.only("assignment_id")
+        stop.number("expected_version",2)
+        stop.set("reason","Rotation ended")
+        stop.set("idempotency_key","end-shift")
+        let _ = run_command(s.path,s.secret,admin,.RevokeOperatorAssignment,stop)?
+        let end = inspect_store(s.path,s.secret,"")?
+        let denied = try run_command(s.path,s.secret,responder,.ListWorkItems,q)
+        assert denied is .Err(e) && e.status == 403 && inspect_store(s.path,s.secret,"")? == end
+    }
+}
