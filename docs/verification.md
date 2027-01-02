@@ -1,12 +1,12 @@
 # Verify a change
 
-After [setting up Blood 0.0.23](development.md), run the application checks from the checkout root:
+After [setting up Blood 0.0.30](development.md), run the application checks from the checkout root:
 
 ```sh
 blood run .agents/skills/check.blood -- app
 ```
 
-The runner checks [module boundaries](architecture.md#module-boundaries) and [proof calls](../.agents/skills/review-architecture/proofs.blood); [Build and test](development.md#build-and-test) describes the selections and native verification. A test that takes a `std.Tape` parameter needs the VM. A native test can still call `verify.property` with its own seed, as in the [runbook scenarios](../tests/workspace/handover/runbook_revisions.blood).
+The runner checks [module boundaries](architecture.md#module-boundaries) and [proof calls](../.agents/skills/review-architecture/proofs.blood); [Build and test](development.md#build-and-test) describes the selections and native verification. Leave engine selection automatic for mixed files. Blood 0.0.30 selects the VM for the project's generated `std.Tape` cases by default but also accepts `--engine native` for them. A native test can call `verify.property` with its own seed, as in the [runbook scenarios](../tests/workspace/handover/runbook_revisions.blood).
 
 To replay a failure:
 

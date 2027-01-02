@@ -105,7 +105,7 @@ blood test tests/work.blood --list
 blood test tests/work.blood
 ```
 
-Do not add `--engine native` to `tests/work.blood`: its generated priority test needs the VM, so Blood refuses that selection. Let the plain test run choose engines, or run the native [workspace model](../tests/state/workspace.blood) directly. The [verification guide](verification.md) lists focused selections; the [reference check](../tests/state/reference.blood) compares command metadata with the registry.
+The plain test run chooses the VM for the generated priority test and native execution for the other cases. You can also run the native [workspace model](../tests/state/workspace.blood) directly. The [verification guide](verification.md) lists focused selections; the [reference check](../tests/state/reference.blood) compares command metadata with the registry.
 
 ## Extend a reviewed command
 

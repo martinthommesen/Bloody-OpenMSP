@@ -16,7 +16,7 @@ The workflows use synthetic imports and local decision records. They make no ext
 
 ## Reproduce the decision checks
 
-Run these commands from the repository root with Blood 0.0.23. Native tests exercise provider and customer decisions in the same tenant through `execute`. The form test renders actual workspace controls and decodes submissions. It does not test a browser or a live gateway. Reopening the serialized partition checks command replay and exercise timing in these tests. Use the platform acceptance procedure for the persistent store, listener and worker.
+Run these commands from the repository root with Blood 0.0.30. Native tests exercise provider and customer decisions in the same tenant through `execute`. The form test renders actual workspace controls and decodes submissions. It does not test a browser or a live gateway. Reopening the serialized partition checks command replay and exercise timing in these tests. Use the platform acceptance procedure for the persistent store, listener and worker.
 
 ```sh
 blood test tests/decisions/transfer/routes.blood tests/decisions/transfer/change.blood tests/decisions/transfer/dates.blood tests/decisions/transfer/exit.blood tests/decisions/transfer/checks.blood tests/decisions/transfer/deadlines.blood tests/decisions/transfer/workspace.blood tests/state/decisions/transfer --engine native

@@ -2,7 +2,7 @@
 
 [Verification guide](../verification.md) · [Site setup](../../tests/decisions/carrier/branches.blood) · [Scenario](../../tests/decisions/carrier/period.blood)
 
-Read the [answer key](decision-carrier-answers.md) before running the comparison. The [inputs and expected results](../../tests/decisions/carrier/fixtures) were committed at [21e82cec](https://github.com/martinthommesen/Bloody-OpenMSP/commit/21e82cec2df2a872e293c5d2d40cf45bd1c78568). You can inspect them without running OpenMSP. Run these checks from the checkout root with Blood 0.0.23. They use synthetic identities, a simulated clock and disposable stores.
+Read the [answer key](decision-carrier-answers.md) before running the comparison. The [inputs and expected results](../../tests/decisions/carrier/fixtures) were committed at [21e82cec](https://github.com/martinthommesen/Bloody-OpenMSP/commit/21e82cec2df2a872e293c5d2d40cf45bd1c78568). You can inspect them without running OpenMSP. Run these checks from the checkout root with Blood 0.0.30. They use synthetic identities, a simulated clock and disposable stores.
 
 ```sh
 blood test tests/decisions/carrier tests/decisions/period/comparison.blood tests/state/topology/shared.blood tests/state/decisions/period/evidence.blood --engine native --show-output

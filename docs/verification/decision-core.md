@@ -2,7 +2,7 @@
 
 [Run the walkthrough](../service-decisions.md) · [Read the contracts](../reference/decision-core.md) · [See the design](../adr/0005-service-decisions.md) · [Local results and screenshots](decision-run.md)
 
-Use [Blood 0.0.23](../toolchain.md) on a disposable checkout. From the repository root, run the integrated case first. The second command includes generated examples, so let Blood choose its engine. Require a nonempty exhaustive proof for each native model and check that nothing was skipped or refused.
+Use [Blood 0.0.30](../toolchain.md) on a disposable checkout. From the repository root, run the integrated case first. The second command includes generated examples, so let Blood choose its engine. Require a nonempty exhaustive proof for each native model and check that nothing was skipped or refused.
 
 ```sh
 blood test tests/decisions/integrated --engine native

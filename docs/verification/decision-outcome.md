@@ -2,7 +2,7 @@
 
 [Verification guide](../verification.md) · [Outcome command contracts](../reference/decision-outcome.md)
 
-From the checkout root with Blood 0.0.23, run the [outcome scenarios](../../tests/decisions/outcome/) and the [finite model](../../tests/state/decisions/outcome/unit.blood).
+From the checkout root with Blood 0.0.30, run the [outcome scenarios](../../tests/decisions/outcome/) and the [finite model](../../tests/state/decisions/outcome/unit.blood).
 
 ```sh
 blood test tests/decisions/outcome tests/state/decisions/outcome

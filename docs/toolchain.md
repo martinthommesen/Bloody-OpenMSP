@@ -1,12 +1,14 @@
 # Select one Blood toolchain
 
-Use Blood **0.0.23** for both the [application](../package.blood) and [contributor tools](../.agents/skills/package.blood). The compiler and the optional `blood-dev` utility have separate version numbers. Both executables must come from the same release directory. Before changing the pinned release, follow the [upgrade qualification procedure](verification/blood-upgrade-qualification.md).
+Use Blood **0.0.30** for both the [application](../package.blood) and [contributor tools](../.agents/skills/package.blood). The compiler and the optional `blood-dev` utility have separate version numbers. Both executables must come from the same release directory. Before changing the pinned release, follow the [upgrade qualification procedure](verification/blood-upgrade-qualification.md).
+
+Before changing the pin, [compare the same incident retry and carrier outage](verification/blood-upgrade.md) on both builds. Keep the baseline compiler, locks and disposable store separate from the candidate.
 
 For Apple Silicon or x64 Windows, follow [native contributor setup](development.md). The remaining steps use the Linux x86-64 archive and GNU tools.
 
 ## Install in a private directory
 
-Use a fresh Bash shell as the unprivileged build account on Linux. The [pinned compiler archive](https://github.com/anomalyco/blood/blob/v0.0.23/tools/build-linux-compiler-release.sh#L118-L138) requires an x86-64-v3 CPU and glibc 2.27 or newer; the recipe’s `uname -sm` guard cannot confirm CPU features or glibc.
+Use a fresh Bash shell as the unprivileged build account on Linux. The [pinned compiler archive](https://github.com/anomalyco/blood/blob/v0.0.30/tools/build-linux-compiler-release.sh#L11-L23) requires an x86-64-v3 CPU and glibc 2.27 or newer; the recipe’s `uname -sm` guard cannot confirm CPU features or glibc.
 
 Install Git, the [native prerequisites](transport.md#dependencies), curl 8.4 or newer, GNU coreutils, findutils, gzip and tar. The installation uses `sha256sum` from GNU coreutils. Keep `shasum` on `PATH` too. The [native archive test](../tests/state/native_archives.blood) runs the macOS checksum step on Linux.
 
@@ -65,7 +67,7 @@ Choose an absolute private parent on persistent storage for a lasting installati
 
 ```bash
 set -euo pipefail
-export BLOOD_VERSION=0.0.23 BLOOD_TOOLCHAIN_AUTO=0
+export BLOOD_VERSION=0.0.30 BLOOD_TOOLCHAIN_AUTO=0
 unset BLOOD_TOOLCHAIN BLOOD_STD_STORE
 umask 077
 test "$EUID" -ne 0 && test "$UID" = "$EUID" || { echo 'Use the unprivileged build account.' >&2; exit 1; }
@@ -94,12 +96,12 @@ mkdir -m 0700 "$inputs"
   (
     ulimit -f 64
     "${fetch[@]}" --max-filesize 65536 --output install.sh \
-      "https://raw.githubusercontent.com/anomalyco/blood/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh"
+      "https://raw.githubusercontent.com/anomalyco/blood/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/tools/install/install.sh"
   )
-  echo 'efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3  install.sh' | sha256sum --check
+  echo 'aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e  install.sh' | sha256sum --check
   (ulimit -f 163840; "${fetch[@]}" --max-filesize 167772160 --output "$archive" \
     "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$archive")
-  echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  $archive" > SHA256SUMS.txt
+  echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  $archive" > SHA256SUMS.txt
   test "$(wc -c < SHA256SUMS.txt)" -le 256
   sha256sum --check SHA256SUMS.txt
   expanded=$(gzip -dc -- "$archive" | head -c 301989889 | wc -c)
@@ -125,11 +127,14 @@ test -x "$tools/blood"
 test -f "$tools/blood-dev"
 test -x "$tools/blood-dev"
 test -f "$tools/std-store/sysroot.k2"
+tree="./toolchains/v$BLOOD_VERSION"
 bad=$(cd "$root" && find -P . \
   \( ! -uid "$EUID" -o ! \( -type d -o -type f \) \
      -o \( -type d ! -perm 0700 \) -o \( -type f ! -links 1 \) \
-     -o \( -type f ! -path "./toolchains/v$BLOOD_VERSION/blood" ! -path "./toolchains/v$BLOOD_VERSION/blood-dev" ! -name 'libblood_rt_dev-*.so' ! -perm 0600 \) \
-     -o \( -type f \( -path "./toolchains/v$BLOOD_VERSION/blood" -o -path "./toolchains/v$BLOOD_VERSION/blood-dev" -o -name 'libblood_rt_dev-*.so' \) ! -perm 0700 \) \
+     -o \( -type f -path "$tree/std-store/*" ! -name 'libblood_rt_dev-*.so' ! -perm 0400 \) \
+     -o \( -type f -path "$tree/std-store/*" -name 'libblood_rt_dev-*.so' ! -perm 0500 \) \
+     -o \( -type f ! -path "$tree/std-store/*" ! -path "$tree/blood" ! -path "$tree/blood-dev" ! -perm 0600 \) \
+     -o \( -type f \( -path "$tree/blood" -o -path "$tree/blood-dev" \) ! -perm 0700 \) \
   \) -print -quit)
 test -z "$bad" || { echo "Unexpected ownership, file type or mode at $bad" >&2; exit 1; }
 test "$(du -sb -- "$root" | cut -f1)" -le 301989888
@@ -142,13 +147,13 @@ test "$(command -v blood-dev)" = "$tools/blood-dev"
 blood --version
 ```
 
-Ignore the installer’s generic `bin` suggestion; keep `$tools` first on `PATH` and preserve `$root` for the entire build.
+Keep `$tools` first on `PATH` and preserve `$root` for the entire build. Leave the bundled `std-store` files read-only; the development runtime also needs owner execute permission.
 
 When [reusing the installation](development.md#use-an-existing-installation) in another Bash shell, run `unset BLOOD_STD_STORE` to use the compiler’s bundled standard library; an empty value disables it. `blood --version` can succeed even when the configured store is missing.
 
 ### What the installer can consume
 
-Both the [application](../package.lock) and [contributor](../.agents/skills/package.lock) locks pin dependencies from the Blood revision used by the [pinned installer](https://github.com/anomalyco/blood/blob/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh); keep them unchanged. The local procedure uses that installer with the exact Linux archive and its reviewed SHA-256. The [workflow](../.github/workflows/blood.yml) is the CI reference for transfer limits and retry bounds. On a transient download failure, retry in a fresh private directory.
+Both the [application](../package.lock) and [contributor](../.agents/skills/package.lock) locks pin dependencies from the Blood revision used by the [pinned installer](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/tools/install/install.sh); keep them unchanged. The local procedure uses that installer with the exact Linux archive and its reviewed SHA-256. The [workflow](../.github/workflows/blood.yml) is the CI reference for transfer limits and retry bounds. On a transient download failure, retry in a fresh private directory.
 
 The installed-tree size check is not a filesystem quota. Use a quota when you need a hard disk ceiling, and allow several GiB for compilation.
 
@@ -158,7 +163,7 @@ On refusal, inspect the first failed command, reported path, free space, permiss
 
 ## When a root has to be shared
 
-The [pinned installer](https://github.com/anomalyco/blood/blob/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh) locks publication of each version. Installations of different versions can overlap.
+The [pinned installer](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/tools/install/install.sh) locks publication of each version. Installations of different versions can overlap.
 
 If a shared default is unavoidable, serialize **all** installers and updates for that root, across versions. Use one provisioning job or one common lock held through installation and verification. Do not change the default while another build uses it. A version-specific lock does not cover the shared selection.
 
@@ -168,7 +173,7 @@ For a point-in-time check of an existing shared root, set `shared_root` and run 
 shared_root=/absolute/shared/root
 (
   set -euo pipefail
-  root=$shared_root ver=0.0.23 tools=$root/toolchains/v$ver
+  root=$shared_root ver=0.0.30 tools=$root/toolchains/v$ver
   [[ -d "$root" && ! -L "$root" && -d "$root/toolchains" && ! -L "$root/toolchains" ]] || exit 1
   [[ -d "$root/bin" && ! -L "$root/bin" && -d "$tools" && ! -L "$tools" ]] || exit 1
   [[ -f "$tools/blood" && ! -L "$tools/blood" && -x "$tools/blood" ]] || exit 1

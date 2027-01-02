@@ -6,15 +6,15 @@ Use a personal checkout on a local disk, a private scratch directory and synthet
 
 Put Git on `PATH` so the contributor tests can create temporary checkouts. Check `git --version` in your build shell. All three hosts require a [threaded build](transport.md#dependencies) of OpenSSL 3.5 or later in the 3.x series. Use the default provider, CLI and matching development libraries.
 
-| Host | Prerequisites | Install Blood 0.0.23 |
+| Host | Prerequisites | Install Blood 0.0.30 |
 | --- | --- | --- |
 | Linux x86-64 | x86-64-v3 CPU, glibc 2.27+, Clang 16+, OpenSSL development headers and libpq 17 or 18 development files | [Private Linux setup](toolchain.md) |
-| [macOS 15+](https://github.com/anomalyco/blood/blob/v0.0.23/docs/targets.md) on Apple Silicon | Xcode Command Line Tools with Clang 16+ and Homebrew’s `openssl@3`. Check the selected version with `openssl version`. | [macOS setup](#macos) |
+| [macOS 15+](https://github.com/anomalyco/blood/blob/v0.0.30/docs/targets.md) on Apple Silicon | Xcode Command Line Tools, Apple Clang 17+ or upstream Clang 18+, and Homebrew’s `openssl@3`. Check the selected version with `openssl version`. | [macOS setup](#macos) |
 | Windows x64 | Windows 10 or 11, PowerShell 7.4+, LLVM 16+, Visual Studio C++ Build Tools, Windows SDK and the x64 static OpenSSL libraries for the dynamic C runtime (MD) | [Windows setup](#windows) |
 
 On Linux and macOS, the [native archive test](../tests/state/native_archives.blood) requires `shasum` on `PATH`.
 
-[Blood on Windows](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md) is experimental upstream. Use native x64 tools. Windows builds and tests [target x86-64-v3 by default](https://github.com/anomalyco/blood/blob/v0.0.23/docs/blood-defaults.md#cpu). We have no CI result for Intel Macs or native Windows on Arm.
+[Blood on Windows](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md) is experimental upstream. Use native x64 tools. Windows builds and tests [target x86-64-v3 by default](https://github.com/anomalyco/blood/blob/v0.0.30/docs/blood-defaults.md#cpu). We have no CI result for Intel Macs or native Windows on Arm.
 
 Quote paths you pass to a shell. On macOS and Windows, CI builds from a checkout named `OpenMSP 東京` to exercise spaces and non-ASCII characters. Linux uses the default checkout path.
 
@@ -22,20 +22,20 @@ If you already set up this computer, [reuse the installation](#use-an-existing-i
 
 For the frontend migration, [compare the Blood Web requester views](blood-web.md) on the synthetic demo.
 
-For a new installation, start in a fresh shell. The host setup below installs Blood under a new private directory, verifies the [release](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and changes only the current shell's search paths. The later `blood --version` and `openssl version` checks confirm the selected binaries only; they do not install or isolate anything. Allow space for an archive of at most 160 MiB, an expanded toolchain of at most 288 MiB and several GiB for compilation. Start over in a new directory if verification fails.
+For a new installation, start in a fresh shell. The host setup below installs Blood under a new private directory, verifies the [release](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and changes only the current shell's search paths. The later `blood --version` and `openssl version` checks confirm the selected binaries only; they do not install or isolate anything. Allow space for an archive of at most 160 MiB, an expanded toolchain of at most 288 MiB and several GiB for compilation. Start over in a new directory if verification fails.
 
 ## macOS
 
-Open a native Bash shell. If `uname -sm` reports `x86_64` on an Apple Silicon Mac, quit the terminal and reopen it without Rosetta. Run `xcode-select --install` if needed and `brew install openssl@3` once. Check `clang --version`. Keep the Homebrew OpenSSL command and libraries together; the built-in TLS command may point to a different implementation.
+Open a native Bash shell. If `uname -sm` reports `x86_64` on an Apple Silicon Mac, quit the terminal and reopen it without Rosetta. Run `xcode-select --install` if needed and `brew install openssl@3` once. Check `clang --version` before running a Blood script. [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) requires Apple Clang 17+ or upstream Clang 18+ on this host. Keep the Homebrew OpenSSL command and libraries together; the built-in TLS command may point to a different implementation.
 
-Install the pinned Blood 0.0.23 archive through the [pinned installer](https://github.com/anomalyco/blood/blob/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh) into a new private directory. The CI [Select Apple Silicon Blood and OpenSSL 3](../.github/workflows/blood.yml) step is the CI reference for the pinned archive and private-tree guards. Local contributors use Homebrew's `openssl@3`; CI builds and caches OpenSSL 3.5.10 from source.
+Install the pinned Blood 0.0.30 archive through the [pinned installer](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/tools/install/install.sh) into a new private directory. The CI [Select Apple Silicon Blood and OpenSSL 3](../.github/workflows/blood.yml) step is the CI reference for the pinned archive and private-tree guards. Local contributors use Homebrew's `openssl@3`; CI builds and caches OpenSSL 3.5.10 from source.
 
 ```bash
 set -euo pipefail
 umask 077
 test "$EUID" -ne 0 && test "$UID" = "$EUID" || { echo 'Use an unprivileged account.' >&2; exit 1; }
 test "$(uname -sm)" = "Darwin arm64" || { echo 'Use a native arm64 shell on Apple Silicon.' >&2; exit 1; }
-export BLOOD_VERSION=0.0.23 BLOOD_TOOLCHAIN_AUTO=0
+export BLOOD_VERSION=0.0.30 BLOOD_TOOLCHAIN_AUTO=0
 unset BLOOD_TOOLCHAIN BLOOD_STD_STORE
 temp=${TMPDIR:-/tmp}
 case "$temp" in /*) ;; *) echo 'Use an absolute TMPDIR.' >&2; exit 1 ;; esac
@@ -60,9 +60,9 @@ mkdir -m 0700 "$inputs"
     curl --disable --fail --show-error --silent --location --proto '=https' \
       --connect-timeout 20 --max-time 240 --retry 2 --retry-delay 2 --retry-max-time 300 \
       --max-filesize 65536 --output install.sh \
-      "https://raw.githubusercontent.com/anomalyco/blood/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh"
+      "https://raw.githubusercontent.com/anomalyco/blood/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/tools/install/install.sh"
   )
-  echo 'efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3  install.sh' | shasum -a 256 --check
+  echo 'aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e  install.sh' | shasum -a 256 --check
   archive="blood-$BLOOD_VERSION-macos-arm64.tar.gz"
   (
     ulimit -f 163840
@@ -71,7 +71,7 @@ mkdir -m 0700 "$inputs"
       --max-filesize 167772160 --output "$archive" \
       "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$archive"
   )
-  echo "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355  $archive" > SHA256SUMS.txt
+  echo "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed  $archive" > SHA256SUMS.txt
   shasum -a 256 --check SHA256SUMS.txt
   expanded=$(gzip -dc -- "$archive" | head -c 301989889 | wc -c)
   test "$expanded" -le 301989888
@@ -96,10 +96,12 @@ test -x "$tools/blood"
 test -f "$tools/blood-dev"
 test -x "$tools/blood-dev"
 test -f "$tools/std-store/sysroot.k2"
+tree="./toolchains/v$BLOOD_VERSION"
 bad=$(cd "$root" && find -P . \( ! -user "$(id -un)" -o ! \( -type d -o -type f \) \
   -o \( -type d ! -perm 0700 \) -o \( -type f ! -links 1 \) \
-  -o \( -type f ! -path "./toolchains/v$BLOOD_VERSION/blood" ! -path "./toolchains/v$BLOOD_VERSION/blood-dev" ! -perm 0600 \) \
-  -o \( -type f \( -path "./toolchains/v$BLOOD_VERSION/blood" -o -path "./toolchains/v$BLOOD_VERSION/blood-dev" \) ! -perm 0700 \) \) -print)
+  -o \( -type f -path "$tree/std-store/*" ! -perm 0400 \) \
+  -o \( -type f ! -path "$tree/std-store/*" ! -path "$tree/blood" ! -path "$tree/blood-dev" ! -perm 0600 \) \
+  -o \( -type f \( -path "$tree/blood" -o -path "$tree/blood-dev" \) ! -perm 0700 \) \) -print)
 test -z "$bad"
 ssl=$(brew --prefix openssl@3)
 export PATH="$tools:$ssl/bin:$PATH"
@@ -158,10 +160,10 @@ $acl = Get-Acl -LiteralPath $tools
 $acl.SetAccessRuleProtection($true, $false)
 $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
 Set-Acl -LiteralPath $tools -AclObject $acl
-$archive = Join-Path $tools 'blood-0.0.23-windows-x86_64.zip'
-$url = 'https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip'
+$archive = Join-Path $tools 'blood-0.0.30-windows-x86_64.zip'
+$url = 'https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-windows-x86_64.zip'
 curl.exe --disable --fail --show-error --silent --location --proto '=https' --connect-timeout 20 --max-time 240 --retry 2 --max-filesize 167772160 --output $archive $url
-if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne '5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc') { throw 'Wrong Blood archive' }
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec') { throw 'Wrong Blood archive' }
 $zip = [IO.Compression.ZipFile]::OpenRead($archive)
 try {
   if (($zip.Entries | Measure-Object Length -Sum).Sum -gt 288MB) { throw 'Oversized Blood release' }
@@ -193,7 +195,7 @@ $env:PATH = "$tools\bin;$ssl\bin;$env:PATH"
 if ((Get-Command blood.exe).Source -ne "$tools\bin\blood.exe") { throw 'Unexpected Blood executable' }
 if ((Get-Command openssl.exe).Source -ne (Join-Path $ssl 'bin\openssl.exe')) { throw 'Unexpected OpenSSL executable' }
 $selected = (blood --version | Out-String).Trim()
-if ($selected -notmatch '^blood 0\.0\.23( |$)') { throw "Unexpected Blood version: $selected" }
+if ($selected -notmatch '^blood 0\.0\.30( |$)') { throw "Unexpected Blood version: $selected" }
 $selected
 openssl version
 ```
@@ -225,6 +227,7 @@ The [diagnostic](../.agents/skills/guide-setup/doctor.blood) checks the required
 | The script cannot start | Check `blood --version` and `clang --version`. Run the setup for this shell first. |
 | macOS reports the wrong OpenSSL | Put Homebrew’s `openssl@3` bin directory first on `PATH`. Keep its library directory on `LIBRARY_PATH`. |
 | Windows reports missing libraries | Use the x64 developer shell. Add the OpenSSL directory containing the two static MD libraries to `LIB`. |
+| A version check timed out | Run the named command in the same shell. The diagnostic allows 30 seconds for `clang --version` on Linux and 10 seconds for each other probe. A timeout fails even if a version was printed. |
 | A tool failed to print its version | Run its version command directly in the same shell. Use `openssl version` for OpenSSL and `--version` for the others. |
 
 Then run `blood run .agents/skills/check.blood -- host`. Only the native checks establish that the toolchain links and the selected libraries work. A successful version check alone cannot verify the ABI, architecture or runtime library search path.
@@ -237,7 +240,7 @@ After selecting Blood, run the [check command](../.agents/skills/check.blood) fr
 blood run .agents/skills/check.blood
 ```
 
-The application suite runs once; contributor tests run separately. Follow the last printed package path and command to reproduce a failure. See [verification](verification.md) for proof scope.
+The application suite runs once; contributor tests run separately. Blood 0.0.30 lists test IDs and names before selecting engines. The [runner](../.agents/skills/suite.blood) requires a complete native observation for each host and state test in the workspace result at the same revision. Follow the last printed package path and command to reproduce a failure. See [verification](verification.md) for proof scope.
 
 | To check | Run from the checkout root |
 | --- | --- |
@@ -267,7 +270,7 @@ blood test tests/state/orders/decision.blood --engine native
 blood test tests/orders tests/state/orders
 ```
 
-The first command lists the model without running it. Blood 0.0.23 rejects `--list` combined with `--engine`. The second command explores the model. The third runs the order scenarios and models with automatic engine selection. Check the test names and the executed and cached counts. A refusal leaves the selected tests unchecked.
+The first command lists the model without running it. Blood 0.0.30 rejects `--list` combined with `--engine`. The second command explores the model. The third runs the order scenarios and models with automatic engine selection. Check the test names and the executed and cached counts. A refusal leaves the selected tests unchecked.
 
 Run `blood test --last` in the same package to read the previous report. After a fix, `blood test --failed` reruns just those failures. Save the failing command and any [replay token](verification.md) before starting another selection.
 
@@ -329,7 +332,7 @@ Other guides use POSIX shell syntax. Translate `export NAME=value` to `$env:NAME
 
 Run from the checkout root. When packaging a binary separately, copy [resources/zoneinfo.zip](../resources/README.md) under `resources` in the working directory and include the notice and other files listed in [Check a proposed Windows artifact](#check-a-proposed-windows-artifact). This supplies named time zones without a separate system installation. A missing or changed archive stops operations that need those clocks. UTC needs no archive.
 
-Use a local NTFS directory for disposable stores. The [pinned database library](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/bsqlite/README.md) holds an exclusive Windows writer lease until the connection closes. Close other database handles before reopening a store in a different tool. On a busy response, wait and retry the same command with the same key.
+Use a local NTFS directory for disposable stores. The [pinned database library](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/bsqlite/README.md) holds an exclusive Windows writer lease until the connection closes. Close other database handles before reopening a store in a different tool. On a busy response, wait and retry the same command with the same key.
 
 ## Check a proposed Windows artifact
 
@@ -397,7 +400,7 @@ These are text checks, **not execution of the examples**. The [pinned shared-roo
 
 A new worktree starts with a fresh compiler store. Leave several GiB free for the first full build. Blood keeps a store per checkout and shares compiled objects across checkouts. Removing a Git worktree leaves its store on disk.
 
-Use the default [Blood cache](https://github.com/anomalyco/blood/blob/v0.0.23/docs/compiler-workflow.md#the-cache) unless you need a different disk. If Blood reports a cache inside the checkout, clear `BLOOD_CACHE_DIR` or set it to a private absolute path outside your worktrees. The default limit of 10 GiB applies to the shared objects. Separate stores can use more space.
+Use the default [Blood cache](https://github.com/anomalyco/blood/blob/v0.0.30/docs/compiler-workflow.md#the-cache) unless you need a different disk. If Blood reports a cache inside the checkout, clear `BLOOD_CACHE_DIR` or set it to a private absolute path outside your worktrees. The default limit of 10 GiB applies to the shared objects. Separate stores can use more space.
 
 To preview a smaller cache, finish other Blood builds and tests, then run this command from the package you want to inspect.
 
@@ -409,6 +412,6 @@ The preview removes nothing. The size is an example, in GiB. Omitting `--dry-run
 
 ## Diagnose setup
 
-- If the wrong compiler runs, check `command -v blood` or `(Get-Command blood).Source`. Run `blood --version` in both package directories. The build expects 0.0.23.
+- If the wrong compiler runs, check `command -v blood` or `(Get-Command blood).Source`. Run `blood --version` in both package directories. The build expects 0.0.30.
 - If the linker cannot find OpenSSL, check `LIBRARY_PATH` on macOS and `$env:LIB` on Windows. Keep the CLI and libraries from one installation; on Windows keep the x64 static MD libraries together. Confirm `openssl version -a` satisfies the [native prerequisites](transport.md#dependencies).
 - A failed post-quantum handshake is a failed prerequisite. Keep the [transport policy](transport.md) intact. A local demo can use loopback. Remote endpoints require the configured mutually authenticated profile.

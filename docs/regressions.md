@@ -55,7 +55,7 @@ CI links show the result on the reviewed branch. Test links point to the current
 
 ## Repeat a check
 
-Run these commands from the package root after setup. For fresh evidence, [bypass the verdict cache](verification.md#rerun-unchanged-tests). Supply one or more linked test paths to narrow the run. The state models use Blood’s native engine. The full suite also includes generated inputs that require the VM.
+Run these commands from the package root after setup. For fresh evidence, [bypass the verdict cache](verification.md#rerun-unchanged-tests). Supply one or more linked test paths to narrow the run. The state models use Blood’s native engine. Let Blood choose the engine for the full suite, which also includes generated inputs.
 
 ```sh
 blood pkg fetch
