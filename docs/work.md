@@ -6,6 +6,16 @@ For an incident with a verified connector and a single primary target, [request 
 
 Use `ListWorkItems` to filter the queue. Supply `kinds` and `lifecycle_states` as arrays of strings. For example, `{"kinds":["TROUBLE_TICKET"],"lifecycle_states":["OPEN","ACKNOWLEDGED"]}` selects visible tickets in either state. Omit a filter or pass `[]` to leave that field unrestricted. A scalar, `null` or a non-string list element returns 400.
 
+## Page through open incidents
+
+```sh
+./openmsp call ListWorkItems '{"tenant_id":"acme","queue":"open","kinds":["TROUBLE_TICKET"],"sort":"priority","page":{"page_size":25}}'
+```
+
+Lower priority numbers come first, then the earliest running deadline (undated last), then ticket ID. `totals` counts all matching work visible to you across Open, Mine, Unassigned and Closed. Pass `page.next_page_token` back as `page.page_token` with the same filters. The token is a position, not a saved snapshot. A later request checks your access again and may see new work or a changed clock. Restart from page one after a change.
+
+The [indexed selection](verification/incident-queue.md) covers small priority pages for staff and requesters, including the default workspace queue when all their work is incidents. Other views still work through the full selection. Opening the encrypted company remains proportional to its size, including attachments.
+
 ## Complete and reopen an incident
 
 Each command below uses the version returned by the last one in a fresh tenant.

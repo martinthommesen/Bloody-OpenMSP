@@ -1,0 +1,123 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DriverMix { TwoToOne, Tie, Single, Idle }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SeatPath { Keep, NoCheck, OldCheck, Missing, Used, Approved, UsedAfterApproval }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RenewalCase {
+    priv mix: DriverMix = .TwoToOne
+    priv path: SeatPath = .Keep
+    priv removed: bool = false
+}
+
+priv fn check_cloud_split(cloud: Doc,mix: DriverMix,service: str) -> bool fails { Fault } {
+    let residual = if mix == .Idle { 1001u64 } else { 0u64 }
+    let rows = cloud.read<Vec<Doc>>("deliveries")?
+    if rows.len() != 2 || cloud.read<u64>("unallocated_minor")? != residual { return false }
+    let sum = residual
+    for row in rows {
+        let amount = row.read<u64>("allocated_minor")?
+        let first = row.text("service_id") == service
+        let expected = match mix {
+            .TwoToOne => if first { 667u64 } else { 334u64 }
+            .Single => if first { 0u64 } else { 1001u64 }
+            .Tie => if row.text("service_id") == rows[0].text("service_id") { 501u64 } else { 500u64 }
+            .Idle => 0u64
+        }
+        if expected != amount || row.read<u64>("floor_minor")?+row.read<u64>("rounding_minor")? != amount { return false }
+        let units = row.read<u64>("units")?
+        if row.has("unit_cost") != (units > 0) { return false }
+        if units > 0 {
+            let cost = row.read<Doc>("unit_cost")?
+            if cost.read<u64>("whole_minor")?*units+cost.read<u64>("remainder_minor")? != amount { return false }
+        }
+        sum += amount
+    }
+    sum == 1001 && cloud.read<u64>("allocated_minor")?+residual == sum
+}
+
+priv fn renewal_case_holds(s: RenewalCase) -> bool fails { Fault } {
+    let (a,b) = match s.mix {
+        .TwoToOne => (2u64,1u64)
+        .Tie => (1u64,1u64)
+        .Single => (0u64,3u64)
+        .Idle => (0u64,0u64)
+    }
+    let m = renewal_example(a,b)?
+    let initial = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+    let allocation = read_review(mut m.t,initial)?.read<Doc>("cloud")?
+    if !check_cloud_split(allocation,s.mix,m.service)? { return false }
+    let choice = if s.path == .Keep { "RETAIN" } else { "PROPOSE" }
+    let current = scoped_call(mut m.t,"DecideRenewalSeat",seat_decision(initial,choice))?
+    if !(s.path is .Keep | .NoCheck) {
+        m.t.now += 10
+        let check = recheck_input(current,m.t.now)
+        if s.path == .Used { check.set("last_used_at",stamp(m.t.now-1)) }
+        if s.path == .Missing {
+            check.remove("last_used_at")
+            check.set("usage","UNKNOWN")
+        }
+        current = scoped_call(mut m.t,"RecordRenewalUsage",check)?
+        if s.path == .OldCheck { m.t.now += 86401 }
+    }
+    let approval = seat_decision(current,"APPROVE")
+    if s.path is .Approved | .UsedAfterApproval {
+        current = scoped_call(mut m.t,"DecideRenewalSeat",approval)?
+        if s.path == .UsedAfterApproval {
+            m.t.now += 2
+            current = scoped_call(mut m.t,"RecordRenewalUsage",recheck_input(current,m.t.now,m.t.now))?
+        }
+    } else if !commerce_rejection(mut m.t,"DecideRenewalSeat",approval,409) { return false }
+    let before = read_review(mut m.t,current)?
+    let pending = s.path is .Approved | .OldCheck | .NoCheck
+    if before.read<u64>("estimated_savings_minor")? != (if pending { 400u64 } else { 0u64 }) ||
+        before.read<u64>("confirmed_savings_minor")? != 0 { return false }
+    m.t.now = CLOSE_MAY
+    let bill = next_software_bill(m.input,current,if s.removed { "idle" } else { "" })
+    let compared = scoped_call(mut m.t,"ReconcileRenewalStatement",bill)?
+    let report = read_review(mut m.t,compared)?
+    let saving = if s.path == .Approved && s.removed { 400u64 } else { 0u64 }
+    report.read<u64>("confirmed_savings_minor")? == saving && report.read<u64>("estimated_savings_minor")? == 0 &&
+        report.child("cloud").ordered() == allocation.ordered()
+}
+
+@derive(Copy)
+priv struct RenewalModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RenewalVariation { Mix(DriverMix), Path(SeatPath), Remove }
+
+impl verify.Named<RenewalVariation> for RenewalModel {
+    fn action_name(_m: Self,a: RenewalVariation) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RenewalCase,RenewalVariation> for RenewalModel {
+    fn init(_m: Self,mut out: Vec<RenewalCase>) { out.push(RenewalCase {}) }
+    fn actions(_m: Self,_s: RenewalCase,mut out: Vec<RenewalVariation>) {
+        for mix in DriverMix.values() { out.push(.Mix(mix)) }
+        for path in SeatPath.values() { out.push(.Path(path)) }
+        out.push(.Remove)
+    }
+    fn step(_m: Self,s: RenewalCase,a: RenewalVariation) -> Option<RenewalCase> {
+        let next = s
+        match a {
+            .Mix(value) => next.mix = value
+            .Path(value) => next.path = value
+            .Remove => next.removed = !s.removed
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RenewalCase,mut errors: Vec<verify.FailureId>) {
+        if !(renewal_case_holds(s) ?? false) { errors.push(verify.FailureId.invariant("RenewalReview",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: renewal allocations balance and only fresh approvals matched to a later reduction confirm savings" {
+    let spec = verify.spec<RenewalModel,RenewalCase,RenewalVariation>(RenewalModel {})
+    let run = spec.try_explore(.{name:"RenewalReview",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 56 && run.space.generated_edges() == 672
+}
