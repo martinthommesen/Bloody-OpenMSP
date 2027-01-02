@@ -15,6 +15,19 @@ An operator's site role covers support and viewing only, so operators cannot ope
 
 Customers need an active site grant with `VIEW` and `BILLING`. Revoking it blocks further reads and downloads, including old links. Holding `SUBSCRIPTIONS` or belonging to a team does not give billing access. Customer statements omit purchase references, internal reviewers, import destinations and external receipts.
 
+## Review a software renewal
+
+Use the [renewal commands](reference/finance.md#importrenewalreview) as a provider owner. This is a private review of one vendor product, not a customer bill, a margin entry or a change to [subscription entitlements](entitlements.md). It never contacts a supplier, revokes access or cancels a purchase. Use synthetic statements and opaque IDs, not names or credentials.
+
+1. Match one line per purchased seat, including vacancies, to the vendor statement. Name the two company deliveries and the cloud driver. The owner importing the review accepts responsibility for both deliveries for this review. Save the returned `review_id`; use `GetRenewalReview` to check the allocations and current `version`.
+2. Check exceptions before proposing any reclaim. In the [April example](../tests/finance/renewal/fixtures.blood), seven seats at 400 minor units cost 2,800. Six are assigned, two to the same person. One of those two was used yesterday; a duplicate alone is not grounds to reclaim. A duty seat is exempt. Missing activity data is **unknown**, not evidence of inactivity.
+3. Use `DecideRenewalSeat` to retain a seat or propose reclaiming it. The proposed saving is 400, confirmed saving zero. Check the vendor's usage again after the proposal and submit `RecordRenewalUsage`. New use blocks approval even if you submit the latest version. A fresh unchanged observation permits approval but still confirms **zero**.
+4. On or after renewal, match the next statement and remaining seat IDs with `ReconcileRenewalStatement`. If only the approved seat disappeared and the rate stayed fixed, six seats cost 2,400 and the confirmed reduction is 400. A missing seat with no valid approval is an unattributed reduction. Do not count either amount as a supplier payment or add the old estimate to the confirmation.
+
+For a charge of 1,001 minor units and 2:1 core-hours, the exact shares are 667⅓ and 333⅔. Flooring leaves one minor unit. Give it to the larger fractional remainder: **667 + 334 = 1,001**. Unit costs are 333½ and 334 minor units per core-hour. With no activity, **0 + 0 + 1,001 unallocated = 1,001**. Neither delivery has a unit cost.
+
+The [native scenarios](../tests/finance/renewal/) and [bounded model](verification/finance.md) use offline evidence. Verify references, activity and prices against that evidence yourself. A unique reference cannot detect a second copy with different identifiers. The review does not verify a vendor's records or replace the actual renewal process.
+
 ## Review usage and the next period
 
 1. In **Periods**, check the earliest unissued month for each currency. For a future estimate, select another month and choose **Preview bill**. A preview includes scheduled changes, activation and already recorded charges. It makes no prediction about unreported consumption.
