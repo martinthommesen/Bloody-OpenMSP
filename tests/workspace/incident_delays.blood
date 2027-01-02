@@ -1,0 +1,257 @@
+namespace openmsp
+
+priv fn delay_source_href(page: str,label: str) -> str fails { Fault } {
+    let target = reading_href(page,label)?
+    if !target.ends_with("#activity-title") { fail missing("activity target") }
+    target.split("#")[0].clone()
+}
+
+priv fn delay_workspace_fixture() -> Tx fails { Fault } {
+    let t = delay_fixture(.Transfers)?
+    let team = t.find("team","slug","beta")?.require("id")?
+    for index in 1..=26 {
+        let _ = commit_test(mut t,.AppendTimelineEntry,note_request("Newer note $index."))?
+    }
+    let _ = delay_work(mut t,team,"","Shared incident")?
+    t.now += 30
+    let transition = parse(r#"{"work_item_id":"INC-2","expected_version":1,"target_lifecycle_state":"PENDING","comment_visibility":"MSP_INTERNAL","status_change_reason":"Provider-only reason"}"#)?
+    let _ = commit_test(mut t,.TransitionWorkItem,transition)?
+    t.now += 30
+    let _ = request_move(mut t,"INC-2","IN_PROGRESS","Restored")?
+    let _ = delay_work(mut t,team,"","Private incident","MSP_INTERNAL")?
+    t.now += 60
+    t
+}
+
+priv fn delay_workspace_server(t: Tx) -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let s = office_server()?
+    let reporter = work_by_ref(t,"INC-1")?.require("requester_pseudonym_id")?
+    s.keys.insert("company",Principal { role:.Client,tenant:"acme",actor:"supervisor" })
+    s.keys.insert("reporter",Principal { role:.Requester,tenant:"acme",actor:reporter })
+    save_office_company(s,t)?
+    s
+}
+
+priv fn measure_delay_source(s: Server,opens: std.sync.Atomic<u64>,link: str)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,std.Malformed } {
+    provide { DetailOpens(s.path,opens),Web(s.clone()) } {
+        for key in [TEST_OWNER,"company"] {
+            let cookie = office_login(key)?
+            opens.store(0,.Relaxed)
+            let selected = visit(link,cookie)
+            assert selected.status == 200
+            assert opens.load(.Relaxed) == 1 && selected.body_text()?.contains("Selected activity")
+        }
+    }
+}
+
+test "two staff roles follow the same transfer past a page of notes and only provider staff open private activity" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let t = delay_workspace_fixture()?
+        std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+        std.sim.TapeCtrl.seed(574)
+        let s = delay_workspace_server(t)?
+        let team = t.find("team","slug","beta")?.require("id")?
+        let hidden = work_by_ref(t,"INC-3")?.require("id")?
+        let shared = work_by_ref(t,"INC-2")?.require("id")?
+        let query = "window_from=${t.now-1320}&window_to=${t.now}&compare_from=${t.now-1320}&compare_to=${t.now-720}&assigned_team_id=$team"
+        let opens = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move opens) }
+        provide { Web(s.clone()) } {
+            let owner = office_login(TEST_OWNER)?
+            let client = office_login("company")?
+            let requester = office_login(TEST_CLIENT)?
+            let reporter = office_login("reporter")?
+            let queue = "/app/queue?tenant=acme"
+            let landing = visit(queue,client)
+            assert landing.status == 200 && landing.body_text()?.contains("Incident delays")
+            let target = reading_href(landing.body_text()?,"Incident delays")?
+            assert target == "$queue&tab=delays"
+            let before = std.sys.Fs.read(s.path)?
+            let page = visit("$target&$query",owner).body_text()?
+            assert page.contains("Shared incident") && page.contains("Private incident") && !page.contains("Provider-only reason")
+            assert page.contains("Unusual patterns, not policy violations") && page.contains("Comparison paths")
+            assert page.contains("Open → Pending")
+            let restricted = delay_source_href(page,"Open → Pending")?
+            let hidden_entry = restricted.split("entry_id=")[1]
+            let authorized = visit(restricted,owner).body_text()?
+            assert authorized.contains("Provider-only reason") && authorized.contains("Provider staff only")
+            assert visit(restricted,client).status == 404
+            let limited = visit("$target&$query",client).body_text()?
+            assert limited.contains("Shared incident") && limited.contains("Incomplete history")
+            assert !limited.contains(hidden_entry) && !limited.contains("Private incident") && !limited.contains(hidden)
+            assert !limited.contains("Provider-only reason") && !limited.contains("Open → Pending")
+            assert visit("$target&$query&work_item_id=$hidden",client).status == 404
+            let link = delay_source_href(page,"Repeated transfer · Event 1")?
+            assert link == delay_source_href(limited,"Repeated transfer · Event 1")?
+            measure_delay_source(s,opens,link)?
+            assert visit("/app/item?tenant=acme&id=INC-1",reporter).status == 200
+            assert visit(link,reporter).status == 404
+            assert visit(link,requester).status == 404
+            assert visit(link.replace("tenant=acme","tenant=west"),client).status == 403
+            assert !visit(queue,requester).body_text()?.contains("Incident delays")
+            assert visit(target,requester).status == 403
+            assert visit(target.replace("acme","west"),client).status == 403
+            for cookie in [owner,client.clone()] {
+                let all = visit(link,cookie).body_text()?
+                assert all.contains("Selected activity") && all.contains("Assigned team changed.") && !all.contains("Newer note")
+                assert all.contains("Team: alpha → beta") && all.contains(link.split("entry_id=")[1])
+                let main = delay_source_href(all,"All activity")?
+                assert visit(main,cookie).body_text()?.contains("Newer note 26.")
+                let scoped = visit("$target&$query&work_item_id=INC-1",cookie).body_text()?
+                assert !scoped.contains("Shared incident") && scoped.contains("Team: alpha → beta")
+                let tabs = scoped.split("Work views").get(1) ?? fail missing("work views")
+                let active = reading_href(tabs,"Incident delays")?
+                assert active.contains("assigned_team_id=$team") && active.contains("work_item_id=INC-1")
+                assert active.contains("compare_from=") && active.contains("compare_to=") && active.contains("window_from=") && active.contains("window_to=")
+                let exact = delay_source_href(scoped,"Repeated transfer · Event 1")?
+                let detail = visit(exact,cookie).body_text()?
+                let back = reading_href(detail,"Incident delays")?
+                assert back == active && visit(back,cookie).body_text()?.contains("Comparison paths")
+                let other = exact.replace(work_by_ref(t,"INC-1")?.text("id"),shared)
+                assert visit(other,cookie).status == 404
+            }
+            assert visit("$target&window_from=2026-11-02T08%3A50&window_to=2026-11-02T09%3A10%3A00",client).status == 200
+            assert visit("$target&$query".replace("compare_to=","unused="),client).status == 400
+            assert visit("$target&window_from=not-a-time&window_to=10",client).status == 400
+            assert std.sys.Fs.read(s.path)? == before
+        }
+    }
+}
+
+test "the incident investigation links an approval to its current authorized decision without leaking unrelated content" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let t = delay_fixture(.Approval)?
+        t.who.role = .Admin
+        let work = work_by_ref(t,"INC-1")?
+        let second = delay_work(mut t,"","","Unrelated work")?
+        std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+        std.sim.TapeCtrl.seed(575)
+        let s = delay_workspace_server(t)?
+        let opens = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move opens) }
+        provide { Web(s.clone()) } {
+            let owner = office_login(TEST_OWNER)?
+            let client = office_login("company")?
+            let reporter = office_login("reporter")?
+            let before = std.sys.Fs.read(s.path)?
+            let url = "/app/queue?tenant=acme&tab=delays&compare_from=${t.now-1200}&compare_to=${t.now-600}"
+            let page = visit(url,owner).body_text()?
+            let link = delay_source_href(page,"Approval · Expired")?
+            assert link == delay_source_href(visit(url,client).body_text()?,"Approval · Pending")?
+            measure_delay_source(s,opens,link)?
+            assert visit("/app/item?tenant=acme&id=INC-1",reporter).status == 200
+            assert visit(link,reporter).status == 403
+            assert visit(link.replace("tenant=acme","tenant=west"),client).status == 403
+            for cookie in [owner,client] {
+                let selected = visit(link,cookie)
+                assert selected.status == 200
+                let decision = selected.body_text()?
+                assert decision.contains("Selected activity") && decision.contains("Temporary access · Expired") && decision.contains("Expires")
+                assert decision.contains(t.all("approval")[0].text("id")) && !decision.contains("Check remote gateway")
+                assert visit("$link&entry_id=other",cookie).status == 400
+                assert visit(link.replace(work.text("id"),second.text("id")),cookie).status == 404
+                let back = reading_href(decision,"Incident delays")?
+                assert back.contains("window_from=") && back.contains("window_to=") && back.contains("compare_from=") && back.contains("compare_to=")
+            }
+            assert std.sys.Fs.read(s.path)? == before
+        }
+    }
+}
+
+test "an approval and its parent stay at one instant when a concurrent edit restricts the incident across expiry" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let t = delay_fixture(.Approval)?
+        let approval = t.all("approval")[0]
+        let expiry = approval.time("expires_at")?
+        std.sim.ClockCtrl.set_wall_base((expiry-30).to_i64()*1000000000)
+        std.sim.TapeCtrl.seed(578)
+        let s = delay_workspace_server(t)?
+        let client = s.keys.get("company") ?? fail denied()
+        let c = form_context(client,"acme",.Read)
+        c.page = .Detail
+        c.query.set("id","INC-1")
+        c.query.set("approval_id",approval.require("id")?)
+        let (before,expected) = observe_detail(s,c,.None,"",true)?
+        assert before.version == 1 && expected.contains("Temporary access · Pending")
+        let (during,page) = observe_detail(s,c,.Some(DetailRace { change:.Revoke }))?
+        assert during == before && page == expected && wall_seconds() > expiry
+        let saved = std.sys.Fs.read(s.path)?
+        assert (try observe_detail(s,c)) is .Err(e) && e.status == 404
+        let snapshot = open_ticket_snapshot(s.path,s.secret,client,"acme")?
+        provide { TicketQueries(move snapshot) } {
+            let q = field("approval_request_id",approval.require("id")?)
+            let hidden = try WorkspaceQueries.get("acme",.GetApprovalRequest,q)
+            assert hidden is .Err(e) && e.status == 404
+            let wrong = try WorkspaceQueries.get("west",.GetApprovalRequest,q)
+            assert wrong is .Err(e) && e.status == 403
+            let write = try WorkspaceQueries.get("acme",.DecideApprovalRequest,q)
+            assert write is .Err(e) && e.status == 400
+        }
+        c.person = s.keys.get(TEST_OWNER) ?? fail denied()
+        let (after,fresh) = observe_detail(s,c)?
+        assert after.version == 2 && fresh.contains("Temporary access · Expired") && !fresh.contains("Check remote gateway")
+        assert std.sys.Fs.read(s.path)? == saved
+    }
+}
+
+test "the workspace labels only working seconds as active and keeps off-hours waits inside the wait" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let t = trial_tx()
+        t.now = exact_second("2026-11-02T08:50:00Z")?
+        let calendar = delay_calendar(mut t)?
+        let policy = delay_policy(mut t,"Morning",calendar,[.WaitingCustomer])?
+        let _ = delay_work(mut t,"",policy)?
+        let _ = delay_work(mut t,"",policy,"Waiting for input")?
+        t.now += 300
+        let _ = request_move(mut t,"INC-2","WAITING_CUSTOMER","")?
+        t.now += 600
+        let _ = request_move(mut t,"INC-2","IN_PROGRESS","Replied")?
+        t.now += 300
+        std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+        std.sim.TapeCtrl.seed(576)
+        let s = office_server()?
+        save_office_company(s,t)?
+        provide { Web(s.clone()) } {
+            let cookie = office_login(TEST_OWNER)?
+            let url = "/app/queue?tenant=acme&tab=delays&window_from=${t.now-1200}&window_to=${t.now}"
+            let active = visit("$url&work_item_id=INC-1",cookie).body_text()?
+            assert active.contains("Active · 10 minutes") && !active.contains("Active · 20 minutes")
+            assert active.contains("10 minutes outside hours · excluded") && active.contains("Calendar: Morning hours v1 · UTC")
+            let wait = visit("$url&work_item_id=INC-2",cookie).body_text()?
+            assert wait.contains("Customer wait · 10 minutes") && wait.contains("5 minutes outside hours · already in wait")
+            assert wait.contains("Outside service hours · 5 minutes") && wait.contains("First response completed 2026-11-02 09:05:00 UTC")
+            assert wait.contains("In hours: 2026-11-02 08:55:00 UTC to 2026-11-02 09:00:00 UTC")
+        }
+    }
+}
+
+test "an incident without assignment evidence labels its team and clock history as unknown" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let t = trial_tx()
+        let team = delay_team(mut t,"support")?
+        let work = delay_work(mut t,team,"")?
+        work.remove("handoffs_from_creation")
+        t.data.rows.insert("work_item/${work.text("id")}",work)
+        t.now += 60
+        let _ = request_move(mut t,"INC-1","RESOLVED","Restored")?
+        t.now += 60
+        std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+        std.sim.TapeCtrl.seed(577)
+        let s = office_server()?
+        save_office_company(s,t)?
+        provide { Web(s.clone()) } {
+            let cookie = office_login(TEST_OWNER)?
+            let url = "/app/queue?tenant=acme&tab=delays&window_from=${t.now-120}&window_to="
+            let open = visit("$url${t.now-60}",cookie).body_text()?
+            let closed = visit("$url${t.now}",cookie).body_text()?
+            assert open.contains("Open at end") && !open.contains("Terminal · Not counted")
+            assert closed.contains("Terminal at end") && closed.contains("Terminal · Not counted")
+            for page in [open,closed] {
+                assert page.contains("Assignment history unavailable") && page.contains("Clock history unavailable.")
+                assert page.contains("Team unknown") && !page.contains("No service targets in this period.")
+                assert !page.contains("· support") && !page.contains("· No team")
+            }
+        }
+    }
+}

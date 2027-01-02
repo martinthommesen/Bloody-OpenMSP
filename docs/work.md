@@ -6,6 +6,16 @@ For an incident with a verified connector and a single primary target, [request 
 
 Use `ListWorkItems` to filter the queue. Supply `kinds` and `lifecycle_states` as arrays of strings. For example, `{"kinds":["TROUBLE_TICKET"],"lifecycle_states":["OPEN","ACKNOWLEDGED"]}` selects visible tickets in either state. Omit a filter or pass `[]` to leave that field unrestricted. A scalar, `null` or a non-string list element returns 400.
 
+## Page through open incidents
+
+```sh
+./openmsp call ListWorkItems '{"tenant_id":"acme","queue":"open","kinds":["TROUBLE_TICKET"],"sort":"priority","page":{"page_size":25}}'
+```
+
+Lower priority numbers come first, then the earliest running deadline (undated last), then ticket ID. `totals` counts all matching work visible to you across Open, Mine, Unassigned and Closed. Pass `page.next_page_token` back as `page.page_token` with the same filters. The token is a position, not a saved snapshot. A later request checks your access again and may see new work or a changed clock. Restart from page one after a change.
+
+The [indexed selection](verification/incident-queue.md) covers small priority pages for staff and requesters, including the default workspace queue when all their work is incidents. Other views still work through the full selection. Opening the encrypted company remains proportional to its size, including attachments.
+
 ## Complete and reopen an incident
 
 Each command below uses the version returned by the last one in a fresh tenant.
@@ -56,6 +66,10 @@ For structured follow-up, select an existing [work extension](blueprint-releases
 
 Check for recurrence separately from incident recovery and change completion. If an eligible job ran without samples, keep the finding inconclusive and retain the assignee and next check. With complete observations, limit the finding to that window.
 
+## Compare slow incident paths
+
+Open **Work queue → Incident delays** to [reconcile a company’s incident history](incident-process.md). Compare two periods with the same team or incident filter, expand a path and follow its source events. The view separates time working, waiting and outside service hours. It flags unusual patterns without treating them as policy violations.
+
 ## Read activity
 
 `ListTimelineEntries` returns a ticket's visible entries in reverse posting order. Two entries with the same timestamp retain that order after reopening the store. To match the workspace, send `"page":{"page_size":25,"offset":0}` and supply the returned `page.next_page_token` as `page.page_token` on the next call. A missing token ends the list. This is offset paging over the current visible history. A new post between reads can move the boundary.
@@ -64,7 +78,7 @@ Check for recurrence separately from incident recovery and change completion. If
 ./openmsp call ListTimelineEntries '{"tenant_id":"acme","work_item_id":"INC-1","page":{"page_size":25,"offset":0}}'
 ```
 
-For a linked article, `UpsertKnowledgeEntry` preserves `source_work_item_id` and `related_cfs_uris` when omitted on an edit. Supply a visible source to replace the link, or a string array to replace the service list. An explicit empty array clears that list. Send the current `expected_version` and check the next revision with `GetKnowledgeEntry`.
+When [editing a linked article](knowledge.md#write-and-edit-an-article), omitting `source_work_item_id` keeps the link. To detach it, send `"source_work_item_id": null`, not an empty string. Both operations require read access to the linked ticket. Omit `related_cfs_uris` to keep the service list or send `[]` to clear it. Supply the current `expected_version` to `UpsertKnowledgeEntry` and check the next revision with `GetKnowledgeEntry`.
 
 ## Coordinate a major incident
 
@@ -73,6 +87,8 @@ Use `AttachToMajorIncidentSwarm` with `master_work_item_id` and `child_work_item
 Omit `expected_membership_id` on first attach. To change a membership, pass the current ID and save its replacement. To detach, use `DetachFromMajorIncidentSwarm` with the current `membership_id`. A missing or blank ID fails validation. A stale ID or another master’s ID conflicts. Replay the original idempotency key to confirm a previous detach without disturbing a later attachment. `ListSwarmChildren` returns stable references and current membership IDs.
 
 Only opt in with `propagate_sanitized_updates` for a shared public update. `BroadcastSwarmUpdate` takes `sanitized_public_message_md` and optional `resolve_all_children`. Check each outcome's status and lifecycle. An opted-out child is skipped. Keep all customer-specific and internal details out of the message. The service rejects email-like content but cannot decide whether a message is appropriate for all tenants.
+
+For a shared disruption with separate customer duties, open **Incident command** on the coordinating ticket. [Hand over command and track updates](incident-command.md) describes the monitored cases, independent notice approvals, worker timers and recovery checks. While coordination is active, membership changes and free-text broadcasts on that master are blocked.
 
 ## Check recent changes during an incident
 

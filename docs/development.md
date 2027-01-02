@@ -381,7 +381,15 @@ blood pkg fetch
 blood test tests/guides --engine native
 ```
 
-The [guide tests](../.agents/skills/tests/guides/checkout.blood) and [selection checks](../.agents/skills/tests/guides/selections.blood) are the current guards for local links, example test paths and documented state files; see the [verification index](verification/setup.md) for model scope. These link and path checks read Markdown in the working tree, including unstaged edits, skip symlinks, remote destinations and hidden directories except top-level `.agents` and `.github`, and do not run examples. The [pinned shared-root Bash check](toolchain.md#when-a-root-has-to-be-shared) is the only example the guide tests execute, and only on Unix. Paths are case-sensitive; raw HTML and unusual heading punctuation can render differently in a browser.
+The [guide reader](../.agents/skills/tests/guides/checkout.blood) reads working-tree Markdown, including unstaged edits. It skips symlinks, `bin`, external destinations and hidden directories except top-level `.agents` and `.github`. Raw HTML and unusual heading punctuation can render differently in a browser. See [which guide owns a fact and how to check it](verification/guides.md).
+
+- `Unlinked` means no route from the README reaches that page under `docs/`. Check file and heading spelling. A link cycle alone is not a route.
+- `MissingTestPath` names a literal [test selection](../.agents/skills/tests/guides/selections.blood) or Blood script path. Check capitalization and the starting package. The reader understands a leading `cd .agents/skills`, not arbitrary shell navigation.
+- `NativeTape` names a [generated test file](../tests/readiness/installation_comparison/generated.blood) selected directly or by directory with `--engine native`. Leave engine selection automatic for generated examples, as in the [handover checks](readiness.md#maintain-support). Forcing native can refuse a `std.Tape` test on a compiler that requires the VM. Run the state model separately with `--engine native` when native evidence is required.
+- `UnknownCommand` names a [literal CLI example](../.agents/skills/tests/guides/calls.blood) without an exact command heading. Compare `./openmsp methods --json` on the matching trusted build with the [reference](reference.md). `InvalidJson` numbers examples in reading order on that page, including JSON fences and recognized single-quoted CLI bodies. A call needs a JSON object.
+- `Missing process` names an entry in the [CLI help source](../adapters/console.blood) without a row in the [process table](runtime.md#choose-a-process). Check arguments and output streams against the executable separately.
+
+These are text checks, **not execution of the examples**. The [pinned shared-root Bash check](toolchain.md#when-a-root-has-to-be-shared) is the only example the guide tests execute, and only on Unix. The checker itself and the wider contributor suite are executable code. Record a separate result for each [authorized walkthrough](verification/guides.md#record-a-walkthrough).
 
 ## Manage the build cache
 

@@ -1,0 +1,104 @@
+namespace openmsp
+
+priv fn queue_update(data: Doc,revision: u64) -> Doc {
+    let q = data.clone()
+    let records = q.items("content")
+    records[0].number("revision",revision)
+    q.put("content",records)
+    q.set("csv",q.text("csv").replace(",waiting,",",open,").replace("08:30:00Z,1","08:31:00Z,2"))
+    q
+}
+
+priv fn queue_snapshot(mut t: Tx,data: Doc,version: u64) -> Doc fails { Fault } {
+    let report = commit_test(mut t,.ReviewIncidentQueueImport,data)?.child("review")
+    let step = queue_input(data,report,version,"stage-$version")
+    let _ = commit_test(mut t,.StageIncidentQueueImport,step)?
+    let _ = commit_test(mut t,.ConfirmIncidentQueueImport,queue_approval(data,report,version+1))?
+    commit_test(mut t,.GetIncidentQueueImport,queue_query(report))?.child("queue")
+}
+
+priv fn queue_query(report: Doc) -> Doc {
+    let out = report.only("queue_id")
+    out.set("tenant_id","acme")
+    out
+}
+
+test "full later exports keep local IDs and neighboring work, detect repeats and refuse stale or rewritten history" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = import_export()?
+        let _ = commit_test(mut t,.UpsertTeam,queue_team())?
+        let neighbor = commit_test(mut t,.CreateWorkItem,audit_incident(7))?.child("work_item")
+        let _ = commit_test(mut t,.RegisterHubSubscription,hub_input("TMF621"))?
+        let policy = parse(r#"{"name":"Desk","default_for_new_work":true,"target_rules":[{"resolution_target_secs":40}]}"#)?
+        let _ = commit_test(mut t,.UpsertSlaPolicy,policy)?
+        let original = queue_snapshot(mut t,data,0)?
+        let initial = original.items("bindings")
+        let next = queue_update(data,2)
+        let changed = queue_snapshot(mut t,next,2)?
+        let rows = changed.items("bindings")
+        assert changed.child("active").num("applied") == 1 && changed.child("active").num("repeated") == 1
+        assert rows[1].ordered() == initial[1].ordered()
+        assert rows[0].text("work_item_id") == initial[0].text("work_item_id") && rows[0].num("work_version") == 2
+        assert rows[0].strings("attachment_ids") == initial[0].strings("attachment_ids")
+        let work = t.get("work_item",rows[0].text("work_item_id"))?
+        assert work.text("lifecycle_state") == "OPEN" && work.num("priority") == 2 && !work.has("sla_timers")
+        assert rows[0].child("source").text("source_updated_at") == "2021-06-01T08:31:00Z"
+        assert rows[0].child("source").num("revision") == 2
+        let repeated = queue_snapshot(mut t,next,4)?
+        assert repeated.child("active").num("repeated") == 2 && repeated.child("active").num("applied") == 0
+        assert repeated.only("bindings").ordered() == changed.only("bindings").ordered()
+        assert t.all("work_item").len() == 3 && t.all("attachment").len() == 2 && t.all("blob").len() == 2
+        for kind in ["timeline","delivery","page"] { assert t.all(kind).is_empty() }
+        assert t.get("work_item",neighbor.require("id")?)?.ordered() == neighbor.ordered()
+        let rewritten = queue_update(data,3)
+        let content = rewritten.items("content")
+        let history = content[0].items("history")
+        history[0].set("body","Different")
+        history[0].set("sha256_digest",digest("Different"))
+        content[0].put("history",history)
+        rewritten.put("content",content)
+        let conflict = next.clone()
+        conflict.set("csv",next.text("csv").replace(",2,front",",5,front"))
+        for invalid in [data,conflict,rewritten] {
+            let trial = t.clone()
+            let review = commit_test(mut trial,.ReviewIncidentQueueImport,invalid)?.child("review")
+            assert review.flag("reconciled")
+            let _ = commit_test(mut trial,.StageIncidentQueueImport,queue_input(invalid,review,6,"later"))?
+            assert refused_command(mut trial,.ConfirmIncidentQueueImport,queue_approval(invalid,review,7),409)
+        }
+        let undo = queue_return(repeated.child("active"),6)
+        undo.set("queue_id",repeated.require("id")?)
+        let _ = commit_test(mut t,.RollbackIncidentQueueImport,undo)?
+        assert t.all("work_item").len() == 1 && t.get("work_item",neighbor.require("id")?)?.ordered() == neighbor.ordered()
+        assert t.all("blob").is_empty() && t.all("attachment").is_empty() && t.all("delivery").is_empty()
+        let _ = inspect_partition(t)?
+    }
+}
+
+test "an edit, attachment change or local note prevents both a return and another source overwrite" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = import_export()?
+        let _ = commit_test(mut t,.UpsertTeam,queue_team())?
+        let queue = queue_snapshot(mut t,data,0)?
+        let first = queue.items("bindings")[0]
+        let report = commit_test(mut t,.ReviewIncidentQueueImport,data)?.child("review")
+        for op in [Operation.UpdateWorkItem,.AppendTimelineEntry,.DeleteAttachment] {
+            let copy = t.clone()
+            let q = first.only("work_item_id")
+            if op == .UpdateWorkItem {
+                q.number("expected_version",1)
+                q.set("title","Local diagnosis")
+            } else if op == .AppendTimelineEntry {
+                q.set("visibility","MSP_INTERNAL")
+                q.set("body_md","Local handoff")
+            } else { q.set("attachment_id",first.strings("attachment_ids")[0]) }
+            let _ = commit_test(mut copy,op,q)?
+            assert refused_command(mut copy,.RollbackIncidentQueueImport,queue_return(report,2),409)
+            assert refused_command(mut copy,.StageIncidentQueueImport,queue_input(data,report,2,"overwrite"),409)
+            let readback = commit_test(mut copy,.GetIncidentQueueImport,queue_query(report))?.child("queue")
+            assert readback.text("writer") == "openmsp" && !readback.flag("unchanged_since_import")
+        }
+    }
+}

@@ -1,0 +1,113 @@
+namespace openmsp
+
+priv fn release_catalog(t: Tx,edition: PreparedEdition) -> Partition fails { Fault } {
+    let catalog = empty_partition()
+    t.data.visit("blueprint") { row =>
+        if row.text("key") == edition.manifest.key { put_row(mut catalog,"blueprint",row.text("id"),row) }
+    }
+    let id = edition_id(edition.manifest)
+    let candidate = edition_record(edition.normalized)?
+    candidate.set("id",id)
+    put_row(mut catalog,"blueprint",id,candidate)
+    catalog
+}
+
+priv fn release_orders(t: Tx,key: str) -> Vec<Doc> fails { Fault } {
+    let orders: Vec<Doc> = []
+    t.data.visit("work_item") { work =>
+        if work.text("kind") != "SERVICE_ORDER" || lifecycle(work)?.state.terminal() { return }
+        let lines = work.read<Vec<OrderLine>>("order_items")?
+        let affected = for line in lines {
+            if line.plan.catalog_key == key { break true }
+        } else { false }
+        if !affected { return }
+        let pins: Vec<Doc> = []
+        for line in lines {
+            let pin = field("item_code",line.item_code)
+            pin.set("blueprint_id",line.blueprint_id)
+            pin.put("item_state",line.item_state)
+            pin.put("plan",line.plan)
+            pin.put("relies_on_item_codes",line.relies_on_item_codes)
+            pins.push(pin)
+        }
+        let item = work.only("id display_key version lifecycle_state blueprint_id active_operation_id")
+        if work.has("active_operation_id") {
+            let operation = t.get("order_step",work.require("active_operation_id")?)?
+            item.number("operation_version",operation.read<u64>("version")?)
+            item.put("operation_phase",operation.child("step").read<StepPhase>("phase")?)
+        }
+        item.set("fate","STAY_PINNED")
+        item.put("lines",pins)
+        orders.push(item)
+    }?
+    orders
+}
+
+priv fn release_dependency(t: Tx,spec: Doc) -> Doc {
+    let result = spec.only("id kind fulfillment_workflow_name major_version minor_version")
+    if spec.has("workflow_graph") { result.number("workflow_version",spec.child("workflow_graph").num("version")) }
+    if spec.text("kind") != "CATALOG_SPEC" { return result }
+    let plan = order_plan(t,spec) catch {
+        e => { result.set("unavailable",e.message); return result }
+    }
+    result.put("provisioner",plan.provisioner)
+    result.set("connector_binding_id",plan.connector_binding_id)
+    result.number("connector_binding_version",plan.connector_binding_version)
+    result
+}
+
+priv fn release_defaults(spec: Doc,policy: Doc) -> Doc fails { Fault } {
+    if !spec.has("id") { return Doc {} }
+    let effective = overlay(spec,policy,.Selection)?
+    let result = effective.only("max_autonomy_tier cel_rules cel_guard_extensions fulfillment_workflow_name")
+    let schema = parse(effective.require("json_schema")?)?
+    if policy.has("schema_subtype_patch_json") { validate_release_schema(schema)? }
+    result.put("schema",schema)
+    result
+}
+
+priv fn company_release_impact(t: Tx,settings: Doc,current: Partition,proposed: Partition,edition: PreparedEdition) -> Option<Doc> fails { Fault } {
+    let m = edition.manifest
+    let orders = release_orders(t,m.key)?
+    let policy = indexed_override(t.data,m.key,m.major_version) ?? Doc {}
+    let owners: Vec<str> = ["",t.tenant.clone()]
+    let now = indexed_edition(current,owners,m.key,0) ?? Doc {}
+    let next = indexed_edition(proposed,owners,m.key,0) ?? Doc {}
+    let before = indexed_override(t.data,m.key,now.num("major_version")) ?? Doc {}
+    let after = indexed_override(t.data,m.key,next.num("major_version")) ?? Doc {}
+    if orders.is_empty() && !policy.has("id") && !before.has("id") && !after.has("id") { return .None }
+    if settings.text("status") != "ACTIVE" { fail denied() }
+    if settings.child("autonomy_governance").flag("require_jit_for_msp") {
+        check_elevation(t.data,settings,t.who.actor,t.now,t.who.role)?
+    }
+    let candidate = proposed.get("blueprint",edition_id(m))?
+    let report = field("tenant_id",t.tenant)
+    report.put("orders",orders)
+    report.put("override",policy)
+    report.put("current",release_dependency(t,now))
+    report.put("current_override",before)
+    report.put("candidate",release_dependency(t,candidate))
+    report.put("future",release_dependency(t,next))
+    report.put("future_override",after)
+    let target = if m.status == .Deprecated { next } else { candidate }
+    let selected = if m.status == .Deprecated { after } else { policy }
+    let defaults = release_defaults(target,selected) catch {
+        e => {
+            report.set("incompatibility",e.message)
+            return .Some(report)
+        }
+    }
+    let changes: Vec<ManifestDifference> = []
+    let original = release_defaults(now,before) ?? Doc {}
+    compare_manifest(mut changes,"",original,defaults)?
+    report.put("effective_changes",changes)
+    .Some(report)
+}
+
+priv fn compatible_release(t: Tx,edition: PreparedEdition) -> bool {
+    if edition.manifest.status == .Draft { return true }
+    for report in t.release_companies {
+        if report.has("incompatibility") { return false }
+    }
+    true
+}

@@ -1,0 +1,174 @@
+namespace openmsp
+
+priv fn work_index_change(id: str,key: str,value: str) -> Doc {
+    let q = field("work_item_id",id)
+    q.set(key,value)
+    q.number("expected_version",1)
+    q.set("idempotency_key","index-edit-$id")
+    q
+}
+
+priv fn work_index_matches(s: Server,reader: Principal,sealed: str,indexed: bool,term: str,total: u64)
+    -> bool needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let q = field("search_query",term)
+    let p = field("page_size",1u64)
+    let count = 0u64
+    loop {
+        q.put("page",p)
+        let direct = run_command(s.path,s.secret,reader,.ListWorkItems,q)?
+        let actual = search_work_index(s.path,s.secret,reader,q,sealed)?
+        if actual.indexed != indexed || direct.ordered() != actual.result.ordered() ||
+            direct.child("page").read<u64>("total_count")? != total { return false }
+        for row in actual.result.items("work_items") {
+            let detail = run_command(s.path,s.secret,reader,.GetWorkItem,field("id_or_display_key",row.require("id")?))?
+            if row.text("tenant_id") != reader.tenant || row.ordered() != detail.child("work_item").ordered() { return false }
+            count += 1
+        }
+        let next = direct.child("page").text("next_page_token")
+        if next.is_empty() { break }
+        if count >= total || next != "$count" || next == p.text("page_token") { return false }
+        p.set("page_token",next)
+    }
+    count == total
+}
+
+test "rebuild from v25 during a rename and withdrawal; reconcile the lost reply and compare each authorized page" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("index-replacement")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("work.db")?)?
+        let reader = Principal { actor:"client",role:.Requester,tenant:"acme" }
+        let west = Principal { actor:"client",role:.Requester,tenant:"west" }
+        let owner = Principal { actor:"owner",role:.Owner,tenant:"*" }
+        let _ = run_command(s.path,s.secret,owner,.CreateTenant,parse(r#"{"slug":"west","display_name":"West"}"#)?)?
+        for title in ["Copper south","Copper north"] {
+            let q = field("kind","TROUBLE_TICKET")
+            q.set("title",title)
+            let _ = run_command(s.path,s.secret,reader,.CreateWorkItem,q)?
+        }
+        let _ = run_command(s.path,s.secret,west,.CreateWorkItem,parse(r#"{"title":"Copper west","kind":"TROUBLE_TICKET"}"#)?)?
+        let west_before = stored_text(s.path,"west")?
+        let initial = inspect_store(s.path,s.secret,"")?
+        let first = rebuild_work_index(s.path,s.secret,reader,"acme")?
+        assert work_index_matches(s,reader,first,true,"cOPPER",2)?
+        assert work_index_matches(s,west,first,false,"west",1)?
+        assert inspect_store(s.path,s.secret,"")? == initial
+
+        let snapshot = work_search_snapshot(s.path,s.secret,reader,Doc {},.None)?
+        defer std.text.zeroize(mut snapshot.secret)
+        let edit = work_index_change("INC-1","title","Fiber south")
+        let _ = test_owner(s,.UpdateWorkItem,edit)?
+        let saved = inspect_store(s.path,s.secret,"")?
+        assert saved.receipts == initial.receipts+1 && saved.journal_entries == initial.journal_entries+1
+        let replay = test_owner(s,.UpdateWorkItem,edit)?.child("work_item")
+        assert replay.text("title") == "Fiber south" && replay.num("version") == 2
+        assert (try test_owner(s,.UpdateWorkItem,work_index_change("INC-1","title","conflict"))) is .Err(e) && e.status == 409
+        assert inspect_store(s.path,s.secret,"")? == saved
+        assert work_index_matches(s,reader,"",false,"Copper",1)?
+        assert work_index_matches(s,reader,first,false,"Fiber",1)?
+        let _ = test_owner(s,.UpdateWorkItem,work_index_change("INC-2","visibility","MSP_INTERNAL"))?
+        let before = inspect_store(s.path,s.secret,"")?
+        assert before.receipts == saved.receipts+1 && before.journal_entries == saved.journal_entries+1
+        let staged = seal_work_index(snapshot,std.sys.Random.bytes(44)?)?
+        let current = rebuild_work_index(s.path,s.secret,reader,"acme")?
+        for (image,indexed) in [("",false),(staged,false),(current.clone(),true)] {
+            assert work_index_matches(s,reader,image,indexed,"Copper",0)?
+            assert work_index_matches(s,reader,image,indexed,"Fiber",1)?
+            assert work_index_matches(s,reader,image,indexed,"INC-",1)?
+        }
+        assert work_index_matches(s,west,current,false,"Copper",1)?
+        assert work_index_matches(s,reader,current,true,"west",0)?
+        let q = field("search_query","Copper")
+        q.set("tenant_id","west")
+        assert (try search_work_index(s.path,s.secret,reader,q,current)) is .Err(e) && e.status == 403
+        assert (try rebuild_work_index(s.path,s.secret,reader,"west")) is .Err(e) && e.status == 403
+        q.set("tenant_id","acme")
+        q.put("consistency",field("min_jetstream_seq",std.u64.MAX))
+        assert (try search_work_index(s.path,s.secret,reader,q,current)) is .Err(e) && e.status == 409
+        q.remove("consistency")
+        assert (try search_work_index(dir.join("missing.db")?,s.secret,reader,q,current)) is .Err(e) && e.code == "store_missing"
+        assert test_owner(s,.ListWorkItems,Doc {})?.child("page").num("total_count") == 2
+        assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+        assert inspect_store(s.path,s.secret,"")? == before && stored_text(s.path,"west")? == west_before
+    }
+}
+
+test "a directory-only company review revokes reads and rebuilds with an otherwise current work index" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("index-grant")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("work.db")?)?
+        let admin = Principal { actor:"coordinator",tenant:"acme",role:.Admin }
+        let _ = test_owner(s,.CreateWorkItem,audit_incident(1))?
+        let _ = run_command(s.path,s.secret,admin,.ConfigureCompanySignIn,identity_policy())?
+        let now = wall_seconds()
+        let session = company_identity(sign_in_directory(s.path,s.secret)?,"acme",identity_facts(now),now)?
+        let q = field("search_query","incident")
+        let sealed = rebuild_work_index(s.path,s.secret,session.who,"acme",.Some(session.clone()))?
+        let visible = search_work_index(s.path,s.secret,session.who,q,sealed,.Some(session.clone()))?
+        assert visible.indexed && visible.result.items("work_items").len() == 1
+        let work = stored_text(s.path,"acme")?
+        let _ = run_command(s.path,s.secret,admin,.ReviewCompanyAccess,identity_review(1,"REVOKE"))?
+        let revoked = inspect_store(s.path,s.secret,"")?
+        for image in [sealed,""] {
+            let read = try search_work_index(s.path,s.secret,session.who,q,image,.Some(session.clone()))
+            assert read is .Err(e) && e.status == 403
+        }
+        let build = try rebuild_work_index(s.path,s.secret,session.who,"acme",.Some(session.clone()))
+        assert build is .Err(e) && e.status == 403
+        let direct = try run_command(s.path,s.secret,session.who,.ListWorkItems,q,StoreBudget {},.None,.Some(session.clone()))
+        assert direct is .Err(e) && e.status == 403
+        assert inspect_store(s.path,s.secret,"")? == revoked && stored_text(s.path,"acme")? == work
+    }
+}
+
+test "work index limits refuse a partial generation without spending command state" {
+    for bytes in [true,false] {
+        let t = trial_tx()
+        if bytes {
+            let q = field("kind","TROUBLE_TICKET")
+            q.set("title",std.text.repeat("a",WORK_INDEX_TEXT-7))
+            let w = commit_test(mut t,.CreateWorkItem,q)?.child("work_item")
+            assert work_search_text(w).len() == WORK_INDEX_TEXT
+        } else {
+            for i in 0..WORK_INDEX_ROWS { let _ = commit_test(mut t,.CreateWorkItem,audit_incident(i))? }
+        }
+        t.op = .ListWorkItems
+        let prior = seal_work_index(t,[3u8;44])?
+        let full = work_index_trial(mut t,field("search_query","inc-"),prior)?
+        assert full.indexed && full.result.items("work_items").len() == (if bytes { 1u64 } else { WORK_INDEX_ROWS })
+        if bytes {
+            let _ = commit_test(mut t,.UpdateWorkItem,work_index_change("INC-1","title",std.text.repeat("a",WORK_INDEX_TEXT-6)))?
+        } else { let _ = commit_test(mut t,.CreateWorkItem,audit_incident(WORK_INDEX_ROWS))? }
+        t.op = .ListWorkItems
+        let before = std.json.encode(t.data)
+        assert (try seal_work_index(t,[4u8;44])) is .Err(e) && e.status == 409
+        let read = work_index_trial(mut t,field("search_query","inc-"),prior)?
+        assert !read.indexed && read.result.items("work_items").len() == (if bytes { 1u64 } else { WORK_INDEX_ROWS+1 })
+        assert before == std.json.encode(t.data)
+    }
+}
+
+test "equal work sequences on divergent histories and an altered index cannot suppress matches" {
+    let t = trial_tx()
+    let _ = commit_test(mut t,.CreateWorkItem,audit_incident(1))?
+    let branch = t.clone()
+    let _ = commit_test(mut branch,.UpdateWorkItem,work_index_change("INC-1","title","Rerouted"))?
+    branch.op = .ListWorkItems
+    let sibling = seal_work_index(branch,[5u8;44])?
+    let _ = commit_test(mut t,.UpdateWorkItem,work_index_change("INC-1","title","Fiber"))?
+    t.op = .ListWorkItems
+    assert branch.seq() == t.seq() && branch.head() != t.head()
+    let current = seal_work_index(t,[6u8;44])?
+    let box = std.json.decode<Envelope>(current)?
+    box.nonce = std.enc.hex_str([0u8;12])
+    let before = std.json.encode(t.data)
+    let q = field("search_query","fiber")
+    for wrong in [sibling,std.json.encode(box),std.text.repeat("x",WORK_INDEX_BYTES+1)] {
+        let fallback = work_index_trial(mut t,q,wrong)?
+        assert !fallback.indexed && fallback.result.items("work_items").len() == 1
+    }
+    q.set("queue","open")
+    assert (try work_index_trial(mut t,q,current)) is .Err(e) && e.status == 400
+    assert std.json.encode(t.data) == before
+}
