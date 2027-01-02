@@ -98,6 +98,38 @@ refuse 409 ./openmsp verify-store --expect "$wrong"
 jq -e '.code == "aborted" and .message == "Store does not match the expected snapshot. Preserve every copy and the trusted checkpoint. Check the backup selection and reconcile later writes before resuming."' "$lab/err" >/dev/null
 app verify-store --expect "$checkpoint" | jq -e --arg id "$checkpoint" '.snapshot_id == $id' >/dev/null
 unchanged
+mkdir "$lab/incompatible"
+python3 -I -B - "$lab/incompatible/openmsp.db" <<'PY'
+import sqlite3
+import sys
+
+connection = sqlite3.connect(sys.argv[1])
+try:
+    connection.execute("CREATE TABLE tenants (id TEXT PRIMARY KEY, state TEXT NOT NULL)")
+    connection.execute("INSERT INTO tenants VALUES ('_provider', '{}')")
+    connection.commit()
+finally:
+    connection.close()
+PY
+incompatible="$lab/incompatible/openmsp.db"
+[[ -f $incompatible && ! -L $incompatible && $(stat -c %a:%h -- "$incompatible") == 600:1 ]]
+cp "$incompatible" "$lab/incompatible.original"
+unchanged_incompatible() {
+    cmp "$lab/incompatible.original" "$incompatible"
+    [[ $(ls -A "$lab/incompatible") == openmsp.db ]]
+}
+for command in status verify-store; do
+    result=0
+    OPENMSP_DB=$incompatible OPENMSP_SECRET=$key timeout 30s ./openmsp "$command" > "$lab/out" 2> "$lab/err" || result=$?
+    [[ $result == 1 && ! -s $lab/out ]]
+    jq -e '.status == 409 and .code == "aborted" and .message == "unsupported store format. Preserve the file and protect its original key separately. Check a copy with the matching build. Do not run init-store."' "$lab/err" >/dev/null
+    unchanged_incompatible
+done
+result=0
+OPENMSP_DB=$incompatible OPENMSP_SECRET=$key timeout 30s ./openmsp init-store > "$lab/out" 2> "$lab/err" || result=$?
+[[ $result == 1 && ! -s $lab/out ]]
+jq -e '.status == 409 and .code == "aborted" and .message == "store already exists, check status with the original key"' "$lab/err" >/dev/null
+unchanged_incompatible
 for damage in missing malformed oversized reordered notice guide metadata substituted symlink hardlink large detached extra; do
     cp -R "$release" "$lab/$damage"
     cd "$lab/$damage"
