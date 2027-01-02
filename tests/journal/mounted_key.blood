@@ -1,0 +1,107 @@
+namespace openmsp
+
+priv fn write_key_fixture(path: str,value: str,mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,mode)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd,value)?
+}
+
+test "configured key sources switch without rewriting the store and fail closed on missing custody" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("OPENMSP_SECRET",STORE_TEST_KEY)
+            std.sys.Env.Test.unset("OPENMSP_SECRET_FILE")
+            assert configured_store_secret()? == STORE_TEST_KEY
+            std.sys.Env.Test.set("OPENMSP_SECRET_FILE","")
+            assert (try configured_store_secret()) is .Err(e) && e.status == 400 && e.message.contains("exactly one")
+        }
+    }
+    if std.os.target() is .Linux {
+        provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.new_in("/tmp","mounted-key")?
+            defer dir.close_quiet()
+            let server = transport_fixture(dir.join("company.db")?)?
+            let before = std.sys.Fs.read(server.path)?
+            let source = dir.join("root")?
+            let other = dir.join("new")?
+            write_key_fixture(source,"${server.secret}\n",0o400)?
+            write_key_fixture(other,server.secret,0o600)?
+            provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("OPENMSP_DB",server.path)
+                std.sys.Env.Test.set("OPENMSP_SECRET",server.secret)
+                assert cli(["status"])? == 0
+                let expected = std.sys.Stdio.Capture.stdout_text()?
+                assert expected.contains("\"ready\":true") && !expected.contains(server.secret)
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Env.Test.set("OPENMSP_SECRET_FILE",source)
+                for direct in [server.secret.clone(),""] {
+                    std.sys.Env.Test.set("OPENMSP_SECRET",direct)
+                    assert (try cli(["status"])) is .Err(e) && e.status == 400 && e.message.contains("exactly one")
+                }
+                std.sys.Env.Test.unset("OPENMSP_SECRET")
+                assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+                for path in [source.clone(),other.clone()] {
+                    std.sys.Env.Test.set("OPENMSP_SECRET_FILE",path)
+                    assert cli(["status"])? == 0
+                    assert std.sys.Stdio.Capture.stdout_text()? == expected
+                    std.sys.Stdio.Capture.clear_stdout()
+                }
+                std.sys.Fs.remove(other)?
+                assert (try cli(["status"])) is .Err(e) && e.status == 409
+                write_key_fixture(other,std.text.repeat("b3",32),0o600)?
+                assert (try cli(["status"])).is_err()
+                assert std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+                std.sys.Env.Test.unset("OPENMSP_SECRET_FILE")
+                std.sys.Env.Test.set("OPENMSP_SECRET",server.secret)
+                assert cli(["status"])? == 0 && std.sys.Stdio.Capture.stdout_text()? == expected
+                assert std.sys.Fs.read(server.path)? == before
+            }
+        }
+    }
+}
+
+test "an unusable key mount fails before reading stdin and reports no path or material" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+            std.sys.Env.Test.unset("OPENMSP_SECRET")
+            std.sys.Env.Test.set("OPENMSP_SECRET_FILE","relative-private-key")
+            std.sys.Stdio.Capture.feed([255u8])
+            let result = try cli(["call","CreateWorkItem","-"])
+            assert result is .Err(e) && e.status == 409 && e.message.contains("OPENMSP_SECRET_FILE") &&
+                !e.message.contains("relative-private-key")
+            assert std.sys.Stdio.Capture.stdin_left() == 1
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+    if std.os.target() is .Linux {
+        provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.new_in("/tmp","key-refusal")?
+            defer dir.close_quiet()
+            let original = dir.join("original")?
+            let alias = dir.join("alias")?
+            write_key_fixture(original,STORE_TEST_KEY,0o600)?
+            std.sys.Fs.symlink(original,alias)?
+            let refused: Vec<str> = ["","root","/tmp/../tmp/unconfigured",dir.path().clone(),alias,
+                dir.join("missing")?,dir.join("alias-dir/original")?]
+            std.sys.Fs.symlink(dir.path(),dir.join("alias-dir")?)?
+            for value in ["",STORE_TEST_KEY[0..63].clone(),std.text.repeat("A",64),"${STORE_TEST_KEY} ",
+                "${STORE_TEST_KEY}\r\n","${STORE_TEST_KEY}\n\n",std.text.repeat("a",9000)] {
+                let path = dir.join("malformed-${refused.len()}")?
+                write_key_fixture(path,value,0o600)?
+                refused.push(move path)
+            }
+            provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+                std.sys.Env.Test.unset("OPENMSP_SECRET")
+                std.sys.Stdio.Capture.feed([255u8])
+                for path in refused {
+                    std.sys.Env.Test.set("OPENMSP_SECRET_FILE",path)
+                    let result = try cli(["call","CreateWorkItem","-"])
+                    assert result is .Err(e) && e.status == 409 && e.message.contains("OPENMSP_SECRET_FILE") &&
+                        !e.message.contains(dir.path()) && !e.message.contains(STORE_TEST_KEY)
+                    assert std.sys.Stdio.Capture.stdin_left() == 1
+                }
+                assert std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+            }
+        }
+    }
+}

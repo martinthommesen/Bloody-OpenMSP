@@ -3,12 +3,14 @@
 OpenMSP is a service management workspace for providers and enterprise teams. Request help, triage incidents, route approvals and verify changes from the same local Blood application. The [greenfield decision](docs/adr/0002-greenfield.md) describes its direction as a modern alternative to ServiceNow. This project is experimental. Use synthetic data.
 
 - **See what changed.** Read the [changelog](CHANGELOG.md) for features, fixes, security changes and breaking changes since the first commit. [Identify your build and rehearse a patch](docs/release-continuity.md).
+- **Assess the platform.** Read the [repository-side assessment](docs/assessment.md) of delivered main-branch outcomes, bounded evidence, open issues and remaining human and external checks.
 - **Explore the product.** Start with the [company overview](docs/overview.md), [service scenarios](docs/service-platform.md) and [glossary](GLOSSARY.md). [Review an accepted service](docs/service-decisions.md) with a customer, compare a change or renewal, rehearse an exit and check an outcome fee.
 - **Track MSP qualification.** Follow the [managed service provider map](docs/msp-qualification.md) for the carrier-outage trial, six decisions and 34 delivery tickets, separating merged evidence, simulations and pending human steps.
 - **Run a workspace.** [Choose a process](docs/runtime.md), [identify what to back up or reconnect](docs/dependencies.md) and [monitor a company](docs/operations-metrics.md). See [which duties stay with the MSP](docs/adr/0007-support-boundary.md) when evaluating advisory support.
 - **Evaluate an MSP partner.** Compare [partner certification options](docs/partner-certification.md) for onboarding, shared outages, failed upgrades and escalation. No partner program or credential exists yet; owner decisions require human authorization.
 - **Plan a private server.** [Compare measured queue latency, upgrade and recovery times with a dated monthly budget](docs/deployment/single-server-reference.md), check the tested host, topology and synthetic workload, and record two independent operator repetitions.
 - **Make a change.** [Propose work without repository access](CONTRIBUTING.md#propose-a-change-without-repository-access) and [rehearse the synthetic exercise](docs/verification/contributor-route.md#controlled-synthetic-exercise), [follow a transaction](docs/architecture.md) or [start a contributor branch](CONTRIBUTING.md#start-a-change).
+- **Review a release change.** [Classify a consequential change](docs/release-review.md), record checks, independent approval and operator acceptance, and [rehearse the rule on a disposable change](docs/verification/review-rehearsal.md).
 
 ## Build
 
@@ -43,13 +45,14 @@ On Linux, [keep a private workspace across restarts](docs/private-install.md) or
 
 In Bash, start in the checkout root with a fresh shell. On Windows, follow the [same exercise in PowerShell](docs/development.md#try-a-private-store-in-powershell). Both examples create a disposable encrypted database for Acme and submit the same ticket twice. For a guide that needs an empty tenant, stop after `CreateTenant`.
 
-**Existing installation?** Use the [matching build](docs/store-formats.md#check-an-existing-installation) with the original absolute `OPENMSP_DB` filename and `OPENMSP_SECRET`. If the file is missing, check the mount and path before resuming traffic. Never initialize a replacement to clear a failed check.
+**Existing installation?** Use the [matching build](docs/store-formats.md#check-an-existing-installation) with the original absolute `OPENMSP_DB` filename and the original [store key](docs/runtime.md#select-the-store-key). If the file is missing, check the mount and path before resuming traffic. Never initialize a replacement to clear a failed check.
 
 This build uses **v25** with [indexed execution traces](docs/architecture.md#execution-trace-records). There is no migration from v24 or from earlier v25 layouts. Keep the original database and matching executable together and protect the key separately. To try this build, use a new path and key as shown below.
 
 ```sh
 set -e
 umask 077
+unset OPENMSP_SECRET_FILE
 store=$(mktemp -d)
 [[ $store == /* ]] || store="$PWD/$store"
 OPENMSP_SECRET=$(./openmsp generate-key)

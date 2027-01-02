@@ -104,6 +104,7 @@ for name in database ada river; do
   [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h "$file") == 600:1 ]]
   [[ $(<"$file") =~ ^[0-9a-f]{64}$ ]]
 done
+unset OPENMSP_SECRET_FILE
 export OPENMSP_DB="$RESTORED_DB"
 owner() { OPENMSP_SECRET=$(<"$keys/database") ./openmsp "$@"; }
 owner verify-store --expect "${checkpoint:?use the original snapshot ID}"

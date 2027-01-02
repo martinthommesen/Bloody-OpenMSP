@@ -1,0 +1,79 @@
+namespace openmsp
+
+priv service VisitExpiry {
+    fn sweep();
+}
+
+priv struct VisitDraft {
+    priv topic: str
+    priv key: str
+    priv until: u64
+    priv sealed: Envelope
+}
+
+priv fn visit_device(s: Server) -> bool {
+    let port = s.workspace.device_port
+    let expected = if port == 80 { "http://127.0.0.1" } else { "http://127.0.0.1:$port" }
+    port != 0 && !s.workspace.demo && s.workspace.origin == expected && digest_text(s.secret)
+}
+
+priv fn expire_visits(mut book: SessionBook,now: u64) {
+    let expired: Vec<str> = []
+    for id in book.visits.keys_view() {
+        let draft = book.visits.get_view(id) ?? continue
+        if now >= draft.until || !book.entries.contains(id) { expired.push(id.clone()) }
+    }
+    for id in expired { let _ = book.visits.remove(id) }
+}
+
+priv fn draft_expired() -> Fault {
+    conflict("No pending copy. Check the server before recording again. Sign in and ask dispatch to confirm the shift if it ended.")
+}
+
+priv fn draft_topic(c: ViewContext,id: str) -> str {
+    digest(encode_parts([c.csrf.clone(),std.json.encode(c.person),c.tenant.clone(),id.clone()]))
+}
+
+priv fn draft_purpose(topic: str,key: str,until: u64) -> Purpose {
+    .Record(RecordBinding {
+        schema:"device/field-visit/v1",collection:"pending",key:encode_parts([topic.clone(),key.clone()]),revision:until
+    })
+}
+
+priv fn seal_visit(s: Server,c: ViewContext,until: u64,random: [u8]) -> (VisitDraft,str) needs { ReviewSeals } fails { Fault } {
+    if !visit_device(s) || c.person.role != .ProviderOperator { fail denied() }
+    let q = reviewed_form(c,.FieldVisit,"capture_visit","identifier summary filename content_type data",false)?
+    let deadline = std.num.min(until,q.read<u64>("capture_until")?)
+    if c.now >= deadline || deadline-c.now > 900 { fail draft_expired() }
+    let expected = q.require("label")?
+    q.remove("label")
+    q.merge(c.query,"identifier summary filename content_type data")
+    let kind = visit_contents(q,expected)?
+    let photo = verify_attachment(kind,Doc {},q.read<str>("data")?)?
+    if photo.num("byte_size") > 786432 { fail invalid("Choose a photo of at most 768 KiB.") }
+    let id = q.require("work_item_id")?
+    let topic = draft_topic(c,id)
+    let key = form_action_key(c,"sync_visit",c.query.require("action_key")?)
+    let sealed = encrypt(s.secret,c.tenant,draft_purpose(topic,key,deadline),q,random)?
+    (VisitDraft { topic,key,until:deadline,sealed },id)
+}
+
+priv fn store_visit(mut book: SessionBook,session: str,now: u64,draft: VisitDraft) fails { Fault } {
+    expire_visits(mut book,now)
+    let row = book.entries.get_view(session) ?? fail denied()
+    if now >= draft.until || draft.until > row.until { fail draft_expired() }
+    if book.visits.contains(session) { fail conflict("Another visit is pending. Sync or discard it first.") }
+    if book.visits.len() >= 8 { fail conflict("Protected storage is full. Nothing saved. Finish a pending visit or wait for a slot.") }
+    book.visits.insert(session.clone(),draft.clone())
+}
+
+priv fn open_visit(s: Server,c: ViewContext,draft: VisitDraft,now: u64) -> Doc fails { Fault } {
+    if !visit_device(s) || c.person.role != .ProviderOperator { fail denied() }
+    let id = c.query.require("id")?
+    if now >= draft.until || draft.key != c.query.require("action_key")? || draft.topic != draft_topic(c,id) {
+        fail draft_expired()
+    }
+    let q = decrypt<Doc>(s.secret,c.tenant,draft_purpose(draft.topic,draft.key,draft.until),draft.sealed)?
+    if q.require("work_item_id")? != id { fail denied() }
+    q
+}
