@@ -70,6 +70,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Projected time zones](verification/record-zones.md) | Require the same calendar and roster time zones for fresh commands and retries. |
 | [Sealed field capacity](verification/record-capacity.md) | Reserve space for alarm acknowledgements, nested payloads and delivery leases. |
 | [Stored tenant workload](verification/stored-load.md) | Compare a fixed command schedule across companies, check restored receipts and separate late outcomes from extra attempts. |
+| [Stored scale preparation](verification/stored-scale.md) | Check bounded fixtures through Stress, modeled working-space components, mixed-domain tenant isolation and reconciled stored-load accounting without claiming dedicated-capacity runs. |
 | [Selection reconciliation](verification/record-members.md) | Detect omitted, surplus or misplaced members of an alarm page or active delivery list. |
 | [Delivery leases](verification/record-deliveries.md) | Check the active queue, stale destinations, lease replacement and exact completion retries. |
 | [Lease recovery](verification/record-lease-recovery.md) | Check the first committed grant after restart, then test acknowledgement replay and lease replacement at expiry. |
@@ -106,6 +107,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Service maps and shared infrastructure](verification/topology.md) | Check service membership, dependency forecasts, shared evidence and reliability. |
 | [Service impact](verification/service-impact.md) | Check intake limits, projected evidence, the affected services and their required signers through approval and dispatch. |
 | [Parallel monitoring and connections](verification/parallel.md) | Compare independent observations and test topology under different evidence policies. |
+| [Outside contributor route](verification/contributor-route.md) | Check the collaborators-only proposal route, private reporting, maintainer sponsorship and the controlled synthetic exercise record. |
 
 The [revision model](../tests/state/revisions.blood) and [database tests](../tests/database.blood) cover command-boundary replay and persistent SQLite commits; their sources define the exact cases and exclusions.
 
