@@ -1,6 +1,6 @@
 # Install, upgrade and roll back one private server
 
-Use one unprivileged account on an isolated Linux host and synthetic data. River will submit `INC-1` to Acme. Ada will edit it. A successful return means **River can read the same ID and revision** through a restarted service, not just that a process answers. This exercise uses the local v25 store and `serve` on `127.0.0.1:3000`. No demo, gateway, remote access, workers or production data.
+Use one unprivileged account on an isolated Linux host and synthetic data. River will submit `INC-1` to Acme. Ada will edit it. A successful return means **River can read the same ID and revision** through a restarted service. This exercise uses the local v25 store and `serve` on `127.0.0.1:3000`. The [optional process exercise](#optional-process-exercise) also uses port 3001 and local order workers. Keep demo, gateway, remote access and production data out of both exercises.
 
 **Have an existing installation?** Skip creation entirely. Preserve all its files, the matching executable and its separately protected key. Follow [store selection](../store-formats.md) and [recovery](../store-recovery.md). Never point the rehearsal at a live volume or initialize a missing or unreadable store.
 
@@ -26,13 +26,41 @@ python3 -I -B evidence/private-install/rehearse.py "$lab" --attended \
   --new "$NEW" "$NEW_REV" "$NEW_SHA" "$NEW_PIN"
 ```
 
-At each stop review the evidence, then type `go` only if safe. Any other response stops and leaves the lab. Omit `--attended` for an unattended disposable run. The script uses the installed CLI, not a second installer.
+At each stop review the evidence, then type `go` only if safe. Any other response stops and leaves the lab. After each `go` the driver verifies both staged releases again. Before creating keys or a database it also confirms that the same private lab directory is still empty and has enough space. Keep both stages and the lab under your control throughout. Omit `--attended` for an unattended disposable run.
 
 1. **Install.** Confirm an empty, private parent on the right volume, key storage and listener scope. The script requires the exact `verify-release --expect` receipt for both stages, checks free space and tests the loopback bind. It creates separate owner-only database, Ada and River keys in memory, checks all three and initializes `live/openmsp.db` once. The `key-directory` file records only a path. The original process creates Acme through the local owner command. River submits `Lost access` and Ada changes it to `Lost access at reception` over authenticated loopback RPC. The script stops and starts `serve`, checks the bound socket and `/readyz`, and reads the incident as River again.
 2. **Upgrade.** Record the printed UUID, `INC-1` and revision 2 **before backup**. Confirm no other clients, jobs or outstanding work. The script reads once more, stops the original server, requires a standalone closed file and records `verify-store`'s `snapshot_id` in `checkpoint`. It copies to `backup`, verifies that copy with the original build and key against the pre-copy ID and copies it to `upgraded`. The candidate must pass `status`, `verify-store --expect` and River's matching read, on its own path. This is a compatible replacement, not a conversion.
 3. **Roll back.** Confirm the original selection and no intervening writes. The script reads on the candidate, stops it and compares the closed files. It rechecks the backup and restores it into a fresh `restored` directory, never over `live`. It verifies the original checkpoint, path and readiness, then starts the original build with the original keys on the restored copy. A matching read ends recovery. It stops the service, checks that all four database files are identical and runs two refusal checks. Exit 0 and a final report are required.
 
+The driver saves and syncs the private `checkpoint` file before its first copy. Keep it with the lab for [recovery](../store-recovery.md). The deliberately wrong ID must fail specifically because the store does not match the expected snapshot. A busy or unreadable database can also return 409. Stop on those errors. Require a subsequent successful check against the recorded ID and unchanged files.
+
 Record `seconds.install` against the proposed 900 s and `seconds.upgrade` against 1,800 s. Record both `*_downtime` intervals, `original_to_return`, `recovery` and `total` separately. The three prompt intervals include decision and waiting time, **not** total staff effort. Time active preparation, checks, input and follow-up on a separate operator clock. See the [measurement boundaries and observed run](../verification/private-install.md).
+
+### Optional process exercise
+
+For a new isolated run, reserve loopback ports 3000 and 3001, allow 128 MiB
+free and add `--processes` to the command in step 2. Use a private network
+namespace or an isolated test host. Only the driver should have access to this
+lab. The driver first completes the timed rehearsal. It then runs the candidate
+on three separate copies of the verified backup. It signals only children it
+started. No commands target an existing service.
+
+| Copy | Interruption | Evidence required |
+| --- | --- | --- |
+| `pair` | After the primary accepts Ada’s edit, the driver kills that process and retries the same request on the second listener. | The entire saved result matches, including the consistency position and audit seal. River reads revision 3, and the receipt count increases by one. A fresh `after-edit` restore returns that same result without another change. |
+| `dependency` | While the only listener is idle, the driver moves this copy’s directory aside, checks health, then restores the directory. | Readiness goes from 200 to 503 and back to 200. The liveness probe returns 200 once during the outage. `status` reports `store_missing`, no replacement appears, and the original checkpoint still verifies. |
+| `workers` | One worker completes one of three local inventory orders, then the driver kills it. Two new worker processes each have a one-order budget. | Each worker reports one change and no supplier handoff. Each order reaches revision 2 with a single published journal step, a matching local receipt and a different worker. A restarted worker changes nothing. |
+
+Require exit 0, the final `process_exercise` report and unchanged `live`,
+`backup`, `upgraded` and `restored` copies. On failure stop, preserve the
+whole lab including any `offline` directory and compare the original backup
+with its checkpoint. Never promote one of the three test copies, recreate the
+missing path or rerun an order to clear an error.
+
+These checks cover a local service after a **confirmed** response and a
+worker **between** cycles. They cannot establish delivery to an external
+destination, recovery from an in-flight claim, database failover or Kubernetes
+availability. Use local storage only. Never share v25 over a network filesystem.
 
 ## 3. Reopen the recovered workspace
 
