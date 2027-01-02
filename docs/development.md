@@ -364,6 +364,8 @@ The [classifier](../.agents/skills/ci.blood) and [selection script](../.github/s
 - `guides` runs Linux contributor checks, including installer pin and link checks, for eligible Markdown. Deletions, unknown files and deployment inputs used by release or application checks require `full`.
 - `verified` reuses a fresh (at most 24 hours old) full same-repository PR success for the exact tree and base, with intact guard code and final confirmation. Absent, failed, pending or stale former evidence gives no reuse; a failed confirmation forces `full`.
 
+The [review evidence helper](../.github/scripts/review-evidence.sh) and its [synthetic fixtures](../.github/scripts/test-review-evidence.sh) run in `full`; they validate recorded review evidence only, not human approval or branch rules.
+
 Reruns, explicit force, first rollout and changed selection inputs also force `full`; force explicitly by rerunning **all jobs** or setting the Actions repository variable `BLOOD_CI_FULL=true`.
 
 ## Verify a guide

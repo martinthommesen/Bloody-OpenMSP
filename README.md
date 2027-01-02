@@ -9,6 +9,7 @@ OpenMSP is a service management workspace for providers and enterprise teams. Re
 - **Evaluate an MSP partner.** Compare [partner certification options](docs/partner-certification.md) for onboarding, shared outages, failed upgrades and escalation. No partner program or credential exists yet; owner decisions require human authorization.
 - **Plan a private server.** [Compare measured queue latency, upgrade and recovery times with a dated monthly budget](docs/deployment/single-server-reference.md), check the tested host, topology and synthetic workload, and record two independent operator repetitions.
 - **Make a change.** [Propose work without repository access](CONTRIBUTING.md#propose-a-change-without-repository-access) and [rehearse the synthetic exercise](docs/verification/contributor-route.md#controlled-synthetic-exercise), [follow a transaction](docs/architecture.md) or [start a contributor branch](CONTRIBUTING.md#start-a-change).
+- **Review a release change.** [Classify a consequential change](docs/release-review.md), record checks, independent approval and operator acceptance, and [rehearse the rule on a disposable change](docs/verification/review-rehearsal.md).
 
 ## Build
 

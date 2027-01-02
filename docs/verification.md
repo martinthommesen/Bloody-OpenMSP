@@ -97,6 +97,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Carrier outage](verification/decision-carrier.md) | Check protected, interrupted, missing and shared-source reports against [independent answers](verification/decision-carrier-answers.md). Compare credit and supplier proposals after reopen. |
 | [Paired queue exercise](verification/queue-trial.md) | Compare equivalent tasks with an incumbent desk, account for staff effort, record unfilled roles and stop on lost work, disclosure or missing records. |
 | [Interoperability trial](interoperability.md) | Compare the four proposed connections and check the reproducible compatibility record keeps end-to-end support open until real installations pass. |
+| [Release review rehearsal](verification/review-rehearsal.md) | Check recorded merge decisions for checks alone, independent approval, a change after approval and separate operator acceptance; the local checker validates synthetic records only. |
 | [Service changes and exit exercises](verification/decision-transfer.md) | Check line acceptance, scope, timed exercises and retests. |
 | [Supplier commitments](verification/decision-renewals.md) | Trace offer, independent eligibility, execution evidence and read-only terms replay. |
 | [Outcome units](verification/decision-outcome.md) | Follow proof and finality across attempts, reopening and a proposed charge. |
