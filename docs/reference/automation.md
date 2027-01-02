@@ -103,7 +103,7 @@ If the revised policy exceeds the JSON nesting limit, the amendment returns 400.
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `actions`. Supply exact nonempty strings for the filters you want. Omit the rest. A malformed filter returns 400 even on an empty collection. A valid unmatched ID gives zero matches. Visibility and all filters apply before counting and pagination.
+Read a page of `actions`. Supply exact nonempty strings for the filters you want. Omit the rest. A malformed filter returns 400 even on an empty collection. An unmatched action or execution ID gives zero matches. A `work_item_id` must identify visible work by ID or display key. Missing or hidden work returns 404. Visible work without matching actions gives an empty page. Visibility and all filters apply before counting and pagination.
 
 | Filter | Accepted values |
 | --- | --- |
