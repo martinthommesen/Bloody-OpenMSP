@@ -1,0 +1,78 @@
+namespace openmsp
+
+test "TMF632 selects a single authorized company before counting, paging and checking detail validators" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("company-profile")?
+        defer dir.close_quiet()
+        let s = tmf_entry_fixture(dir.join("company.db")?)?
+        let _ = tmf_assign_provider(s,"rowan","west")?
+        let before = inspect_store(s.path,s.secret,"")?
+        provide { Web(s) } {
+            for token in [TEST_OWNER,"tmf-provider"] {
+                let base = TMF_READONLY_API
+                let list = exchange(http.TestReq.get(base),200,token)
+                assert list.header("X-Total-Count") == .Some("2")
+                let page = exchange(http.TestReq.get("$base?tenantId=west&fields=name&limit=1"),200,token)
+                assert page.header("X-Total-Count") == .Some("1") && page.header("X-Result-Count") == .Some("1")
+                let rows = page.json<Vec<Doc>>()?
+                assert rows.len() == 1 && rows[0].text("id") == "west" && rows[0].text("name") == "West"
+                assert !rows[0].has("status") && rows[0].text("href") == "$base/west"
+                let next = exchange(http.TestReq.get("$base?tenantId=west&offset=1"),200,token)
+                assert next.header("X-Total-Count") == .Some("1") && next.json<Vec<Doc>>()?.is_empty()
+                let detail = exchange(http.TestReq.get("$base/west?tenantId=west"),200,token)
+                assert detail.json<Doc>()?.only("id @type href name").ordered() == rows[0].ordered()
+                let conflict = http.TestReq.get("$base/west?tenantId=acme").header("If-None-Match","*")
+                assert exchange(move conflict,404,token).header("etag").is_none()
+            }
+        }
+        assert inspect_store(s.path,s.secret,"")? == before
+    }
+}
+
+test "TMF621 recovers a lost conditional reply with one edit receipt and one matching event" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("incident-profile")?
+        defer dir.close_quiet()
+        for media in [MERGE_JSON,PATCH_JSON] {
+            let ordered = media == PATCH_JSON
+            let s = transport_fixture(dir.join("edit-$ordered.db")?)?
+            let body = if ordered {
+                r#"[{"op":"test","path":"/name","value":"Print & Scan offline"},{"op":"replace","path":"/status","value":"inProgress"}]"#
+            } else { r#"{"status":"inProgress"}"# }
+            let path = provide { Web(s) } {
+                let report = http.TestReq.post(TICKET_API).json(profile_incident("acme"))
+                let ticket = exchange(move report,201,TEST_CLIENT)
+                assert ticket.header("ETag") == .Some("\"tt1-1\"")
+                "${ticket.json<Doc>()?.require("href")?}?tenantId=acme"
+            }
+            let sub = hub_input("TMF621")
+            sub.set("query_filter","eventType=io.openmsp.v1.work_item.upserted&contains=print%20%26%20Scan")
+            let _ = test_owner(s,.RegisterHubSubscription,sub)?
+            let before = inspect_store(s.path,s.secret,"")?
+            let key = "accept-report"
+            provide { Web(s) } {
+                let _ = exchange(edits(path,body,1,media).header("Idempotency-Key",key),200)
+            }
+            let committed = inspect_store(s.path,s.secret,"")?
+            assert committed.receipts == before.receipts+1
+            let snapshot = order_storage(s)?
+            let work = snapshot.all("work_item")
+            let queue = snapshot.all("delivery")
+            assert work.len() == 1 && queue.len() == 1 && snapshot.all("timeline").len() == 1
+            assert work[0].num("version") == 2 && work[0].text("lifecycle_state") == "IN_PROGRESS"
+            let event = parse(queue[0].require("payload")?)?
+            assert event.text("eventType") == "io.openmsp.v1.work_item.upserted"
+            assert event.child("event").ordered() == work[0].ordered()
+            provide { Web(s) } {
+                let replay = exchange(edits(path,body,1,media).header("Idempotency-Key",key),200)
+                assert replay.header("ETag") == .Some("\"tt1-2\"") && replay.json<Doc>()?.text("status") == "inProgress"
+                assert replay.body_text()? == exchange(http.TestReq.get(path),200,TEST_CLIENT).body_text()?
+                let changed = body.replace("inProgress","cancelled")
+                let _ = exchange(edits(path,changed,1,media).header("Idempotency-Key",key),409)
+                let _ = exchange(edits(path,body,1,media).header("Idempotency-Key","fresh"),412)
+            }
+            assert inspect_store(s.path,s.secret,"")? == committed
+            assert std.json.encode(order_storage(s)?) == std.json.encode(snapshot)
+        }
+    }
+}

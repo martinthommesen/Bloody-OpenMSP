@@ -1,6 +1,6 @@
 # Install, upgrade and roll back one private server
 
-Use one unprivileged account on an isolated Linux host and synthetic data. River will submit `INC-1` to Acme. Ada will edit it. A successful return means **River can read the same ID and revision** through a restarted service. This exercise uses the local v25 store and `serve` on `127.0.0.1:3000`. The [optional process exercise](#optional-process-exercise) also uses port 3001 and local order workers. Keep demo, gateway, remote access and production data out of both exercises.
+Use one unprivileged account on an isolated Linux host and synthetic data. River will submit `INC-1` to Acme. Ada will edit it. A successful return means **River can read the same ID and revision** through a restarted service. This exercise uses the local v25 store and `serve` on `127.0.0.1:3000`. The [optional process exercise](#optional-process-exercise) also uses port 3001 and local order workers. Keep demo, gateway, remote access and production data out of both exercises. To size the host, repeat the matched queue workload and budget a trial, see [size and budget one private server](single-server-reference.md).
 
 **Have an existing installation?** Skip creation entirely. Preserve all its files, the matching executable and its separately protected key. Follow [store selection](../store-formats.md) and [recovery](../store-recovery.md). Never point the rehearsal at a live volume or initialize a missing or unreadable store.
 
