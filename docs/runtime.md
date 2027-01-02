@@ -15,6 +15,7 @@ Run `./openmsp --help` for the forms the executable recognizes. In the table, om
 | `generate-key` | Print 32 random bytes as 64 lowercase hex digits. Capture the output privately. Use a different value for each purpose. |
 | `verify-runtime` | [Check the installed runtime](deployment/verify-runtime.md) with a disposable encrypted store and the Oslo time zone. This leaves your selected store unopened. |
 | `verify-release --expect SHA` | [Check the installed Linux executable and files](deployment/verify-release.md) against the separately recorded SHA-256 of `SHA256SUMS`, then check the disposable runtime. |
+| `rehearse-repair [FILE [simulate\|JSON\|-]]` | [Preview one disabled repair](repair.md) offline. Use `simulate` with a new absolute `.repair` filename, then pass one JSON step directly or via `-` for standard input. Use the filename alone to inspect status without resending. |
 | `demo [PORT]` | Start the [sample workspace](workspace.md) on loopback with no external accounts or database credentials. |
 | `rehearse-supplier [JSON\|-]` | [Preview two synthetic sites](supplier-rollout.md) without credentials or a database. Pass a JSON list of steps directly or via `-` for standard input. Omit the list to preview without taking any steps. |
 | `init-store` | Create and check an encrypted provider directory at an unused filename. Run once for a [new installation](#select-a-database). |
@@ -92,6 +93,54 @@ Run `./openmsp status` with the same settings as the service. A successful check
 For the application workspace and gateway, `GET /livez` returns 200 while the process can respond. Each `GET /readyz` and `status` check opens the selected database and authenticates its current encrypted provider directory. Readiness returns 503 if the directory is missing, the key is wrong, the format is unsupported or the file cannot be read. Only a regular database file is supported. A parent can be a link to a directory.
 
 The probe creates no files or directories. After initialization or recovery the next successful probe returns 200 without a restart. Changing process settings requires a restart. Readiness does not reserve disk space, test future write access or verify every tenant.
+
+## Stop a private Linux listener
+
+For a configured Linux `serve` process with no `OPENMSP_RUNTIME_PROFILE`,
+stop routing new traffic before sending `SIGTERM` or pressing Ctrl+C.
+The listener uses the HTTP package’s signal-aware polling loop. When
+it observes the signal it stops accepting connections and releases idle
+keep-alives. It allows up to five seconds for pending network activity,
+including a first request on a connection it already accepted. A client
+can still connect to the listening socket’s backlog until shutdown.
+
+Give the process enough time to finish any synchronous handler and close
+the store. The five seconds cover the network drain and cannot interrupt
+a running database call. A clean exit does not prove that every client
+received a reply. Reconcile any uncertain command using [its retry
+policy](commands.md#retry-a-command). Check the original key and
+[checkpoint](store-recovery.md#record-a-checkpoint) before restarting.
+This procedure excludes `demo`, paired runtime metrics, `gateway`,
+workers and other operating systems.
+
+### Verify shutdown on a disposable installation
+
+Use a new isolated [Linux lab](deployment/single-server.md#1-receive-two-selected-builds)
+with one separately [staged build](deployment/native.md#stage-on-the-build-host),
+a private memory-backed `/dev/shm`, an unused loopback port 3000 and no
+inherited OpenMSP settings. Set `volume` to a canonical absolute directory
+with at least 64 MiB free. Use the independently recorded build selection.
+Keep the [exercise](../evidence/private-install/drain.py) beside its
+[installation helper](../evidence/private-install/rehearse.py).
+
+```bash
+set -euo pipefail
+umask 077
+lab=$(mktemp -d "${volume:?select the lab volume}/drain.XXXXXXXX")
+printf 'Private lab %s\n' "$lab"
+python3 -I -B evidence/private-install/drain.py "$lab" \
+  --stage "${STAGE:?}" "${REVISION:?}" "${EXE_SHA:?}" "${MANIFEST_SHA:?}"
+```
+
+The exercise signals only its own child. It starts a readiness request
+and waits for a response on another connection before each signal. Require
+the idle connection to close and the pending request to return 200 and
+close for both signals. The final trial times the unfinished connection
+from signal to end of stream. It allows 4.9 to 5.5 seconds for the
+five-second drain, including local scheduling delay. After each connection
+closes, the exercise waits up to ten more seconds for exit zero. Require
+three matching checkpoints and unchanged database bytes. On failure
+retain the lab and keys privately and investigate before returning to service.
 
 ## Read the result
 

@@ -1,0 +1,196 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CommandCheckpoint { Pending, Leased, Early, Replaced, Resolved, Hidden, Restored }
+
+priv fn check_delivery_list(f: IncidentStorageFixture) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let before = inspect_store(f.path,f.secret,"")?
+    let data = incident_storage_partition(f.path,f.secret,"acme")?
+    let admin = Principal { actor:"desk",role:.Admin,tenant:"acme" }
+    let denied = try run_command(f.path,f.secret,f.acme_staff,.ListWebhookDeliveries,Doc {})
+    if !(denied is .Err(e) && e.status == 403) || inspect_store(f.path,f.secret,"")? != before {
+        fail conflict("list requires admin without changing the snapshot")
+    }
+    let query = field("idempotency_key","ignored-on-read")
+    let page = run_command(f.path,f.secret,admin,.ListWebhookDeliveries,query)?
+    let listed = page.read<Vec<Doc>>("deliveries")?
+    let ids = Set.new<str>()
+    if listed.is_empty() || listed.len() != data.all("delivery").len() || page.has("audit_seal") ||
+        page.read<Doc>("consistency")?.read<u64>("jetstream_seq")? != data.sequence() {
+        fail conflict("list count or journal position")
+    }
+    for row in listed {
+        let id = row.read<str>("id")?
+        let stored = data.get("delivery",id)?
+        // The enum decoder also accepts object labels. The delivery API requires a string.
+        if !ids.insert(id) || row.has("payload") || row.has("lease") || row.has("lease_hash") ||
+            row.read<u64>("jetstream_seq")? != stored.read<u64>("jetstream_seq")? ||
+            row.read<u64>("attempt_count")? != stored.read<u64>("attempt_count")? ||
+            row.read<str>("status")? != stored.read<str>("status")? ||
+            row.read<DeliveryStatus>("status")? != stored.read<DeliveryStatus>("status")? {
+            fail conflict("list projection does not match saved deliveries")
+        }
+    }
+    if inspect_store(f.path,f.secret,"")? != before { fail conflict("authorized list wrote state") }
+    let empty = run_command(f.path,f.secret,admin,.ListWebhookDeliveries,field("status","dead_letter"))?
+    if !empty.read<Vec<Doc>>("deliveries")?.is_empty() || inspect_store(f.path,f.secret,"")? != before {
+        fail conflict("empty delivery filter wrote state or returned work")
+    }
+}
+
+priv fn check_delivery_claim(f: IncidentStorageFixture,stage: CommandCheckpoint)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault } {
+    let worker = Principal { actor:"queue",role:.Worker,tenant:"acme" }
+    let queued = incident_storage_partition(f.path,f.secret,"acme")?.all("delivery")
+    if queued.len() != 1 || queued[0].num("version") != 1 || queued[0].has("lease_hash") {
+        fail conflict("expected one unclaimed creation delivery")
+    }
+    let request = field<Vec<str>>("subscription_ids",[queued[0].require("subscription_id")?])
+    let keyed = request.clone()
+    keyed.set("idempotency_key","not-replayable")
+    let start = inspect_store(f.path,f.secret,"")?
+    let refused = try run_command(f.path,f.secret,worker,.ClaimDelivery,keyed)
+    if !(refused is .Err(e) && e.status == 400) || inspect_store(f.path,f.secret,"")? != start {
+        fail conflict("keyed claim must refuse without granting work")
+    }
+    let previous = ""
+    for attempt in [1u64,2u64] {
+        if attempt == 2 {
+            if !(stage is .Early | .Replaced) { return }
+            std.sim.ClockCtrl.advance(59000000000)
+            let before = inspect_store(f.path,f.secret,"")?
+            let early = run_command(f.path,f.secret,worker,.ClaimDelivery,request)?
+            if !early.flag("idle") || early.has("delivery") || inspect_store(f.path,f.secret,"")? != before {
+                fail conflict("live lease must not be replaced")
+            }
+            if stage == .Early { return }
+            std.sim.ClockCtrl.advance(1000000000)
+        }
+        let grant = run_command(f.path,f.secret,worker,.ClaimDelivery,request)?.read<Doc>("delivery")?
+        let lease = grant.read<str>("lease")?
+        let current = incident_storage_partition(f.path,f.secret,"acme")?
+        let saved = current.get("delivery",queued[0].require("id")?)?
+        let after = inspect_store(f.path,f.secret,"")?
+        if after.journal_entries != start.journal_entries+attempt || after.receipts != start.receipts ||
+            after.receipt_pages != start.receipt_pages || current.all("delivery").len() != 1 ||
+            current.journal.is_empty() { fail conflict("claim journal, outbox or receipt count") }
+        let change = current.journal[current.journal.len()-1].change
+        let claimed_at = stamp(INCIDENT_STORAGE_INITIAL_TIME+(attempt-1)*60)
+        if change.operation != "ClaimDelivery" || change.collection != "delivery" || change.actor != worker.actor ||
+            change.entity_id != saved.text("id") || grant.text("id") != change.entity_id ||
+            saved.read<u64>("version")? != attempt+1 || grant.read<u64>("version")? != attempt+1 ||
+            saved.read<u64>("attempt_count")? != attempt || grant.read<u64>("attempt_count")? != attempt ||
+            saved.read<str>("status")? != "sending" || grant.read<str>("status")? != "sending" ||
+            saved.read<u64>("next_attempt_at")? != INCIDENT_STORAGE_INITIAL_TIME+attempt*60 ||
+            grant.read<u64>("next_attempt_at")? != saved.read<u64>("next_attempt_at")? ||
+            saved.read<str>("updated_at")? != claimed_at || grant.read<str>("updated_at")? != claimed_at ||
+            saved.read<str>("lease_actor")? != worker.actor || grant.read<str>("lease_actor")? != worker.actor ||
+            saved.has("lease") || grant.has("lease_hash") ||
+            lease != grant.require("lease")? || saved.text("lease_hash") != digest(lease) || previous == lease {
+            fail conflict("grant must match the new saved lease and revision")
+        }
+        previous = lease
+        check_delivery_list(f)?
+    }
+}
+
+priv fn check_transition_replay(f: IncidentStorageFixture,stage: CommandCheckpoint)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault } {
+    let client = Principal { actor:"coordinator",role:.Client,tenant:"acme" }
+    let initial = incident_storage_baseline(f,"acme",f.acme_incident)?
+    let before = inspect_store(f.path,f.secret,"")?
+    let q = incident_storage_transition_request("acme",f.acme_incident,1,"RESOLVED","Recovered","résolu-東京")
+    let stale = q.clone()
+    stale.number("expected_version",2)
+    let refused = try run_command(f.path,f.secret,client,.TransitionWorkItem,stale)
+    if !(refused is .Err(e) && e.status == 409) || inspect_store(f.path,f.secret,"")? != before {
+        fail conflict("stale revision changed work or consumed the key")
+    }
+    std.sim.ClockCtrl.advance(7000000000)
+    let first = run_command(f.path,f.secret,client,.TransitionWorkItem,q)?
+    let expected = incident_storage_resolved_expectation("acme",f.acme_incident,initial,
+        INCIDENT_STORAGE_RESOLUTION_TIME,INCIDENT_STORAGE_ACTIVE_SECONDS,before.receipts+1)
+    let observed = incident_storage_observe(f,"acme",f.acme_incident,initial)?
+    if first.child("work_item").num("version") != 2 || !incident_storage_observation_matches(observed,expected) {
+        fail conflict("transition must settle one clock and add one status, delivery and receipt")
+    }
+    for version in [2u64,3u64,4u64] {
+        if version > 2 {
+            let edit = field("work_item_id",f.acme_incident)
+            edit.number("expected_version",version-1)
+            edit.set("visibility",if version == 3 { "MSP_INTERNAL" } else { "PUBLIC_REQUESTER" })
+            let changed = run_command(f.path,f.secret,f.acme_staff,.UpdateWorkItem,edit)?
+            if changed.child("work_item").num("version") != version { fail conflict("visibility revision") }
+        }
+        std.sim.ClockCtrl.advance(1000000000)
+        let committed = inspect_store(f.path,f.secret,"")?
+        let retry = try run_command(f.path,f.secret,client,.TransitionWorkItem,q)
+        if version == 3 {
+            if !(retry is .Err(e) && e.status == 404) { fail conflict("hidden receipt exposed") }
+        } else if !(retry is .Ok(reply) && reply.ordered() == first.ordered()) {
+            fail conflict("retry did not recover the original reply")
+        }
+        if committed.receipts != before.receipts+1 || inspect_store(f.path,f.secret,"")? != committed {
+            fail conflict("retry changed journal, receipts or stored work")
+        }
+        check_delivery_list(f)?
+        if stage == .Resolved || (version == 3 && stage == .Hidden) { return }
+    }
+}
+
+priv fn trace_command_effects(path: str,stage: CommandCheckpoint)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault } {
+    std.sim.ClockCtrl.set_wall_base(INCIDENT_STORAGE_WALL_BASE.to_i64())
+    let f = incident_storage_fixture(path)?
+    check_delivery_list(f)?
+    if stage != .Pending { check_delivery_claim(f,stage)? }
+    if stage is .Resolved | .Hidden | .Restored { check_transition_replay(f,stage)? }
+}
+
+test "public commands preserve reads, persist a lease without a receipt and recheck visibility on replay" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("command-effects")?
+        defer dir.close_quiet()
+        for stage in [CommandCheckpoint.Replaced,CommandCheckpoint.Restored] {
+            provide { std.sim.SimClockStore,std.sim.SimClock } {
+                trace_command_effects(dir.join("${std.text.show(stage)}.db")?,stage)?
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct CommandEffects {}
+
+impl verify.Named<CommandCheckpoint> for CommandEffects {
+    fn action_name(_m: Self,a: CommandCheckpoint) -> str { std.text.show(a) }
+}
+
+impl verify.Model<CommandCheckpoint,CommandCheckpoint> for CommandEffects {
+    fn init(_m: Self,mut out: Vec<CommandCheckpoint>) { out.push(.Pending) }
+    fn actions(_m: Self,s: CommandCheckpoint,mut out: Vec<CommandCheckpoint>) {
+        match s {
+            .Pending => out.push(.Leased)
+            .Leased => { out.push(.Early); out.push(.Resolved) }
+            .Early => out.push(.Replaced)
+            .Resolved => out.push(.Hidden)
+            .Hidden => out.push(.Restored)
+            .Replaced | .Restored => {}
+        }
+    }
+    fn step(_m: Self,_s: CommandCheckpoint,a: CommandCheckpoint) -> Option<CommandCheckpoint> { .Some(a) }
+    fn check(_m: Self,s: CommandCheckpoint,mut errors: Vec<verify.FailureId>) {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            trace_command_effects("/state/command-effects.db",s) catch {
+                e => errors.push(verify.FailureId.invariant("command effects",.Custom(e.message.clone())))
+            }
+        }
+    }
+}
+
+test "model: delivery and work command prefixes agree with durable effects on every reopen" {
+    let spec = verify.spec<CommandEffects,CommandCheckpoint,CommandCheckpoint>(CommandEffects {})
+    let run = spec.try_explore(.{name:"CommandEffects"})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 7 && run.space.generated_edges() == 6
+}

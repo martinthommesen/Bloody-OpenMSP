@@ -94,4 +94,4 @@ Pass `origin_sid_uri` to find nearby `changes` linked by modification evidence. 
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Read `services` for the tenant. The result includes service references from subscriptions and provisioned orders, deduplicated by URI with display names.
+Read `services` for the tenant. The result includes service references from subscriptions and provisioned orders, deduplicated by URI with display names. Supply `page` to receive only the selected services with page metadata. Omit `page` for the whole set. Creating a requester ticket checks the selected URI against current company eligibility, not just the page that was displayed.

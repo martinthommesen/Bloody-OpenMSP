@@ -2,6 +2,8 @@
 
 Use a [local build](development.md#build-and-test). `rehearse-supplier` runs two synthetic sites in memory. It does not read a database, use credentials, call a remote supplier or enable a worker. Actors, seconds, observations and controller records are exercise inputs, not authenticated evidence.
 
+To limit a simulated repair to one attempt at A and restart the worker after losing a reply, use the [single-site repair drill](repair.md).
+
 ## Preview the decision
 
 Run `./openmsp rehearse-supplier` without arguments. Both sites have zero calls. Check `preview.scope`, `protected_backups`, `conflicts`, `rule`, `reasons` and `reversal` for each site.

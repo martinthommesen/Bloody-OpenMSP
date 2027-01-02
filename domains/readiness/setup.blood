@@ -1,0 +1,121 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum SiteTemplate { ManagedNetwork, ColdStorage }
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum SiteSetupStep {
+    Appoint, Import, Install, Map, Delivery, Coverage, Prepare, LeadReview, Submit,
+    Restore, Withdraw, SignOff, Inputs, Activation, Request
+}
+
+@derive(std.Json)
+priv struct SiteSetupGuide {
+    priv template: SiteTemplate
+    priv handover: HandoverStatus
+    priv next: SiteSetupStep = .Prepare
+    priv lead: str = ""
+    priv signatory: str = ""
+    priv requester: str = ""
+    priv equipment: u64 = 0
+    priv installed: u64 = 0
+    priv review_position: str = ""
+    priv discrepancy: Option<InventoryDifferenceKind> = .None
+    priv blockers: Vec<ReadinessBlocker> = []
+    priv service_id: str = ""
+    priv repair: openmsp.terms.Outcome = .Missing
+}
+
+priv fn site_setup_contacts(t: Tx,site: Doc,draft: Doc,handover: Doc,mut guide: SiteSetupGuide) fails { Fault } {
+    let lead = draft.child("lead")
+    guide.lead = lead.text("actor")
+    if !site_admin(t) && (guide.lead != t.who.actor || lead.text("role") != t.who.role.label()) { return }
+    let current = guide.handover is .AwaitingSignOff | .Ready | .Blocked
+    let submitter = if current { handover.text("submitted_by") } else { "" }
+    let reviewer = if current { handover.child("lead_decision").child("lead").text("actor") } else { "" }
+    for grant in t.all("site_grant") {
+        if !grant_matches(grant,site) || !grant_live(t,grant)? { continue }
+        let actor = grant.require("subject")?
+        let role = grant.read<Role>("subject_role")?
+        if !(role is .Requester | .Client) || !available(t,actor) { continue }
+        let rights = grant.read<Vec<SiteRight>>("rights")?
+        if rights.contains(.SignOff) && actor != guide.lead && actor != draft.text("prepared_by") && actor != submitter && actor != reviewer &&
+            guide.signatory.is_empty() { guide.signatory = actor.clone() }
+        if rights.contains(.Support) && guide.requester.is_empty() { guide.requester = actor.clone() }
+        if !guide.signatory.is_empty() && !guide.requester.is_empty() { return }
+    }
+}
+
+priv fn site_setup_equipment(t: Tx,site: str,draft: Doc,mut guide: SiteSetupGuide) fails { Fault } {
+    for unit in t.all("asset") {
+        if unit.text("site_id") == site { guide.equipment += 1 }
+    }
+    if draft.has("evidence") {
+        guide.installed = draft.read<u64>("installed_assets")?
+        guide.blockers = draft.read<Vec<ReadinessBlocker>>("blockers")?
+    } else {
+        let bindings = SupportBindings { site_id:site.clone(),location:"",team_id:"",runbook:ServiceRevision { id:"",version:0 } }
+        let evidence = ReadinessEvidence { bindings,checked_at:t.now,team_version:0,responders:0 }
+        collect_placements(t,site,true,mut evidence)?
+        guide.installed = evidence.assets
+        guide.blockers = evidence.blockers
+    }
+    if !guide.blockers.contains(.InventoryReview) { return }
+    for review in t.all("inventory_review") {
+        if review.text("site_id") != site || review.text("status") != "OPEN" { continue }
+        for difference in review.read<Vec<InventoryDifference>>("differences")? {
+            if guide.discrepancy.is_none() || difference.kind == .Unexpected {
+                guide.review_position = difference.source_key.clone()
+                guide.discrepancy = .Some(difference.kind)
+                if difference.kind == .Unexpected { return }
+            }
+        }
+    }
+}
+
+priv fn site_setup_step(t: Tx,q: Doc,draft: Doc,guide: SiteSetupGuide) -> SiteSetupStep fails { Fault } {
+    let approval = draft.read<OnboardingStatus>("status")?
+    if guide.handover == .Blocked && approval == .Superseded { return .Withdraw }
+    if guide.handover != .Ready && guide.lead.is_empty() { return .Appoint }
+    if guide.template == .ManagedNetwork && guide.installed == 0 && !draft.has("config") {
+        return if guide.equipment == 0 { .Import } else { .Install }
+    }
+    if guide.blockers.contains(.InstallationPending) { return .Install }
+    for blocker in guide.blockers {
+        if blocker is .InventoryReview | .InventoryUnverified | .AssetUncovered { return .Map }
+    }
+    if guide.service_id.is_empty() { return .Delivery }
+    if guide.repair != .Allowed { return .Coverage }
+    match guide.handover {
+        .Ready => {
+            let _ = action_basis(t,evaluate_service_map(t)?,guide.service_id) ?? return .Inputs
+            if !purchase_permits_response(t,q,false)? { return .Activation }
+            .Request
+        }
+        .AwaitingSignOff => .SignOff
+        .Blocked => .Restore
+        .Unprepared | .Rejected | .Withdrawn => {
+            if !draft.has("config") || (approval is .Rejected | .Superseded) { return .Prepare }
+            if !guide.blockers.is_empty() { return .Restore }
+            if approval == .Approved { .Submit } else { .LeadReview }
+        }
+    }
+}
+
+priv fn site_setup_guide(t: Tx,site: Doc,q: Doc,draft: Doc) -> SiteSetupGuide fails { Fault } {
+    let id = site.require("id")?
+    let handover = site_readiness(t,site)?.child("readiness")
+    let guide = SiteSetupGuide { template:q.read<SiteTemplate>("template")?,handover:handover.read<HandoverStatus>("status")? }
+    site_setup_contacts(t,site,draft,handover,mut guide)?
+    site_setup_equipment(t,id,draft,mut guide)?
+    if q.has("service_id") {
+        guide.service_id = support_delivery(t,q)?.require("id")?
+        let path = AgreementPath { site_id:id,service_id:guide.service_id.clone() }
+        let decision = agreement_decision(t,path,"repair",t.now)?
+        guide.repair = customer_support_outcome(decision)
+    }
+    guide.next = site_setup_step(t,q,draft,guide)?
+    guide
+}
