@@ -16,7 +16,8 @@ report or credential goes to a model provider.
 Use a [fresh private database](../README.md#try-a-private-local-database)
 and synthetic records. Local `call` has owner authority. Use [authenticated
 RPC](commands.md) to check what a customer or delegated responder can see.
-Inspect the [current policy](model-policy.md) before enabling questions.
+Confirm that readers, workers and recovery tools use the matching build.
+Inspect the [current policy](model-policy.md#review-activate-and-stop) before enabling questions.
 The following selection assumes a new company at version zero. On an
 existing installation, preserve other approved evidence types as needed
 and review the proposed **company-wide lifetime** limit.
