@@ -4,11 +4,13 @@ Run `verify-store` as the local database owner before starting any workers on a 
 
 ## Record a checkpoint
 
-Use the [private local database](../README.md#try-a-private-local-database) for a rehearsal. Keep the matching executable, `OPENMSP_DB` and `OPENMSP_SECRET`. Protect the key independently of the copy. Generating a new key will not open it.
+Use the [private local database](../README.md#try-a-private-local-database) for a rehearsal. Keep the matching executable, the original `OPENMSP_DB` and exactly one [source for the original key](runtime.md#select-the-store-key). Protect the key independently of the copy. Generating a new key will not open it.
+
+On Linux, if you use `OPENMSP_SECRET_FILE`, leave `OPENMSP_SECRET` unset. For inline delivery, leave `OPENMSP_SECRET_FILE` unset. Selecting both returns `400`, even if one value is empty. If a selected file is missing or inaccessible (`409`), keep writers stopped. Check the private path and permissions, recover the original key from separate custody and retry with the same trusted checkpoint. Never print the key or copy it into a shell command.
 
 1. Stop writers, including scheduled workers. Take a consistent SQLite backup using your backup tool. A file copy is safe only after all connections close and all journal files have been accounted for.
 2. While writers remain stopped, run `./openmsp verify-store` against the original. Require exit status zero. Retain the `snapshot_id` from the JSON result with a trusted off-host record of the backup, time and executable version. Protect that record against modification and deletion independently of the database.
-3. Check the restored copy in a separate private directory. Set `RESTORED_DB` to the restored file's [absolute path](runtime.md#select-a-database) and `TRUSTED_ID` to the separately recorded snapshot ID. Use all 64 lowercase hexadecimal characters. Keep the original `OPENMSP_SECRET` in this shell. The examples below select the restored copy for this check only.
+3. Check the restored copy in a separate private directory. Set `RESTORED_DB` to the restored file's [absolute path](runtime.md#select-a-database) and `TRUSTED_ID` to the separately recorded snapshot ID. Use all 64 lowercase hexadecimal characters. Keep the same key source selected. The examples below change only the database path for this check.
 
 In Bash, use a temporary environment assignment.
 

@@ -61,7 +61,7 @@ After each series the matching build passed `verify-store --expect` against its 
 
 1. Stop the listener, writers and workers. Use the original v24 executable and key to run `verify-store`. Keep the snapshot ID with the exact build revision.
 2. Make a [consistent backup and verify the restored copy](../store-recovery.md#record-a-checkpoint). Preserve the original v24 database and matching executable. Protect its original key separately. Keep outstanding actions with their original build until reconciled.
-3. For a v25 trial, choose an unused `OPENMSP_DB` and a fresh `OPENMSP_SECRET`. Run every reader, writer and worker from the same build. There is no migration. Never relabel or replace the old store.
+3. For a v25 trial, choose an unused `OPENMSP_DB` and a fresh [store key](../runtime.md#select-the-store-key). Run every reader, writer and worker from the same build. There is no migration. Never relabel or replace the old store.
 4. To return to v24, stop the trial processes. Reopen the preserved v24 store with its original build and key. Confirm the expected snapshot before resuming. Changes in a separate trial stay in that trial.
 
 ## Recorded walkthrough
@@ -98,7 +98,7 @@ Using Tab and Enter, **Next actions** focused the action section, followed by th
 
 ### Independent walkthrough still required
 
-Give a new operator and a customer reviewer the dispute separately, without coaching. Ask: “Who must act next, by when, and what changes if the 20 minutes are excluded?” Record each person's role, device and assistive technology, time to identify the action and deadline, errors and whether they recognized the separate financial approval. Score against 60 of 43,200 minutes (99.8611%, £100 proposed) and 40 of 43,180 (99.9074%, no credit). The [later keyboard and Orca checks](enterprise-journeys.md#separate-machine-observations-from-participant-results) are automated. Participant timings, comprehension and observed screen-reader use remain unmeasured.
+Give a new operator and a customer reviewer the dispute separately, without coaching. Ask: “Who must act next, by when, and what changes if the 20 minutes are excluded?” Record each person's role, device and assistive technology, time to identify the action and deadline, errors and whether they recognized the separate financial approval. Score against 60 of 43,200 minutes (99.8611%, £100 proposed) and 40 of 43,180 (99.9074%, no credit). Use the [walkthrough protocol](decision-walkthrough.md) and the empty [observation sheet](../../evidence/decision-walkthrough/observations.json) to record each attempt, and validate a completed copy with `tests/decisions/period/walkthrough.blood`. The checked-in sheet contains no participants. The [later keyboard and Orca checks](enterprise-journeys.md#separate-machine-observations-from-participant-results) are automated. Participant timings, comprehension and observed screen-reader use remain unmeasured.
 
 ## Remaining gates
 
