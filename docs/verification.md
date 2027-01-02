@@ -41,6 +41,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Verified source](verification/source.md) | Read a frozen snapshot in order and reject an incomplete transfer. |
 | [Store format rehearsal](verification/store-format.md) | Reconcile an incident, its service credit and pending notices across two different v25 layouts. Hold a return after a destination edit. |
 | [Single-server rehearsal](verification/private-install.md) | Check a private installation and compare an actual incident across restart, compatible upgrade and recovery. |
+| [Kubernetes qualification](verification/kubernetes.md) | Separate the disconnected `verify-runtime` Job from service failover. On-premises Kubernetes, EKS, AKS and GKE remain unqualified until authorized cluster trials and measurements exist. |
 | [Return to a fresh v25 copy](verification/v25-return.md) | Check the one-use release decision, retain later work and hold stale backups with two companies on the indexed trace layout. |
 | [PostgreSQL client](verification/postgres.md) | Check the peer identity and the outcome of a database transaction. |
 | [Database profiles](verification/postgres-profiles.md) | Compare operating limits and promote a caught-up standby after stopping a disposable primary. |
