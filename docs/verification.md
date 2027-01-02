@@ -47,6 +47,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [PostgreSQL profile trials](verification/postgres-profiles.md) | Reproduce local limits and promote a caught-up standby after stopping a disposable primary. |
 | [PostgreSQL preflight](verification/postgres-preflight.md) | Verify the local peer, restricted login and read-only transaction before loading a fixture. |
 | [PostgreSQL incident recovery](verification/record-incident.md) | Race two resolutions, commit an independent reply, interrupt the winner's commit response and reconcile after a real restart. |
+| [Incident process failover](verification/incident-failover.md) | Stop an application before and after commit, replace a worker after lease expiry and check an uncertain send against an independent synthetic peer. |
 | [Local commit outcome](verification/command-commit.md) | Check confirmed rollback, uncertain commit guidance, store initialization uncertainty, keyed replay, no-receipt reconciliation, edge 503 classification and workspace failure guidance on local stores. |
 | [Directory epochs](verification/directory-epoch.md) | Compare provider and company guards before and after replacing only the directory. Check the first write and the limits of detecting identical initial states. |
 | [Sealed record envelope](verification/record-encryption.md) | Check record identity, revision binding and separation from v25 storage contexts. |
