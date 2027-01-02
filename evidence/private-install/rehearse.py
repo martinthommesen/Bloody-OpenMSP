@@ -99,7 +99,10 @@ class Release:
 
     def check(self):
         private(self.path, 0o700, directory=True)
-        need(hex64(self.executable) and hex64(self.pin) and re.fullmatch("[0-9a-f]{40}", self.revision), SELECTION)
+        need(hex64(self.executable) and hex64(self.pin), SELECTION)
+        need(len(self.revision) in (40, 64) and re.fullmatch("[0-9a-f]+", self.revision) and
+             self.revision != "0" * len(self.revision),
+             "Check the selected Git commit. Use all 40 or 64 lowercase hex digits from the trusted build record.")
         for entry in self.path.iterdir():
             private(entry, 0o700 if entry.name == "openmsp" else 0o600)
         need((self.path / "SHA256SUMS").is_file() and digest(self.path / "SHA256SUMS") == self.pin, SELECTION)

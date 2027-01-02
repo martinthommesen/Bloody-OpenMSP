@@ -146,6 +146,12 @@ Seconds by monotonic clock, rounded to milliseconds. The first run used three ex
 
 **Effort:** one invocation, then 5.300 s checking isolation, 10.751 s recording the incident and checking for other processes, 3.872 s comparing copies and the selected return manifest. Total 19.923 s at prompts, included in elapsed times and outside the two downtime windows. This includes agent response latency and one corrected process-list command. Unattended: one invocation, no decisions after launch. No human hands-on duration was measured. Excluded from both clocks: OS and library provisioning, compilation, staging, transfer, independent receipt review, acquisition of private storage, long-term key custody, sandbox launch, and follow-up use. No workload, power failure, post-backup write reconciliation or sustained availability test. Downtime is the read-to-read gap, not a continuous outage probe.
 
+## Check the source selection
+
+Run `python3 -I -B evidence/private-install/test_selection.py` from the checkout root with Python 3.11 or later. The [three tests](../../evidence/private-install/test_selection.py) substitute a successful release check to isolate the comparison with `RELEASE.json`. They exercise both Git ID lengths, a shared 40-digit prefix, a different full ID, malformed input and the all-zero placeholder. They do not execute a release.
+
+For an installed check, use the [two-build exercise](../deployment/single-server.md#2-run-the-timed-exercise) with one approved stage from a SHA-256 repository. In a disposable lab try its first 40 digits in place of the complete source ID. Expect exit 1 before initialization, an empty lab and no new key directory. Preserve the original stages and repeat on another empty lab using both full IDs. Require the original incident at revision 2 after restart, upgrade and recovery. The stager's separate manifest digest and executable digest are still required for each build.
+
 ## Stops and retry
 
 All injections were on separate disposable labs. See [corrective actions](../deployment/single-server.md#if-a-check-fails). Do not induce failures on an installation you need.

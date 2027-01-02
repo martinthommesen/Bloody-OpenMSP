@@ -15,6 +15,8 @@ Use one unprivileged account on an isolated Linux host and synthetic data. River
 
 Use the reviewed [rehearsal](../../evidence/private-install/rehearse.py) from the checkout or copy just that file. In Bash set `OLD` and `NEW` to the canonical absolute release directories. Set `OLD_REV`, `OLD_SHA`, `OLD_PIN` and their `NEW_` counterparts from the independent records above, in that order. These are not keys. `volume` is the absolute path to the private lab volume you checked.
 
+For `OLD_REV` and `NEW_REV`, use the complete lowercase commit ID from each trusted build record. Git repositories using SHA-1 have 40 hexadecimal digits and those using SHA-256 have 64. Never shorten a commit ID or substitute the executable or manifest digest. If the [selected source differs](../verification/private-install.md#check-the-source-selection), stop before installation and recheck the original records.
+
 ```bash
 set +x
 set -euo pipefail
