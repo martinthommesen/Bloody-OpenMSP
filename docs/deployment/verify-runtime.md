@@ -18,7 +18,7 @@ Require exit code zero and exactly one line on standard output.
 {"ready":true}
 ```
 
-The command takes no arguments. It ignores `OPENMSP_DB`, `OPENMSP_SECRET` and `OPENMSP_KEYS`. Treat a nonzero exit as a failed check. The command omits the generated key, path, store contents and location fingerprint from its report. This does not identify a particular release. For a staged Linux build, also [compare the release receipt](verify-release.md).
+The command takes no arguments. It ignores `OPENMSP_DB`, `OPENMSP_SECRET`, `OPENMSP_SECRET_FILE` and `OPENMSP_KEYS`. Treat a nonzero exit as a failed check. The command omits the generated key, path, store contents and location fingerprint from its report. This does not identify a particular release. For a staged Linux build, also [compare the release receipt](verify-release.md).
 
 ## What gets checked
 

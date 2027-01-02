@@ -1,6 +1,6 @@
 # Select one Blood toolchain
 
-Use Blood **0.0.30** for both the [application](../package.blood) and [contributor tools](../.agents/skills/package.blood). The compiler and the optional `blood-dev` utility have separate version numbers. Both executables must come from the same release directory.
+Use Blood **0.0.30** for both the [application](../package.blood) and [contributor tools](../.agents/skills/package.blood). The compiler and the optional `blood-dev` utility have separate version numbers. Both executables must come from the same release directory. Before changing the pinned release, follow the [upgrade qualification procedure](verification/blood-upgrade-qualification.md).
 
 Before changing the pin, [compare the same incident retry and carrier outage](verification/blood-upgrade.md) on both builds. Keep the baseline compiler, locks and disposable store separate from the candidate.
 

@@ -1,0 +1,206 @@
+namespace openmsp
+
+priv fn nav_query_value(value: str) -> str {
+    let encoded = ""
+    std.url.encode_component(mut encoded,value)
+    encoded
+}
+
+priv fn nav_url_query(url: str) -> Doc fails { Fault } {
+    let parts = std.text.split_once(url,"?") ?? fail missing("query string")
+    query_params(parts.after)?
+}
+
+priv fn nav_pager_href(body: str,rel: str) -> str fails { Fault } {
+    for link in body.split("<a href='") {
+        let parts = std.text.split_once(link,"' rel='$rel'>") ?? continue
+        return parts.before.replace("&amp;","&")
+    }
+    fail missing("pager link")
+}
+
+priv fn nav_decode_attr(value: str) -> str {
+    value.replace("&lt;","<").replace("&gt;",">").replace("&#39;","'").replace("&quot;","\"").replace("&amp;","&")
+}
+
+priv fn nav_preference_form(page: str) -> str fails { Fault } {
+    for form in page.split("<form") {
+        let fragment = form.split("</form>")[0].clone()
+        if fragment.contains("action=\"/preferences\"") { return fragment }
+    }
+    fail missing("preferences form")
+}
+
+priv fn nav_preference_body(form: str,theme: str,density: str) -> str fails { Fault } {
+    let fields: Vec<str> = []
+    for key in ["csrf","tenant","screen","id","site","tab","offset","q","kind","priority","sort","state","serial",
+        "step","spare","target","target_offset","purchase","space","parent","source","purchase_ref","at","from_q",
+        "from_offset","service"] {
+        let value = hidden_value(form,key) ?? continue
+        let entry = "$key="
+        std.url.encode_component(mut entry,nav_decode_attr(value))
+        fields.push(entry)
+    }
+    fields.push("theme=$theme")
+    fields.push("density=$density")
+    std.text.join(fields,"&")
+}
+
+priv fn nav_many_pages(s: Server) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let teams = test_owner(s,.ListTeams,Doc {})?.items("teams")
+    if teams.is_empty() { fail missing("team") }
+    let policy = field("team_id",teams[0].require("id")?)
+    policy.set("name","Coverage")
+    policy.put<Vec<EscalationStep>>("steps",[EscalationStep { target_kind:.Subject,target_id:"first" }])
+    let id = test_owner(s,.UpsertEscalationPolicy,policy)?.child("policy").require("id")?
+    for i in 0..26 {
+        let ticket = parse(r#"{"kind":"TROUBLE_TICKET","title":"Preview"}"#)?
+        ticket.set("title","Preview $i")
+        let work = test_owner(s,.CreateWorkItem,ticket)?.child("work_item").require("id")?
+        let request = field("escalation_policy_id",id)
+        request.set("work_item_id",work)
+        let _ = test_owner(s,.TriggerIncidentPage,request)?
+    }
+}
+
+priv fn nav_seed_purchases(s: Server,site: str,count: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    for i in 0..count {
+        let q = invoice_box(site)?
+        let csv = q.text("csv").replace("0001","N$i-A").replace("0002","N$i-B")
+            .replace("Tag-1","T$i-A").replace("Tag-2","T$i-B")
+        q.set("csv",csv)
+        q.set("source","Værøy & Søn")
+        q.set("purchase_ref","A+1 & B-${i}")
+        q.set("idempotency_key","nav-purchase-$i")
+        review_stock_host(s,mut q)?
+        let _ = test_owner(s,.ImportAssetPurchase,q)?
+    }
+    let other = invoice_box(site)?
+    let other_csv = other.text("csv").replace("0001","Nother-A").replace("0002","Nother-B")
+        .replace("Tag-1","Tother-A").replace("Tag-2","Tother-B")
+    other.set("csv",other_csv)
+    other.set("source","Other source")
+    other.set("purchase_ref","Z-1")
+    other.set("idempotency_key","nav-purchase-other")
+    review_stock_host(s,mut other)?
+    let _ = test_owner(s,.ImportAssetPurchase,other)?
+}
+
+test "on-call paging and preferences retain the preview time and only the screen context" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(907)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = planning_fixture()?
+        nav_many_pages(s)?
+        provide { Web(s.clone()) } {
+            let cookie = plan_login("operator-login")?
+            let at = "2027-01-16T08:00"
+            let path = "/app/on-call?tenant=acme&tab=desk&q=${nav_query_value("café & co")}&at=${nav_query_value(at)}&offset=0&csrf=secret&action_key=private&review_token=hidden&supplier=private&source=private&purchase_ref=private&unknown=private"
+            let page = visit(path,cookie)
+            assert page.status == 200
+            let body = page.body_text()?
+            assert body.contains("Coverage preview") && body.contains("value=\"$at\"")
+            let next = nav_pager_href(body,"next")?
+            assert next.starts_with("/app/on-call?") && !next.contains("private") && !next.contains("secret")
+            let nq = nav_url_query(next)?
+            assert nq.text("tenant") == "acme" && nq.text("tab") == "desk" && nq.text("q") == "café & co" &&
+                nq.text("at") == at && nq.text("offset") == "25"
+            for hidden in ["csrf","action_key","review_token","supplier","source","purchase_ref","unknown","screen","theme","density"] {
+                assert !nq.has(hidden)
+            }
+            let next_page = visit(next,cookie)
+            assert next_page.status == 200
+            let next_body = next_page.body_text()?
+            assert next_body.contains("Coverage preview") && next_body.contains("value=\"$at\"")
+            let form = nav_preference_form(next_body)?
+            assert !form.contains("private") && !form.contains("secret")
+            assert nav_decode_attr(hidden_value(form,"at")?) == at
+            assert hidden_value(form,"offset")? == "25" && hidden_value(form,"tab")? == "desk"
+            assert nav_decode_attr(hidden_value(form,"q")?) == "café & co"
+            let post = nav_preference_body(form,"dark","compact")?
+            let result = office_post(cookie,post,"/preferences")
+            assert result.status == 303
+            let location = result.header("Location") ?? fail missing("redirect")
+            assert location.starts_with("/app/on-call?") && !location.contains("private") && !location.contains("secret")
+            let lq = nav_url_query(location)?
+            assert lq.text("tenant") == "acme" && lq.text("tab") == "desk" && lq.text("q") == "café & co" &&
+                lq.text("at") == at && lq.text("offset") == "25"
+            let pref = form_cookie(result)?
+            let redisplay = visit(location,"$cookie; $pref")
+            assert redisplay.status == 200
+            let rb = redisplay.body_text()?
+            assert rb.contains("Coverage preview") && rb.contains("value=\"$at\"") &&
+                rb.contains("data-theme=\"dark\"") && rb.contains("data-density=\"compact\"")
+            for bad in ["on-call%2F..%2Fassets","%2F%2Fother.test",std.text.repeat("a",4097)] {
+                let denied = office_post(cookie,post.replace("screen=on-call","screen=$bad"),"/preferences")
+                assert denied.status != 303
+            }
+            assert visit("/app/on-call?tenant=acme&at=not-a-time",cookie).status == 400
+        }
+    }
+}
+
+test "asset purchase paging and preferences retain source and reference without unrelated fields" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(908)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = office_server()?
+        let site = enrolled_office(s)?.require("id")?
+        nav_seed_purchases(s,site,26)?
+        provide { Web(s.clone()) } {
+            let admin = office_login("admin")?
+            let source = "Værøy & Søn"
+            let reference = "A+1 & B-17"
+            let path = "/app/assets?tenant=acme&site=$site&tab=purchases"
+            let page = visit("$path&source=${nav_query_value(source)}&offset=0&csrf=secret&action_key=private&review_token=hidden&supplier=private&unknown=private",admin)
+            assert page.status == 200
+            let body = page.body_text()?
+            let next = nav_pager_href(body,"next")?
+            assert next.starts_with("/app/assets?") && !next.contains("private") && !next.contains("secret")
+            let nq = nav_url_query(next)?
+            assert nq.text("tenant") == "acme" && nq.text("site") == site && nq.text("tab") == "purchases" &&
+                nq.text("source") == source && nq.text("offset") == "25"
+            for hidden in ["csrf","action_key","review_token","supplier","unknown","screen","theme","density","at","purchase_ref"] {
+                assert !nq.has(hidden)
+            }
+            let next_page = visit(next,admin)
+            assert next_page.status == 200
+            let next_body = next_page.body_text()?
+            assert next_body.contains("A+1 &amp; B-") && !next_body.contains("Z-1")
+            let filtered = "$path&source=${nav_query_value(source)}&purchase_ref=${nav_query_value(reference)}&offset=25"
+            let stale = visit(filtered,admin)
+            assert stale.status == 200
+            let stale_body = stale.body_text()?
+            let previous = nav_pager_href(stale_body,"prev")?
+            assert previous.starts_with("/app/assets?") && !previous.contains("private")
+            let pq = nav_url_query(previous)?
+            assert pq.text("source") == source && pq.text("purchase_ref") == reference && pq.text("offset") == "0" &&
+                pq.text("tab") == "purchases" && pq.text("site") == site
+            let first = visit(previous,admin)
+            assert first.status == 200
+            let first_body = first.body_text()?
+            assert first_body.contains("A+1 &amp; B-17") && !first_body.contains("Z-1")
+            let form = nav_preference_form(first_body)?
+            assert !form.contains("private") && !form.contains("secret")
+            assert nav_decode_attr(hidden_value(form,"source")?) == source
+            assert nav_decode_attr(hidden_value(form,"purchase_ref")?) == reference
+            assert hidden_value(form,"tab")? == "purchases"
+            let post = nav_preference_body(form,"dark","compact")?
+            let result = office_post(admin,post,"/preferences")
+            assert result.status == 303
+            let location = result.header("Location") ?? fail missing("redirect")
+            assert location.starts_with("/app/assets?") && !location.contains("private") && !location.contains("secret")
+            let lq = nav_url_query(location)?
+            assert lq.text("tenant") == "acme" && lq.text("site") == site && lq.text("tab") == "purchases" &&
+                lq.text("source") == source && lq.text("purchase_ref") == reference
+            let pref = form_cookie(result)?
+            let redisplay = visit(location,"$admin; $pref")
+            assert redisplay.status == 200
+            let rb = redisplay.body_text()?
+            assert rb.contains("A+1 &amp; B-17") && !rb.contains("Z-1") &&
+                rb.contains("data-theme=\"dark\"") && rb.contains("data-density=\"compact\"")
+            assert visit("$path&source=%20",admin).status == 400
+        }
+    }
+}

@@ -86,3 +86,28 @@ The [monitor registry](../domains/monitoring/registry.blood) stores the series i
 The first point in a truncated series may depend on a discarded predecessor. The [integrity checks](../domains/telemetry/integrity.blood) validate the checkpoint using the evidence still available but cannot reconstruct discarded facts.
 
 Use a [fresh database and key](architecture.md#storage-protection) for this format. [Verify a restored store](store-recovery.md) before using it. The verifier also checks series for older monitor revisions. Summary records, counter precision and the public history response retain their independent contracts.
+
+## Replace an execution trace reader
+
+Use the [trace exercise](../evidence/private-install/traces.py) to check a reader handoff after a closed-store restore. Keep the [installation helper](../evidence/private-install/rehearse.py) beside it. Both use a fresh synthetic desk. No model, tool, external collector or billing service runs.
+
+Prepare an isolated, unprivileged [Linux x86-64-v3 lab](deployment/single-server.md#1-receive-two-selected-builds) with Python 3.11+, procfs, private memory-backed `/dev/shm` and at least 64 MiB free on a local SQLite volume. Reserve `127.0.0.1:3000` with forwarding disabled. Start a clean shell without `OPENMSP_*` settings.
+
+[Stage](deployment/native.md#stage-on-the-build-host) and [verify](deployment/native.md#verify-without-blood) one trusted build. Set `STAGE` and `volume` to the canonical absolute paths of its private directory and the lab volume. From the independent build record set `REVISION` to the full source commit, `EXE_SHA` to the executable SHA-256 and `MANIFEST_SHA` to the SHA-256 of `SHA256SUMS`. Run from the reviewed checkout in Bash.
+
+```bash
+set +x
+set -euo pipefail
+umask 077
+lab=$(mktemp -d "${volume:?select the lab volume}/traces.XXXXXXXX")
+printf 'Private lab %s\n' "$lab"
+python3 -I -B evidence/private-install/traces.py "$lab" \
+  --stage "${STAGE:?}" "${REVISION:?}" "${EXE_SHA:?}" "${MANIFEST_SHA:?}"
+```
+
+1. The worker discards the success body after appending 35 Acme observations. The first reader processes 16 steps and three from the second page. The last processed step is **19**. Using the page end (32) or the current head (35) would skip work.
+2. The desk restricts the ticket. Before the first copy, the exercise saves the company, execution ID, step 19 and original snapshot ID together in the private file `$lab/trace-resume.json`. After a verified restore, the same worker retries with a fresh local binding. An identical request must return step 35. A changed request with the same key must fail. The former reader and West client both receive 404 with `execution not found`. The requester receives 403 with `access denied`. West can still read its own step 1 with the same frame ID.
+3. The exercise checks the saved record against the original values. The local owner resumes [StreamAgentTrace](reference/automation.md#streamagenttrace) from step 19. Expect steps 20–35 once, then an empty page and unchanged store bytes. Only the restored desk takes step 36. Check its arrival from step 35.
+4. Compare January 2026 [usage revisions](usage.md#export-verified-usage) with two prompt tokens and one completion token per synthetic Acme step. Expect 70/35 then 72/36, each verified against its own signed statement and CSV row. Never add revisions together.
+
+On any mismatch, stop and preserve the private lab and the separate temporary keys identified by `key-directory` before reboot. Check the original build selection and compare the closed source with `snapshot_id` from `trace-resume.json`. The file records the original Acme execution and step 19 even after the restored copy takes step 36. If it is missing, incomplete or inconsistent, keep the run unverified. Never infer the cursor from a page token or the restored head. Never promote a lab copy or retry in an occupied directory. Dispose of the lab and its temporary keys after review.

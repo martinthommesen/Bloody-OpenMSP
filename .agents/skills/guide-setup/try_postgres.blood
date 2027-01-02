@@ -238,6 +238,7 @@ priv struct Trial {
     priv business_teams: Option<u64> = .None
     priv companies: Option<u64> = .None
     priv held: bool = false
+    priv updates: UpdateMode = .Off
     priv failover: bool = false
 }
 
@@ -366,11 +367,11 @@ priv fn preflight(mut t: Trial,host: HostEvidence,deadline: u64,stop: std.sync.A
         version
     }
     if trial_stopped(deadline,stop,watch) { return false }
-    supported_pair(source.version,target_version)
+    supported_pair(source.version,target_version) && (t.updates == .Off || (source.version == "18.7" && source.bindir == t.target.bin))
 }
 
 priv fn initialize(t: Cluster,user: str,deadline: u64,stop: std.sync.Atomic<u64>,
-    watch: Option<std.sys.SignalWatcher>,standby: bool = false) -> bool
+    watch: Option<std.sys.SignalWatcher>,standby: bool = false,updates: UpdateMode = .Off) -> bool
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
     let data = "${t.root}/data"
     let init = pg_command(t,"initdb",["-D",data.clone(),"--username",user.clone(),"--encoding=UTF8",
@@ -380,6 +381,10 @@ priv fn initialize(t: Cluster,user: str,deadline: u64,stop: std.sync.Atomic<u64>
     let config = "listen_addresses = ''\nunix_socket_directories = '${t.root}'\nunix_socket_permissions = 0700\nport = $PORT\n"
     config.push("jit = off\nshared_buffers = '32MB'\nmax_connections = 20\n")
     config.push("fsync = on\nfull_page_writes = on\nsynchronous_commit = on\n")
+    if updates != .Off {
+        config.push("shared_preload_libraries = 'pg_stat_statements'\ntrack_wal_io_timing = on\n")
+        config.push(if updates == .Sparse { "wal_init_zero = off\n" } else { "wal_init_zero = on\n" })
+    }
     config.push("log_statement = 'none'\nlog_min_error_statement = 'panic'\n")
     config.push("log_parameter_max_length = 0\nlog_parameter_max_length_on_error = 0\n")
     let rules = "local qualification openmsp peer map=application\nlocal all \"$user\" peer\nlocal all all reject\nhost all all all reject\n"
@@ -499,6 +504,10 @@ priv fn stage_command(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command nee
         .Schema => {
             args.push("-f")
             args.push(t.schema.clone())
+            if t.updates != .Off {
+                args.push("-c")
+                args.push("CREATE EXTENSION pg_stat_statements")
+            }
             args.push("-c")
             args.push("SELECT 'installed'")
         }
@@ -562,6 +571,10 @@ priv fn stage_command(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command nee
                 args.push(directory_inventory_sql())
                 return pg_command(c,"psql",args)
             }
+            if t.updates != .Off {
+                args.push(update_inventory_sql())
+                return pg_command(c,"psql",args)
+            }
             let sql = "SELECT current_setting('data_directory'),system_user,current_user,current_database(),"
             sql.push(" (SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(sealed,'UTF8')),'hex') FROM work.source_snapshot),")
             sql.push(" count(*),count(*) FILTER (WHERE family='reply'),(SELECT count(*) FROM work.members) FROM work.records")
@@ -596,6 +609,7 @@ priv fn native_check(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command need
         else if t.failover { FAILOVER_LIVE }
         else if t.incident_teams.is_some() { INCIDENT_LIVE }
         else if t.directory { DIRECTORY_LIVE }
+        else if t.updates != .Off { UPDATE_LIVE }
         else { LIVE }
     cmd.args = ["test",selection,"--engine","native","--show-output"]
     cmd.timeout_ns = native_timeout(stage)
@@ -623,6 +637,13 @@ priv fn native_check(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command need
         env.push("OPENMSP_TEST_FAILOVER=run")
     }
     if t.directory && stage == .Live { env.push("OPENMSP_TEST_DIRECTORY=1") }
+    if t.updates != .Off && stage == .Live {
+        // One case covers all pairs and readbacks. Keep the individual
+        // 30-second call threshold inside the aggregate case deadline.
+        cmd.args.push("--timeout")
+        cmd.args.push("180")
+        env.push("OPENMSP_TEST_UPDATES=1")
+    }
     let measuring = stage == .Live && phase == .Fresh && t.measure
     if measuring { env.push("OPENMSP_TEST_MEASURE=1") }
     if stage == .Control && phase == .Fresh { env.push("OPENMSP_TEST_QUALIFICATION=1") }
@@ -859,6 +880,7 @@ priv struct Progress {
     priv incident_digest: str = ""
     priv report: str = ""
     priv control_failure: Option<ControlResultClass> = .None
+    priv update_counts: Option<str> = .None
 }
 
 priv fn inventory(raw: str,identity: str,tests: u64) -> Option<Inventory> {
@@ -889,8 +911,15 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64
             progress.control_failure = .Some(outcome)
             fail stage
         }
-        let raw = output(stage_command(t,phase,stage),deadline,stop,watch,
-            !(stage is .Controls | .Control | .Live | .Rollback | .Dump | .Restore)) ?? fail stage
+        let cmd = stage_command(t,phase,stage)
+        let raw = if t.updates != .Off && phase == .Fresh && stage == .Live {
+            let result = control_output(cmd,deadline,stop,watch) ?? fail stage
+            progress.update_counts = update_counts(result.stdout)
+            if !(result.status is .Code { code:0 }) { fail stage }
+            result.stdout
+        } else {
+            output(cmd,deadline,stop,watch,!(stage is .Controls | .Control | .Live | .Rollback | .Dump | .Restore)) ?? fail stage
+        }
         if trial_stopped(deadline,stop,watch) { fail stage }
         let expected = match stage {
             .Inspect => "${c.root}/data|peer:${t.user}|${t.user}"
@@ -925,6 +954,8 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64
                     report = incident_report(raw,phase,teams) ?? fail stage
                 } else if t.directory {
                     report = directory_report(raw,phase) ?? fail stage
+                } else if t.updates != .Off {
+                    report = update_report(raw,phase,t.updates) ?? fail stage
                 } else if phase == .Fresh && t.measure {
                     report = measurement(raw) ?? fail stage
                 } else {
@@ -1033,7 +1064,8 @@ priv fn run_phase(t: Trial,phase: Phase,mut progress: Progress,deadline: u64,
                     else if t.business_teams.is_some() { "business trial" }
                     else if t.companies is .Some(extra) { "company trial (+$extra)" }
                     else if t.held { "held evidence trial" }
-                    else if t.directory { "directory trial" } else { "alarm comparison" }
+                    else if t.directory { "directory trial" }
+                    else if t.updates != .Off { "updates trial" } else { "alarm comparison" }
                 std.sys.Stdio.eprintln("PostgreSQL $task failed at ${std.text.show(phase)} ${std.text.show(stage)}.")
                 if stage == .Control {
                     match progress.control_failure {
@@ -1102,7 +1134,7 @@ priv fn exercise(t: Trial,mut progress: Progress,deadline: u64,stop: std.sync.At
             std.sys.Stdio.eprintln("Cannot verify the private archive.")
             return .Some(0)
         }
-        if phase != .Reopen && !initialize(c,t.user,deadline,stop,watch) {
+        if phase != .Reopen && !initialize(c,t.user,deadline,stop,watch,false,t.updates) {
             if trial_stopped(deadline,stop,watch) { return .None }
             std.sys.Stdio.eprintln("Cannot initialize the private PostgreSQL cluster.")
             return after_shutdown(c,.Some(0))
@@ -1192,7 +1224,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
         return 2
     }
     let directory = args.len() == 3 && args[2] == "directory"
-    let dedicated = directory || partitioned
+    let updates = if args.len() == 3 && args[2] == "updates-sparse" { UpdateMode.Sparse }
+        else if args.len() == 3 && args[2] == "updates" { UpdateMode.Standard } else { UpdateMode.Off }
+    let dedicated = directory || partitioned || updates != .Off
     if (args.len() != 2 && args.len() != 3) || !std.path.is_abs(args[0]) || !valid_user(args[1]) ||
         (args.len() == 3 && !dedicated && !std.path.is_abs(args[2])) || !(std.sys.Fs.exists(LIVE) ?? false) ||
         (incident_teams.is_some() && !(std.sys.Fs.exists(INCIDENT_LIVE) ?? false)) ||
@@ -1201,10 +1235,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
         (business_teams.is_some() && !(std.sys.Fs.exists(BUSINESS_LIVE) ?? false)) ||
         (companies.is_some() && !(std.sys.Fs.exists(COMPANY_LIVE) ?? false)) ||
         (held && !(std.sys.Fs.exists(HELD_LIVE) ?? false)) ||
+        (updates != .Off && !(std.sys.Fs.exists(UPDATE_LIVE) ?? false)) ||
         (directory && !(std.sys.Fs.exists(DIRECTORY_LIVE) ?? false)) ||
         !(std.sys.Fs.exists(TEMPORARY) ?? false) || !(std.sys.Fs.exists(ROLLBACK) ?? false) ||
         !(std.sys.Fs.exists(QUALIFICATION) ?? false) {
-        std.sys.Stdio.eprintln("Build in .agents/skills with blood pkg fetch and blood build pgcheck.main --dev -o bin/pgcheck, then from the checkout root run .agents/skills/bin/pgcheck ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN] under a clean environment. For a dedicated trial, replace the target with directory, incident, incident-16, incident-64, incident-failover, standby, credit, credit-16, credit-64, business, business-16, business-64, companies-0, companies-16, companies-64, companies-300 or held.")
+        std.sys.Stdio.eprintln("Build in .agents/skills with blood pkg fetch and blood build pgcheck.main --dev -o bin/pgcheck, then from the checkout root run .agents/skills/bin/pgcheck ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN] under a clean environment. For a dedicated trial, replace the target with directory, incident, incident-16, incident-64, incident-failover, standby, credit, credit-16, credit-64, business, business-16, business-64, companies-0, companies-16, companies-64, companies-300, held, updates or updates-sparse.")
         return 2
     }
     let watch = open_watch()
@@ -1223,6 +1258,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     if dedicated && measure {
         std.sys.Stdio.eprintln("Run dedicated trials separately from alarm measurements.")
+        return 2
+    }
+    if updates != .Off && !update_ready(deadline,halt,watch) {
+        std.sys.Stdio.eprintln("The host did not meet the load, memory or free space limits for alarm timings.")
         return 2
     }
     let target = if args.len() == 3 && !dedicated { std.sys.Fs.resolve(args[2]) ?? return 2 } else { bin.clone() }
@@ -1246,7 +1285,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let t = Trial {
         source:Cluster {root:source_dir.path(),bin,lib:""}
         target:Cluster {root:target_dir.path(),bin:target,lib:""}
-        user:args[1].clone(),compiler,schema,measure,directory,incident_teams,credit_teams,business_teams,companies,held,failover
+        user:args[1].clone(),compiler,schema,measure,directory,incident_teams,credit_teams,business_teams,companies,held,updates,failover
     }
     let progress = Progress {}
     let result = if source_id.is_some() && target_id.is_some() {
@@ -1268,9 +1307,17 @@ pub fn main() -> u8 needs { std.sys.Host } {
     } else {
         result
     }
-    if !finish_pair(move source_dir,source_id,move target_dir,target_id,final_result) { return 1 }
-    let count = final_result ?? return 1
-    if count == 0 { return 1 }
+    let finished = finish_pair(move source_dir,source_id,move target_dir,target_id,final_result)
+    let count = final_result ?? 0u64
+    if !finished || count == 0 {
+        if rejected_updates(progress) is .Some(counts) { std.sys.Stdio.eprintln(counts) }
+        return 1
+    }
+    if t.updates != .Off && !(update_space(deadline,halt,watch) && update_host_ready()) {
+        std.sys.Stdio.eprintln("Post-run host or disk admission failed. Withholding alarm timings.")
+        if rejected_updates(progress) is .Some(counts) { std.sys.Stdio.eprintln(counts) }
+        return 1
+    }
     if t.measure || dedicated {
         if trial_stopped(deadline,halt,watch) { return 1 }
         if progress.report.is_empty() { return 1 }
@@ -1318,6 +1365,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if t.directory {
         if trial_stopped(deadline,halt,watch) { return 1 }
         std.sys.Stdio.eprintln("PostgreSQL directory trial passed. Fresh and reopened native runs each executed=1 passed=1 failed=0 skipped=0 refused=0 cached=0")
+        return 0
+    }
+    if t.updates != .Off {
+        if trial_stopped(deadline,halt,watch) { return 1 }
+        std.sys.Stdio.eprintln("PostgreSQL updates passed: 6 warm-up and 36 measured pairs, reopened and restored.")
         return 0
     }
     if trial_stopped(deadline,halt,watch) { return 1 }

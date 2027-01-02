@@ -86,7 +86,7 @@ Open a pull request against `main` with the [PR template](.github/pull_request_t
 
 ## Review a release candidate
 
-`main` is the integration branch. There is no supported release yet. Split changes by independently testable outcome. For routine edits, record a focused check and the selected CI jobs. If one contract must change atomically, explain why, test each outcome separately and identify the common rollback point.
+`main` is the integration branch and the only branch authorized to build a supported release candidate once the owner configures protection. There is no supported release yet. Split changes by independently testable outcome. For routine edits, record a focused check and the selected CI jobs. If one contract must change atomically, explain why, test each outcome separately and identify the common rollback point.
 
 For storage or recovery, customer visibility, money, timers, irreversible external effects or release tooling, require all three before approving a release:
 
@@ -96,6 +96,6 @@ For storage or recovery, customer visibility, money, timers, irreversible extern
 | Independent approval | A non-author familiar with the affected workflow records the steps and observed result of reproducing a failure, refusal or rollback, then their decision. A solo maintainer must arrange qualified outside review or defer the release. |
 | Operator acceptance | The operator records the changed critical task, what they observed and whether they accept it. A test result is not their decision. |
 
-Before relying on enforcement, identify the branch used to build the release and check its effective rules, whose reviews count and who can bypass them. This guide does not configure GitHub.
+Read the full [release review policy](docs/release-review.md) for the consequential categories, evidence record template, [owner steps for repository settings](docs/release-review.md#owner-steps-for-repository-settings) and [current enforcement status](docs/release-review.md#current-enforcement-status). The repository has no branch rules (observed 2 January 2027 UTC), and no independent human approval or operator acceptance has been recorded; do not fabricate either.
 
-On a disposable PR under the same rules, record the commit and GitHub's merge decision at each step. Passing checks alone should leave the PR blocked. With qualified approval, check that the same revision can pass. Change the behavior, wait for checks again and see whether the old approval still counts. Repeat the checks, review and affected operator exercise for the new candidate even if GitHub allows the merge.
+On a [disposable PR under the same rules](docs/verification/review-rehearsal.md), record the commit and GitHub's merge decision at each step. Passing checks alone should leave the PR blocked. With qualified approval, check that the same revision can pass. Change the behavior, wait for checks again and see whether the old approval still counts. Repeat the checks, review and affected operator exercise for the new candidate even if GitHub allows the merge. Validate a release evidence or rehearsal record with the [review evidence check](docs/release-review.md#check-a-record).

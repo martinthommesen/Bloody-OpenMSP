@@ -60,9 +60,9 @@ Create a private gateway profile like `gateway.json`. Bind to an address on your
 }
 ```
 
-Use the [private database setup](../README.md#try-a-private-local-database) to configure `OPENMSP_SECRET`, `OPENMSP_DB`, a tenant and `OPENMSP_KEYS`. Run `./openmsp gateway gateway.json`. The gateway checks the profile, server name and local TLS identity and chain against the certificate profile before it listens. The server name and port establish the exact HTTPS origin used by browser forms. Trust one client DNS identity per gateway. Restart to load new settings or revoke credentials. A restart also invalidates browser sessions.
+Use the [private database setup](../README.md#try-a-private-local-database) to configure [one store key source](runtime.md#select-the-store-key), `OPENMSP_DB`, a tenant and `OPENMSP_KEYS`. Run `./openmsp gateway gateway.json`. The gateway checks the profile, server name and local TLS identity and chain against the certificate profile before it listens. The server name and port establish the exact HTTPS origin used by browser forms. Trust one client DNS identity per gateway. Restart to load new settings or revoke credentials. A restart also invalidates browser sessions.
 
-Run `./openmsp status` with the same `OPENMSP_DB` and `OPENMSP_SECRET` as the gateway. Then check [store readiness](runtime.md#check-readiness) with `GET /readyz` over the configured TLS connection. `GET /livez` can succeed even when the database is missing or a well-formed `OPENMSP_SECRET` is wrong for that store.
+Run `./openmsp status` with the same `OPENMSP_DB` and key source as the gateway. Then check [store readiness](runtime.md#check-readiness) with `GET /readyz` over the configured TLS connection. `GET /livez` can succeed even when the database is missing or a well-formed key is wrong for that store.
 
 ## Call from a client
 

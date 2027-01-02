@@ -87,16 +87,19 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Identity, integrations and external APIs](verification/provisioning.md) | Exercise SCIM, TM Forum resources, connectors and subscription delivery. |
 | [Worker delivery outcomes and callback roots](verification/worker-outcomes.md) | Check offline receiver outcomes, retirement cleanup and root callback normalization. |
 | [Requests, incidents and response times](verification/service-desk.md) | Exercise ticket changes, prioritization, duty clocks, paging and technician schedules. |
-| [Enterprise journeys](verification/enterprise-journeys.md) | Compare private requests, shared interruptions and recovery across services. Check inventory paging and decision handoffs separately from participant acceptance. |
+| [Enterprise journeys](verification/enterprise-journeys.md) | Compare private requests, shared interruptions and recovery across services and roles. Check site edit recovery, on-call and asset navigation context, service order views, inventory paging, expiry and high-volume lists separately from automated accessibility checks and participant acceptance. |
 | [Service agreements, cases and notices](verification/agreements.md) | Follow a service promise through entitlement, impact, outreach and recovery. |
 | [Automation, suppliers and approvals](verification/actions.md) | Trace a proposal through review, dispatch and reconciliation. |
 | [Knowledge, catalog and fulfillment](verification/orders.md) | Review publication, reservation, dependency and supplier outcomes. |
 | [Assets, discovery and activation](verification/equipment.md) | Trace equipment from purchase through handover, repair and replacement. |
 | [Subscriptions and site orders](verification/commerce.md) | Check customer offers, revisions, installation controls and included units. |
 | [Shared service decisions and period reviews](verification/decision-core.md) | Check access, evidence, escalation, rework, receipts and the executable acceptance matrix. |
+| [Decision walkthrough](verification/decision-walkthrough.md) | Record uncoached operator and customer answers for the disputed maintenance period separately from layout and assistive-technology checks. The checked-in sheet has no participants. |
 | [Carrier outage](verification/decision-carrier.md) | Check protected, interrupted, missing and shared-source reports against [independent answers](verification/decision-carrier-answers.md). Compare credit and supplier proposals after reopen. |
 | [Paired queue exercise](verification/queue-trial.md) | Compare equivalent tasks with an incumbent desk, account for staff effort, record unfilled roles and stop on lost work, disclosure or missing records. |
+| [One-queue trial decision](verification/queue-trial-decision.md) | Record costs, settlement evidence, unfilled roles and the expansion decision; rehearse the mechanics with [invented providers](../evidence/queue-trial/synthetic/README.md). |
 | [Interoperability trial](interoperability.md) | Compare the four proposed connections and check the reproducible compatibility record keeps end-to-end support open until real installations pass. |
+| [Release review rehearsal](verification/review-rehearsal.md) | Check recorded merge decisions for checks alone, independent approval, a change after approval and separate operator acceptance; the local checker validates synthetic records only. |
 | [Service changes and exit exercises](verification/decision-transfer.md) | Check line acceptance, scope, timed exercises and retests. |
 | [Supplier commitments](verification/decision-renewals.md) | Trace offer, independent eligibility, execution evidence and read-only terms replay. |
 | [Outcome units](verification/decision-outcome.md) | Follow proof and finality across attempts, reopening and a proposed charge. |
@@ -108,6 +111,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Service impact](verification/service-impact.md) | Check intake limits, projected evidence, the affected services and their required signers through approval and dispatch. |
 | [Parallel monitoring and connections](verification/parallel.md) | Compare independent observations and test topology under different evidence policies. |
 | [Outside contributor route](verification/contributor-route.md) | Check the collaborators-only proposal route, private reporting, maintainer sponsorship and the controlled synthetic exercise record. |
+| [Blood upgrade qualification](verification/blood-upgrade-qualification.md) | Compare portable incident lost-reply and shared-carrier business values, reject mismatches or failed candidate builds, return to the verified baseline and review component ownership decisions. An independent second-engineer rehearsal remains pending. |
 
 The [revision model](../tests/state/revisions.blood) and [database tests](../tests/database.blood) cover command-boundary replay and persistent SQLite commits; their sources define the exact cases and exclusions.
 

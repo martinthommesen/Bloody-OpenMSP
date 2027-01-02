@@ -1,9 +1,12 @@
 """Compare one provider's anonymous, paired one-queue exercise. No service connection."""
 import argparse
 import csv
+from datetime import date
 from fractions import Fraction
 import io
 import json
+from pathlib import Path
+import re
 from statistics import median
 import sys
 
@@ -16,6 +19,8 @@ HEADER = ("evidence", "provider", "case", "tool", "result", "elapsed_s", "wait_s
           "first_correct_update_s", *COUNTS, "stop")
 STOPS = ("disclosure", "unaccounted", "lost_work")
 RESULTS = ("correct", "incorrect", "timeout", "unavailable")
+OTHER_COSTS = ("deployment", "integration", "desk", "topology", "support", "hosting", "exit")
+EXCLUDED = ("proposed_credits", "proposed_claims", "avoided_errors")
 
 
 def plan(provider):
@@ -49,9 +54,13 @@ def packet(provider, example):
         writer.writerow(row)
 
 
+class InvalidInput(ValueError):
+    """Only fixed field descriptions and row numbers may be shown to the observer."""
+
+
 def check(ok, message):
     if not ok:
-        raise ValueError(message)
+        raise InvalidInput(message)
 
 
 def observation(row, line):
@@ -172,14 +181,114 @@ def compare(provider, evidence, rows):
     }
 
 
+def blank_costs(provider):
+    def tool():
+        return dict(additional_minor=dict.fromkeys(OTHER_COSTS), losses=None, excluded_minor=dict.fromkeys(EXCLUDED))
+
+    return dict(provider=provider, evidence="exercise", start=None, end=None, currency=None, digits=None,
+                hourly_minor=dict.fromkeys(k[:-2] for k in ROLES), incumbent=tool(), openmsp=tool())
+
+
+def fields(record, *names):
+    check(isinstance(record, dict) and set(record) == set(names), "check cost sheet fields")
+
+
+def unique_fields(pairs):
+    record = dict(pairs)
+    check(len(record) == len(pairs), "duplicate cost field")
+    return record
+
+
+def whole(value, minimum=0):
+    check(type(value) is int and value >= minimum, "check amounts and reference codes")
+    return value
+
+
+def reconcile(losses):
+    check(isinstance(losses, list), "check losses")
+    records, receipts = set(), set()
+    outstanding, settled = {}, {}
+    for loss in losses:
+        fields(loss, "party", "loss_ref", "amount_minor", "recoveries")
+        party = whole(loss["party"], 1)
+        reference = whole(loss["loss_ref"], 1)
+        check(reference not in records, "repeated loss")
+        records.add(reference)
+        gross = whole(loss["amount_minor"], 1)
+        check(isinstance(loss["recoveries"], list), "check recovery entries")
+        paid = 0
+        for event in loss["recoveries"]:
+            fields(event, "receipt", "amount_minor", "status", "recorded_by", "checked_by", "independent_review")
+            receipt = whole(event["receipt"], 1)
+            check(receipt not in receipts, "repeated receipt")
+            receipts.add(receipt)
+            check(event["status"] == "settled" and event["independent_review"] is True and
+                  whole(event["recorded_by"], 1) != whole(event["checked_by"], 1), "check settlement evidence")
+            paid += whole(event["amount_minor"], 1)
+        check(paid <= gross, "recovery exceeds loss")
+        outstanding[party] = outstanding.get(party, 0) + gross - paid
+        settled[party] = settled.get(party, 0) + paid
+    return outstanding, settled
+
+
+def tool_cost(total, plan, rates):
+    fields(plan, "additional_minor", "losses", "excluded_minor")
+    fields(plan["additional_minor"], *OTHER_COSTS)
+    fields(plan["excluded_minor"], *EXCLUDED)
+    for amount in plan["excluded_minor"].values():
+        if amount is not None:
+            whole(amount)
+    # Scoring excludes setup from throughput. Cost includes it once, with every attempted case.
+    seconds = {k: total["setup"][k] + total["by_role_s"][k] for k in ROLES}
+    weighted = sum(seconds[k] * whole(rates[k[:-2]]) for k in ROLES)
+    labor = (weighted + 1800) // 3600
+    other = sum(whole(value) for value in plan["additional_minor"].values())
+    due, paid = reconcile(plan["losses"])
+    return dict(staff_s=sum(seconds.values()), labor_minor=labor, other_cost_minor=other,
+                outstanding_minor=due, settled_minor=paid, net_minor=labor + other + sum(due.values()),
+                excluded_minor=plan["excluded_minor"])
+
+
+def compare_costs(result, path):
+    with Path(path).open("rb") as source:
+        data = source.read(65537)
+    check(len(data) <= 65536, "cost sheet exceeds 64 KiB")
+    plan = json.loads(data.decode("utf-8-sig"), object_pairs_hook=unique_fields)
+    fields(plan, "provider", "evidence", "currency", "digits", "start", "end", "hourly_minor", *TOOLS)
+    check(plan["provider"] == result["provider"], "provider differs from the observations")
+    check(plan["evidence"] == result["evidence"], "evidence type differs from the observations")
+    check(isinstance(plan["currency"], str) and re.fullmatch("[A-Z]{3}", plan["currency"]) and
+          whole(plan["digits"]) <= 4, "check currency and scale")
+    for key in ("start", "end"):
+        check(date.fromisoformat(plan[key]).isoformat() == plan[key], "check date")
+    check(plan["start"] < plan["end"], "check cost window")
+    fields(plan["hourly_minor"], *(k[:-2] for k in ROLES))
+    report = {key: plan[key] for key in ("start", "end", "currency", "digits")}
+    for name in TOOLS:
+        report[name] = tool_cost(result[name], plan[name], plan["hourly_minor"])
+    # Use one numbering across tools and omit the private party and receipt codes.
+    parties = sorted({party for name in TOOLS for party in report[name]["outstanding_minor"]})
+    aliases = {party: str(i) for i, party in enumerate(parties, 1)}
+    for name in TOOLS:
+        for key in ("outstanding_minor", "settled_minor"):
+            report[name][key] = {aliases[k]: v for k, v in report[name][key].items()}
+    report["openmsp_minus_incumbent_minor"] = report["openmsp"]["net_minor"] - report["incumbent"]["net_minor"]
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description="Score one provider's paired synthetic cases from CSV on stdin.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--blank", choices=("A", "B"), help="write an unscored CSV packet")
     mode.add_argument("--example", choices=("A", "B"), help="write an invented arithmetic control")
+    mode.add_argument("--blank-costs", choices=("A", "B"), help="write an empty private JSON cost sheet")
+    mode.add_argument("--costs", metavar="FILE", help="compare a private cost sheet with this packet")
     args = parser.parse_args()
     if args.blank or args.example:
         packet(args.blank or args.example, bool(args.example))
+        return
+    if args.blank_costs:
+        print(json.dumps(blank_costs(args.blank_costs), indent=2))
         return
     try:
         data = sys.stdin.buffer.read(65537)
@@ -189,7 +298,15 @@ def main():
         parser.error("expected a UTF-8 CSV packet")
     except ValueError as exc:
         parser.error(str(exc))
-    print(json.dumps(result, indent=2))
+    try:
+        if args.costs is not None and result["status"] == "complete":
+            result["costs"] = compare_costs(result, args.costs)
+        report = json.dumps(result, indent=2, allow_nan=False)
+    except InvalidInput as exc:
+        parser.error(f"no comparison, {exc}")
+    except (OSError, TypeError, RecursionError, ValueError):
+        parser.error("no comparison, check the private cost file, JSON, dates and whole amounts")
+    print(report)
 
 
 if __name__ == "__main__":

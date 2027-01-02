@@ -1,0 +1,194 @@
+namespace openmsp
+
+priv struct SiteZoneEditModel { priv zone_bytes: Vec<u8> }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SiteZoneEditAttempt { Open, InvalidZone, UnavailableZone, Corrected, Replayed, Stale, Unrelated }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SiteZoneEditRole { Admin, Owner, Staff }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SiteZoneEditCase {
+    priv role: SiteZoneEditRole = .Admin
+    priv attempt: SiteZoneEditAttempt = .Open
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SiteZoneEditStep { Role(SiteZoneEditRole), Try(SiteZoneEditAttempt) }
+
+impl verify.Named<SiteZoneEditStep> for SiteZoneEditModel {
+    fn action_name(_m: Self,a: SiteZoneEditStep) -> str { std.text.show(a) }
+}
+
+/// Each state starts from one synthetic company, two departments and a site.
+/// Refused edits must leave the site, company row and directory unchanged;
+/// successful correction or replay must update only the site and its revision.
+priv fn site_zone_edit_holds(s: SiteZoneEditCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let server = office_server()?
+    let first = field("name","Dispatch")
+    first.set("slug","dispatch")
+    let a = test_owner(server,.UpsertDepartment,first)?.child("department").require("id")?
+    let second = field("name","Operations")
+    second.set("slug","operations")
+    let b = test_owner(server,.UpsertDepartment,second)?.child("department").require("id")?
+    let create = site_input(a,"depot")
+    create.set("idempotency_key","zone-edit-site")
+    let site = test_owner(server,.RegisterSite,create)?.child("site")
+    let id = site.require("id")?
+    let version = site.num("version")
+    provide { Web(server.clone()) } {
+        let login = match s.role {
+            .Admin => "admin"
+            .Owner => TEST_OWNER
+            .Staff => "staff"
+        }
+        let cookie = office_login(login)?
+        let uri = "$SITES_URI&id=$id&tab=settings"
+        let page = visit(uri,cookie)
+        let before_site = test_owner(server,.GetSite,field("site_id",id))?.child("site").ordered()
+        let before_company = office_tenant(server)?.ordered()
+        let before_directory = test_owner(server,.ListCompanyStructure,Doc {})?.ordered()
+        if s.role == .Staff {
+            let page_body = page.body_text()?
+            if page.status != 403 || page_body.contains("Warehouse depot") || page_body.contains("Dispatch") { return false }
+            let home = visit(SITES_URI,cookie).body_text()?
+            let csrf = hidden_value(home,"csrf")?
+            let denied = office_post(cookie,"tenant=acme&csrf=$csrf&action_key=denied-edit&action=edit_site&id=$id&version=$version&name=Denied&address=Nowhere&iana_timezone=UTC&dept-$b=on",SITES_FORM)
+            let denied_body = denied.body_text()?
+            return denied.status == 403 && !denied_body.contains("Denied") &&
+                !denied_body.contains("Warehouse depot") && !denied_body.contains("Dispatch") &&
+                test_owner(server,.GetSite,field("site_id",id))?.child("site").ordered() == before_site &&
+                office_tenant(server)?.ordered() == before_company &&
+                test_owner(server,.ListCompanyStructure,Doc {})?.ordered() == before_directory
+        }
+        if page.status != 200 { return false }
+        let body = page.body_text()?
+        let fields = office_form(body,"edit_site",id)?
+        let draft = "name=Harbor+%26+Annex&address=Dock+%3C4%3E&dept-$b=on&extra=PrivateNote&target=dispatch"
+        if s.attempt == .Open {
+            return body.contains("value=\"Warehouse depot\"") && body.contains("value=\"Building 12\"") &&
+                body.contains("value=\"UTC\"") && body.contains("name='dept-$a' value='on' checked") &&
+                body.contains("id=\"site-zone\"") && body.contains("aria-describedby=\"site-zone-help\"") &&
+                !body.contains("site-zone-error") && body.contains("name='id' value='$id'") &&
+                body.contains("name='version' value='$version'")
+        }
+        if s.attempt is .InvalidZone | .UnavailableZone {
+            let zone = if s.attempt == .InvalidZone { "Europe%2F%2FOslo" } else { "Europe%2FNowhere" }
+            let rejected = office_post(cookie,"$fields&$draft&iana_timezone=$zone",SITES_FORM)
+            if rejected.status != 400 { return false }
+            let retry = rejected.body_text()?
+            let expected_zone = if s.attempt == .InvalidZone { "Europe//Oslo" } else { "Europe/Nowhere" }
+            if !retry.contains("id=\"site-zone\"") || !retry.contains("site-zone-error") ||
+                !retry.contains("role=\"alert\"") || !retry.contains("aria-invalid=\"true\"") ||
+                !retry.contains("aria-describedby=\"site-zone-error site-zone-help\"") ||
+                !retry.contains("value=\"$expected_zone\"") || !retry.contains("value=\"Harbor &amp; Annex\"") ||
+                !retry.contains("value=\"Dock &lt;4&gt;\"") || retry.contains("PrivateNote") ||
+                !retry.contains("name='dept-$b' value='on' checked") || retry.contains("name='dept-$a' value='on' checked") {
+                return false
+            }
+            return retry.contains("name='target' value='dispatch'") &&
+                retry.contains("name='id' value='$id'") && retry.contains("name='version' value='$version'") &&
+                test_owner(server,.GetSite,field("site_id",id))?.child("site").ordered() == before_site &&
+                office_tenant(server)?.ordered() == before_company &&
+                test_owner(server,.ListCompanyStructure,Doc {})?.ordered() == before_directory
+        }
+        if s.attempt is .Corrected | .Replayed {
+            let rejected = office_post(cookie,"$fields&$draft&iana_timezone=Europe%2F%2FOslo",SITES_FORM)
+            if rejected.status != 400 { return false }
+            let retry_body = rejected.body_text()?
+            let retry = office_form(retry_body,"edit_site",id)?
+            let fixed = "$retry&$draft&iana_timezone=UTC"
+            if office_post(cookie,fixed,SITES_FORM).status != 303 { return false }
+            let saved = test_owner(server,.GetSite,field("site_id",id))?.child("site")
+            if saved.num("version") != version+1 || saved.text("name") != "Harbor & Annex" ||
+                saved.text("address") != "Dock <4>" || saved.text("iana_timezone") != "UTC" ||
+                saved.strings("department_ids") != [b.clone()] ||
+                office_tenant(server)?.ordered() != before_company { return false }
+            if s.attempt == .Replayed {
+                if office_post(cookie,fixed,SITES_FORM).status != 303 { return false }
+                if test_owner(server,.GetSite,field("site_id",id))?.child("site").ordered() != saved.ordered() { return false }
+            }
+            return true
+        }
+        if s.attempt == .Stale {
+            let rejected = office_post(cookie,"$fields&$draft&iana_timezone=Europe%2F%2FOslo",SITES_FORM)
+            if rejected.status != 400 { return false }
+            let retry_body = rejected.body_text()?
+            let retry = office_form(retry_body,"edit_site",id)?
+            let concurrent = field("site_id",id)
+            concurrent.number("expected_version",version)
+            concurrent.set("name","Concurrent")
+            concurrent.set("address","Current")
+            concurrent.set("iana_timezone","UTC")
+            let units: Vec<str> = [a.clone()]
+            concurrent.put("department_ids",units)
+            concurrent.set("idempotency_key","concurrent-edit")
+            let _ = test_owner(server,.UpdateSite,concurrent)?
+            let current_site = test_owner(server,.GetSite,field("site_id",id))?.child("site").ordered()
+            let after_company = office_tenant(server)?.ordered()
+            let after_directory = test_owner(server,.ListCompanyStructure,Doc {})?.ordered()
+            let stale = office_post(cookie,"$retry&$draft&iana_timezone=UTC",SITES_FORM)
+            if stale.status != 409 { return false }
+            let failure = stale.body_text()?
+            return !failure.contains("site-zone-error") && !failure.contains("Harbor &amp; Annex") &&
+                !failure.contains("name='action' value='edit_site'") &&
+                test_owner(server,.GetSite,field("site_id",id))?.child("site").ordered() == current_site &&
+                office_tenant(server)?.ordered() == after_company &&
+                test_owner(server,.ListCompanyStructure,Doc {})?.ordered() == after_directory
+        }
+        let long = ""
+        for _ in 0..151 { long.push("x") }
+        let unrelated = office_post(cookie,"$fields&name=$long&address=Dock+%3C4%3E&dept-$b=on&iana_timezone=UTC",SITES_FORM)
+        if unrelated.status != 400 { return false }
+        let failure = unrelated.body_text()?
+        return !failure.contains("site-zone-error") && !failure.contains("name='action' value='edit_site'") &&
+            test_owner(server,.GetSite,field("site_id",id))?.child("site").ordered() == before_site &&
+            office_tenant(server)?.ordered() == before_company &&
+            test_owner(server,.ListCompanyStructure,Doc {})?.ordered() == before_directory
+    }
+}
+
+priv fn site_zone_edit_trial(zone_bytes: Vec<u8>,s: SiteZoneEditCase) -> bool fails { Fault,std.Malformed,std.sys.IoError } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(928)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        if std.os.windows() {
+            std.sys.Fs.make_dir_all("resources")?
+            std.sys.Fs.write(ZONE_ARCHIVE,zone_bytes)?
+        }
+        site_zone_edit_holds(s)?
+    }
+}
+
+impl verify.Model<SiteZoneEditCase,SiteZoneEditStep> for SiteZoneEditModel {
+    fn init(_m: Self,mut out: Vec<SiteZoneEditCase>) { out.push(SiteZoneEditCase {}) }
+    fn actions(_m: Self,_s: SiteZoneEditCase,mut out: Vec<SiteZoneEditStep>) {
+        for role in SiteZoneEditRole.values() { out.push(.Role(role)) }
+        for attempt in SiteZoneEditAttempt.values() { out.push(.Try(attempt)) }
+    }
+    fn step(_m: Self,s: SiteZoneEditCase,a: SiteZoneEditStep) -> Option<SiteZoneEditCase> {
+        let next = s
+        match a {
+            .Role(role) => next.role = role
+            .Try(value) => next.attempt = value
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: SiteZoneEditCase,mut errors: Vec<verify.FailureId>) {
+        if !(site_zone_edit_trial(m.zone_bytes,s) ?? false) {
+            errors.push(verify.FailureId.invariant("site zone edit",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: site time-zone edits preserve drafts, revisions, visibility and unchanged state" {
+    let zone_bytes = provide { std.sys.Host } {
+        if std.os.windows() { std.sys.Fs.read(ZONE_ARCHIVE)? } else { Vec.new() }
+    }
+    let spec = verify.spec<SiteZoneEditModel,SiteZoneEditCase,SiteZoneEditStep>(SiteZoneEditModel { zone_bytes })
+    let run = spec.try_explore(.{ name:"SiteZoneEdit",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 21 && run.space.generated_edges() == 210
+}
