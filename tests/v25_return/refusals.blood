@@ -1,5 +1,76 @@
 namespace openmsp
 
+priv fn return_conflicting_receipt(path: str,permit: ReturnPermit)
+    needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    begin_partition_access(mut db,true)?
+    let other = permit.clone()
+    other.package_digest = digest("other sealed inventory")
+    let receipt = return_seal(permit.leg,"publication",other)?
+    if db.exec_params("UPDATE rehearsal_publication SET receipt=? WHERE id=1",[bsqlite.OwnedVal.text(receipt)])? != 1 {
+        fail conflict("missing publication receipt")
+    }
+    require_commit(finish_commit(mut db))?
+}
+
+// Exercise a path replacement only in the private fixture. Keep both closed files,
+// including the evidence of the interrupted publication, byte-for-byte intact.
+priv fn return_stale_restore(witness: str,permit: ReturnPermit,wire: str,ledger: RecoveryDestinationLedger,
+    path: str,backup: str,checkpoint: StoreInspection)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error,std.sys.IoError } {
+    let parked = "$path-parked"
+    let rejected = "$path-rejected"
+    require_unused_store(parked)?
+    require_unused_store(rejected)?
+    let before = std.sys.Fs.read(path)?
+    let decision = std.sys.Fs.read(witness)?
+    let stage = std.sys.Fs.read(permit.leg.target)?
+    std.sys.Fs.rename(path,parked)?
+    return_restore(backup,path,checkpoint)?
+    if permit.leg.generation == 1 {
+        assert return_reconcile(permit.leg,wire)? == permit
+        let unconfirmed = try { return_activation(agreement_owner(),witness,permit,wire,ledger,.Confirm)?; false } catch {
+            Fault { message,.. } => message == "hold release: verify both locked copies"
+            _ => ?
+        }
+        assert unconfirmed
+        return_held(path,return_open(permit.leg,wire)?.control,false,"waiting")?
+    } else {
+        // A closed original restored to the same path still matches the
+        // business checkpoint. Refuse even the first write probe on that copy.
+        let refused = try { return_held(path,return_open(permit.leg,wire)?.control,false)?; false } catch {
+            Fault { message,.. } => message == "missing rehearsal gate"
+            _ => ?
+        }
+        assert refused && std.sys.Fs.read(path)? == std.sys.Fs.read(backup)?
+    }
+    let held = try { return_activation(agreement_owner(),witness,permit,wire,ledger,.Publish)?; false } catch {
+        Fault { message,.. } => message == (if permit.leg.generation == 1 { "hold release: verify both locked copies" } else { "missing rehearsal gate" })
+        _ => ?
+    }
+    assert held && std.sys.Fs.read(witness)? == decision
+    assert std.sys.Fs.read(path)? == std.sys.Fs.read(backup)? && std.sys.Fs.read(parked)? == before
+    std.sys.Fs.rename(path,rejected)?
+    if permit.leg.generation == 1 {
+        // Keep the actual witness, inventory and requested permit. Substitute an
+        // active copy with an authentic receipt for a different publication.
+        let inconsistent = "$path-inconsistent"
+        require_unused_store(inconsistent)?
+        return_restore(parked,path,checkpoint)?
+        return_conflicting_receipt(path,permit)?
+        let contradictory = std.sys.Fs.read(path)?
+        let mismatch = try { return_activation(agreement_owner(),witness,permit,wire,ledger,.Confirm)?; false } catch {
+            Fault { message,.. } => message == "publication receipt differs"
+            _ => ?
+        }
+        assert mismatch && std.sys.Fs.read(path)? == contradictory && std.sys.Fs.read(witness)? == decision
+        std.sys.Fs.rename(path,inconsistent)?
+    }
+    std.sys.Fs.rename(parked,path)?
+    assert std.sys.Fs.read(permit.leg.target)? == stage
+}
+
 test "v25 mixed evidence rejects a different saved grant, rerouted notice and mismatched order release" {
     provide { std.sys.Host } {
         let root = std.r#test.TempDir.with_prefix("v25-evidence")?
@@ -34,7 +105,7 @@ test "v25 mixed evidence rejects a different saved grant, rerouted notice and mi
             assert observed == report
             let staged = std.sys.Fs.read(leg.target)?
             assert (try return_reconcile(leg,wire)) is .Err(e) && e.message == "West enrollment receipt differs"
-            return_held(leg.target,c,false)?
+            return_held(leg.target,c,false,"waiting")?
             let west = return_partition(packet.owners[2])?
             let route = west.get("subscription",c.subscription)?
             route.set("tmf_api_code","TMF642")
@@ -110,24 +181,47 @@ test "v25 inventory refuses a different generation, missing evidence or a partia
             assert unauthorized && !store_exists(witness)?
             return_authorize(agreement_owner(),witness,permit,wire,ledger)?
             let stage = std.sys.Fs.read(leg.target)?
+            let approved = std.sys.Fs.read(witness)?
+            let missing_witness = root.join("lost.db")?
+            let missing_decision = try { return_activation(agreement_owner(),missing_witness,permit,wire,ledger,.Confirm)?; false } catch {
+                Fault { message,.. } => message == "missing release evidence"
+                _ => ?
+            }
+            assert missing_decision && !store_exists(missing_witness)?
+            let denied = try { return_activation(period_owner(),witness,permit,wire,ledger,.Publish)?; false } catch {
+                Fault { status,.. } => status == 403
+                _ => ?
+            }
+            assert denied
+            let replacement = return_seal(leg,"inventory",packet)?
+            let mismatched = try { return_activation(agreement_owner(),witness,permit,replacement,ledger,.Publish)?; false } catch {
+                Fault { message,.. } => message == "unmatched release evidence"
+                _ => ?
+            }
+            assert mismatched
             let stale = permit.clone()
             stale.staged = before.snapshot_id.clone()
-            let unmatched = try { return_release(witness,stale,.None)?; false } catch {
+            let unmatched = try { return_activation(agreement_owner(),witness,stale,wire,ledger,.Publish)?; false } catch {
                 Fault { message,.. } => message == "stale release decision"
                 _ => ?
             }
-            assert unmatched && std.sys.Fs.read(leg.target)? == stage
-            let uncertain = try { return_release(witness,permit,.AfterDecision)?; false } catch {
+            assert unmatched && std.sys.Fs.read(leg.target)? == stage && std.sys.Fs.read(witness)? == approved
+            let uncertain = try { return_activation(agreement_owner(),witness,permit,wire,ledger,.AfterDecision)?; false } catch {
                 Fault { message,.. } => message == "inspect publication before recovery"
                 _ => ?
             }
             assert uncertain
-            let retry = try { return_release(witness,permit,.None)?; false } catch {
-                Fault { message,.. } => message == "hold release: verify both locked copies"
-                _ => ?
+            let spent = std.sys.Fs.read(witness)?
+            assert spent != approved
+            for step in [ReturnStep.Confirm,ReturnStep.Publish] {
+                let retry = try { return_activation(agreement_owner(),witness,permit,wire,ledger,step)?; false } catch {
+                    Fault { message,.. } => message == "hold release: verify both locked copies"
+                    _ => ?
+                }
+                assert retry && std.sys.Fs.read(witness)? == spent
             }
-            assert retry && std.sys.Fs.read(leg.target)? == stage && std.sys.Fs.read(path)? == source
-            return_held(leg.target,c,false)?
+            assert std.sys.Fs.read(leg.target)? == stage && std.sys.Fs.read(path)? == source
+            return_held(leg.target,c,false,"waiting")?
             return_held(path,c,false)?
         }
     }
