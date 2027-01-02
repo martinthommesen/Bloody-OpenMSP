@@ -109,6 +109,27 @@ priv fn remote_ticket(profile: str,body: str) -> Result<u8,Fault>
     }
 }
 
+priv fn remote_call(profile: str,method: str,body: str) -> Result<u8,Fault>
+    needs { std.sys.Net,std.sys.Fs,std.sys.Poll,std.sys.Clock,openmsp.transport.NativeTls } {
+    provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("OPENMSP_TOKEN",TEST_OWNER)
+        try remote_command(["request",profile.clone(),method.clone(),body.clone()])
+    }
+}
+
+priv layer FixedReply(status: u16,body: str): http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let _ = req
+        http.Response.bytes(status,std.bytes.of_str(body))
+    }
+    ..
+}
+
+priv fn serve_fixed(dir: str,listener: std.os.Fd,status: u16,body: str) -> Result<(),openmsp.transport.Problem>
+    needs { std.sys.Net,std.sys.Fs,std.sys.Poll,std.sys.Clock,openmsp.transport.NativeTls,http.App } {
+    provide { FixedReply(status,body) } { try openmsp.transport.accept_for_test(dir,listener,1) }
+}
+
 priv fn lose_published(dir: str,listener: std.os.Fd,sent: std.sync.Atomic<bool>) -> Result<(),openmsp.transport.Problem>
     needs { std.sys.Net,std.sys.Fs,std.sys.Poll,std.sys.Clock,openmsp.transport.NativeTls,http.App } {
     provide { MarkPublication(sent),LoseResponse(sent) } { try openmsp.transport.accept_for_test(dir,listener,1) }
@@ -162,6 +183,47 @@ test "only an authenticated bounded refusal is definite and loss cannot turn a r
     assert rpc_failure(.ListWorkItems,.Unconfirmed).code == "transport"
     assert rpc_failure(.CreateWorkItem,.Socket).code == "transport"
     assert rpc_failure(.CreateWorkItem,.Unconfirmed).code == "commit_unknown"
+}
+
+test "ambiguous CLI replies are commit_unknown for writes and transport failures for reads" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gateway-ambiguous-cli")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("tickets.db")?)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+        let profile = dir.join("client.json")?
+        std.sys.write_text(profile,std.json.encode(client))?
+        let body = std.json.encode(reply_ticket(0))
+        let mismatch = std.json.encode(conflict("wrong status"))
+        let backoff = http.Reply { status:503,headers:"Retry-After: 1\r\n",body:std.bytes.of_str(openmsp.transport.ADMISSION_BACKOFF) }
+        assert admission_refusal(backoff) is .Some(fault) && fault.code == "admission_busy"
+        backoff.headers = ""
+        assert admission_refusal(backoff).is_none()
+        provide { Web(s) } {
+            for (status,text) in [(503u16,"{"),(200u16,"{"),(422u16,mismatch)] {
+                let (served,command) = scope {
+                    let task = fork { remote_call(profile,"CreateWorkItem",body.clone()) }
+                    let served = serve_fixed(dir.path(),listener,status,text)
+                    (served,std.tasks.Task.join_ok<Result<u8,Fault>>(move task))
+                }
+                assert served is .Ok(())
+                assert command is .Err(e) && e.status == 503 && e.code == "commit_unknown" && !edge_retryable(e)
+            }
+            let (served,command) = scope {
+                let task = fork { remote_call(profile,"ListWorkItems","{}") }
+                let served = serve_fixed(dir.path(),listener,503,"{")
+                (served,std.tasks.Task.join_ok<Result<u8,Fault>>(move task))
+            }
+            assert served is .Ok(())
+            assert command is .Err(e) && e.status == 502 && e.code == "transport" && !edge_retryable(e)
+            let edge = edge_control_fault(.CompleteEdgeTask,http.Reply {
+                status:503,headers:"",body:std.bytes.of_str(std.json.encode(conflict("wrong status")))
+            })
+            assert edge.status == 503 && edge.code == "gateway" && !edge_retryable(edge)
+        }
+    }
 }
 
 test "a rejected projection releases the transaction root once and the next projection retains the full receipt" {

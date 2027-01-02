@@ -49,9 +49,9 @@ A preflight refusal consumes no idempotency key or CloudEvents event ID. On one 
 
 ## Retry a command
 
-For `422 reply_too_large`, the [encoded gateway reply](transport.md#check-a-reply-before-retrying) exceeded 4,194,304 bytes before publication. This attempt added no work, delivery or receipt. Reduce the result if this was a first attempt. If you were recovering an earlier attempt, inspect its receipt before changing anything.
+For `422 reply_too_large`, the [encoded gateway reply](transport.md#check-a-reply-before-retrying) exceeded 4,194,304 bytes before publication or return. This attempt added no work, delivery or receipt. Reduce the result if this was a first attempt. If you were recovering an earlier attempt, inspect its receipt before changing anything.
 
-The `request` CLI also reports `503 commit_unknown` when it starts sending a write but cannot confirm the reply. A failed connection before sending is a transport error. The gateway does not automatically repeat a write.
+The `request` CLI also reports `503 commit_unknown` when it starts sending a write but cannot confirm the reply, including an unreadable, mismatched or oversized error reply. A failed connection before sending is a transport error. The gateway does not automatically repeat a write. The edge worker likewise stops on an unconfirmed write reply instead of retrying it.
 
 For `503 commit_unknown`, stop writers. Preserve the selected file and sidecars and inspect the store with the original storage key. [Reconcile the outcome](verification/command-commit.md#reconcile-an-uncertain-outcome) before retrying. Keep the original body, principal and idempotency key for a keyed retry. Unkeyed writes and `no_receipt` commands have no saved reply: inspect the current work, lease, action or delivery and reconcile external effects with the receiving system. Never automatically repeat a supplier call.
 
