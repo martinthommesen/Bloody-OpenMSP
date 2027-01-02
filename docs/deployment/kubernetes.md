@@ -105,7 +105,7 @@ Confirm [server-side validation](https://kubernetes.io/docs/reference/kubectl/ge
 
 Save the [UID](https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#uids) from creation. A later Job with the same name has a different UID. If the create response is lost or the UID is missing, the Job might still be running. Stop and have the administrator match the original submission to the API audit and admission records. Do not resubmit or delete by name. Without a confirmed UID, leave the trial unresolved.
 
-Wait for completion and check **all** Pods in this dedicated namespace, including any without the Job label.
+Wait for completion and check **all** Pods in this dedicated namespace, including any without the Job label. Require the Job's start and completion, the Pod's start and the terminated container's start and finish. Compare each timestamp with the same field on the second read. The controller and node clocks may differ. A short check can start and finish in the same UTC second.
 
 ```sh
 set -euo pipefail
@@ -121,6 +121,8 @@ observe_check() {
     pods=$("${lab[@]}" --request-timeout=10s get pods -o json) || return 1
     printf '%s\n' "$job" "$pods" | jq -sce --arg uid "$job_uid" --slurpfile reviewed job.json '
         def present: type == "string" and length > 0;
+        def utc_second: type == "string" and ((try (fromdateiso8601 | todateiso8601) catch null) == .);
+        def interval($start; $end): ($start | utc_second) and ($end | utc_second) and $start <= $end;
         def live: .metadata.namespace == "openmsp-qualification" and .metadata.deletionTimestamp == null;
         def runtime($expected):
             .restartPolicy == "Never" and (.initContainers | length) == 0 and
@@ -134,6 +136,7 @@ observe_check() {
         $p.status.containerStatuses[0] as $c |
         select($j | live and .metadata.uid == $uid and .metadata.name == "openmsp-check" and
             (.spec.template.spec | runtime($expected)) and .status.succeeded == 1 and
+            interval(.status.startTime; .status.completionTime) and
             (.status.active // 0) == 0 and (.status.failed // 0) == 0 and (.status.terminating // 0) == 0 and
             any(.status.conditions[]; .type == "Complete" and .status == "True") and
             all(.status.conditions[]; (.type != "Failed" and .type != "FailureTarget") or .status != "True")) |
@@ -143,21 +146,26 @@ observe_check() {
                 .apiVersion == "batch/v1" and .kind == "Job" and .name == $j.metadata.name and
                 .uid == $uid and .controller == true) and
             (.spec.nodeName | present) and (.spec | runtime($expected)) and
-            .status.phase == "Succeeded" and (.status.containerStatuses | length) == 1) |
+            .status.phase == "Succeeded" and (.status.startTime | utc_second) and
+            (.status.containerStatuses | length) == 1) |
         select($c | .name == "check" and .restartCount == 0 and (.lastState | length) == 0 and
             .state.terminated.exitCode == 0 and (.state.terminated.signal // 0) == 0 and
+            (.state.terminated | interval(.startedAt; .finishedAt)) and
             (.state.terminated.containerID == null or .state.terminated.containerID == .containerID) and
             (.imageID | present) and (.containerID | present)) |
         {job: $uid, pod: $p.metadata.name, uid: $p.metadata.uid, node: $p.spec.nodeName,
+            jobStartedAt: $j.status.startTime, jobCompletedAt: $j.status.completionTime,
+            podStartedAt: $p.status.startTime, startedAt: $c.state.terminated.startedAt,
+            finishedAt: $c.state.terminated.finishedAt,
             image: $expected.image, imageID: $c.imageID, containerID: $c.containerID}'
 }
-observed=$(observe_check) || { echo 'Check Job and Pod identity, settings and completion.' >&2; exit 1; }
+observed=$(observe_check) || { echo 'Check Job and Pod identity, settings, execution times and completion.' >&2; exit 1; }
 printf '%s\n' "$observed"
 ```
 
-Stop on any error or missing identity record. Match both UIDs against the admission and runtime records. Independently verify the actual Job and Pod settings, node, image reference and CRI identity, resource limits and mounts. Check the full start history for replacements, retries or earlier containers. An API snapshot can miss deleted Pods and a [restart count](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/) can reset after node failure.
+Stop on any error or missing identity or timing record. Match both UIDs against the admission and runtime records. Independently verify the actual Job and Pod settings, node, image reference and CRI identity, resource limits and mounts. Check the full start history for replacements, retries or earlier containers. An API snapshot can miss deleted Pods and a [restart count](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/) can reset after node failure.
 
-After those checks, compare the [container log](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_logs/) byte for byte with `{"ready":true}` and one newline. Request up to 16 bytes so a sixteenth byte also fails. Read the identities again to detect a replacement during collection.
+After those checks, compare the [container log](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_logs/) byte for byte with `{"ready":true}` and one newline. Request up to 16 bytes so a sixteenth byte also fails. Read the identities and execution times again to detect changes during collection.
 
 ```sh
 set -euo pipefail
@@ -165,8 +173,20 @@ pod=$(jq -er '.pod' <<<"$observed")
 "${lab[@]}" --request-timeout=10s logs "$pod" -c check --limit-bytes=16 |
     cmp -s - <(printf '%s\n' '{"ready":true}') || { echo 'Missing or unexpected runtime output.' >&2; exit 1; }
 confirmed=$(observe_check) && [[ "$confirmed" == "$observed" ]] ||
-    { echo 'Job or Pod changed or could not be confirmed.' >&2; exit 1; }
-printf 'Runtime output matched for Job %s, Pod %s\n' "$job_uid" "$pod"
+    { echo 'Job, Pod or execution times changed or could not be confirmed.' >&2; exit 1; }
+printf '%s\n' "$confirmed"
+```
+
+Before accepting the result, have the administrator reconcile the independent admission and runtime history **through the second read**, including deleted Pods. Require one Pod and one container run for this Job. Stop if the history has gaps, conflicting times or additional starts.
+
+Set `RUN_HISTORY` to the administrator's separate file outside the bundle. Use one JSON object per container start for this Job, with exactly the fields below. Derive them from the retained records independently of `observed` and `confirmed`. Use the Job UID for `job`, Pod UID for `uid`, node name for `node` and the runtime-qualified ID for `containerID`. Express the runtime's `startedAt` and `finishedAt` in UTC, dropping fractional seconds to match the Pod API. Never substitute audit arrival times or controller times.
+
+```sh
+set -euo pipefail
+jq -en --slurpfile runs "${RUN_HISTORY:?select the independent launch history}" --argjson run "$confirmed" '
+    $runs == [($run | {job, uid, node, containerID, startedAt, finishedAt})]' >/dev/null ||
+    { echo 'Cannot match exactly one recorded container start and finish.' >&2; exit 1; }
+printf 'Runtime logs and execution record matched for Job %s, Pod %s\n' "$job_uid" "$pod"
 ```
 
 The [Job controller](https://kubernetes.io/docs/concepts/workloads/controllers/job/) can start a program twice even with one completion, parallelism one and restart policy `Never`. Scratch belongs to the individual Pod. Reject multiple starts or incomplete observations. The Job disables failure retries and sets a 180-second deadline. A timeout leaves the result uncertain. Inspect the existing Job, Pod conditions, exit status and events before considering another attempt. Check scheduling and image preload for pending Pods, memory and scratch pressure for termination, and release dependencies for nonzero exits. Never switch to an online pull or add a persistent store.
