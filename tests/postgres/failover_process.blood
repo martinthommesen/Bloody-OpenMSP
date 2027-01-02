@@ -1,0 +1,184 @@
+namespace openmsp
+
+priv fn failover_child(config: openmsp.postgres.Config,role: str) -> std.sys.IoChild
+    needs { std.sys.Process,std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.args = std.os.args()
+    cmd.timeout_ns = 180_000_000_000
+    let env: Vec<str> = ["OPENMSP_TEST_FAILOVER=$role","OPENMSP_TEST_INCIDENT=0",
+        "OPENMSP_TEST_SOCKET=${config.directory}","OPENMSP_TEST_USER=${config.client}"]
+    if (try std.os.env("LD_LIBRARY_PATH")) is .Ok(lib) { env.push("LD_LIBRARY_PATH=$lib") }
+    cmd.env = .Some(env)
+    std.sys.spawn_io(cmd,.{stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:false,reset_sigpipe:true})?
+}
+
+priv fn failover_input() -> str needs { std.sys.Stdio } fails { Fault } {
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..4096 {
+        let n = std.sys.Stdio.read_in_max(mut bytes,1) ?? fail conflict("failover pipe unavailable")
+        if n == 0 { break }
+        if bytes.view_of()[bytes.len()-1] == 10u8 {
+            return (bytes.to_str() ?? fail invalid("invalid trial request")).trim()
+        }
+    }
+    fail conflict("missing trial request")
+}
+
+priv fn failover_receive(mut child: std.sys.IoChild) -> str fails { std.sys.IoError,Fault } {
+    let bytes = std.bytes.Bytes.new()
+    let start = std.perf.now_ns()
+    while bytes.len() < 4096 && std.perf.now_ns()-start < 10_000_000_000 {
+        if child.read_stdout_within(mut bytes,10_000_000_000)? == 0 { break }
+        if bytes.view_of()[bytes.len()-1] == 10u8 {
+            return (bytes.to_str() ?? fail invalid("invalid trial response")).trim()
+        }
+    }
+    fail conflict("missing trial response")
+}
+
+priv fn failover_kill(mut child: std.sys.IoChild) -> u64
+    needs { std.sys.Process } fails { Fault,std.sys.IoError } {
+    let start = std.perf.now_ns()
+    std.sys.Process.kill(child.pid().to_u64(),9) ?? fail conflict("could not interrupt the trial process")
+    if child.wait_within(5_000_000_000)? != .Some(std.sys.Exit.Signal { number:9 }) {
+        fail conflict("expected process death by SIGKILL")
+    }
+    start
+}
+
+priv fn failover_measure(name: str,start: u64,available: u64,operator: u64)
+    needs { std.sys.Stdio,std.test.Asserts } {
+    let end = std.perf.now_ns()
+    assert end >= available && available >= operator && operator > start && end-start < 900_000_000_000
+    assert output("FAILOVER $name signal=9 lost=0 operator_ns=${operator-start} unavailable_ns=${available-start} recovery_ns=${end-start}") == 0
+}
+
+priv fn failover_state(config: openmsp.postgres.Config,tenant: str) -> (Partition,RecordPosition)
+    needs { std.sys.Host,openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    check_incident_layout(mut db)?
+    let data = restore_record_partition(mut db,STORE_TEST_KEY,tenant)?
+    let p = record_position(mut db,STORE_TEST_KEY,tenant,false)?
+    openmsp.postgres.commit(mut db)?
+    (data,p)
+}
+
+priv fn failover_request(tenant: str,id: str) -> Doc {
+    incident_storage_transition_request(tenant,id,1,"RESOLVED","Verified service recovery","resolve-incident")
+}
+
+priv const FAILOVER_EPOCH: i64 = 1_700_000_000_000_000_000
+
+priv fn failover_app(config: openmsp.postgres.Config,role: str)
+    needs { std.sys.Host,openmsp.postgres.Pg,std.test.Asserts } fails { Fault,openmsp.postgres.Error,std.sys.IoError } {
+    for tenant in ["acme","west"] {
+        if (role == "before_commit" && tenant == "west") || (role == "after_commit" && tenant == "acme") { continue }
+        let who = incident_storage_staff(tenant)
+        let q = parse(failover_input()?)?
+        let op = Operation.TransitionWorkItem
+        if role == "survivor" {
+            let missing = try recover_record_incident(config,STORE_TEST_KEY,who,op,q)
+            assert missing is .Err(e) && e.code == "commit_unknown"
+            std.sys.Stdio.write_out("ready\n")?
+            assert failover_input()? == "retry"
+            let observed = try recover_record_incident(config,STORE_TEST_KEY,who,op,q)
+            let result = if tenant == "acme" {
+                assert observed is .Err(e) && e.code == "commit_unknown"
+                run_record_incident(config,STORE_TEST_KEY,who,op,q,.Submit)?
+            } else { observed? }
+            std.sys.Stdio.write_out("${digest(result.ordered())}\n")?
+            assert failover_input()? == "verify"
+            let before = postgres_incident_snapshot(config,STORE_TEST_KEY)?
+            assert run_record_incident(config,STORE_TEST_KEY,who,op,q,.Submit)?.ordered() == result.ordered()
+            assert recover_record_incident(config,STORE_TEST_KEY,who,op,q)?.ordered() == result.ordered()
+            assert postgres_incident_snapshot(config,STORE_TEST_KEY)? == before
+            std.sys.Stdio.write_out("unchanged\n")?
+        } else {
+            let db = openmsp.postgres.connect(config)?
+            defer openmsp.postgres.close(move db)?
+            openmsp.postgres.start(mut db)?
+            let pid = openmsp.postgres.query(mut db,c"SELECT pg_catalog.pg_backend_pid()::text",[],1,1)?
+            let result = process_record_incident(mut db,STORE_TEST_KEY,who,op,q,.Submit)?
+            let p = record_position(mut db,STORE_TEST_KEY,tenant,false)?
+            assert p.jobs.len() == 2 && p.generation == 2
+            if role == "after_commit" { openmsp.postgres.commit(mut db)? }
+            std.sys.Stdio.write_out("$role ${pid[0][0]} ${p.jobs[0].id} ${p.jobs[1].id}\n")?
+            assert failover_input()? == "release"
+            if role == "before_commit" { openmsp.postgres.commit(mut db)? }
+            std.sys.Stdio.write_out("${digest(result.ordered())}\n")?
+        }
+    }
+}
+
+priv fn failover_replay_service(config: openmsp.postgres.Config)
+    needs { std.sys.Host,openmsp.postgres.Pg } fails { Fault,std.sys.IoError } {
+    loop {
+        let input = failover_input()?
+        if input == "stop" { return }
+        let q = parse(input)?
+        let who = incident_storage_staff(q.require("tenant_id")?)
+        let reply = recover_record_incident(config,STORE_TEST_KEY,who,.TransitionWorkItem,q)?
+        std.sys.Stdio.write_out("${digest(reply.ordered())}\n")?
+    }
+}
+
+priv fn failover_probe(mut app: std.sys.IoChild,f: IncidentStorageFixture,tenant: str)
+    needs { std.sys.Host,std.test.Asserts } fails { Fault,std.sys.IoError } {
+    let q = failover_request(tenant,if tenant == "acme" { f.acme_incident } else { f.west_incident })
+    let expected = run_command(f.path,f.secret,incident_storage_staff(tenant),.TransitionWorkItem,q)?
+    app.write_all("${q.ordered()}\n")?
+    assert failover_receive(mut app)? == digest(expected.ordered())
+}
+
+priv fn failover_apps(config: openmsp.postgres.Config,f: IncidentStorageFixture,mut b: std.sys.IoChild)
+    needs { std.sys.Host,openmsp.postgres.Pg,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error,std.sys.IoError } {
+    for tenant in ["acme","west"] {
+        let role = if tenant == "acme" { "before_commit" } else { "after_commit" }
+        let id = if tenant == "acme" { f.acme_incident } else { f.west_incident }
+        let q = failover_request(tenant,id)
+        let expected = run_command(f.path,f.secret,incident_storage_staff(tenant),.TransitionWorkItem,q)?
+        let before = postgres_incident_snapshot(config,f.secret)?
+        b.write_all("${q.ordered()}\n")?
+        assert failover_receive(mut b)? == "ready"
+        let a = failover_child(config,role)?
+        defer a.abort()
+        assert a.pid() != b.pid()
+        a.write_all("${q.ordered()}\n")?
+        let stage = failover_receive(mut a)?.split(" ")
+        assert stage.len() == 4 && stage[0] == role && stage[2] != stage[3]
+        let pid = std.num.parse_u64(stage[1]) ?? fail invalid("invalid trial backend")
+        let backend = "SELECT count(*)::text FROM pg_catalog.pg_stat_activity WHERE pid=$pid AND usename='openmsp'"
+        let state = if tenant == "acme" { "idle in transaction" } else { "idle" }
+        assert openmsp.postgres.control_count(config,"$backend AND state='$state'")? == 1
+        let at_kill = postgres_incident_snapshot(config,f.secret)?
+        assert (at_kill == before) == (tenant == "acme")
+        let start = failover_kill(mut a)?
+        while openmsp.postgres.control_count(config,backend)? != 0 {
+            if std.perf.now_ns()-start > 5_000_000_000 { fail conflict("old session remained") }
+        }
+        assert postgres_incident_snapshot(config,f.secret)? == at_kill
+        b.write_all("retry\n")?
+        assert failover_receive(mut b)? == digest(expected.ordered())
+        let available = std.perf.now_ns()
+        b.write_all("verify\n")?
+        assert failover_receive(mut b)? == "unchanged"
+        let (rows,p) = failover_state(config,tenant)?
+        assert p.jobs.len() == 2 && p.jobs[0].id == stage[2] && p.jobs[1].id == stage[3]
+        assert rows.get("work_item",id)?.num("version") == 2 && p.receipts == 1 && p.generation == 2
+        assert rows.all("timeline").len() == 1 && p.sequence == 7
+        if tenant == "west" { assert postgres_incident_snapshot(config,f.secret)? == at_kill }
+        failover_measure(role,start,available,available)
+    }
+    let snapshot = inspect_store(f.path,f.secret,"")?
+    let source = open_verified_source(f.path,f.secret,snapshot.snapshot_id)?
+    defer close_verified_source(move source)
+    loop {
+        let .Some(item) = next_source_partition(mut source)? else { break }
+        let (data,_) = failover_state(config,item.owner)?
+        assert same_alarm_partition(item.data,data,true)
+    }
+}
