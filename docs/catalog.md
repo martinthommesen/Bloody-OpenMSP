@@ -15,7 +15,7 @@ All three views include shared definitions and those owned by the selected compa
 | `GetBlueprint` | An effective offer by key or current ID. Hidden and older IDs return 404. | Original definition by exact ID or newest published definition by key |
 | `GetTenantBlueprintOverride`, `ListTenantBlueprintOverrides` | 403 | Current settings including disabled series. An absent override returns 404 on lookup. |
 
-An offer must be a published `CATALOG_SPEC`, enabled after tenant overrides and visible under its role rule. Site reservations exclude it from this list. The [catalog reader](../domains/blueprints.blood) checks eligibility before filters, counts and paging. A customer can use the displayed revision and effective digest directly in the [request form](#submit-a-catalog-form). Fulfillment can still reference an earlier published revision by exact ID under the [order rules](orders.md).
+An offer must be a published `CATALOG_SPEC`, enabled after tenant overrides and visible under its role rule. Site reservations exclude it from this list. The [catalog reader](../domains/blueprints/commands.blood) checks eligibility before filters, counts and paging. A customer can use the displayed revision and effective digest directly in the [request form](#submit-a-catalog-form). Fulfillment can still reference an earlier published revision by exact ID under the [order rules](orders.md).
 
 Publishing a [site offer](site-orders.md) reserves every selected key for site orders throughout the company. The generic catalog hides those keys. Use the owner’s `ListSiteOfferings` catalog view to inspect current revisions and digests.
 
@@ -53,7 +53,7 @@ A [matching retry](commands.md#retry-a-command) returns the original confirmatio
 
 ## Decide priority and team
 
-`cel_rules` and tenant `cel_guard_extensions` accept a [limited expression language](../domains/rules.blood). For each decision the provider rule runs first, followed by the tenant rule. Explicit request values take priority.
+`cel_rules` and tenant `cel_guard_extensions` accept a [limited expression language](../domains/blueprints/rules.blood). For each decision the provider rule runs first, followed by the tenant rule. Explicit request values take priority.
 
 1. Compute priority using `priority_calc_expr`.
 2. Route using `team_routing_expr` and the final priority. A nonempty rule result names a team slug.

@@ -1,0 +1,80 @@
+namespace openmsp
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum PolicyOutcome { AllowAuto, RequireHumanApproval, Deny }
+
+@derive(Copy,Eq,Hash,Show,std.Json,std.Enum)
+@std.Json(rename_all:"snake_case")
+priv enum ActionDenial {
+    UnregisteredTool, MissingGovernance, TenantNotActive, ExecutionInactive, AgentTenantMismatch,
+    RecoveryDisabled, ReadCannotRecover, AutonomyDisabled, ObserveOnly, ToolExplicitlyDenied, ProtectedResourceDenied
+}
+
+@derive(Copy,Eq,Hash,Show,std.Json,std.Enum)
+@std.Json(rename_all:"snake_case")
+priv enum ReviewReason {
+    ReviewIncidentRecovery, ChangeFreeze, UnresolvedTargets, StaleImpact, UnclassifiedEnvironment,
+    UnspecifiedProductionTarget, SensitiveService, UntrustedInput, AlwaysSupervised, ClientCosign,
+    OutsideTier, ImpactLimit, Confidence, HourlyLimit
+}
+
+@derive(std.Json, Eq)
+priv struct Quorum {
+    pub all_production_cfs_uris: Vec<str> = []
+    pub require_client_prod_cosign: bool = false
+}
+
+@derive(std.Json)
+priv struct PolicyDecision {
+    pub outcome: PolicyOutcome = .Deny
+    pub effective_tier: AutonomyTier
+    pub risk: Risk
+    @std.Json(omit_empty:true) pub profile_impact: Option<ProfileImpact> = .None
+    pub required_quorum: Quorum = Quorum {}
+    pub authorized_blast_radius: Vec<Doc> = []
+    pub deny_reasons: Vec<ActionDenial> = []
+    pub review_reasons: Vec<ReviewReason> = []
+    pub unresolved_target_count: u64 = 0
+    pub blast_units_to_charge: u64 = 0
+}
+
+priv fn check_tool(mut decision: PolicyDecision,gov: Governance,tool: AgentTool,recover: bool) {
+    if recover {
+        match gov.incident_recovery {
+            .Disabled => decision.deny_reasons.push(.RecoveryDisabled)
+            .Supervised => decision.review_reasons.push(.ReviewIncidentRecovery)
+            .Automatic => {}
+        }
+        if decision.risk == .Read { decision.deny_reasons.push(.ReadCannotRecover) }
+    }
+    if decision.effective_tier == .Disabled { decision.deny_reasons.push(.AutonomyDisabled) }
+    if decision.effective_tier == .Observe && decision.risk != .Read { decision.deny_reasons.push(.ObserveOnly) }
+    if gov.denied_mcp_tools.contains(tool) { decision.deny_reasons.push(.ToolExplicitlyDenied) }
+}
+
+/// Report the relevant impact even on a refusal. A denial always wins.
+/// Read-only tools cannot consume a mutation budget or recover an incident.
+priv fn evaluate_policy(t: Tx,ex: Doc,tool: AgentTool,input: ActionInput,confidence: f64,reserved: str)
+    -> PolicyDecision fails { Fault } {
+    let settings = t.settings()?
+    let gov = governance(settings)?
+    let work = t.get("work_item",ex.require("work_item_id")?)?
+    let tier = effective_tier(t,work)?.limited(ex.read<AutonomyTier>("effective_tier")?)
+    let decision = PolicyDecision { effective_tier:tier,risk:tool.risk() }
+    if !settings.has("autonomy_governance") { decision.deny_reasons.push(.MissingGovernance) }
+    if settings.text("status") != "ACTIVE" { decision.deny_reasons.push(.TenantNotActive) }
+    if automation_stopped(work) || ex.text("status") != "RUNNING" { decision.deny_reasons.push(.ExecutionInactive) }
+    if ex.text("tenant_id") != t.tenant { decision.deny_reasons.push(.AgentTenantMismatch) }
+    check_tool(mut decision,gov,tool,input.recover_incident_version.is_some())
+    inspect_impact(t,mut decision,gov,input.target_uris)?
+    if !decision.deny_reasons.is_empty() { return decision }
+    match decision.risk {
+        .Read => decision.outcome = .AllowAuto
+        .Catalog | .Mutation | .Supervised => {
+            let available = available_budget(t,gov.tier3_hourly_cfs_blast_budget,reserved)?
+            decide_mutation(mut decision,gov,confidence,ex.flag("tainted_untrusted_input"),available)
+        }
+    }
+    decision
+}

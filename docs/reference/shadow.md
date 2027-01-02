@@ -66,7 +66,7 @@ Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
 Owners, company administrators and operators can inspect all alarm conditions in one company. The optional `criteria` object accepts `minimum_duration_secs` (default 3,600), `maximum_age_secs` (default 604,800) and `reference` (`REPORTED_ONLY` by default, or `EITHER`). Both durations must be positive integers up to 31,536,000 seconds. Age starts at the end of observation. The limit itself is expired.
 
-The response includes `as_of` in epoch seconds, applied `criteria`, company-wide `totals`, paged `conditions` and `page`. The optional `site_id`, `monitor_id` and [`state`](../../domains/shadow/workflow/coverage/policy.blood) selectors only narrow `conditions`. A row includes a `comparison_id` and `entity_key` when the current reservation used that condition as a candidate. Use them with [GetShadowComparison](#getshadowcomparison) for evidence.
+The response includes `as_of` in epoch seconds, applied `criteria`, company-wide `totals`, paged `conditions` and `page`. The optional `site_id`, `monitor_id` and [`state`](../../domains/shadow/workflow/coverage_policy.blood) selectors only narrow `conditions`. A row includes a `comparison_id` and `entity_key` when the current reservation used that condition as a candidate. Use them with [GetShadowComparison](#getshadowcomparison) for evidence.
 
 `totals.all_confirmed` requires at least one condition and no gaps under the supplied criteria. An empty company cannot qualify. See [how sites and measurements are counted](../shadow-workspace.md#check-company-coverage). This read cannot promote a monitor or authorize a cutover.
 

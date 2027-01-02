@@ -15,7 +15,7 @@ blood test tests/state/privacy/resolve.blood --engine native
 
 The [resolver](../../domains/privacy/resolve.blood) accepts up to 128 entries in `subject_pseudonym_ids`. Each ID must be an exact single line of 1–512 UTF-8 bytes with no surrounding whitespace or control characters. Repeats count toward the input limit. A malformed or oversized list returns 400 even when `lookup_by_email` could resolve a contact. Split a larger selection into separate requests.
 
-A supplied email must be a string with at least one character left after trimming ASCII whitespace. Like [profile registration](../../domains/privacy.blood), the lookup converts the trimmed address to lowercase. Nonbreaking spaces remain part of the address. Secondary SCIM addresses stay private. Unknown IDs add no results. An omitted or empty list with no email returns an empty page.
+A supplied email must be a string with at least one character left after trimming ASCII whitespace. Like [profile registration](../../domains/privacy/commands.blood), the lookup converts the trimmed address to lowercase. Nonbreaking spaces remain part of the address. Secondary SCIM addresses stay private. Unknown IDs add no results. An omitted or empty list with no email returns an empty page.
 
 Each person appears once in directory order. A unique primary email can add one match beyond the 128 IDs. Check `page.total_count` and repeat the same selection with `page.next_page_token` copied to `page.page_token` until the token disappears. The [standard page controls](../reference.md#common-fields) apply with a default and maximum of 100. Records can shift between requests.
 

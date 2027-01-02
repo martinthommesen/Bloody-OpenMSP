@@ -39,7 +39,7 @@ The counts below are **current rows / journal entries / logical retry receipts /
 
 ## What would change the decision?
 
-- **Custody and recovery:** a source design with separate company keys and a way to verify retained evidence and reconcile retry identities across rotations. The recovery key does not verify the original [anchor signature](../../domains/audit.blood); the source-side check with the original root does. [Receipt identities](../../kernel/receipts.blood) also depend on that root. Do not start writers or workers on this copy.
+- **Custody and recovery:** a source design with separate company keys and a way to verify retained evidence and reconcile retry identities across rotations. The recovery key does not verify the original [anchor signature](../../domains/shared/audit.blood); the source-side check with the original root does. [Receipt identities](../../kernel/receipts.blood) also depend on that root. Do not start writers or workers on this copy.
 - **Residency:** independently verified placement for all originals, temporary files, replicas, logs and backups. An exact allowlisted filename with exclusive creation inside a test-owned directory proves no geographic or infrastructure boundary.
 - **Retention and freshness:** an authoritative hold and release process, trusted current permissions and deletion records outside the rollback domain, and evidence of destruction across keys, snapshots and all copies. The control record here is a separate in-memory simulation. Rolling it back with the backup, retaining an old key outside policy, concurrent writes and physical media recovery are not covered. There was no independent witness or legal determination.
 

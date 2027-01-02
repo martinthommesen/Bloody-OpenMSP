@@ -18,7 +18,7 @@ On a successful POST, the `Location` header and `meta.location` in the body cont
 
 ### Read only the fields you need
 
-For either a detail or a collection GET, use one of the following query parameters. Omitting both returns the full [core representation](../domains/scim.blood). Combining them returns HTTP 400.
+For either a detail or a collection GET, use one of the following query parameters. Omitting both returns the full [core representation](../domains/directory/scim.blood). Combining them returns HTTP 400.
 
 | Example | Fields in each resource |
 | --- | --- |
@@ -33,7 +33,7 @@ The [field selector](../domains/directory/read.blood) accepts comma-separated co
 
 Lists use one-based `startIndex`, `count` capped at 500 and an optional `filter`. Negative counts request zero items. A start below one begins at one. Filtering sees the complete resource even when you omit the comparison field from the response. `totalResults` counts every match before pagination. Field selection affects only the returned resources.
 
-Omit `filter` for an unfiltered list. An empty, blank or malformed expression returns HTTP 400 with `scimType` set to `invalidFilter`, even for an empty collection. The [filter compiler](../domains/scim_filter.blood) limits the decoded expression to 4,096 UTF-8 bytes including whitespace. Parentheses and negation consume up to 32 nesting levels. A chain of `and` or `or` terms consumes none. Negation binds first, then `and`, then `or`.
+Omit `filter` for an unfiltered list. An empty, blank or malformed expression returns HTTP 400 with `scimType` set to `invalidFilter`, even for an empty collection. The [filter compiler](../domains/directory/scim_filter.blood) limits the decoded expression to 4,096 UTF-8 bytes including whitespace. Parentheses and negation consume up to 32 nesting levels. A chain of `and` or `or` terms consumes none. Negation binds first, then `and`, then `or`.
 
 Compare `id` and `externalId` exactly, including letter case. Name and email filters ignore case. String comparisons support `eq`, `ne`, `sw`, `ew`, `co` and `pr`. Each `emails.value` comparison, including `ne`, needs a matching element. To find people without an address use `not (emails.value pr)`.
 
@@ -88,7 +88,7 @@ To clear a group’s optional external ID, PATCH its `meta.location` with `{"Ope
 The [resource table](../domains/directory/resource.blood) maps each collection to its commands. The [route checks](../tests/scim/routes.blood) compare it with the command registry. The [HTTP model](../tests/state/scim/routing.blood) follows creation, search, retrieval, replacement, partial edits and deletion through simulated storage.
 
 ```sh
-blood test domains/scim_filter.blood tests/scim tests/state/scim tests/state/directory.blood tests/transport.blood --engine native
+blood test domains/directory/scim_filter.blood tests/scim tests/state/scim tests/state/directory.blood tests/transport.blood --engine native
 ```
 
 ## Report an alarm
@@ -213,7 +213,7 @@ Use `IngestAssertions` to report a node or relationship. Send `NODE_UPSERT` or `
 
 The [graph projection](../domains/assertions/projection.blood) and [usage reader](../domains/usage/resources.blood) interpret each kind after trimming surrounding whitespace. `ListNodeAssertions` retains the exact spelling for audit, including earlier accepted rows. A retirement withdraws only the reporting source's contribution. Use `GetNode` and `GetServiceSubgraph` to see which facts remain after combining sources.
 
-Use the [registered layers and predicates](../domains/assertions.blood) with the exact uppercase spelling. For example, a shop can report that its checkout service depends on a payment terminal. If you already registered the service, this [command](reference/context.md#ingestassertions) adds the terminal and its relationship. The example uses a local owner and a company named `acme`.
+Use the [registered layers and predicates](../domains/assertions/commands.blood) with the exact uppercase spelling. For example, a shop can report that its checkout service depends on a payment terminal. If you already registered the service, this [command](reference/context.md#ingestassertions) adds the terminal and its relationship. The example uses a local owner and a company named `acme`.
 
 ```json
 {

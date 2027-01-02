@@ -109,7 +109,7 @@ Open **Support coverage** for a site or delivered service. Provider owners can a
 
 - **Check the time** next to **Updated**. Deadlines reflect that snapshot. Choose **Refresh** for a new reading. Open the item for the exact deadline in UTC.
 - **Return to the same work** with the queue link above the item. It keeps the tab, search, filters, sort and queue page. **Clear filters** removes type, priority and state while keeping your tab, search and sort.
-- **Filter by state** using any [work status](../domains/lifecycle.blood). The selection stays visible when you reload or change tabs. For example, open **Closed** and choose **Aborted** to isolate abandoned changes. A closed state on **Open** can leave the filtered list empty.
+- **Filter by state** using any [work status](../domains/shared/lifecycle.blood). The selection stays visible when you reload or change tabs. For example, open **Closed** and choose **Aborted** to isolate abandoned changes. A closed state on **Open** can leave the filtered list empty.
 - **Schedule coverage** under **On call**. Review current responders, preview a handoff, arrange cover and manage escalation policies, calendars and SLA targets. Follow the [scheduling exercise](scheduling.md) with the demo team.
 - **Read the SLA** on the queue and detail page. **Met** means all assigned targets finished within budget, even while work continues. With a resolution target still running, the next deadline supplies the remaining time. **Running** means the calendar cannot project a deadline within its forecast horizon. **Paused** means unfinished targets are on hold. A breached target remains visible.
 - **Attach a file** from any visible work item. Check who can see the file before uploading it. Select its name to download it and refresh the page after five minutes to renew links. The [attachment guide](attachments.md) covers formats, size limits, sharing and removal.
@@ -252,7 +252,7 @@ Open **Directory** to set the portal name and color, change approval rules, orga
 
 1. The request must pass the origin, session and submitted-token checks. The screen’s form rules set the field count, byte limit and upload type; navigation checks access to the screen and selected company. See [workspace checks](verification/workspace.md).
 2. The work form submits `UpdateWorkItem` with the session actor, selected company and submitted action key. Authority is checked before replay, then record visibility and revision. The change commits with its receipt and journal entry or rolls back. See [workspace command checks](../tests/state/workspace_commands.blood), [command retries](../tests/state/retry.blood) and the [execution path](architecture.md#from-caller-to-commit).
-3. A 303 response sends the browser to a fresh read. [The queue](../domains/queue.blood) computes counts **after** visibility and search filters, **before** slicing the current page. Select **Mine** to see the newly assigned work.
+3. A 303 response sends the browser to a fresh read. [The queue](../domains/work/queue.blood) computes counts **after** visibility and search filters, **before** slicing the current page. Select **Mine** to see the newly assigned work.
 
 The [screen handler](../workspace/http/screens.blood) keeps submissions, attachments and report downloads separate from rendering. Only a page read can redirect a responder to **Support access** after the server confirms that the company requires a ticket. A failed download or update keeps its error.
 

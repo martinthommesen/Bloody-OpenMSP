@@ -75,7 +75,7 @@ Current authorization, visibility and revocation checks still run before replay;
 
 ## Drain a tenant's audit backlog
 
-Call `SealMerkleAnchor` as a tenant administrator or owner. Use fresh requests without an `idempotency_key` to observe progress. The [audit handler](../domains/audit.blood) verifies the journal and prior anchors before every poll. An omitted or zero `max_batch_entries` seals all pending entries. A positive limit caps each batch at that many entries, up to 100,000.
+Call `SealMerkleAnchor` as a tenant administrator or owner. Use fresh requests without an `idempotency_key` to observe progress. The [audit handler](../domains/shared/audit.blood) verifies the journal and prior anchors before every poll. An omitted or zero `max_batch_entries` seals all pending entries. A positive limit caps each batch at that many entries, up to 100,000.
 
 Each anchor covers the inclusive range `from_seq` through `to_seq` starting immediately after its predecessor. The target is the latest tenant change outside the `anchor` collection, including secondary writes. Writing an anchor adds a journal record. A tail of only those records returns `no_unanchored_entries: true` without another write. The next tenant change brings those records into range. The journal head can therefore exceed the last covered sequence while the job is idle.
 
@@ -95,7 +95,7 @@ With no ID, the slug selects the row. An unknown slug creates a department only 
 
 Suppose a customer retries [CreateWorkItem](reference/workspace.md#createworkitem) after losing the first response. Should the second call reach the code that inserts a ticket? Start with the [ticket in the quick start](../README.md#try-a-private-local-database). Use the same company, identity, body and idempotency key on both calls.
 
-The [execution stages](architecture.md#from-caller-to-commit) and [retry receipts](architecture.md#retry-receipts) cover the shared path through [authorization](../application/authorization.blood) and [command execution](../application/command.blood). Ticket creation belongs to the [operations handler](../domains/work.blood). A first call commits the ticket, any queued notifications and the saved reply together. A retry checks current access and returns the saved reply without inserting another ticket. Reusing the key with a different body returns 409; a failed command leaves no new receipt and discards provisional writes.
+The [execution stages](architecture.md#from-caller-to-commit) and [retry receipts](architecture.md#retry-receipts) cover the shared path through [authorization](../application/authorization.blood) and [command execution](../application/command.blood). Ticket creation belongs to the [operations handler](../domains/shared/work.blood). A first call commits the ticket, any queued notifications and the saved reply together. A retry checks current access and returns the saved reply without inserting another ticket. Reusing the key with a different body returns 409; a failed command leaves no new receipt and discards provisional writes.
 
 Inspect the typed entry point, check ownership and effects, and use [callers and the domain outline](editors.md#find-a-definition-or-caller) to trace them, or run one focused probe from the checkout root after [setup](development.md#build-and-test):
 
