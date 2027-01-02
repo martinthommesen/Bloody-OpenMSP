@@ -60,9 +60,11 @@ month in UTC. A question on 1 March 2026 selects February 2026.
   case starts its own clocks. Two missed resolutions on the same delivery
   in one month count as two misses and one affected delivery.
 * **Coverage.** `case_count` includes visible cases opened before the period
-  ended that had not finished before it started. Coverage ends at resolution
-  even if staff close the case in a later month. `completed_count` includes
-  targets met and missed. `missed_count` counts clocks and `delivery_count`
+  ended that had not finished before it started. A later administrative
+  closure does not extend coverage. A customer clock that completes during
+  the period also brings its case into the count, even if a system clock
+  correction dates resolution in the previous month. `completed_count`
+  includes targets met and missed. `missed_count` counts clocks and `delivery_count`
   counts distinct affected deliveries. A case with no customer targets
   contributes to `untimed_case_count`. With any untimed case or no visible
   cases, `complete:false` warns that a zero cannot establish compliance.
