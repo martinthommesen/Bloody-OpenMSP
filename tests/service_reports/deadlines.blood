@@ -1,0 +1,230 @@
+namespace openmsp
+
+priv fn report_policy(mut t: Tx,limit: u64 = 12) fails { Fault } {
+    let q = fixture_selection(limit,0,["service_report"])
+    q.set("tenant_id",t.tenant)
+    let _ = enable_fixture(mut t,q)?
+}
+
+priv fn report_deadlines_query(site: str,key: str = "ask") -> Doc {
+    let q = fixture_question(key,"Which deliveries missed their deadline last month?")
+    q.set("tenant_id","acme")
+    q.set("site_id",site)
+    q
+}
+
+priv fn report_case(mut t: Tx,site: str,delivery: Doc,reader: str,delay: u64,related: str = "") -> str fails { Fault } {
+    let owner = t.who.clone()
+    t.who = site_principal(reader)
+    let q = field("site_id",site)
+    q.set("service_id",delivery.require("id")?)
+    q.number("service_version",delivery.read<u64>("version")?)
+    q.set("duty","repair")
+    q.set("subject","Private support request")
+    q.set("message","Private customer message")
+    if !related.is_empty() { q.set("related_case_id",related) }
+    let id = scoped_call(mut t,"RequestServiceSupport",q)?.child("case").require("id")?
+    t.who = owner
+    t.now += delay
+    let reply = case_message(site,id,1,"Staff reply")
+    let _ = scoped_call(mut t,"PostServiceCaseMessage",reply)?
+    id
+}
+
+test "service reports use visible completed customer clocks and keep the direct read available without a model" {
+    let t = trial_tx()
+    t.now = MAR_1-300
+    let d = supported_delivery(mut t,false,false)?
+    let site = d.item.site
+    let id = report_case(mut t,site,d.item.service,"lee",20)?
+    t.now = MAR_1
+    let query = report_deadlines_query(site)
+    let request = field("site_id",site)
+    request.set("billing_period","2026-02")
+    let snapshot = std.json.encode(t.data)
+    let detail = scoped_call(mut t,"GetServiceCase",conversation(site,id))?
+    let direct = scoped_call(mut t,"GetServiceDeadlineReport",request)?.child("report")
+    assert direct.num("missed_count") == 1 && direct.num("delivery_count") == 1
+    let evidence = direct.items("evidence")
+    assert evidence.len() == 1 && evidence[0].text("case_id") == id
+    assert evidence[0].text("metric_kind") == "first_response"
+    let same = false
+    for clock in detail.items("deadlines") {
+        if clock.text("metric_kind") == "first_response" {
+            same = clock.flag("breached") && clock.text("completed_at") == evidence[0].text("completed_at")
+        }
+    }
+    assert same && snapshot == std.json.encode(t.data)
+    let off = try scoped_call(mut t,"AskServiceReport",query)
+    assert off is .Err(err) && err.code == "policy_disabled" && snapshot == std.json.encode(t.data)
+    report_policy(mut t)?
+    let answer = scoped_call(mut t,"AskServiceReport",query)?
+    assert answer.child("report").ordered() == direct.ordered()
+    assert answer.child("interpretation").text("billing_period") == "2026-02"
+    assert answer.items("citations")[0].text("method") == "GetServiceDeadlineReport"
+    assert !answer.ordered().contains("Private") && !answer.ordered().contains("Staff reply")
+    assert local_units_used(t) == 1
+}
+
+priv fn resolve_report_case(mut t: Tx,site: str,id: str) -> Doc fails { Fault } {
+    let view = conversation(site,id)
+    let active = scoped_call(mut t,"GetServiceCase",view)?.child("case")
+    let resolve = case_message(site,id,active.num("version"),"Service restored.")
+    resolve.number("expected_work_version",active.num("work_version"))
+    resolve.set("evidence_reference","repairs/$id")
+    resolve.set("reason","Confirmed service restoration")
+    let _ = scoped_call(mut t,"ResolveReportedCase",resolve)?
+    scoped_call(mut t,"GetServiceCase",view)?.child("case")
+}
+
+test "a February first response still counts when a clock correction dates resolution in January" {
+    let t = trial_tx()
+    t.now = FEB_1-300
+    let d = supported_delivery(mut t,false,false)?
+    let site = d.item.site
+    t.now = FEB_1-30
+    let id = report_case(mut t,site,d.item.service,"lee",35)?
+    t.now = FEB_1-5
+    let resolved = resolve_report_case(mut t,site,id)?
+    assert resolved.time("resolved_at")? == FEB_1-5
+
+    t.now = MAR_1
+    report_policy(mut t,1)?
+    let before = std.json.encode(t.data)
+    let detail = scoped_call(mut t,"GetServiceCase",conversation(site,id))?
+    let response = false
+    let resolution = false
+    for clock in detail.items("deadlines") {
+        if clock.text("metric_kind") == "first_response" {
+            response = clock.flag("breached") && clock.time("completed_at")? == FEB_1+5
+        }
+        if clock.text("metric_kind") == "resolution" {
+            resolution = !clock.flag("breached") && clock.time("completed_at")? == FEB_1+5
+        }
+    }
+    assert response && resolution
+    let request = field("billing_period","2026-02")
+    request.set("site_id",site)
+    let direct = scoped_call(mut t,"GetServiceDeadlineReport",request)?.child("report")
+    assert direct.num("case_count") == 1 && direct.flag("complete")
+    assert direct.num("completed_count") == 2 && direct.num("missed_count") == 1 && direct.num("delivery_count") == 1
+    let evidence = direct.items("evidence")
+    assert evidence.len() == 1 && evidence[0].text("case_id") == id
+    assert evidence[0].text("metric_kind") == "first_response" && evidence[0].time("completed_at")? == FEB_1+5
+    assert before == std.json.encode(t.data) && local_units_used(t) == 0
+    let answer = scoped_call(mut t,"AskServiceReport",report_deadlines_query(site))?
+    assert answer.child("report").ordered() == direct.ordered() && local_units_used(t) == 1
+}
+
+test "a February resolution miss survives a clock correction even with a January first response" {
+    let t = trial_tx()
+    t.now = FEB_1-300
+    let d = supported_delivery(mut t,false,false)?
+    let site = d.item.site
+    t.now = FEB_1-100
+    let id = report_case(mut t,site,d.item.service,"lee",1)?
+    t.now = FEB_1
+    let _ = scoped_call(mut t,"Tick",Doc {})?
+    t.now = FEB_1-5
+    let resolved = resolve_report_case(mut t,site,id)?
+    assert resolved.time("first_reply_at")? < FEB_1 && resolved.time("resolved_at")? == FEB_1-5
+
+    t.now = MAR_1
+    let request = field("billing_period","2026-01")
+    request.set("site_id",site)
+    let january = scoped_call(mut t,"GetServiceDeadlineReport",request)?.child("report")
+    assert january.num("completed_count") == 1 && january.num("missed_count") == 0
+    request.set("billing_period","2026-02")
+    let february = scoped_call(mut t,"GetServiceDeadlineReport",request)?.child("report")
+    assert february.num("case_count") == 1 && february.num("completed_count") == 1 && february.num("missed_count") == 1
+    let proof = february.items("evidence")[0]
+    assert proof.text("case_id") == id && proof.text("metric_kind") == "resolution" && proof.time("completed_at")? == FEB_1
+}
+
+test "closing a January resolution in March leaves February coverage and the original evidence unchanged" {
+    let t = trial_tx()
+    t.now = FEB_1-300
+    let d = supported_delivery(mut t,false,false)?
+    let site = d.item.site
+    let id = report_case(mut t,site,d.item.service,"lee",21)?
+    let view = conversation(site,id)
+    let resolved = resolve_report_case(mut t,site,id)?
+    assert resolved.text("lifecycle_state") == "RESOLVED" && resolved.time("resolved_at")? == t.now && t.now < FEB_1
+
+    t.now = MAR_1
+    report_policy(mut t)?
+    let jan = field("billing_period","2026-01")
+    jan.set("site_id",site)
+    let january = scoped_call(mut t,"GetServiceDeadlineReport",jan)?.child("report")
+    assert january.num("case_count") == 1 && january.flag("complete")
+    assert january.items("evidence").len() == 1 && january.items("evidence")[0].text("case_id") == id
+    let before = scoped_call(mut t,"AskServiceReport",report_deadlines_query(site,"before-close"))?
+    let february = before.child("report")
+    assert february.text("billing_period") == "2026-02" && february.num("case_count") == 0
+    assert !february.flag("complete") && february.items("evidence").is_empty()
+
+    let close = field("work_item_id",resolved.require("work_item_id")?)
+    close.number("expected_version",resolved.num("work_version"))
+    close.set("target_lifecycle_state","CLOSED")
+    let _ = scoped_call(mut t,"TransitionWorkItem",close)?
+    let closed = scoped_call(mut t,"GetServiceCase",view)?.child("case")
+    assert closed.text("lifecycle_state") == "CLOSED" && closed.time("closed_at")? == MAR_1
+    assert closed.text("resolved_at") == resolved.text("resolved_at")
+    let after = scoped_call(mut t,"AskServiceReport",report_deadlines_query(site,"after-close"))?
+    assert after.child("report").ordered() == february.ordered()
+    assert after.text("answer") == before.text("answer")
+    assert scoped_call(mut t,"GetServiceDeadlineReport",jan)?.child("report").ordered() == january.ordered()
+}
+
+priv fn service_reopen_refused(mut t: Tx,row: Doc) -> bool fails { Fault } {
+    let change = field("work_item_id",row.require("work_item_id")?)
+    change.set("tenant_id",t.tenant)
+    change.number("expected_version",row.read<u64>("work_version")?)
+    change.set("target_lifecycle_state","OPEN")
+    change.set("status_change_reason","Customer reports another interruption")
+    let before = std.json.encode(t.data)
+    let attempt = try commit_test(mut t,.TransitionWorkItem,change)
+    attempt is .Err(e) && e.status == 409 && e.message == "a new interruption requires its own service case" &&
+        before == std.json.encode(t.data)
+}
+
+test "related interruptions have separate resolution clocks and cannot move a previous month's miss" {
+    let t = trial_tx()
+    t.now = FEB_1-150
+    let d = supported_delivery(mut t,false,false)?
+    let site = d.item.site
+    let first = report_case(mut t,site,d.item.service,"lee",1)?
+    t.now += 101
+    let resolved = resolve_report_case(mut t,site,first)?
+    assert resolved.text("origin") == "CUSTOMER" && resolved.time("resolved_at")? < FEB_1
+    t.now = FEB_1
+    let jan = field("billing_period","2026-01")
+    jan.set("site_id",site)
+    let original = scoped_call(mut t,"GetServiceDeadlineReport",jan)?.child("report")
+    assert original.num("completed_count") == 2 && original.num("missed_count") == 1
+    let proof = original.items("evidence")[0]
+    assert proof.text("case_id") == first && proof.text("metric_kind") == "resolution"
+    assert proof.text("completed_at") == resolved.text("resolved_at")
+
+    assert service_reopen_refused(mut t,resolved)?
+    let change = field("work_item_id",resolved.require("work_item_id")?)
+    change.number("expected_version",resolved.num("work_version"))
+    change.set("target_lifecycle_state","CLOSED")
+    let _ = scoped_call(mut t,"TransitionWorkItem",change)?
+    let closed = scoped_call(mut t,"GetServiceCase",conversation(site,first))?.child("case")
+    assert service_reopen_refused(mut t,closed)?
+
+    let next = report_case(mut t,site,d.item.service,"lee",1,first)?
+    assert next != first
+    t.now += 101
+    let later = resolve_report_case(mut t,site,next)?
+    assert later.text("related_case_id") == first
+    t.now = MAR_1
+    report_policy(mut t)?
+    let february = scoped_call(mut t,"AskServiceReport",report_deadlines_query(site))?.child("report")
+    assert february.num("case_count") == 1 && february.num("completed_count") == 2 && february.num("missed_count") == 1
+    let second = february.items("evidence")[0]
+    assert second.text("case_id") == next && second.text("metric_kind") == "resolution"
+    assert second.text("completed_at") == later.text("resolved_at")
+    assert scoped_call(mut t,"GetServiceDeadlineReport",jan)?.child("report").ordered() == original.ordered()
+}

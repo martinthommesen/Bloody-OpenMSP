@@ -66,7 +66,7 @@ The [proof index](docs/verification.md#what-the-proofs-cover) lists each model�
 
 Every pull request to `main` needs a new or revised entry in [CHANGELOG.md](CHANGELOG.md), including changes to guides, tests and CI. Add one `- ` bullet per outcome on a single line under the matching heading in `## [Unreleased]`: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` or `Security`. Name who is affected and what changes. For example: “Cancelling an order now stops queued work before the next supplier call.” Explain any action needed for a breaking change, link a public issue or PR when available, keep the `## [Unreleased]` heading undated and keep sensitive details private.
 
-CI runs [the changelog check](.agents/skills/changelog.blood) against the PR base; reviewers still check accuracy and preservation of earlier entries. Verify your entry locally from the repository root in Bash or Zsh against a freshly fetched `origin/main` (or replace `origin/main` with the PR base commit):
+CI runs [the changelog check](.agents/skills/changelog.blood) against the PR base resolved from the checked-out merge commit; reviewers still check accuracy and preservation of earlier entries. Verify your entry locally from the repository root in Bash or Zsh against a freshly fetched `origin/main` (or replace `origin/main` with the PR base commit):
 
 ```sh
 (set -o pipefail; git show origin/main:CHANGELOG.md | blood run .agents/skills/changelog.blood)

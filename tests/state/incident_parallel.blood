@@ -1,0 +1,187 @@
+namespace openmsp
+
+priv struct IncidentRunModel { priv data: Doc }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RunPhase { Source, Frozen, Drained, Local }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RunAttempt {
+    Update, Reply, RemoveFile, Restage, Rollback, Record, Deliver, Freeze, Transfer, Resume,
+    WrongSite, ReopenedSite, StaleBoundary, WrongMember, Operator
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RunCase { priv phase: RunPhase, priv attempt: RunAttempt }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RunStep { Phase(RunPhase), Attempt(RunAttempt) }
+
+priv fn run_local_check(mut t: Tx,queue: Doc,site: str,next: Doc,s: RunCase) -> bool fails { Fault } {
+    let binding = queue.items("bindings")[0]
+    let q = binding.only("work_item_id")
+    let op = match s.attempt {
+        .Update => {
+            q.number("expected_version",binding.num("work_version"))
+            q.set("title","Local edit")
+            Operation.UpdateWorkItem
+        }
+        .Reply => {
+            q.set("visibility","MSP_INTERNAL")
+            q.set("body_md","Local reply")
+            Operation.AppendTimelineEntry
+        }
+        .RemoveFile => {
+            q.set("attachment_id",binding.strings("attachment_ids")[0])
+            Operation.DeleteAttachment
+        }
+        _ => return false
+    }
+    if s.phase != .Local { return refused_command(mut t,op,q,409) }
+    let _ = commit_test(mut t,op,q)?
+    let current = run_read(mut t)?
+    current.child("run").num("lag") == 1 && current.child("run").items("local_edits").len() == 1 &&
+        refused_command(mut t,.ResumeIncidentQueueSource,run_resume(current,site,next),409)
+}
+
+priv fn run_attempt(mut t: Tx,queue: Doc,site: str,next: Doc,data: Doc,s: RunCase) -> bool fails { Fault } {
+    let q = run_position(queue,site,1,"attempt")
+    let destination = s.phase == .Local
+    let actor = t.who.clone()
+    let allowed = false
+    let expected = 409u64
+    let writer = queue.text("writer")
+    let op = match s.attempt {
+        .Update | .Reply | .RemoveFile => return run_local_check(mut t,queue,site,next,s)?
+        .Restage => {
+            let review = commit_test(mut t,.ReviewIncidentQueueImport,next)?.child("review")
+            q = queue_input(next,review,queue.num("version"),"restage")
+            q.toggle("restart",true)
+            Operation.StageIncidentQueueImport
+        }
+        .Rollback => {
+            q = queue_return(queue.child("active"),queue.num("version"))
+            q.set("queue_id",queue.text("id"))
+            Operation.RollbackIncidentQueueImport
+        }
+        .Record => {
+            q = run_record(mut t,queue,site,run_edit(data,3),2)?
+            allowed = s.phase == .Source
+            Operation.RecordIncidentQueueUpdate
+        }
+        .Deliver => { allowed = true; Operation.DeliverIncidentQueueUpdate }
+        .Freeze => {
+            allowed = s.phase == .Source
+            if allowed { writer = "frozen" }
+            Operation.FreezeIncidentQueue
+        }
+        .Transfer => {
+            allowed = s.phase == .Drained
+            if allowed { writer = "openmsp" }
+            q.merge(next,IMPORT_FIELDS)
+            Operation.TransferIncidentQueue
+        }
+        .Resume => {
+            allowed = destination
+            if allowed { writer = "source" }
+            q = run_resume(queue,site,next)
+            Operation.ResumeIncidentQueueSource
+        }
+        .WrongSite => {
+            q.set("site_id",site_fixture(mut t,"","elsewhere")?)
+            Operation.DeliverIncidentQueueUpdate
+        }
+        .ReopenedSite => {
+            change_site_status(mut t,site,"SUSPENDED",1)?
+            change_site_status(mut t,site,"ACTIVE",2)?
+            q.number("site_version",3)
+            if run_read(mut t)?.child("run").flag("site_current") { return false }
+            Operation.DeliverIncidentQueueUpdate
+        }
+        .StaleBoundary => { q.number("cutover_seq",q.num("cutover_seq")-1); Operation.DeliverIncidentQueueUpdate }
+        .WrongMember => {
+            q = run_resume(queue,site,next)
+            q.put<Vec<str>>("source_ids",["r1","other"])
+            Operation.ResumeIncidentQueueSource
+        }
+        .Operator => {
+            t.who.role = .Operator
+            expected = 403
+            Operation.DeliverIncidentQueueUpdate
+        }
+    }
+    if !allowed { return refused_command(mut t,op,q,expected) }
+    let before = t.seq()
+    let receipt = commit_test(mut t,op,q)?
+    let end = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(end) ?? fail conflict("reload")
+    if commit_test(mut t,op,q)?.ordered() != receipt.ordered() || std.json.encode(t.data) != end { return false }
+    let current = run_read(mut t)?
+    let duplicate = op == .DeliverIncidentQueueUpdate && (s.phase is .Drained | .Local)
+    let delivered = op == .DeliverIncidentQueueUpdate || (s.phase is .Drained | .Local)
+    current.text("writer") == writer && (t.seq() == before) == duplicate && receipt.flag("duplicate") == duplicate &&
+        current.items("bindings")[0].child("source").num("revision") == (if delivered { 2 } else { 1 }) &&
+        current.child("run").num("confirmed") == (if delivered { 1 } else { 0 }) &&
+        t.all("timeline").is_empty() && t.all("delivery").len() == 1 && t.who.actor == actor.actor
+}
+
+priv fn run_case(data: Doc,s: RunCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = run_setup(mut t,data)?
+    let initial = run_read(mut t)?
+    let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(initial,site,data))?
+    let source = run_read(mut t)?
+    let next = run_edit(data,2)
+    let first = run_record(mut t,source,site,next,1)?
+    let _ = commit_test(mut t,.RecordIncidentQueueUpdate,first)?
+    let queue = run_read(mut t)?
+    if s.phase != .Source {
+        let _ = commit_test(mut t,.FreezeIncidentQueue,run_position(queue,site,1,"freeze"))?
+        queue = run_read(mut t)?
+    }
+    if s.phase is .Drained | .Local {
+        let _ = commit_test(mut t,.DeliverIncidentQueueUpdate,run_position(queue,site,1,"drain"))?
+        queue = run_read(mut t)?
+    }
+    if s.phase == .Local {
+        let transfer = run_position(queue,site,1,"transfer")
+        transfer.merge(next,IMPORT_FIELDS)
+        let _ = commit_test(mut t,.TransferIncidentQueue,transfer)?
+        queue = run_read(mut t)?
+    }
+    run_attempt(mut t,queue,site,next,data,s)?
+}
+
+impl verify.Named<RunStep> for IncidentRunModel {
+    fn action_name(_m: Self,a: RunStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RunCase,RunStep> for IncidentRunModel {
+    fn init(_m: Self,mut out: Vec<RunCase>) { out.push(RunCase { phase:.Source,attempt:.Update }) }
+    fn actions(_m: Self,_s: RunCase,mut out: Vec<RunStep>) {
+        for phase in RunPhase.values() { out.push(.Phase(phase)) }
+        for attempt in RunAttempt.values() { out.push(.Attempt(attempt)) }
+    }
+    fn step(_m: Self,s: RunCase,a: RunStep) -> Option<RunCase> {
+        let next = s
+        match a {
+            .Phase(phase) => next.phase = phase
+            .Attempt(attempt) => next.attempt = attempt
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: RunCase,mut broken: Vec<verify.FailureId>) {
+        if !(run_case(m.data,s) ?? false) {
+            broken.push(verify.FailureId.invariant("IncidentQueueRun",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: queue authority, exact site and durable delivery at each side of the frozen boundary" {
+    provide { std.sys.Host } {
+        let spec = verify.spec<IncidentRunModel,RunCase,RunStep>(IncidentRunModel { data:import_export()? })
+        let run = spec.try_explore(.{ name:"IncidentQueueRun",deadlock:true })
+        run.verdict.assert_proved()
+        assert run.space.states_len() == 60 && run.space.generated_edges() == 1140
+    }
+}
