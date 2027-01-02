@@ -1,0 +1,216 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ProcessWindow {
+    priv start: u64
+    priv end: u64
+    priv requested_end: u64
+}
+
+priv fn process_window(q: Doc,lower: str,upper: str,now: u64) -> ProcessWindow fails { Fault } {
+    if !q.has(lower) || !q.has(upper) { fail invalid("Supply both $lower and $upper.") }
+    let start = q.time(lower)?
+    let end = q.time(upper)?
+    if end <= start || end-start > 31536000 { fail invalid("Choose a positive time window of at most 365 days.") }
+    ProcessWindow { start,end:std.num.min(end,now),requested_end:end }
+}
+
+@derive(std.Json)
+priv struct ProcessObservation {
+    priv kind: str
+    priv assessment: str = "unusual_pattern"
+    priv policy_violation: bool = false
+    priv evidence_entry_ids: Vec<str>
+    priv seconds: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ProcessPath {
+    priv work_item_id: str
+    priv display_key: str
+    priv title: str
+    priv assigned_team_id: str
+    priv created_at: str
+    priv observed_from: str
+    priv observed_to: str
+    priv open_at_end: Option<bool> = .None
+    priv history_complete: bool = true
+    priv classification: str = "complete"
+    priv incomplete_reasons: Vec<str> = []
+    priv evidence_truncated: bool = false
+    priv durations: ProcessDurations = ProcessDurations {}
+    priv clocks: ProcessClocks = ProcessClocks {}
+    priv targets: Doc = Doc {}
+    priv handoff_count: u64 = 0
+    priv reopen_count: u64 = 0
+    priv approvals: Vec<Doc> = []
+    priv events: Vec<Doc> = []
+    priv intervals: Vec<Doc> = []
+    priv observations: Vec<ProcessObservation> = []
+}
+
+@derive(std.Json)
+priv struct ProcessSummary {
+    priv incidents: u64 = 0
+    priv open_incidents: u64 = 0
+    priv reopened_incidents: u64 = 0
+    priv incomplete_histories: u64 = 0
+    priv handoffs: u64 = 0
+    priv approvals: u64 = 0
+    priv repeated_transfer_incidents: u64 = 0
+    priv long_pause_incidents: u64 = 0
+    priv unexplained_pause_incidents: u64 = 0
+    priv durations: ProcessDurations = ProcessDurations {}
+    priv clocks: ProcessClocks = ProcessClocks {}
+}
+
+priv struct ProcessPause {
+    priv seconds: u64 = 0
+    priv entries: Vec<str> = []
+    priv unexplained: Vec<str> = []
+}
+
+priv fn finish_process_pause(mut observations: Vec<ProcessObservation>,pause: ProcessPause) {
+    if pause.seconds >= 3600 {
+        observations.push(ProcessObservation { kind:"long_pause",seconds:pause.seconds,evidence_entry_ids:pause.entries.clone() })
+    }
+    if !pause.unexplained.is_empty() {
+        observations.push(ProcessObservation { kind:"unexplained_pause",seconds:pause.seconds,evidence_entry_ids:pause.unexplained.clone() })
+    }
+}
+
+priv fn process_observations(mut path: ProcessPath) {
+    let pairs: Map<str,Vec<str>> = Map.new()
+    for event in mut path.events {
+        if event.text("entry_type") == "status_change" && event.text("from") is "RESOLVED" | "CLOSED" && event.text("to") == "OPEN" {
+            event.toggle("reopen",true)
+            path.reopen_count += 1
+        }
+        if event.text("entry_type") != "work_handoff" { continue }
+        path.handoff_count += 1
+        let a = event.text("from_team_id")
+        let b = event.text("to_team_id")
+        if a.is_empty() || b.is_empty() || a == b { continue }
+        let pair = if a.cmp(b) == .Less { "$a|$b" } else { "$b|$a" }
+        let entries = pairs.remove(pair) ?? []
+        entries.push(event.text("entry_id"))
+        pairs.insert(pair,move entries)
+    }
+    for entries in pairs.values_view() {
+        if entries.len() >= 2 {
+            path.observations.push(ProcessObservation { kind:"repeated_transfer",evidence_entry_ids:entries.clone() })
+        }
+    }
+    let pause = ProcessPause {}
+    for interval in path.intervals {
+        if !interval.flag("clock_paused") {
+            finish_process_pause(mut path.observations,pause)
+            pause = ProcessPause {}
+            continue
+        }
+        pause.seconds += interval.num("seconds")
+        let id = interval.text("source_entry_id")
+        if !id.is_empty() && !pause.entries.contains(id) {
+            pause.entries.push(id.clone())
+            if !interval.flag("reason_recorded") { pause.unexplained.push(id) }
+        }
+        let policy = interval.text("policy_entry_id")
+        if !policy.is_empty() && !pause.entries.contains(policy) { pause.entries.push(policy) }
+    }
+    finish_process_pause(mut path.observations,pause)
+}
+
+priv fn process_path(t: Tx,history: ProcessHistory,span: ProcessWindow) -> ProcessPath {
+    let work = history.work
+    let created = process_time(work,"created_at")
+    let start = std.num.max(span.start,created ?? span.start)
+    let path = ProcessPath {
+        work_item_id:work.text("id"),display_key:work.text("display_key"),title:work.text("title"),
+        assigned_team_id:work.text("assigned_team_id"),created_at:work.text("created_at"),
+        observed_from:stamp(start),observed_to:stamp(span.end),incomplete_reasons:history.gaps.clone(),
+        approvals:history.approvals.clone(),evidence_truncated:history.truncated
+    }
+    if created is .Some(at) && at >= span.start {
+        let creation = field("entry_type","created")
+        creation.set("at",stamp(at))
+        creation.set("entry_id",path.work_item_id)
+        path.events.push(creation)
+    }
+    process_replay(t,mut path,history,start,span.end)
+    if !path.incomplete_reasons.is_empty() {
+        path.history_complete = false
+        path.classification = if path.durations.unclassified_seconds == span.end-start { "unclassified" } else { "partial" }
+    }
+    process_observations(mut path)
+    path
+}
+
+priv fn process_total(mut summary: ProcessSummary,path: ProcessPath) {
+    summary.incidents += 1
+    if path.open_at_end == .Some(true) { summary.open_incidents += 1 }
+    if path.reopen_count > 0 { summary.reopened_incidents += 1 }
+    if !path.history_complete { summary.incomplete_histories += 1 }
+    summary.handoffs += path.handoff_count
+    summary.approvals += path.approvals.len()
+    let kinds = Set.new<str>()
+    for item in path.observations { let _ = kinds.insert(item.kind.clone()) }
+    if kinds.contains("repeated_transfer") { summary.repeated_transfer_incidents += 1 }
+    if kinds.contains("long_pause") { summary.long_pause_incidents += 1 }
+    if kinds.contains("unexplained_pause") { summary.unexplained_pause_incidents += 1 }
+    summary.durations.observed_seconds += path.durations.observed_seconds
+    summary.durations.active_seconds += path.durations.active_seconds
+    summary.durations.waiting_team_seconds += path.durations.waiting_team_seconds
+    summary.durations.customer_wait_seconds += path.durations.customer_wait_seconds
+    summary.durations.calendar_excluded_seconds += path.durations.calendar_excluded_seconds
+    summary.durations.unclassified_seconds += path.durations.unclassified_seconds
+    summary.durations.terminal_seconds += path.durations.terminal_seconds
+    summary.clocks.first_response_seconds += path.clocks.first_response_seconds
+    summary.clocks.resolution_seconds += path.clocks.resolution_seconds
+    summary.clocks.paused_seconds += path.clocks.paused_seconds
+    summary.clocks.wait_outside_calendar_seconds += path.clocks.wait_outside_calendar_seconds
+}
+
+priv fn process_period(t: Tx,span: ProcessWindow,filter: Doc) -> Doc fails { Fault } {
+    let histories = process_histories(t,span,filter)?
+    let summary = ProcessSummary {}
+    let paths: Vec<ProcessPath> = []
+    for history in histories.values_view() {
+        let path = process_path(t,history,span)
+        if path.durations.observed_seconds == 0 && path.events.is_empty() { continue }
+        process_total(mut summary,path)
+        paths.push(move path)
+        paths.sort_by { a,b =>
+            if a.durations.observed_seconds == b.durations.observed_seconds { a.work_item_id.cmp(b.work_item_id) }
+            else { b.durations.observed_seconds.cmp(a.durations.observed_seconds) }
+        }
+        if paths.len() > 10 { let _ = paths.pop() ?? fail conflict("Missing ranked incident.") }
+    }
+    let window = field("from",stamp(span.start))
+    window.set("to",stamp(span.requested_end))
+    window.set("observed_until",stamp(span.end))
+    let result = field("window",window)
+    result.put("summary",summary)
+    result.toggle("paths_truncated",summary.incidents > paths.len())
+    result.put("incidents",paths)
+    result
+}
+
+priv fn incident_process_view(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"window_from window_to compare_from compare_to assigned_team_id work_item_id")?
+    let selected = process_window(q,"window_from","window_to",t.now)?
+    let comparison: Option<ProcessWindow> = if q.has("compare_from") || q.has("compare_to") {
+        .Some(process_window(q,"compare_from","compare_to",t.now)?)
+    } else { .None }
+    let filter = field("kind","TROUBLE_TICKET")
+    if q.has("assigned_team_id") { filter.set("assigned_team_id",service_id_field(q,"assigned_team_id")?) }
+    if q.has("work_item_id") {
+        let work = work_by_ref(t,service_id_field(q,"work_item_id")?)?
+        if work.text("tenant_id") != t.tenant { fail missing("work item") }
+        if work.text("kind") != "TROUBLE_TICKET" { fail invalid("Choose an incident.") }
+        filter.set("work_item_id",work.require("id")?)
+    }
+    let result = process_period(t,selected,filter)?
+    result.put("filters",filter)
+    if comparison is .Some(span) { result.put("comparison",process_period(t,span,filter)?) }
+    result
+}

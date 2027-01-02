@@ -2,6 +2,8 @@
 
 Open an active incident and choose **Investigate incident**. This is a local read. It creates no execution, sends no text to an external service and gives no permission to dispatch a change. Reload to read current evidence. Use [the service view](service-map.md) to trace a failing input and [action review](actions.md) for any proposed intervention.
 
+This investigation works even with assistance disabled. For public tickets, an operations responder can separately request a [cited offline draft](incident-drafts.md) by command when the company has enabled it. Drafting consumes one simulation unit; it never posts a reply.
+
 ## Follow the evidence
 
 - On a service case, start with the current delivery. Open the service to inspect its requirements, possible causes and shared dependencies. A monitored case also shows the impact recorded by the last assessment. The two can disagree while recovery is being verified. A customer follow-up remains independent even if it refers to that case. Check the report with the customer.
@@ -24,6 +26,10 @@ Call [PreviewIncidentAnalysis](reference/automation.md#previewincidentanalysis) 
 For a read that must include a specific commit, pass the [common consistency fields](reference.md#common-fields) along with the work ID. If the visible library exceeds 1,024 articles or 8 MiB of titles and bodies, `brief.reading_limited` is true. OpenMSP returns the rest of the assessment with no citations. Browse the library or narrow a [knowledge search](knowledge.md#try-a-search) with the `entry_kind` API filter. A search with no matching articles leaves this flag false.
 
 Compare `brief.work_version` with the ticket. The `evidence_digest` identifies the returned evidence and advice, including the revisions of the selected citations. It can change when observations age, articles change or a different reader has access to other material. It is a comparison aid. It has no signing, permission or concurrency semantics. Keep the entire response inside the same access boundary as the ticket.
+
+## Investigate a possible repeat
+
+For a monitored delivery, compare its [next-day recurrence forecast](preventive-analysis.md) with a simple frequency rule. A problem manager can inspect the cited outages and confirm a separately reviewed problem link. The company must enable that simulation explicitly. The investigation above and manual problem workflow remain available with the simulation disabled.
 
 ## Verify the behavior
 

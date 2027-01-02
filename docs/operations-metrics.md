@@ -50,6 +50,54 @@ All names begin with `openmsp_`. Label values come from fixed categories. The re
 
 A read never ticks a scheduler, reclaims a delivery, retries an action or creates a seal. A recorded queue state says nothing about downstream acceptance. The snapshot contains gauges only. Keep historical samples externally and monitor scrape failures separately.
 
+## Rehearse a collection gap
+
+Use the [two-company exercise](../evidence/private-install/metrics.py) and its [release and copy checks](../evidence/private-install/rehearse.py) together in a disposable, disconnected Linux x86-64 lab. The exercise creates synthetic companies and runs the local CLI. It starts no listener or worker and contacts no sensor.
+
+1. As an unprivileged user, [stage one trusted build](deployment/native.md#stage-on-the-build-host) and [verify its files and runtime](deployment/native.md#verify-without-blood). Set `STAGE` to its absolute directory. Set `REVISION`, `EXE_SHA` and `MANIFEST_SHA` from the independently retained commit, executable digest and digest of `SHA256SUMS`.
+2. Use Python 3.11 or later, procfs, private tmpfs at `/dev/shm` for the generated key and a stable clock. Set `volume` to a canonical absolute path on a private local filesystem with at least 64 MiB free. Keep the lab and stage under your exclusive control. Start with no `OPENMSP_*` settings.
+3. From the checkout root, run the following in Bash.
+
+```bash
+set +x
+set -euo pipefail
+umask 077
+lab=$(mktemp -d "${volume:?}/metrics.XXXXXXXX")
+printf 'Private lab %s\n' "$lab"
+python3 -I -B evidence/private-install/metrics.py "$lab" \
+    --stage "${STAGE:?}" "${REVISION:?}" "${EXE_SHA:?}" "${MANIFEST_SHA:?}"
+```
+
+Require a zero exit and all three results.
+
+| Step | Expected result |
+| --- | --- |
+| Compare | Acme has two enabled monitors without readings. West starts at zero and gains one without a reading. Both companies use the same site code. West’s journal advances while Acme’s counts and journal stay fixed. |
+| Interrupt | With all readers stopped and a verified backup, the exercise moves only its own closed lab file into `held/`. Both reads of the empty live directory exit 1 with `503 store_missing`, empty standard output and no replacement database. Record a collection gap. Never substitute West’s earlier zero or reuse a previous sample. |
+| Restore | A fresh copy in `restored/` rejects the earlier checkpoint with `409 aborted` for the expected snapshot mismatch and accepts the latest one. A busy or unreadable database also returns 409 and stops the exercise. Both companies recover their latest counts and journal positions. The held file, backup and restored copy have identical bytes. |
+
+Each comparison checks `GetSiteHealth` against the known monitor counts and releases `metrics acme 900` and `metrics west 1800` together. For each company it matches 39 samples against `GetCompanyOperations` at the same horizon. It checks the snapshot time separately between that report’s timestamp and the host clock. The checkpoint and closed database bytes must stay unchanged across the reads.
+
+Before copying or moving the database, the driver saves the post-change snapshot ID in the private file `$lab/checkpoint`. On failure preserve every copy and that file. The lab’s `key-directory` records the private key directory path. With the matching build and key, [verify each closed copy](store-recovery.md) against the saved ID. If the file is missing, incomplete or untrusted, stop until you can obtain an independent reference. Never take the expected ID from the copy under test.
+
+After reconciliation retire only this disposable lab and its matching key directory. Use a new directory for another run. This exercise leaves listener access, downstream collector behavior, live failover and portfolio-scale load untested.
+
+### Observed on 1 January 2027
+
+This run predates the saved checkpoint file and the stricter refusal check.
+
+One disconnected, unprivileged Linux x86-64 container run passed on temporary memory-backed storage. Acme’s 900-second and West’s 1,800-second reads agreed before and after the West update. Both failed with `store_missing` and no samples during the gap. The restored copy rejected the pre-update checkpoint, accepted the latest one and reproduced both sets of gauges. All three closed copies matched.
+
+| Input | Commit or SHA-256 |
+| --- | --- |
+| Optimized application | `0a0f04ec17e9c38dc6c845b3b16157765577e5d4` |
+| Executable | `3204bd94e20e0c5befde458fc896a8ab14fa993cec0d4b26d0ecf6f6108af95d` |
+| `SHA256SUMS` | `9439d3574b7fcd36ef2ed8632bdc03dfef8277ed70e0b09e52a06535f4e63c80` |
+| `metrics.py` | `9867ce37bf6ad81e9d8c82889809c9b5dcec007923dbda193e815e0a8dd3af8b` |
+| `rehearse.py` | `db0992b47ae997b504227b9df5111e4cf5101900e7538d72b3b0a79c11d4611f` |
+
+GNU time reported 17.74 seconds elapsed and 28,588 KiB maximum resident set size for the driver invocation. This includes release verification, fixture creation, collection and recovery. It excludes building, staging, container startup and operator preparation. The run gives no service downtime or sustained throughput estimate.
+
 ## Verify
 
 Run `blood test tests/provider tests/state/provider --engine native`.
