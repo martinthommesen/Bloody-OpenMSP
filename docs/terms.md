@@ -99,7 +99,7 @@ Inspect `requires_review` and `concerns` alongside the evidence. A false review 
 
 ## Start clocks separately
 
-For each applicable clause, preserve the agreement, version and clause ID with every clock. Use [the service timer types](../domains/sla/clock.blood) and [calendar calculations](../domains/calendar.blood). The pure assessment does not start timers, infer time zones or project deadlines. Its caller binds a verified business calendar for each clock and owns all accrual, pauses and durable cursor changes.
+For each applicable clause, preserve the agreement, version and clause ID with every clock. Use [the service timer types](../domains/sla/clock.blood) and [calendar calculations](../domains/shared/calendar.blood). The pure assessment does not start timers, infer time zones or project deadlines. Its caller binds a verified business calendar for each clock and owns all accrual, pauses and durable cursor changes.
 
 A clause can have one `first_response` and one `resolution` clock. Targets range from 1 to 31,536,000 seconds. A business clock requires `calendar_id` and a positive `calendar_version`. Omit both for continuous time. The decoded defaults are an empty ID and version zero. The default `pause_on_states` is empty. Explicit pause states must be distinct, valid and nonterminal. For identical calendars and pause sets the response target cannot exceed the resolution target. Durations across different business schedules require calendar evaluation.
 

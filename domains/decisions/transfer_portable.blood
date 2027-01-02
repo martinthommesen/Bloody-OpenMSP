@@ -1,0 +1,150 @@
+namespace openmsp
+
+@derive(Eq,std.Json)
+priv struct PortableDuty {
+    priv alias: str
+    priv duty: str
+    priv clocks: Vec<RemainingClock>
+}
+
+/// The same allowlist feeds the accepted record and the exercise.
+/// Numbered references replace private case IDs and upstream site IDs.
+/// The service and evidence aliases are scoped to the signed change.
+@derive(Eq,std.Json)
+priv struct PortableService {
+    priv change_id: str
+    priv signed_version: u64
+    priv site_id: str
+    priv service_id: str
+    priv service_version: u64
+    priv item_code: str
+    priv effective_at: str
+    priv delivery_ref: str
+    priv evidence_reference: str
+    priv escalation_role: str
+    priv duty: str
+    priv metric: ServiceMetric
+    priv target_secs: u64
+    priv dependencies: Vec<ServiceRevision> = []
+    priv outstanding: Vec<PortableDuty> = []
+}
+
+priv fn portable_service(record: ServiceDecision,line: ChangeLine) -> PortableService fails { Fault } {
+    if record.kind != .Change || line.phase != .Accepted || line.signed_version == 0 { fail conflict("Choose a signed service change.") }
+    let trial = line.trial ?? fail conflict("Exercise the support route.")
+    let scope = record.scope
+    let portable = PortableService {
+        change_id:record.id.clone(),signed_version:line.signed_version,site_id:scope.site_id.clone(),
+        service_id:scope.service_id.clone(),service_version:scope.service_version,item_code:scope.item_code.clone(),
+        effective_at:stamp(exact_second(line.mapping.effective_at)?),delivery_ref:line.mapping.incoming_ref.clone(),
+        evidence_reference:trial.reference.clone(),escalation_role:line.mapping.escalation_role.clone(),
+        duty:scope.duty.clone(),metric:trial.metric,target_secs:trial.target_secs
+    }
+    for dependency in scope.topology.dependencies {
+        if dependency.id == scope.service_id { continue }
+        let index = portable.dependencies.len()+1
+        portable.dependencies.push(ServiceRevision { id:"dependency-$index",version:dependency.version })
+    }
+    for item in line.cases {
+        let index = portable.outstanding.len()+1
+        portable.outstanding.push(PortableDuty { alias:"case-$index",duty:item.duty.clone(),clocks:item.clocks.clone() })
+    }
+    portable
+}
+
+priv fn active_transfer(t: Tx,record: ServiceDecision,line: ChangeLine) fails { Fault } {
+    if !decision_scope_current(t,record.scope)? || line.phase != .Accepted ||
+        prior_change(t,record,line.mapping)? != line.previous_change { fail conflict("Review the most recent accepted line.") }
+    let _ = current_transfer_consent(t,record.scope,line.authorization)?
+    let _ = current_transfer_consent(t,record.scope,line.signoff)?
+    current_mapping(t,record.scope,line)?
+    if !transfer_staffed(t,transfer_team(t,record.scope)?,line.mapping.incoming_owner) {
+        fail conflict("Review the current responder.")
+    }
+}
+
+priv fn change_visible_findings(line: ChangeLine,audience: DecisionAudience) -> Vec<ChangeFinding> {
+    let observations: Vec<ChangeFinding> = []
+    for issue in line.findings {
+        if issue != .ChargeMismatch || audience.provider || audience.billing { observations.push(issue) }
+    }
+    observations
+}
+
+priv fn change_review_details(mut details: Doc,t: Tx,line: ChangeLine,audience: DecisionAudience) {
+    if line.authorization is .Some(consent) {
+        details.set("reviewed_at",stamp(consent.at))
+        if audience.provider || consent.person == t.who { details.set("scope_reference",consent.reference) }
+    }
+    if line.signoff is .Some(signoff) {
+        details.set("decided_at",stamp(signoff.at))
+        if audience.provider || signoff.person == t.who { details.set("decision_reference",signoff.reference) }
+    }
+}
+
+priv fn change_trial_details(mut details: Doc,line: ChangeLine) {
+    if line.trial is .Some(trial) {
+        details.set("exercised_at",stamp(trial.at))
+        details.put("metric",trial.metric)
+        details.number("target_secs",trial.target_secs)
+        details.set("due_at",stamp(trial.due))
+        details.set("evidence_reference",trial.reference)
+    }
+    if line.conclusion is .Some(decided) && decided.decision == .Contingency { details.set("review_at",decided.review_at) }
+}
+
+@derive(Copy)
+priv struct ChangeAccess {
+    priv current: bool
+    priv authorized: bool
+}
+
+priv fn change_provider_details(t: Tx,record: ServiceDecision,line: ChangeLine,move details: Doc,source: Doc,audience: DecisionAudience,access: ChangeAccess) -> Doc {
+    let out = details
+    out.merge(source,"supplier_ref incoming_owner evidence_for case_ids previous_bill incoming_bill")
+    out.put("case_links",line.cases)
+    out.set("previous_change",line.previous_change)
+    if line.conclusion is .Some(decided) { out.set("contingency_owner",decided.contingency_owner) }
+    out.toggle("can_exercise",access.current && t.who.actor == line.mapping.incoming_owner && line.phase == .Authorized)
+    out.toggle("can_compare",!audience.historical && audience.finance && access.authorized &&
+        independent_bill_reviewer(t,record,line) && (try current_transfer_consent(t,record.scope,line.signoff)).is_ok())
+    out
+}
+
+priv fn change_billing_details(record: ServiceDecision,line: ChangeLine,mut details: Doc,source: Doc) {
+    details.merge(source,"previous_minor incoming_minor")
+    details.number("expected_minor",line.expected_minor)
+    details.set("currency",record.scope.currency)
+    if line.bill is .Some(bill) { details.put("bill_review",bill.decision) }
+}
+
+priv fn change_details(t: Tx,record: ServiceDecision,audience: DecisionAudience) -> Doc fails { Fault } {
+    let line = decision_payload<ChangeLine>(record.body)?
+    let source = parse(std.json.encode(line.mapping))?
+    let details = source.only("purpose batch historical_ref incoming_ref effective_at previous_until incoming_from incoming_duty escalation_role incoming_cases")
+    details.number("open_cases",line.cases.len())
+    details.put("findings",change_visible_findings(line,audience))
+    details.number("signed_version",line.signed_version)
+    if !line.mapping.incoming_owner.is_empty() {
+        details.set("responder_reference",transfer_actor_reference(t,record.scope.site_id,line.mapping.incoming_owner))
+    }
+    details.toggle("support_clear",support_clear(line.findings))
+    change_review_details(mut details,t,line,audience)
+    change_trial_details(mut details,line)
+    let live = !audience.historical && (line.phase is .Proposed | .Authorized | .Exercised)
+    let authorized = line.phase == .Proposed || (try current_transfer_consent(t,record.scope,line.authorization)).is_ok()
+    let current = live && authorized && (try current_mapping(t,record.scope,line)).is_ok()
+    if live { details.toggle("mapping_current",current) }
+    if audience.provider {
+        details = change_provider_details(t,record,line,move details,source,audience,ChangeAccess { current,authorized })
+    } else if !audience.historical && audience.sign_off {
+        details.toggle("can_sign",current && independent_site_reviewer(t,record.opened_by,line.mapping.incoming_owner))
+    }
+    if audience.provider || audience.billing {
+        change_billing_details(record,line,mut details,source)
+    }
+    if !audience.historical && line.phase == .Accepted && (try active_transfer(t,record,line)).is_ok() {
+        details.put("portable",portable_service(record,line)?)
+    }
+    details
+}

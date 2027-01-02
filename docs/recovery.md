@@ -60,7 +60,7 @@ Resolution closes the execution, clears pinned active alarms, resolves linked pa
 
 ## Verify a change
 
-Follow [plan and pins](../domains/recovery/plan.blood), [evidence](../domains/recovery/receipt.blood), [settlement](../domains/recovery/settlement.blood) and [confirmation](../domains/recovery/confirmation.blood). Run the [native checks](verification.md) with a fetched Blood package.
+Follow [plan and pins](../domains/actions/recovery_plan.blood), [evidence](../domains/actions/recovery_receipt.blood), [settlement](../domains/actions/recovery_settlement.blood) and [confirmation](../domains/actions/recovery_confirmation.blood). Run the [native checks](verification.md) with a fetched Blood package.
 
 ```sh
 blood test tests/recovery tests/tools/network.blood tests/state/incident_recovery.blood tests/state/recovery tests/state/lifecycle.blood --engine native

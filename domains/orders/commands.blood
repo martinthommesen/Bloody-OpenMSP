@@ -1,0 +1,119 @@
+namespace openmsp
+
+priv fn progress_order(mut t: Tx, mut w: Doc, permitted: Vec<str>) -> Doc fails { Fault } {
+    let current = lifecycle(w)?
+    if current.kind != .ServiceOrder { fail invalid("service order required") }
+    let idle = field("action","idle")
+    if current.state.terminal() { return idle }
+    let order: Option<Doc> = if w.has("site_order_id") { .Some(active_site_order(t,w)?) } else { .None }
+    let lines = w.read<Vec<OrderLine>>("order_items")?
+    if lines.is_empty() { fail conflict("order has no lines") }
+
+    if w.has("active_operation_id") {
+        let step = load_step(t,w.require("active_operation_id")?)?
+        match step.phase {
+            .Sending => {
+                if t.now < step.deadline { return idle }
+                return freeze_order(mut t,mut w,mut step,"provider response deadline elapsed")?
+            }
+            .Review => return idle
+            .Recorded => return publish_step(mut t,mut w,mut lines,mut step)?
+            .Published => fail conflict("published step is still active")
+        }
+    }
+
+    let changed = "The approved provider configuration changed"
+    match order_intent(t,current.state,lines,permitted)? {
+        .Idle => idle
+        .Settle => settle_order(mut t,mut w,mut lines)?
+        .Reject => reject_order(mut t,mut w,mut lines,changed)?
+        .Cancel => {
+            order_move_to(mut t,mut w,.PendingCancellation,changed)?
+            settle_order(mut t,mut w,mut lines)?
+        }
+        .ReviewReversal(index) => review_reversal(mut t,mut w,lines[index])?
+        .Reverse(index) => dispatch_line(mut t,mut w,mut lines,index,.Reverse)?
+        .Apply(index) => {
+            if order is .Some(row) { ensure_site_order_billable(t,site_order_terms(t,row)?)? }
+            if current.state != .InProgress {
+                if !lock_order(mut t,w,lines)? { return idle }
+                if !order_targets_current(t,lines)? {
+                    return reject_order(mut t,mut w,mut lines,"The target changed after submission")?
+                }
+                order_move_to(mut t,mut w,.InProgress,"Fulfillment started")?
+            }
+            dispatch_line(mut t,mut w,mut lines,index,.Apply)?
+        }
+    }
+}
+
+priv fn dispatch_line(mut t: Tx, mut w: Doc, mut lines: Vec<OrderLine>, index: u64, dir: OrderDirection) -> Doc fails { Fault } {
+    let line = lines[index].clone()
+    if !owns_service_target(t,line.target_cfs_uri,w.text("id")) {
+        let held = new_order_step(t,w,line,dir)?
+        w.set("active_operation_id",held.operation_id)
+        return freeze_order(mut t,mut w,mut held,"reserved service identity changed, no request sent")?
+    }
+    let next = begin_step(mut t,mut w,line,dir)?
+    line.item_state = if dir == .Apply { .InProgress } else { .Reversing }
+    lines[index] = line.clone()
+    if local_line(line) {
+        let step = load_step(t,order_line_operation(line,dir))?
+        return publish_step(mut t,mut w,mut lines,mut step)?
+    }
+    let _ = save_order(mut t,w,lines)?
+    next
+}
+
+priv fn claim_order(mut t: Tx, q: Doc, allowed: Vec<str>) -> Doc fails { Fault } {
+    if q.has("order_work_item_id") {
+        let w = work_by_ref(t,q.require("order_work_item_id")?)?
+        return progress_order(mut t,mut w,allowed)?
+    }
+    let fallback = field("action","idle")
+    for item in t.all("work_item") {
+        if item.text("kind") != "SERVICE_ORDER" || terminal(item.text("lifecycle_state")) { continue }
+        if item.flag("order_needs_review") { continue }
+        let w = item.clone()
+        // A rejected guard or stale connector can follow provisional writes.
+        // Roll back this candidate before looking at another order.
+        let before = t.data.clone()
+        let result = progress_order(mut t,mut w,allowed) catch {
+            e => {
+                t.data = before
+                if !fallback.has("order_work_item_id") {
+                    fallback.set("action","blocked")
+                    fallback.set("order_work_item_id",item.text("id"))
+                    fallback.set("cause",e.code)
+                }
+                continue
+            }
+        }
+        if result.text("action") != "idle" { return result }
+    }
+    fallback
+}
+
+priv fn orders(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    match t.op {
+        .ClaimOrderStep => {
+            let (allowed,unavailable) = allowed_routes(t,q,.Order)?
+            let result = claim_order(mut t,q,allowed)?
+            result.number("unavailable",unavailable)
+            result
+        }
+        .ListOrderReviews => list_order_reviews(t,q)?
+        .PreviewOrderUpgrade | .ApproveOrderUpgrade => upgrade_order(mut t,q)?
+        .GetOrderDispatchProgress => order_dispatch_progress(t,q)?
+        .RecordDelayedOrderReceipt => record_delayed_order(mut t,q)?
+        .ReportOrderStep | .ReconcileOrderStep => report_order(mut t,q,t.op == .ReconcileOrderStep)?
+        .GetOrderJournal | .CancelServiceOrder => {
+            let w = work_by_ref(t,q.require("order_work_item_id")?)?
+            if lifecycle(w)?.kind != .ServiceOrder { fail invalid("service order required") }
+            if t.op == .GetOrderJournal { return inspect_fulfillment(t,w)? }
+            if w.has("site_order_id") { fail conflict("Cancel the linked site order.") }
+            cancel_request(mut t,mut w,q)?
+        }
+        _ => fail missing("order method")
+    }
+}

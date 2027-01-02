@@ -122,6 +122,61 @@ priv fn repair_verification_start(stage: RolloutStage) -> u64 fails { Fault } {
     attempt.sent_at
 }
 
+priv fn repair_approve_step(mut worker: RepairWorker,mut drill: RolloutDrill,step: RepairStep) fails { Fault } {
+    if step.actor != .Reviewer { fail denied() }
+    if step.policy_version == 0 { fail invalid("Supply the policy version to approve.") }
+    let grant = repair_authority(worker,step.at)?
+    if worker.grant.is_some() || step.policy_version != grant.policy_version || step.at >= grant.lease_until {
+        fail conflict("Approve the simulated policy once, within the lease.")
+    }
+    apply_rollout_step(mut drill,RolloutStep { actor:.Reviewer,action:.Approve,site:.A,at:step.at })?
+    worker.grant = .Some(grant)
+}
+
+priv fn repair_apply_step(mut worker: RepairWorker,supplier: RolloutController,step: RepairStep) fails { Fault } {
+    if worker.reserved_at != 0 || supplier.calls != 0 { fail conflict("Attempt spent. Do not retry an uncertain repair.") }
+    repair_dispatch_guard(worker,step)?
+    worker.reserved_at = step.at
+}
+
+priv fn repair_stop_step(mut worker: RepairWorker,mut drill: RolloutDrill,step: RepairStep) fails { Fault } {
+    if step.actor != .Owner { fail denied() }
+    if worker.stopped_at != 0 { fail conflict("The repair is already stopped.") }
+    worker.stopped_at = step.at
+    drill.report.site_a.stopped = true
+    drill.report.site_a.dispatch_approved = false
+}
+
+priv fn repair_timeout_step(mut worker: RepairWorker,mut drill: RolloutDrill,step: RepairStep) fails { Fault } {
+    if step.actor != .Owner { fail denied() }
+    let stage = drill.report.site_a
+    if stage.recovery != .VerifyService || worker.verification_timed_out_at != 0 ||
+        step.at < repair_verification_start(stage)?+15 {
+        fail conflict("No overdue service verification.")
+    }
+    worker.verification_timed_out_at = step.at
+    drill.report.site_a.stopped = true
+}
+
+priv fn repair_evidence_step(mut drill: RolloutDrill,worker: RepairWorker,step: RepairStep) fails { Fault } {
+    if !exact_supplier_reference(step.reference) { fail invalid("Supply a visible evidence reference.") }
+    let response = "supplier/${worker.policy.scope.change.target_uri}/1"
+    if !separate_evidence(step.reference,[worker.policy.condition.reference.clone(),response]) {
+        fail conflict("Use evidence separate from the trigger and supplier response.")
+    }
+    if step.reading is .Some(sample) && (sample.observed_at <= worker.verification_timed_out_at ||
+        sample.observed_at <= repair_verification_start(drill.report.site_a)?) {
+        fail conflict("Obtain fresh telemetry after confirmation or timeout.")
+    }
+    if drill.report.site_a.attempts.len() == 1 && drill.report.site_a.attempts[0].observations.len() >= 16 {
+        fail conflict("The exercise observation log is full.")
+    }
+    let action: RolloutAction = if step.action == .Observe { .Observe } else { .Reconcile }
+    apply_rollout_step(mut drill,RolloutStep {
+        at:step.at,actor:step.actor,site:.A,action,reference:step.reference.clone(),reading:step.reading.clone()
+    })?
+}
+
 priv fn advance_repair(mut worker: RepairWorker,supplier: RolloutController,step: RepairStep) fails { Fault } {
     if step.at < worker.rollout.at || step.at > std.u64.MAX-30 { fail invalid("Use increasing exercise times.") }
     if (step.action != .Apply && (step.dispatch.is_some() || step.delivery != .Acknowledged)) ||
@@ -131,56 +186,11 @@ priv fn advance_repair(mut worker: RepairWorker,supplier: RolloutController,step
     }
     let drill = RolloutDrill { report:worker.rollout.clone(),supplier_a:supplier.clone() }
     match step.action {
-        .Approve => {
-            if step.actor != .Reviewer { fail denied() }
-            if step.policy_version == 0 { fail invalid("Supply the policy version to approve.") }
-            let grant = repair_authority(worker,step.at)?
-            if worker.grant.is_some() || step.policy_version != grant.policy_version || step.at >= grant.lease_until {
-                fail conflict("Approve the simulated policy once, within the lease.")
-            }
-            apply_rollout_step(mut drill,RolloutStep { actor:.Reviewer,action:.Approve,site:.A,at:step.at })?
-            worker.grant = .Some(grant)
-        }
-        .Apply => {
-            if worker.reserved_at != 0 || supplier.calls != 0 { fail conflict("Attempt spent. Do not retry an uncertain repair.") }
-            repair_dispatch_guard(worker,step)?
-            worker.reserved_at = step.at
-        }
-        .Stop => {
-            if step.actor != .Owner { fail denied() }
-            if worker.stopped_at != 0 { fail conflict("The repair is already stopped.") }
-            worker.stopped_at = step.at
-            drill.report.site_a.stopped = true
-            drill.report.site_a.dispatch_approved = false
-        }
-        .CheckTimeout => {
-            if step.actor != .Owner { fail denied() }
-            let stage = drill.report.site_a
-            if stage.recovery != .VerifyService || worker.verification_timed_out_at != 0 ||
-                step.at < repair_verification_start(stage)?+15 {
-                fail conflict("No overdue service verification.")
-            }
-            worker.verification_timed_out_at = step.at
-            drill.report.site_a.stopped = true
-        }
-        .Reconcile | .Observe => {
-            if !exact_supplier_reference(step.reference) { fail invalid("Supply a visible evidence reference.") }
-            let response = "supplier/${worker.policy.scope.change.target_uri}/1"
-            if !separate_evidence(step.reference,[worker.policy.condition.reference.clone(),response]) {
-                fail conflict("Use evidence separate from the trigger and supplier response.")
-            }
-            if step.reading is .Some(sample) && (sample.observed_at <= worker.verification_timed_out_at ||
-                sample.observed_at <= repair_verification_start(drill.report.site_a)?) {
-                fail conflict("Obtain fresh telemetry after confirmation or timeout.")
-            }
-            if drill.report.site_a.attempts.len() == 1 && drill.report.site_a.attempts[0].observations.len() >= 16 {
-                fail conflict("The exercise observation log is full.")
-            }
-            let action: RolloutAction = if step.action == .Observe { .Observe } else { .Reconcile }
-            apply_rollout_step(mut drill,RolloutStep {
-                at:step.at,actor:step.actor,site:.A,action,reference:step.reference.clone(),reading:step.reading.clone()
-            })?
-        }
+        .Approve => repair_approve_step(mut worker,mut drill,step)?
+        .Apply => repair_apply_step(mut worker,supplier,step)?
+        .Stop => repair_stop_step(mut worker,mut drill,step)?
+        .CheckTimeout => repair_timeout_step(mut worker,mut drill,step)?
+        .Reconcile | .Observe => repair_evidence_step(mut drill,worker,step)?
     }
     drill.report.at = step.at
     drill.report.can_continue = false

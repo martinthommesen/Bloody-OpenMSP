@@ -83,7 +83,7 @@ Call [`agreement_coverage(t,path,duty,at)`](../domains/agreements/coverage.blood
 
 - Use `decision.automatic_case_allowed` and `decision.notification_allowed` separately. A support grant, customer projection or supplier duty alone authorizes neither effect.
 - `customer_clocks` contains active accountable or responsible provider promises with explicit, unambiguous support. An exclusion, unresolved exception or disputed accountability blocks eligibility. A disagreement about one automatic action alone leaves the support clock intact.
-- `supplier_clocks` contains independent accountable or responsible supplier promises. Each clock identifies its agreement, version, clause, party, terms and pinned schedule. Feed its calendar through the [business clock](../domains/calendar.blood) before charging time. Starting, accruing and settling timers belong to the work lifecycle.
+- `supplier_clocks` contains independent accountable or responsible supplier promises. Each clock identifies its agreement, version, clause, party, terms and pinned schedule. Feed its calendar through the [business clock](../domains/shared/calendar.blood) before charging time. Starting, accruing and settling timers belong to the work lifecycle.
 - Preserve the raw decision and publication references inside the provider boundary. The [typed decision](../domains/terms/decision.blood) distinguishes applicable, excluded, expired, future, superseded and withdrawn evidence.
 
 ## Verify the boundary
