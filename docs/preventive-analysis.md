@@ -70,7 +70,11 @@ after the window end. [Preview and confirm the link](reference/workspace.md#prev
 from the problem to the **first cited ticket** using `suspected_cause_of`
 and both reviewed revisions. Keep other explanations in separate links.
 Supply its returned link ID and both versions when accepting. A stale review
-requires another look at both records.
+requires another look at both records. If the clock moves behind the latest
+objective measurement, check the host clock before trying again. Once the
+objective has reached the forecast day, moving the clock back cannot reopen
+the acceptance window. An authorized retry of an earlier acceptance still
+returns the recorded decision.
 
 ```sh
 ./openmsp call ReviewServiceRecurrence '{"tenant_id":"acme","forecast_id":"<forecast>","expected_version":1,"decision":"ACCEPT","reason":"Compare controller and independent probe","link_id":"<link>","expected_problem_version":1,"expected_target_version":2,"idempotency_key":"cooling-accept"}'
@@ -150,7 +154,9 @@ The [midnight tests](../tests/recurrence/boundary.blood) follow one
 interruption across two forecast days with and without a staff review.
 The [recovery tests](../tests/recurrence/recovery.blood) compare a four-second
 hold with immediate recovery, then repeat the same failure two seconds
-after midnight.
+after midnight. The [decision tests](../tests/recurrence/review.blood)
+roll the clock back after a healthy sample and compare a new acceptance
+with a retry of a decision recorded before the sample.
 
 The [forecast test](../tests/recurrence/forecast.blood) adds a late report
 about an observation before the cutoff and reloads the prediction. The
