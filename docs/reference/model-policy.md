@@ -14,6 +14,8 @@ Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
 Supply the current `expected_version` and a `settings` object with `model_id`, `model_version`, `evidence_types` and `usage_ceiling`. Select a listed model and exact string version, distinct [evidence types](../model-policy.md#review-activate-and-stop) and a positive whole number of units. Choose only article types for `local-passage`. The separate `incident_recovery` permission requires `local-quote` version `2` and never selects an article. Returns the proposed next version, evidence and budget effect, `engine`, `max_candidates`, `max_citations`, `simulated` and a reviewer-bound `preview_token`. `budget_scope: company_lifetime` means all readers share the allowance, with no per-reader reservation.
 
+The separate `workflow_request` permission enables workflow proposals on `local-quote` version `1` or `2`. It grants no article access. Article permissions alone do not enable workflow proposals.
+
 The separate `service_report` permission enables report questions on `local-quote` version `1` or `2`. It grants no article access. Article permissions alone do not enable report questions.
 
 The separate `service_recurrence` permission enables service recurrence on `local-quote` version `2`. It grants no article access. Article permissions alone do not enable service recurrence.
@@ -41,6 +43,24 @@ Supply `work_item_id` (ID or display key) for a public, active incident. The [of
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
 Supply `work_item_id`, `usage_id` and `review_token` together before reuse. Optionally edit `follow_up` to `current_status` (default), `last_occurrence` or `affected_tasks`. Returns only the rechecked `customer_draft` and consistency position. This does not spend another unit. On any refusal, including a changed report, expired review or lost access, discard the local draft and token. Never use the prior text as a fallback.
+
+## DraftBlueprintWorkflow
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Supply `tenant_id`, `key`, `title`, `major_version`, `minor_version`, `source_ref`, one `request` line of up to 1,024 UTF-8 bytes and a new `idempotency_key`. The [supported phrases](../service-workflows.md#describe-a-company-workflow) require the `workflow_request` scope on `local-quote`. A complete proposal costs one company unit. It returns `usage_id`, model and policy metadata, `proposal_token`, `manifest`, `manifest_sha256`, `source_ref`, source and differences, `assumptions` and a `comparison` with the current revision. There is no save or publish token yet. A clarification returns 400 `workflow_clarification` without a charge. An exact retry returns accounting metadata only.
+
+## ReviewBlueprintWorkflow
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Pass `tenant_id`, `usage_id`, `proposal_token`, `source_ref` and the possibly edited `manifest`. Review rechecks author, company, policy, source and every revision under the key. It returns the normalized manifest, differences, comparison and a draft-only `plan_digest`. Use `manifest_sha256` in the four [workflow simulations](fulfillment.md#simulateblueprintworkflow). Review consumes no units.
+
+## SaveBlueprintWorkflowDraft
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Repeat the reviewed input with `expected_plan_digest` and a new `idempotency_key`. The writer repeats the checks and saves only the reviewed company draft. Stale reviews conflict. Returns `blueprint_id`, `action`, `status`, `manifest_sha256` and `live_effects: false`. A retry returns that original result while authorized. Use [independent release review](../service-workflows.md#try-both-views) for publication.
 
 ## AskServiceReport
 
