@@ -1,0 +1,80 @@
+namespace openmsp
+
+priv fn incident_delivery_scope(who: Principal,op: Operation,q: Doc,intent: IncidentIntent) -> str fails { Fault } {
+    if who.role != .Worker || !valid_slug(who.tenant) || who.actor.trim().is_empty() { fail denied() }
+    if intent is .Observe | .Replay || q.has("idempotency_key") { fail invalid("use a fresh incident worker request") }
+    match op {
+        .ClaimDelivery => {
+            declared_members(q,"tenant_id destinations")?
+            let _ = q.read<Vec<ApprovedPeer>>("destinations")?
+        }
+        .CompleteDelivery => {
+            if intent == .Dispatch { declared_members(q,"tenant_id delivery_id lease")? }
+            else { declared_members(q,"tenant_id delivery_id lease http_status")? }
+        }
+        _ => fail invalid("unsupported incident delivery command")
+    }
+    resolve_scope(who,q,op.route())?
+}
+
+priv fn incident_dispatch_review() -> Fault {
+    Fault { status:409,code:"reconciliation_required",message:"Compare this incident delivery with the peer ledger before resuming." }
+}
+
+priv fn apply_incident_delivery(mut t: Tx,mut p: RecordPosition,q: Doc,move plan: AuthorizedCommand,intent: IncidentIntent)
+    -> Doc fails { Fault } {
+    let projection = p.incident ?? fail conflict("missing incident projection")
+    if incident_projection(t.data)? != projection || plan.retry.is_some() { fail conflict("stale incident projection") }
+    verify_incident_jobs(t.data,p,projection)?
+    if t.op == .ClaimDelivery {
+        if p.dispatch is .Some(sent) {
+            if sent.due <= t.now { fail incident_dispatch_review() }
+            fail conflict("incident send in progress")
+        }
+    } else {
+        let row = leased_delivery(t,q)?
+        let at = delivery_slot_index(p.jobs,row.require("id")?) ?? fail denied()
+        let slot = p.jobs[at].clone()
+        if row.read<DeliveryStatus>("status")? != .Sending { fail denied() }
+        if intent == .Dispatch {
+            if p.dispatch.is_some() { fail incident_dispatch_review() }
+            p.dispatch = .Some(slot.clone())
+            return field("delivery_id",slot.id)
+        }
+        if p.dispatch != .Some(slot) { fail denied() }
+        let status = q.read<u64>("http_status")?
+        if status == 0 || (status >= 100 && status < 200) { fail incident_dispatch_review() }
+    }
+    let result = execute_authorized(mut t,q,move plan)?
+    for entry in t.data.journal {
+        let change = entry.change
+        let row = t.get("delivery",change.entity_id)?
+        let at = delivery_slot_index(p.jobs,change.entity_id) ?? fail conflict("unknown incident delivery")
+        let old = p.jobs[at]
+        if change.deleted || change.collection != "delivery" || !matches_recorded_change(t.tenant,change,row) ||
+            old.revision == std.u64.MAX || row.num("version") != old.revision+1 || row.text("subscription_id") != old.subscription {
+            fail conflict("unexpected incident delivery change")
+        }
+        p.jobs[at] = incident_job(t.data,row,old.ordinal,false)?
+    }
+    if t.op == .CompleteDelivery { p.dispatch = .None }
+    verify_incident_jobs(t.data,p,projection)?
+    result
+}
+
+priv fn process_incident_delivery(mut db: openmsp.postgres.Session,mut t: Tx,position: RecordPosition,q: Doc,
+    move plan: AuthorizedCommand,intent: IncidentIntent) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let updated = position.clone()
+    let result = apply_incident_delivery(mut t,mut updated,q,move plan,intent)?
+    if t.data.journal.is_empty() && updated.dispatch == position.dispatch { return result }
+    for entry in t.data.journal {
+        let id = entry.change.entity_id
+        let row = t.get("delivery",id)?
+        let version = row.read<u64>("version")?
+        let address = record_location(t.secret,t.tenant,RecordKey { family:"delivery",id:id.clone() })
+        store_record(mut db,t.secret,t.tenant,address,version,row,.Some(version-1))?
+    }
+    save_prefix(mut db,t.secret,t.tenant,updated,t.data.journal,0,0)?
+    result
+}
