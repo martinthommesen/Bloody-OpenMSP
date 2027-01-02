@@ -1,0 +1,119 @@
+namespace openmsp
+
+priv fn renewal_assignee(t: Tx,id: str) fails { Fault } {
+    let subject = t.get("subject",id) ?? fail denied()
+    if subject.text("tenant_id") != t.tenant || subject.text("id") != id || subject.flag("is_shredded") {
+        fail denied()
+    }
+}
+
+priv fn renewal_last_use(usage: Doc,observed: u64) -> u64 fails { Fault } {
+    let kind = usage.read<str>("usage")?
+    if kind == "LAST_USED" {
+        let last = exact_second(usage.read<str>("last_used_at")?)?
+        if last == 0 || last > observed { fail invalid("Last use must not follow the observation.") }
+        return last
+    }
+    if !among(kind,"VACANT NEVER UNKNOWN") || usage.has("last_used_at") {
+        fail invalid("Use VACANT, NEVER, UNKNOWN or LAST_USED with a timestamp.")
+    }
+    0
+}
+
+priv fn renewal_seats(t: Tx,q: Doc,statement: Doc,cloud: Doc) -> Vec<Doc> fails { Fault } {
+    let seats = q.read<Vec<Doc>>("seats")?
+    if statement.read<u64>("purchased_seats")? != seats.len() { fail conflict("Account for each purchased seat.") }
+    let delivered = Set.new<str>()
+    for item in cloud.items("deliveries") { let _ = delivered.insert(item.require("service_id")?) }
+    let ids = Set.new<str>()
+    let assigned = Set.new<str>()
+    let repeated = Set.new<str>()
+    let observed = statement.time("issued_at")?
+    for seat in seats {
+        declared_members(seat,"seat_id service_id subject_pseudonym_id exempt usage last_used_at")?
+        if !ids.insert(service_slug(seat,"seat_id")?) { fail conflict("Duplicate seat ID.") }
+        if !delivered.contains(service_id_field(seat,"service_id")?) { fail denied() }
+        if seat.text("usage") == "VACANT" {
+            if seat.has("subject_pseudonym_id") { fail invalid("A vacant seat cannot have an assignment.") }
+        } else {
+            let subject = service_id_field(seat,"subject_pseudonym_id")?
+            renewal_assignee(t,subject)?
+            if !assigned.insert(subject.clone()) { let _ = repeated.insert(subject) }
+        }
+    }
+    for i in 0..seats.len() {
+        let seat = seats[i].clone()
+        let last = renewal_last_use(seat,observed)?
+        let unknown = seat.text("usage") == "UNKNOWN"
+        let unused = !unknown && (last == 0 || observed-last >= 30u64*86400u64)
+        let duplicate = repeated.contains(seat.text("subject_pseudonym_id"))
+        let exempt = seat.read<bool>("exempt")?
+        let category = if exempt { "EXEMPT" } else if unknown { "UNKNOWN" } else if duplicate { "DUPLICATE" }
+            else if unused { "UNUSED" } else { "ACTIVE" }
+        seat.set("classification",category)
+        seat.toggle("duplicate",duplicate)
+        seat.toggle("unused",unused)
+        seat.set("status","OPEN")
+        seats[i] = seat
+    }
+    seats
+}
+
+priv fn renewal_actor(t: Tx) -> Doc {
+    let action = field("by",t.who.actor)
+    action.set("at",stamp(t.now))
+    action
+}
+
+priv fn observe_renewal_seat(t: Tx,mut seat: Doc,q: Doc) fails { Fault } {
+    service_input(q,"review_id expected_version seat_id observed_at usage last_used_at")?
+    if !among(seat.text("status"),"PROPOSED APPROVED") { fail conflict("No open reclaim to recheck.") }
+    let observed = exact_second(q.read<str>("observed_at")?)?
+    if observed > t.now || observed <= seat.child("proposal").time("at")? ||
+        observed <= seat.child("observation").time("observed_at")? {
+        fail conflict("Use a newer observation after the proposal.")
+    }
+    let last = renewal_last_use(q,observed)?
+    let original = seat.time("last_used_at")?
+    let kind = q.text("usage")
+    let changed = (kind == "VACANT") != (seat.text("usage") == "VACANT")
+    if !changed && kind != "UNKNOWN" && last < original { fail conflict("Last use cannot move backwards.") }
+    let evidence = renewal_actor(t)
+    evidence.merge(q,"observed_at usage last_used_at")
+    seat.put("observation",evidence)
+    if changed || kind == "UNKNOWN" || last > original { seat.set("status","BLOCKED") }
+}
+
+priv fn decide_renewal_seat(t: Tx,mut seat: Doc,review: Doc,q: Doc) fails { Fault } {
+    service_input(q,"review_id expected_version seat_id decision")?
+    let statement = review.read<Doc>("statement")?
+    if t.now >= statement.time("renewal_at")? { fail conflict("The renewal decision window has closed.") }
+    let status = seat.require("status")?
+    let action = renewal_actor(t)
+    let decision = q.read<str>("decision")?
+    if decision == "APPROVE" {
+        let observed = seat.child("observation").time("observed_at")?
+        if status != "PROPOSED" || observed <= seat.child("proposal").time("at")? || observed > t.now ||
+            t.now-observed > 86400 { fail conflict("Recheck the proposed seat within a day of approval.") }
+        if seat.has("subject_pseudonym_id") { renewal_assignee(t,seat.require("subject_pseudonym_id")?)? }
+        action.put("basis",seat.read<Doc>("observation")?)
+        seat.put("approval",action)
+        seat.set("status","APPROVED")
+        return
+    }
+    if review.text("service_owner") != t.who.actor { fail denied() }
+    if decision == "RETAIN" {
+        if status == "RETAINED" { fail conflict("Seat already retained.") }
+        seat.put("retention",action)
+        seat.set("status","RETAINED")
+        return
+    }
+    if decision != "PROPOSE" { fail invalid("Choose RETAIN, PROPOSE or APPROVE.") }
+    if status != "OPEN" || !seat.flag("unused") || seat.flag("exempt") {
+        fail conflict("Only unused, non-exempt seats can be proposed.")
+    }
+    if seat.has("subject_pseudonym_id") { renewal_assignee(t,seat.require("subject_pseudonym_id")?)? }
+    action.number("estimated_savings_minor",statement.read<u64>("seat_price_minor")?)
+    seat.put("proposal",action)
+    seat.set("status","PROPOSED")
+}

@@ -1,0 +1,241 @@
+namespace openmsp
+
+priv fn upgrade_manifest(minor: u64,maximum: u64) -> Doc fails { Fault } {
+    let m = parse(r#"{"key":"access.desk","title":"Shared desk","fulfillment_workflow_name":"recordInventoryWorkflow"}"#)?
+    m.number("minor_version",minor)
+    let seats = field("type","integer")
+    seats.number("maximum",maximum)
+    let schema = field("properties",field("seats",seats))
+    schema.set("type","object")
+    schema.toggle("additionalProperties",false)
+    m.put("schema",schema)
+    m
+}
+
+priv fn upgrade_cap(tenant: str,maximum: u64,prior: Doc = Doc {}) -> Doc {
+    let q = override_series()
+    q.set("tenant_id",tenant)
+    q.set("schema_subtype_patch_json",field("properties",field("seats",field("maximum",maximum))).ordered())
+    if prior.has("id") {
+        q.set("expected_override_id",prior.text("id"))
+        q.number("expected_override_version",prior.num("override_version"))
+    }
+    q
+}
+
+priv fn upgrade_call(s: Server,op: Operation,q: Doc,actor: str = "reviewer") -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    run_command(s.path,s.secret,Principal { tenant:"*",actor:actor.clone(),role:.Owner },op,q)?
+}
+
+priv fn release_write(m: Doc,plan: Doc) -> Doc fails { Fault } {
+    let q = release_request(m)
+    q.set("expected_plan_digest",plan.require("plan_digest")?)
+    q.set("idempotency_key","release-${m.num("minor_version")}-${m.text("status")}")
+    q
+}
+
+priv fn upgrade_refused(s: Server,op: Operation,q: Doc,status: u64,actor: str = "reviewer")
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let before = inspect_store(s.path,s.secret,"")?
+    let attempt = try upgrade_call(s,op,q,actor)
+    assert attempt is .Err(e) && e.status == status
+    assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+}
+
+priv fn upgrade_worker(s: Server) -> Worker needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let spec = item_spec(r#"{"type":"object","properties":{}}"#)
+    spec.set("key","access.vpn")
+    spec.set("fulfillment_workflow_name","provisionWebhookWorkflow")
+    let _ = test_owner(s,.ApplyBlueprint,spec)?
+    let peer = provider_peer()
+    let binding = order_binding_fixture()?
+    binding.set("secret_ref_uri",peer.secret_ref_uri)
+    let config = parse(binding.require("config_payload_json")?)?
+    config.set("endpoint_url",peer.url()?)
+    binding.set("config_payload_json",config.ordered())
+    peer.id = test_owner(s,.RegisterConnectorBinding,binding)?.child("binding").require("id")?
+    let p = WorkerProfile { tenant_id:"acme",actor:"runner",peers:[peer] }
+    Worker { path:s.path.clone(),secret:s.secret.clone(),profile:worker_profile(std.json.encode(p))? }
+}
+
+priv fn upgrade_request(id: str) -> Doc {
+    let q = field("tenant_id","acme")
+    q.set("order_work_item_id",id)
+    q.set("target_blueprint_id",":access.desk@1.1")
+    q.set("reason","Keep the supplier receipt and move the remaining desk addition.")
+    q
+}
+
+priv fn approved_upgrade(q: Doc,review: Doc) -> Doc fails { Fault } {
+    let submit = q.clone()
+    submit.set("expected_plan_digest",review.require("plan_digest")?)
+    submit.toggle("approved",true)
+    submit.set("idempotency_key","move-remaining-desk")
+    submit
+}
+
+priv fn compare_runbook_proposal(s: Server) needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    if Operation.from_wire("SimulateBlueprintWorkflow").is_none() {
+        let unsupported = upgrade_manifest(1,8)?
+        unsupported.put("workflow_graph",field("version",1u64))
+        upgrade_refused(s,.PlanBlueprintRelease,release_request(unsupported),400)?
+        return
+    }
+    let proposal = parse(std.sys.Fs.read_text("catalog/access.trial.json") ?? fail missing("workflow example"))?.child("manifest")
+    proposal.set("key","access.desk")
+    proposal.number("minor_version",1)
+    let report = upgrade_call(s,.PlanBlueprintRelease,release_request(proposal))?
+    assert report.ordered().contains("/workflow_graph") && report.items("companies").len() == 2
+    for company in report.items("companies") {
+        assert company.child("candidate").num("workflow_version") == 1
+        assert company.child("future").text("id") == ":access.desk@1.0"
+        assert company.text("incompatibility").contains("seats") && company.items("orders")[0].text("fate") == "STAY_PINNED"
+    }
+    proposal.set("status","PUBLISHED")
+    let publication = upgrade_call(s,.PlanBlueprintRelease,release_request(proposal))?
+    assert !publication.flag("can_publish") && publication.text("action") == "SAVE_DRAFT_FIRST"
+    upgrade_refused(s,.PublishBlueprintRelease,release_write(proposal,publication)?,409)?
+}
+
+test "a recorded supplier result invalidates publication even when the parent revision did not change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("upgrade-reply")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("catalog")?)?
+        let m = upgrade_manifest(0,8)?
+        m.set("fulfillment_workflow_name","provisionWebhookWorkflow")
+        let initial = upgrade_call(s,.PlanBlueprintRelease,release_request(m))?
+        let _ = upgrade_call(s,.PublishBlueprintRelease,release_write(m,initial)?)?
+        let binding = order_binding_fixture()?
+        binding.set("config_payload_json",binding.text("config_payload_json").replace("access.vpn","access.desk"))
+        let connector = test_owner(s,.RegisterConnectorBinding,binding)?.child("binding")
+        let order = test_owner(s,.CreateWorkItem,order_request([request_line("access.desk","desk")]))?.child("work_item")
+        let id = order.require("id")?
+        let dispatch = claim_saved(s,id,connector.require("id")?)?
+        let started = worker_result(s,id)?
+        m.number("minor_version",1)
+        let review = upgrade_call(s,.PlanBlueprintRelease,release_request(m))?
+        let company = review.items("companies")[0]
+        assert company.items("orders")[0].text("operation_phase") == "sending"
+        assert company.child("candidate").num("connector_binding_version") == 1
+        let _ = order_actor(s,.Worker,"runner",.ReportOrderStep,provider_report(dispatch,"applied"))?
+        assert worker_result(s,id)?.ordered() == started.ordered()
+        upgrade_refused(s,.PublishBlueprintRelease,release_write(m,review)?,409)?
+        let recorded = upgrade_call(s,.PlanBlueprintRelease,release_request(m))?
+        assert recorded.items("companies")[0].items("orders")[0].text("operation_phase") == "recorded"
+        let suspend = field("tenant_id","acme")
+        suspend.number("expected_version",1)
+        suspend.set("status","SUSPENDED")
+        let _ = upgrade_call(s,.UpdateTenant,suspend)?
+        upgrade_refused(s,.PlanBlueprintRelease,release_request(m),403)?
+        upgrade_refused(s,.PublishBlueprintRelease,release_write(m,recorded)?,403)?
+    }
+}
+
+test "withdrawal will not select a fallback incompatible with the current company limits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("upgrade-fallback")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("catalog")?)?
+        let original = upgrade_manifest(0,5)?
+        let newer = upgrade_manifest(1,15)?
+        for m in [original,newer.clone()] {
+            let plan = upgrade_call(s,.PlanBlueprintRelease,release_request(m))?
+            let _ = upgrade_call(s,.PublishBlueprintRelease,release_write(m,plan)?)?
+        }
+        let _ = upgrade_call(s,.ApplyTenantBlueprintOverride,upgrade_cap("acme",10))?
+        newer.set("status","DEPRECATED")
+        let plan = upgrade_call(s,.PlanBlueprintRelease,release_request(newer))?
+        assert !plan.flag("can_publish") && plan.items("companies")[0].text("incompatibility").contains("seats.maximum")
+        upgrade_refused(s,.PublishBlueprintRelease,release_write(newer,plan)?,409)?
+    }
+}
+
+test "two companies review a release and move only pending work after one synthetic supplier submission" {
+    provide { std.sys.Host,SyntheticProvider,TestWorkerKeys } {
+        let dir = std.r#test.TempDir.with_prefix("upgrade")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("catalog")?)?
+        let _ = upgrade_call(s,.CreateTenant,parse(r#"{"slug":"north","display_name":"North"}"#)?)?
+        let original = upgrade_manifest(0,20)?
+        let initial = upgrade_call(s,.PlanBlueprintRelease,release_request(original))?
+        let _ = upgrade_call(s,.PublishBlueprintRelease,release_write(original,initial)?)?
+        let acme = upgrade_call(s,.ApplyTenantBlueprintOverride,upgrade_cap("acme",6))?.child("override")
+        let north = upgrade_call(s,.ApplyTenantBlueprintOverride,upgrade_cap("north",10))?.child("override")
+        let worker = upgrade_worker(s)?
+        let line = request_line("access.desk","desk")
+        line.set("service_characteristics_json",r#"{"seats":2}"#)
+        let single = order_request([line.clone()])
+        let other = single.clone()
+        other.set("tenant_id","north")
+        let _ = upgrade_call(s,.CreateWorkItem,other)?
+        line.put<Vec<str>>("relies_on_item_codes",["vpn"])
+        let order = test_owner(s,.CreateWorkItem,order_request([line,request_line("access.vpn","vpn")]))?.child("work_item")
+        let id = order.require("id")?
+        let cycle = Cycle { tenant_id:"acme" }
+        let routes = destinations(worker.profile,.Order,mut cycle)?
+        routes.set("order_work_item_id",id)
+        assert poll_order(worker,routes,mut cycle)? && poll_order(worker,routes,mut cycle)?
+        assert cycle.submitted == 1 && cycle.order_changes == 1
+        let prior = worker_result(s,id)?
+        assert prior.text("lifecycle_state") == "IN_PROGRESS" && prior.text("blueprint_id") == ":access.desk@1.0"
+        let lookup = field("order_work_item_id",id)
+        let journal = test_owner(s,.GetOrderJournal,lookup)?.items("steps")
+        assert journal.len() == 1 && journal[0].child("receipt").text("reference") == "trial-731"
+        let before = inspect_store(s.path,s.secret,"")?
+        compare_runbook_proposal(s)?
+        let candidate = upgrade_manifest(1,8)?
+        let blocked = upgrade_call(s,.PlanBlueprintRelease,release_request(candidate))?
+        assert !blocked.flag("can_publish") && blocked.items("companies").len() == 2
+        let companies = blocked.items("companies")
+        assert companies[0].text("tenant_id") == "acme" && !companies[0].has("incompatibility")
+        assert companies[1].text("tenant_id") == "north" && companies[1].text("incompatibility").contains("seats.maximum")
+        assert companies[0].items("orders")[0].text("fate") == "STAY_PINNED"
+        assert companies[1].items("orders").len() == 1
+        let dependency = companies[0].items("orders")[0].items("lines")[0]
+        assert dependency.child("plan").num("connector_binding_version") == 1 && dependency.text("item_state") == "COMPLETED"
+        assert blocked.ordered().contains("/schema/properties/seats/maximum") && !blocked.ordered().contains("secret_ref_uri")
+        assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+        upgrade_refused(s,.PublishBlueprintRelease,release_write(candidate,blocked)?,409)?
+        let corrected = upgrade_call(s,.ApplyTenantBlueprintOverride,upgrade_cap("north",7,north))?.child("override")
+        let stale = upgrade_call(s,.PlanBlueprintRelease,release_request(candidate))?
+        assert stale.flag("can_publish")
+        let _ = upgrade_call(s,.ApplyTenantBlueprintOverride,upgrade_cap("north",5,corrected))?
+        upgrade_refused(s,.PublishBlueprintRelease,release_write(candidate,stale)?,409)?
+        let fresh = upgrade_call(s,.PlanBlueprintRelease,release_request(candidate))?
+        let _ = upgrade_call(s,.PublishBlueprintRelease,release_write(candidate,fresh)?)?
+        let new = test_owner(s,.CreateWorkItem,single)?.child("work_item")
+        assert new.text("blueprint_id") == ":access.desk@1.1" && worker_result(s,id)?.ordered() == prior.ordered()
+        let q = upgrade_request(id)
+        let review = upgrade_call(s,.PreviewOrderUpgrade,q)?
+        assert review.strings("move_items") == ["desk"] && review.items("completed")[0].text("item_code") == "vpn"
+        let decision = approved_upgrade(q,review)?
+        upgrade_refused(s,.ApproveOrderUpgrade,decision,409,"another-owner")?
+        let _ = upgrade_call(s,.ApplyTenantBlueprintOverride,upgrade_cap("acme",4,acme))?
+        upgrade_refused(s,.ApproveOrderUpgrade,decision,409)?
+        assert worker_result(s,id)?.ordered() == prior.ordered() && worker_result(s,new.text("id"))?.ordered() == new.ordered()
+        assert cycle.submitted == 1 && test_owner(s,.GetOrderJournal,lookup)?.items("steps")[0].ordered() == journal[0].ordered()
+        let approve = approved_upgrade(q,upgrade_call(s,.PreviewOrderUpgrade,q)?)?
+        let result = upgrade_call(s,.ApproveOrderUpgrade,approve)?
+        let after = inspect_store(s.path,s.secret,"")?
+        assert upgrade_call(s,.ApproveOrderUpgrade,approve)?.ordered() == result.ordered()
+        assert inspect_store(s.path,s.secret,after.snapshot_id)? == after
+        let moved = worker_result(s,id)?
+        assert moved.text("blueprint_id") == new.text("blueprint_id") && moved.num("pinned_override_version") == 2
+        assert moved.items("order_items")[0].ordered() == prior.items("order_items")[0].ordered()
+        assert moved.items("order_items")[1].text("blueprint_id") == moved.text("blueprint_id")
+        let history = test_owner(s,.GetOrderJournal,lookup)?
+        assert history.items("steps")[0].ordered() == journal[0].ordered() && history.items("upgrades").len() == 1
+        assert history.items("upgrades")[0].text("from_blueprint_id") == prior.text("blueprint_id")
+        candidate.set("status","DEPRECATED")
+        let withdraw = upgrade_call(s,.PlanBlueprintRelease,release_request(candidate))?
+        assert withdraw.items("companies")[0].child("future").text("id") == ":access.desk@1.0"
+        let _ = upgrade_call(s,.PublishBlueprintRelease,release_write(candidate,withdraw)?)?
+        assert worker_result(s,id)?.ordered() == moved.ordered() && worker_result(s,new.text("id"))?.ordered() == new.ordered()
+        assert test_owner(s,.CreateWorkItem,single)?.child("work_item").text("blueprint_id") == ":access.desk@1.0"
+        assert poll_order(worker,routes,mut cycle)? && !poll_order(worker,routes,mut cycle)?
+        assert cycle.submitted == 1 && cycle.order_changes == 2 && worker_result(s,id)?.text("lifecycle_state") == "COMPLETED"
+        assert test_owner(s,.GetOrderJournal,lookup)?.items("steps")[0].ordered() == journal[0].ordered()
+    }
+}
