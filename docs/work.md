@@ -6,6 +6,16 @@ For an incident with a verified connector and a single primary target, [request 
 
 Use `ListWorkItems` to filter the queue. Supply `kinds` and `lifecycle_states` as arrays of strings. For example, `{"kinds":["TROUBLE_TICKET"],"lifecycle_states":["OPEN","ACKNOWLEDGED"]}` selects visible tickets in either state. Omit a filter or pass `[]` to leave that field unrestricted. A scalar, `null` or a non-string list element returns 400.
 
+## Page through open incidents
+
+```sh
+./openmsp call ListWorkItems '{"tenant_id":"acme","queue":"open","kinds":["TROUBLE_TICKET"],"sort":"priority","page":{"page_size":25}}'
+```
+
+Lower priority numbers come first, then the earliest running deadline (undated last), then ticket ID. `totals` counts all matching work visible to you across Open, Mine, Unassigned and Closed. Pass `page.next_page_token` back as `page.page_token` with the same filters. The token is a position, not a saved snapshot. A later request checks your access again and may see new work or a changed clock. Restart from page one after a change.
+
+The [indexed selection](verification/incident-queue.md) covers small priority pages for staff and requesters, including the default workspace queue when all their work is incidents. Other views still work through the full selection. Opening the encrypted company remains proportional to its size, including attachments.
+
 ## Complete and reopen an incident
 
 Each command below uses the version returned by the last one in a fresh tenant.
@@ -64,7 +74,7 @@ Check for recurrence separately from incident recovery and change completion. If
 ./openmsp call ListTimelineEntries '{"tenant_id":"acme","work_item_id":"INC-1","page":{"page_size":25,"offset":0}}'
 ```
 
-For a linked article, `UpsertKnowledgeEntry` preserves `source_work_item_id` and `related_cfs_uris` when omitted on an edit. Supply a visible source to replace the link, or a string array to replace the service list. An explicit empty array clears that list. Send the current `expected_version` and check the next revision with `GetKnowledgeEntry`.
+When [editing a linked article](knowledge.md#write-and-edit-an-article), omitting `source_work_item_id` keeps the link. To detach it, send `"source_work_item_id": null`, not an empty string. Both operations require read access to the linked ticket. Omit `related_cfs_uris` to keep the service list or send `[]` to clear it. Supply the current `expected_version` to `UpsertKnowledgeEntry` and check the next revision with `GetKnowledgeEntry`.
 
 ## Coordinate a major incident
 

@@ -58,6 +58,8 @@ Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Read a page of `teams`. Pass `team_id` to select one. Administrators can include `member_page` with pagination fields to read the nested `roster` of responders and their availability. For a list without roster paging, filter by `department_id` or an empty string for company-wide teams.
 
+For an assignment picker, set `responders_only` to Boolean `true` instead of supplying a team, department or member filter. The page of `responders` lists distinct, available `subject_pseudonym_id` values in name order: the caller and members of teams whose membership they may see. This read does not reserve the responder. Use [the assignment guard](workspace.md#updateworkitem) when saving.
+
 ## SetTeamMember
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`

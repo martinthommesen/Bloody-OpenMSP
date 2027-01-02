@@ -1,0 +1,139 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct OrderUpgradeModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum UpgradeAttempt {
+    Reviewed, DifferentOwner, Admin, Suspended, Elevation, Override, Connector,
+    Withdrawn, Newer, Dispatched, Cancelling, WrongOrder, MissingKey, NotApproved
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct UpgradeCase {
+    priv attempt: UpgradeAttempt = .Reviewed
+    priv reopen: bool = false
+    priv repeat: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum UpgradeStep { Choose(UpgradeAttempt), Reopen, Repeat }
+
+impl verify.Named<UpgradeStep> for OrderUpgradeModel {
+    fn action_name(_m: Self,a: UpgradeStep) -> str { std.text.show(a) }
+}
+
+priv fn check_upgrade_case(s: UpgradeCase) -> bool fails { Fault } {
+    let provider = catalog_provider()
+    let _ = commit_test(mut provider,.CreateTenant,parse(r#"{"slug":"acme","display_name":"Acme"}"#)?)?
+    let manifest = upgrade_manifest(0,20)?
+    manifest.set("fulfillment_workflow_name","provisionWebhookWorkflow")
+    let _ = reviewed_release(mut provider,manifest)?
+    let t = trial_tx()
+    t.directory = provider.data.clone()
+    let binding = order_binding_fixture()?
+    binding.set("config_payload_json",binding.text("config_payload_json").replace("access.vpn","access.desk"))
+    let _ = commit_test(mut t,.RegisterConnectorBinding,binding)?
+    let policy = commit_test(mut t,.ApplyTenantBlueprintOverride,upgrade_cap("acme",6))?.child("override")
+    let next = request_line("access.desk","second")
+    next.put<Vec<str>>("relies_on_item_codes",["first"])
+    let input = order_request([request_line("access.desk","first"),next])
+    let order = commit_test(mut t,.CreateWorkItem,input)?.child("work_item")
+    let id = order.require("id")?
+    let job = reserve_next(mut t,id)?
+    let _ = commit_test(mut t,.ReportOrderStep,provider_report(job,"applied"))?
+    let _ = reserve_next(mut t,id)?
+    let first = t.get("order_step",job.require("operation_id")?)?.ordered()
+    let original = work_by_ref(t,id)?
+    manifest.number("minor_version",1)
+    let _ = reviewed_release(mut provider,manifest)?
+    t.directory = provider.data.clone()
+    let worker = t.who.clone()
+    let owner = provider.who.clone()
+    t.who = owner.clone()
+    let q = upgrade_request(id)
+    let snapshot = std.json.encode(t.data)
+    let review = commit_test(mut t,.PreviewOrderUpgrade,q)?
+    if snapshot != std.json.encode(t.data) || review.strings("move_items") != ["second"] { return false }
+    let submit = approved_upgrade(q,review)?
+    if s.reopen { t.data = std.json.decode<Partition>(snapshot) ?? return false }
+    t.who = worker.clone()
+    let status: u64 = match s.attempt {
+        .Reviewed => 0
+        .DifferentOwner => { owner.actor = "other"; 409 }
+        .Admin => { owner = Principal { actor:"catalog",tenant:"acme",role:.Admin }; 403 }
+        .Suspended | .Elevation => {
+            let settings = t.settings()?
+            if s.attempt == .Suspended { settings.set("status","SUSPENDED") }
+            else { settings.put("autonomy_governance",field("require_jit_for_msp",true)) }
+            put_row(mut t.directory,"tenant","acme",settings)
+            403
+        }
+        .Override => {
+            t.who.role = .Admin
+            let _ = commit_test(mut t,.ApplyTenantBlueprintOverride,upgrade_cap("acme",5,policy))?
+            409
+        }
+        .Connector => { edit_provider(mut t,.Metadata)?; 409 }
+        .Withdrawn | .Newer => {
+            if s.attempt == .Withdrawn { manifest.set("status","DEPRECATED") }
+            else { manifest.number("minor_version",2) }
+            let _ = reviewed_release(mut provider,manifest)?
+            t.directory = provider.data
+            409
+        }
+        .Dispatched => { let _ = reserve_next(mut t,id)?; 409 }
+        .Cancelling => { let _ = stop_order(mut t,id)?; 409 }
+        .WrongOrder => { submit.set("order_work_item_id","ORD-2"); 404 }
+        .MissingKey => { submit.remove("idempotency_key"); 400 }
+        .NotApproved => { submit.toggle("approved",false); 400 }
+    }
+    t.who = owner
+    if status != 0 {
+        return refused_command(mut t,.ApproveOrderUpgrade,submit,status) &&
+            (!s.repeat || refused_command(mut t,.ApproveOrderUpgrade,submit,status)) &&
+            t.get("order_step",job.text("operation_id"))?.ordered() == first
+    }
+    let saved = commit_test(mut t,.ApproveOrderUpgrade,submit)?
+    let after = std.json.encode(t.data)
+    if s.repeat && commit_test(mut t,.ApproveOrderUpgrade,submit)?.ordered() != saved.ordered() { return false }
+    let moved = work_by_ref(t,id)?
+    if after != std.json.encode(t.data) || t.all("order_upgrade").len() != 1 || t.all("order_step").len() != 1 ||
+        moved.num("version") != original.num("version")+1 || moved.text("blueprint_id") != ":access.desk@1.1" ||
+        moved.items("order_items")[0].ordered() != original.items("order_items")[0].ordered() { return false }
+    t.who = worker
+    let following = reserve_next(mut t,id)?
+    following.text("item_code") == "second" && following.child("payload").text("blueprint_id") == ":access.desk@1.1" &&
+        following.text("operation_id") != job.text("operation_id") && reserve_next(mut t,id)?.text("action") == "idle" &&
+        t.get("order_step",job.text("operation_id"))?.ordered() == first
+}
+
+impl verify.Model<UpgradeCase,UpgradeStep> for OrderUpgradeModel {
+    fn init(_m: Self,mut out: Vec<UpgradeCase>) { out.push(UpgradeCase {}) }
+    fn actions(_m: Self,_s: UpgradeCase,mut out: Vec<UpgradeStep>) {
+        for attempt in UpgradeAttempt.values() { out.push(.Choose(attempt)) }
+        out.push(.Reopen)
+        out.push(.Repeat)
+    }
+    fn step(_m: Self,s: UpgradeCase,a: UpgradeStep) -> Option<UpgradeCase> {
+        let next = s
+        match a {
+            .Choose(value) => next.attempt = value
+            .Reopen => next.reopen = !s.reopen
+            .Repeat => next.repeat = !s.repeat
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: UpgradeCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_upgrade_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("OrderUpgrade",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only reviewed compatible pending lines move and the first provider receipt is immutable" {
+    let spec = verify.spec<OrderUpgradeModel,UpgradeCase,UpgradeStep>(OrderUpgradeModel {})
+    let run = spec.try_explore(.{ name:"OrderUpgrade",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 56 && run.space.generated_edges() == 896
+}

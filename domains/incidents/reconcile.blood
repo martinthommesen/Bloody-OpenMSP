@@ -1,0 +1,128 @@
+namespace openmsp
+
+priv const IMPORT_FIELDS: str = "tenant_id manifest mapping control_totals csv content"
+
+priv struct QueueSelection {
+    priv report: Doc
+    priv records: Vec<Doc> = []
+}
+
+priv fn queue_status(state: str) -> WorkStatus fails { Fault } {
+    match state {
+        "open" => .Open
+        "waiting" => .Pending
+        "resolved" => .Resolved
+        "closed" => .Closed
+        _ => fail invalid("Unsupported incident state.")
+    }
+}
+
+priv fn queue_evidence_ids(rows: Vec<Doc>,ids: Vec<str>) fails { Fault } {
+    let seen = Set.new<str>()
+    if rows.len() != ids.len() { fail invalid("Supply every declared entry exactly once.") }
+    for row in rows {
+        let id = row.text("id")
+        if !ids.contains(id) || !seen.insert(id) { fail invalid("Check each entry against its original incident.") }
+    }
+}
+
+priv fn queue_content(row: Doc,inventory: IncidentInventory,content: Doc) -> u64 fails { Fault } {
+    declared_members(content,"source_id revision history files")?
+    if content.read<u64>("revision")? == 0 { fail invalid("Supply a positive source revision.") }
+    let history = content.read<Vec<Doc>>("history")?
+    let files = content.read<Vec<Doc>>("files")?
+    queue_evidence_ids(history,inventory.history_ids)?
+    queue_evidence_ids(files,inventory.attachment_ids)?
+    for note in history {
+        declared_members(note,"id occurred_at body sha256_digest")?
+        let body = note.read<str>("body")?
+        let at = exact_second(note.text("occurred_at")) ?? fail invalid("Check the history date.")
+        if body.trim().is_empty() || body.len() > 4096 || private_reference(body) ||
+            digest(body) != note.text("sha256_digest") || at < exact_second(row.text("source_opened_at"))? ||
+            at > exact_second(row.text("source_updated_at"))? {
+            fail invalid("Check the synthetic history body, digest and date against the inventory.")
+        }
+    }
+    let bytes = 0u64
+    for file in files {
+        declared_members(file,"id filename content_type byte_size sha256_digest data")?
+        let kind = file_format(file.read<str>("filename")?,file.read<str>("content_type")?)?
+        check_file_size(file.read<u64>("byte_size")?)?
+        if !digest_text(file.text("sha256_digest")) { fail invalid("Supply the original file digest.") }
+        let seal = verify_attachment(kind,file,file.read<str>("data")?)?
+        bytes += seal.num("byte_size")
+    }
+    bytes
+}
+
+priv fn review_queue(t: Tx,q: Doc) -> QueueSelection fails { Fault } {
+    let input = q.only(IMPORT_FIELDS)
+    let encoded = input.ordered()
+    if encoded.len() > 262144 { fail invalid("Use at most 256 KiB for this synthetic import.") }
+    input.remove("content")
+    let preview = preview_incident_queue(t,input)?.child("preview")
+    let m = input.read<QueueManifest>("manifest")?
+    let content = q.read<Vec<Doc>>("content")?
+    if content.len() > QUEUE_LIMIT { fail invalid("Supply content for at most $QUEUE_LIMIT incidents.") }
+    let report = preview.only("reconciliation excluded")
+    report.set("queue_id","${m.source}/${m.company}/${m.queue}")
+    let selection = QueueSelection { report }
+    let mapping = input.read<QueueMapping>("mapping")?
+    let teams = queue_teams(t,mapping)?
+    let unresolved: Vec<str> = []
+    let resolved: Vec<Doc> = []
+    for group in mapping.groups {
+        let team = teams.get_view(group.group_id) ?? fail conflict("Missing group mapping.")
+        if team.id.is_empty() { unresolved.push(group.group_id.clone()); continue }
+        let target = field("group_id",group.group_id)
+        target.set("team_id",team.id)
+        target.number("team_version",t.get("team",team.id)?.read<u64>("version")?)
+        resolved.push(target)
+    }
+    let held = preview.items("held")
+    let accepted: Vec<Doc> = []
+    let archived = 0u64
+    let bytes = 0u64
+    let checked = 0u64
+    for row in move preview.items("accepted") {
+        let id = row.text("source_id")
+        let inventory = m.records.find_index { item => item.source_id == id } ?? fail conflict("Missing inventory.")
+        let matches = content.filter { item => item.text("source_id") == id }
+        let error = ""
+        if matches.len() != 1 { error = "Supply exactly one content record for this incident." }
+        else {
+            checked += 1
+            match try queue_content(row,m.records[inventory],matches[0]) {
+                .Ok(size) => bytes += size
+                .Err(e) => error = e.message.clone()
+            }
+        }
+        if !error.is_empty() {
+            let hold = field("source_id",id)
+            hold.set("reason","content")
+            hold.set("action",error)
+            held.push(hold)
+            continue
+        }
+        if row.text("source_state") == "closed" { archived += 1 }
+        row.number("revision",matches[0].num("revision"))
+        row.put("lifecycle_state",queue_status(row.text("source_state"))?)
+        selection.records.push(matches[0].clone())
+        accepted.push(move row)
+    }
+    let ready = preview.flag("reconciled") && held.is_empty() && checked == content.len() && unresolved.is_empty()
+    selection.report.toggle("reconciled",ready)
+    selection.report.put("teams",resolved)
+    selection.report.put("unresolved_groups",unresolved)
+    selection.report.number("archived",archived)
+    selection.report.number("unmatched_content",content.len()-checked)
+    selection.report.number("verified_bytes",bytes)
+    selection.report.put("held",held)
+    selection.report.put("accepted",accepted)
+    selection.report.set("history_policy","Read-only source archive, separate from local activity.")
+    if ready {
+        let seal = digest(encode_parts([encoded,selection.report.ordered()]))
+        selection.report.set("selection_digest",seal)
+    }
+    selection
+}
