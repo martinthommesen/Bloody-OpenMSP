@@ -4,7 +4,7 @@ A requester can send a ticket twice if the first reply never arrives. The server
 
 [Why the application coordinates commands](adr/0004-command-orchestration.md) · [Service scenarios](service-platform.md)
 
-The [record storage decision](adr/0006-record-storage.md) explains the separate PostgreSQL comparison, the commands it exercises and what still prevents switching an installation.
+The [record storage decision](adr/0006-record-storage.md) explains the separate PostgreSQL comparison, the commands it exercises and what still prevents switching an installation. The [database profile decision](database-profiles.md) records the selected v25 store and the qualification status of each deployment profile.
 
 ## From caller to commit
 

@@ -9,6 +9,20 @@ blood test tests/store_audit/command_commit.blood
 blood test tests/state/command_commit.blood --engine native
 ```
 
+## Gateway reply boundary
+
+The [finite model](../../tests/state/gateway_replies.blood) uses the production JSON counter, reply guard, SQLite transaction and replay checks with simulated time, entropy and disk. It scales the byte cap to a small ticket, then varies the description or the cap by one byte. It reconstructs the three reachable outcomes and tries four actions from each. A `Proved` verdict must include all 3 states and 12 transitions.
+
+The [native trials](../../tests/transport/reply.blood) use disposable stores, a local TLS peer and a ticket description containing multibyte text, quotes, a backslash and a newline. The requests fit within the request cap. These are encoded response body lengths, not character counts:
+
+| Candidate reply | Publication point and caller result | On reconnect |
+| --- | --- | --- |
+| 4,194,305 bytes | Before partition writes: 422 `reply_too_large`, diagnostic below 256 bytes | Same snapshot, no new ticket, receipt, journal entry or delivery |
+| 4,194,304 bytes | Same key, one padding byte removed: `COMMIT` then 200, all bytes received | One ticket, one receipt, two new journal entries and one delivery. Replaying returns the saved result without changing the snapshot. |
+| Small reply lost after publication | Fail the first response write after the application returns 200. The remote CLI reports `503 commit_unknown`. | One ticket, receipt and delivery. The original request recovers the same ticket; changed input with that key gets 409. Neither changes the snapshot. |
+
+Separate [plaintext probes](../../tests/transport/plaintext.blood) inspect live, nonempty storage after the volatile wipe and before release, including growth, cancellation, limit refusal and interrupted output. [Framing checks](../../tests/transport/framing.blood) exercise split chunks, `100 Continue`, route limits, one-request close, `HEAD` and oversized fallback replies. [Startup checks](../../tests/transport/startup.blood) remove capacity before binding, after two forks and after all four forks, exercise inline execution, then rebind and exchange a real request. The [paired listener check](../../tests/transport/paired_startup.blood) verifies combined capacity and one release of the listener root. These are bounded native observations, not proofs of OS scheduling, thread creation, library-owned memory erasure or interruption of an active commit. The [TMF limit checks](../../tests/tmf/limits.blood) cover oversized detail and list reads, cached `304` and reduced-field responses, no-op edits and both saved patch replay paths. The [reply checks](../../tests/transport/reply.blood) also verify ambiguous CLI and edge replies stop a write instead of retrying it.
+
 ## Finish a transaction
 
 `transact` and `run_command` end a write through `finish_commit`. A successful `COMMIT` returns the command result. If SQLite reports an error, the adapter refuses only when rollback is established: the connection is not poisoned, `ROLLBACK` succeeds, and the connection is no longer in a transaction. Only then can the original error be classified. `bsqlite.Error.Busy` remains `503 store_busy` because the transaction was discarded; other definite refusals retain the existing `500 internal` mapping.

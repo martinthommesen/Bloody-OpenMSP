@@ -21,7 +21,7 @@ The [checker](../../adapters/release_check.blood) compares the manifest hash, th
 
 ## Reproduce the Linux checks
 
-Use a clean trusted checkout with [locked dependencies](../development.md), GNU tools, jq, a private local filesystem with at least 1 GiB free and system libraries in `/usr/lib/x86_64-linux-gnu`. An environment-only loader override is insufficient. Do not strip search paths from an existing binary. Start from a clean build with the system linker and verify the selected files instead.
+Use a clean trusted checkout with [locked dependencies](../development.md), GNU tools, jq, Python 3 with its standard library, a private local filesystem with at least 1 GiB free and system libraries in `/usr/lib/x86_64-linux-gnu`. An environment-only loader override is insufficient. Do not strip search paths from an existing binary. Start from a clean build with the system linker and verify the selected files instead.
 
 ```bash
 set -euo pipefail
@@ -35,7 +35,7 @@ selected=$(sha256sum openmsp | cut -d ' ' -f1)
 env -i PATH=/usr/bin:/bin bash tests/installed_linux.sh "$root/stage" "$selected" "$root/lab"
 ```
 
-This [exercise](../../tests/installed_linux.sh) uses a local build digest, not publisher approval. It verifies metadata, checksums and loader selection, makes a fresh v25 database, advances a synthetic order with a one-cycle worker, restarts the worker and checks zero repeated changes. Each damaged copy must fail without changing the closed database or leaving sidecars. A restored copy must match the saved checkpoint and order revision. The short-lived key is not retained. Preserve the lab on uncertainty. After a successful check and any [image exercise](oci.md), verify there are no remaining processes and remove only that private lab and its unused program copies.
+This [exercise](../../tests/installed_linux.sh) uses a local build digest, not publisher approval. It verifies metadata, checksums and loader selection, makes a fresh v25 database, advances a synthetic order with a one-cycle worker, restarts the worker and checks zero repeated changes. It also requires a synthetic incompatible store to be refused by `status`, `verify-store` and `init-store` without changing its bytes. Each damaged copy must fail without changing the closed database or leaving sidecars. A restored copy must match the saved checkpoint and order revision. The short-lived key is not retained. Preserve the lab on uncertainty. After a successful check and any [image exercise](oci.md), verify there are no remaining processes and remove only that private lab and its unused program copies.
 
 The full Linux [workflow](../../.github/workflows/blood.yml) also compares development and optimized executable hashes and calls both versions of the [standalone PostgreSQL preflight](../verification/postgres-preflight.md) against a private peer. That transaction does not make PostgreSQL the application store.
 
