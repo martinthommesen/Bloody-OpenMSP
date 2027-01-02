@@ -1,6 +1,6 @@
 # Commands, access and encrypted storage
 
-Follow a change from role checks to the restored journal.
+Follow a change from role checks to the restored journal. [Trace three commands](command-effects.md) on the same revision of the executable, route and guide. Reopen the store after a read, a delivery lease without a receipt and a keyed incident transition.
 
 [Run the checks](../verification.md) · [Browse all areas](../verification.md#what-the-proofs-cover) · [Add a state check](../verification.md#adding-a-state-check)
 
@@ -12,12 +12,14 @@ blood test tests/state/receipt_modes.blood --engine native
 
 ## Decide who can run a command
 
+[Selector tests](../../tests/selector_types.blood) submit non-text values, wrapped enum names and multiline IDs to empty lists. Matching remains exact after correction. [Command tests](../../tests/command_boundaries.blood) exercise the unsupported offboarding option, broadcast input with and without children, stale calendar revisions, unchanged clocks and four scheduling IDs. They use disposable companies, not an external key manager or notification receiver.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Command reference](../../tests/state/reference.blood) | Every operation has one [entry](../reference.md) with current mode, access, scope and retry policy. The [role matrix](../../tests/state/reference_roles.blood) compares all published capabilities with every role before record and assignment checks. The [model](../../tests/state/reference_examples.blood) checks read and write examples and malformed variants. | Meaning of the contract text, external links and runtime examples |
 | [Command scope](../../tests/state/access.blood) | For every command and role, check the resolver against a capability matrix. Try the same and a different company, wildcard access, missing actor, missing selector, conflicting and matching aliases, and the provider partition as primary selector and alias. | Per-record visibility, token expiry, JIT requirements and correctness of the route's declared access class |
 | [Command controls](../../tests/state/command_controls.blood) | Two states (fresh and saved), 29 transitions. Check tenant selectors, revision, page, consistency and audit controls against command results, unchanged partitions and retry behavior. [HTTP and batch cases](../../tests/command_controls.blood) include the reserved provider partition and identical copies with two pending audit entries. | Other command-specific fields, simultaneous writers and a full 100,000-entry audit batch |
-| [Command retry keys](../../tests/state/receipt_modes.blood) | Key admission covers omission, one byte, 200 and 201 UTF-8 bytes, surrounding whitespace, a control character, the empty string and a number; compare declared policy with admission and receipt identity creation. | Business choice of retry policy, authorization and replay of a persisted result |
+| [Command retry keys](../../tests/state/receipt_modes.blood) | Key admission covers omission, one byte, 200 and 201 UTF-8 bytes, surrounding whitespace, a control character, the empty string and a number; compare declared policy with admission, receipt identity creation and scoped fixture defaults for owners and tenant callers. | Business choice of retry policy, authorization and replay of a persisted result |
 
 ## Retry, recover and verify the store
 
