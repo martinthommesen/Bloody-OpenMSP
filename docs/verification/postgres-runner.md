@@ -1,5 +1,7 @@
 # Compare alarms after restart and logical restore
 
+Use the separate [database failover exercise](postgres-profiles.md#rehearse-database-failover) for synchronous replication and promotion of an incident fixture. The alarm comparison does not start a standby.
+
 Run the [runner checks](../../.agents/skills/guide-setup/postgres_model.blood) from the checkout root with the [pinned compiler](../toolchain.md). These tests work without a database.
 
 ```sh
