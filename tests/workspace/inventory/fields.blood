@@ -1,0 +1,233 @@
+namespace openmsp
+
+priv fn inventory_field_post(page: str,key: str,action: str) -> str fails { Fault } {
+    let here = page.split("id=\"field-$key\"").get(1) ?? fail missing("field comparison")
+    let section = here.split("</section>")[0]
+    for form in section.split("<form") {
+        let fragment = form.split("</form>")[0]
+        if !fragment.contains("name='action' value='$action'") { continue }
+        let values = office_form("<form$fragment</form>",action)?
+        for name in ["review","proof"] { append_query(mut values,name,hidden_value(fragment,name)?) }
+        return values
+    }
+    fail missing(action)
+}
+
+test "inventory staff compare both reports and resolve only the inspected field on the installed asset" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("workspace-fields")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("fields.db")?)?
+        s.keys.insert("client",Principal { role:.Client,tenant:"acme",actor:"supervisor" })
+        s.keys.insert("staff",Principal { role:.Operator,tenant:"acme",actor:"lee  bell" })
+        let t = trial_tx()
+        let f = field_setup(mut t)?
+        field_pair(mut t,f,conflicting_labels(),false)?
+        flush_segment_fixture(s.path,t.data)?
+        let site = f.depot.site
+        let id = f.depot.installed.require("id")?
+        let unit = "$ASSETS_URI&site=$site&id=$id"
+        let url = "$INVENTORY_URI&tab=fields&site=$site&asset=$id"
+        let selector = asset_selector(f.depot.installed)?
+        provide { std.sim.SimClockStore,std.sim.SimClock,Web(s.clone()) } {
+            std.sim.ClockCtrl.set_wall_base((t.now*1000000000).to_i64())
+            let owner = office_login(TEST_OWNER)?
+            let staff = office_login("staff")?
+            let asset = visit(unit,owner)
+            assert asset.status == 200 && asset.body_text()?.contains("Compare discovery fields")
+            for key in [TEST_CLIENT,"client"] {
+                let customer = visit(url,office_login(key)?)
+                assert customer.status == 403 && !customer.body_text()?.contains("N-501")
+            }
+            let before = inspect_store(s.path,s.secret,"")?
+            let result = visit(url,owner)
+            assert result.status == 200
+            let page = result.body_text()?
+            for text in ["N-101","N-501","Edge 4","Edge 5","chassis","shelf","Rank 1","Rank 2",
+                "Observation 1",utc_label(t.now-1),"Source revision 1","30 seconds","Assign to me"] {
+                assert page.contains(text)
+            }
+            assert !page.contains("Resolve model") && !page.contains("Resolve serial number")
+            let claim = inventory_field_post(page,"model","claim_field")?
+            let assign = inventory_field_post(page,"serial","assign_field")?
+            assert (try inventory_field_post(page,"manufacturer","claim_field")).is_err()
+            assert (try inventory_field_post(visit(url,staff).body_text()?,"serial","assign_field")).is_err()
+            assert office_post(owner,"$claim&owner=someone",INVENTORY_PATH).status == 400
+            assert office_post(owner,claim.replace("proof=","proof=changed"),INVENTORY_PATH).status == 403
+            assert office_post(owner,"$assign&owner=lee&owner_role=worker",INVENTORY_PATH).status == 400
+            assert inspect_store(s.path,s.secret,"")? == before
+            let accepted = office_post(owner,claim,INVENTORY_PATH)
+            assert accepted.status == 303 && accepted.header("Location") == .Some(url)
+            let claimed = inspect_store(s.path,s.secret,"")?
+            assert office_post(owner,claim,INVENTORY_PATH).status == 303
+            assert inspect_store(s.path,s.secret,"")? == claimed
+            assert office_post(owner,"$assign&owner=lee++bell&owner_role=operator",INVENTORY_PATH).status == 303
+            let after = visit(url,owner).body_text()?
+            assert after.contains("tester") && after.contains("class='inventory-value'>Open · Assigned to lee  bell") && after.contains("Original finding")
+            let worker = Principal { tenant:"acme",role:.Worker,actor:"capture-2" }
+            let report = inventory_sample(t,f.peer,[inventory_equipment("N-101","shelf")])
+            let _ = run_command(s.path,s.secret,worker,.RecordInventorySnapshot,report)?
+            let agreed = visit(url,owner).body_text()?
+            assert agreed.contains("Resolve model") && !agreed.contains("Resolve serial number")
+            let other = visit(url,staff).body_text()?
+            assert other.contains("Resolve serial number") && !other.contains("Resolve model")
+            let stale = inventory_field_post(agreed,"model","resolve_field")?
+            let evidence = "&reason=Inspected+rack&evidence_reference=site++visits%2F27"
+            std.sim.ClockCtrl.advance(1000000000)
+            t.now += 1
+            let next = inventory_sample(t,f.peer,[inventory_equipment("N-101","shelf")])
+            let _ = run_command(s.path,s.secret,worker,.RecordInventorySnapshot,next)?
+            let changed = inspect_store(s.path,s.secret,"")?
+            assert office_post(owner,"$stale$evidence",INVENTORY_PATH).status == 409
+            assert inspect_store(s.path,s.secret,"")? == changed
+            let fresh = inventory_field_post(visit(url,owner).body_text()?,"model","resolve_field")?
+            assert office_post(owner,"$fresh$evidence",INVENTORY_PATH).status == 303
+            let resolved = visit(url,owner).body_text()?
+            assert resolved.contains("class='inventory-value'>Resolved by tester") && resolved.contains("site  visits/27")
+            let check = test_owner(s,.GetInventoryFieldReconciliation,selector)?.child("fields")
+            assert check.child("model").child("review").text("status") == "RESOLVED"
+            assert check.child("serial").child("review").text("status") == "OPEN"
+            assert check.child("serial").text("baseline") == "N-101"
+            std.sim.ClockCtrl.advance(30000000000)
+            let expired = visit(url,owner).body_text()?
+            assert expired.contains("Expired") && expired.contains("Evidence changed since resolution")
+            assert !expired.contains("Resolve model") && !expired.contains("Resolve serial number")
+        }
+    }
+}
+
+test "field comparisons distinguish a missing policy from an equal priority tie" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("field-holds")?
+        defer dir.close_quiet()
+        for with_policy in [false,true] {
+            let s = transport_fixture(dir.join("policy-$with_policy.db")?)?
+            let t = trial_tx()
+            let depot = if with_policy {
+                let f = field_setup(mut t,true)?
+                field_pair(mut t,f,conflicting_labels(),true)?
+                f.depot
+            } else { inventory_setup(mut t)? }
+            flush_segment_fixture(s.path,t.data)?
+            let site = depot.site
+            let asset = depot.installed.require("id")?
+            let spare = depot.spare.require("id")?
+            let source = depot.source
+            let url = "$INVENTORY_URI&tab=fields&site=$site&asset=$asset"
+            provide { std.sim.SimClockStore,std.sim.SimClock,Web(s.clone()) } {
+                std.sim.ClockCtrl.set_wall_base((t.now*1000000000).to_i64())
+                let who = office_login(TEST_OWNER)?
+                let pinned = inspect_store(s.path,s.secret,"")?
+                let result = visit(url,who)
+                assert result.status == 200
+                let content = result.body_text()?
+                if with_policy {
+                    assert content.contains("Equal priority") && content.contains("N-501")
+                    let held = content.split("id=\"field-model\"").get(1) ?? fail missing("model")
+                    assert !held.split("</section>")[0].contains("Selected report")
+                } else {
+                    assert content.contains("No field policy") && !content.contains("Assign to me")
+                }
+                assert visit("$url&id=$source",who).status == 400
+                assert visit("$url&review=other",who).status == 400
+                assert visit("$INVENTORY_URI&tab=fields&site=other&asset=$asset",who).status == 403
+                assert visit("$INVENTORY_URI&tab=fields&site=$site&asset=$spare",who).status == 409
+                assert inspect_store(s.path,s.secret,"")? == pinned
+            }
+        }
+    }
+}
+
+test "a new provider shift needs reassignment before resolving the previous shift's field" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("field-shift")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("shift.db")?)?
+        s.keys.insert("desk",assigned_responder())
+        let t = trial_tx()
+        let f = field_setup(mut t)?
+        let other = inventory_equipment("N-101","shelf")
+        other.set("model","Edge  4")
+        field_pair(mut t,f,other,false)?
+        flush_segment_fixture(s.path,t.data)?
+        let site = f.depot.site
+        let id = f.depot.installed.require("id")?
+        let url = "$INVENTORY_URI&tab=fields&site=$site&asset=$id"
+        provide { std.sim.SimClockStore,std.sim.SimClock,Web(s.clone()) } {
+            std.sim.ClockCtrl.set_wall_base((t.now*1000000000).to_i64())
+            operations_shift(s,"acme",10)?
+            let owner = office_login(TEST_OWNER)?
+            let desk = office_login("desk")?
+            let initial = visit(url,desk).body_text()?
+            let claim = inventory_field_post(initial,"model","claim_field")?
+            assert office_post(desk,claim,INVENTORY_PATH).status == 303
+            let worker = Principal { tenant:"acme",role:.Worker,actor:"capture-2" }
+            let report = inventory_sample(t,f.peer,[inventory_equipment("N-101","shelf")])
+            let _ = run_command(s.path,s.secret,worker,.RecordInventorySnapshot,report)?
+            let live = visit(url,desk).body_text()?
+            let prior = inventory_field_post(live,"model","resolve_field")?
+            std.sim.ClockCtrl.advance(10000000000)
+            assert visit(url,desk).status == 403
+            let _ = tmf_assign_provider(s,"rowan","acme")?
+            let pinned = inspect_store(s.path,s.secret,"")?
+            let renewed = visit(url,desk)
+            assert renewed.status == 200
+            let content = renewed.body_text()?
+            assert !content.contains("Resolve model") && content.contains("Ask an administrator to reassign this review")
+            let evidence = "&reason=Confirmed&evidence_reference=visit-11"
+            assert office_post(desk,"$prior$evidence",INVENTORY_PATH).status == 403
+            assert inspect_store(s.path,s.secret,"")? == pinned
+            let admin = visit(url,owner).body_text()?
+            assert admin.contains("Reassign the review if that shift ended")
+            let assign = inventory_field_post(admin,"model","assign_field")?
+            assert office_post(owner,"$assign&owner=rowan&owner_role=provider_operator",INVENTORY_PATH).status == 303
+            let fresh = inventory_field_post(visit(url,desk).body_text()?,"model","resolve_field")?
+            assert office_post(desk,"$fresh$evidence",INVENTORY_PATH).status == 303
+            let result = visit(url,owner).body_text()?
+            assert result.contains("Resolved by rowan") && result.contains("visit-11")
+            assert initial.contains("Assign to me · model")
+            for page in [initial,live,content,result] {
+                assert page.contains("class='inventory-value'>Edge  4<") && page.contains("class='inventory-value'>Edge 4<")
+            }
+        }
+    }
+}
+
+test "a spare reported at an installed position stays ambiguous when the observation expires" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("inventory-freshness")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("fields.db")?)?
+        let t = trial_tx()
+        let f = field_setup(mut t)?
+        field_pair(mut t,f,inventory_equipment("N-102","shelf"),false)?
+        flush_segment_fixture(s.path,t.data)?
+        let site = f.depot.site
+        let id = f.depot.installed.require("id")?
+        let url = "$INVENTORY_URI&tab=fields&site=$site&asset=$id"
+        provide { std.sim.SimClockStore,std.sim.SimClock,Web(s.clone()) } {
+            std.sim.ClockCtrl.set_wall_base((t.now*1000000000).to_i64())
+            let who = office_login(TEST_OWNER)?
+            let before = inspect_store(s.path,s.secret,"")?
+            // Capture 2 was observed one second before the fixture clock.
+            std.sim.ClockCtrl.advance(28000000000)
+            let fresh = "Fresh report · Ambiguous equipment identity"
+            let stale = "Report not fresh · Ambiguous equipment identity"
+            for expired in [false,true] {
+                if expired { std.sim.ClockCtrl.advance(1000000000) }
+                let reply = visit(url,who)
+                assert reply.status == 200
+                let response = reply.body_text()?
+                let section = response.split("id=\"field-serial\"").get(1) ?? fail missing("serial comparison")
+                let parts = section.split("</section>")[0].split("<details>")
+                assert parts.len() >= 2
+                assert parts[0].contains("N-102") && parts[0].contains("Needs review · Ambiguous equipment identity")
+                assert parts[0].contains(fresh) == !expired && parts[0].contains(stale) == expired
+                assert !parts[0].contains("Selected report")
+                assert parts[1].contains("Original finding") && parts[1].contains(fresh)
+                assert parts[1].contains("At comparison · Revision") && !parts[1].contains("Current revision")
+            }
+            assert inspect_store(s.path,s.secret,"")? == before
+        }
+    }
+}
