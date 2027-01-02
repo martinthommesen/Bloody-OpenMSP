@@ -39,9 +39,9 @@ A stored calendar or rotation with a blank or unavailable `iana_timezone` stops 
 
 ## Verify or extend
 
-Start with [page routing](../workspace/operations.blood). The [submission handler](../workspace/scheduling/submit.blood) selects the input fields, command and return tab together. Adding a row keeps the edit in memory until the user saves the form. The command handlers own authorization, validation, version checks and persistence.
+Start with [page routing](../workspace/operations/operations.blood). The [submission handler](../workspace/scheduling/submit.blood) selects the input fields, command and return tab together. Adding a row keeps the edit in memory until the user saves the form. The command handlers own authorization, validation, version checks and persistence.
 
-The [editor](../workspace/scheduling/defaults.blood) restores the saved revision and row count. Each form keeps its display and submission rules together. For a field change, edit both directions in [rotations](../workspace/scheduling/rotation.blood), [escalations](../workspace/scheduling/escalation.blood), [calendars](../workspace/scheduling/calendar.blood) or [SLA targets](../workspace/scheduling/target.blood). The [row model](../tests/state/scheduling_rows.blood) checks order, exact durations and rejected edits.
+The [editor](../workspace/components/scheduling_defaults.blood) restores the saved revision and row count. Each form keeps its display and submission rules together. For a field change, edit both directions in [rotations](../workspace/components/scheduling_rotation.blood), [escalations](../workspace/components/scheduling_escalation.blood), [calendars](../workspace/components/scheduling_calendar.blood) or [SLA targets](../workspace/components/scheduling_target.blood). The [row model](../tests/state/scheduling_rows.blood) checks order, exact durations and rejected edits.
 
 The [on-call guide](on-call.md) describes dispatch and the [deadline guide](deadlines.md) explains clock behavior. For an API edit, omitting `valid_until` keeps the current end. Set `clear_valid_until` to true to remove it. Combining both fields fails validation.
 

@@ -1,0 +1,88 @@
+namespace openmsp
+
+priv fn visit_submit(c: ViewContext) -> http.Response needs { ReviewSeals,FormActions } fails { Fault } {
+    if c.person.role != .Client { fail denied() }
+    let q = reviewed_form(c,.FieldVisit,"decide_visit","decision",true)?
+    q.set("decision",c.query.require("decision")?)
+    let _ = FormActions.commit(.DecideFieldVisit,q)?
+    redirect(visit_path(c,q.require("work_item_id")?))
+}
+
+priv fn reconcile_visit(s: Server,c: ViewContext,sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,session: str,draft: VisitDraft)
+    -> http.Response needs { std.sys.Clock,FormActions } fails { Fault } {
+    let q = open_visit(s,c,draft,wall_seconds())?
+    let id = q.require("work_item_id")?
+    let problem: Option<Fault> = .None
+    if c.query.text("action") == "sync_visit" {
+        let result = try FormActions.commit(.SyncFieldVisit,q)
+        if result is .Err(e) {
+            if e.code == "store_missing" {
+                let alert = html"<p role='alert'>The company store is unavailable. Reconnect and try again.</p>"
+                return visit_response(c,html"$alert${pending_visit(c,id,draft)}",503)
+            }
+            if e.code == "attachment_capacity" {
+                let alert = html"<p role='alert'>The work item or company has no space for this photo. The local copy is still pending. Remove an unneeded file or wait for a pending upload to expire, then retry before the deadline.</p>"
+                return visit_response(c,html"$alert${pending_visit(c,id,draft)}",e.status.to_u16())
+            }
+            if e.status >= 500 { fail e }
+            problem = .Some(e)
+        }
+    }
+    std.sync.Shared.with_mutex<SessionBook,()>(sessions,|mut book: SessionBook| {
+        if book.visits.get_view(session) is .Some(active) && active.key == draft.key {
+            let _ = book.visits.remove(session)
+        }
+    })
+    if problem is .Some(e) {
+        let label = if e.status == 409 { q.require("identifier")? } else { "this visit" }
+        let why = if e.status == 403 || e.status == 404 { "Check the shift and assignment with dispatch." }
+            else if e.status == 409 && e.message == visit_conflict().message { "The assignment or installed unit changed. Ask dispatch to confirm the new visit." }
+            else { e.message.clone() }
+        let link = visit_path(c,id)
+        return visit_response(c,html"""
+            <h1>Review photo and notes</h1>
+            <p role="alert">The server refused the sync for <strong>$label</strong>. The local copy was cleared.</p>
+            <p>$why Never reuse this photo for a replacement.</p><a class="button" href="$link">Check current visit</a>
+            """,e.status.to_u16())
+    }
+    redirect(visit_path(c,id))
+}
+
+priv fn visit_request(s: Server,c: ViewContext,sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,session: str,
+    until: u64,endpoint: WebEndpoint) -> http.Response needs { std.sys.Fs,std.sys.Clock,std.sys.Random,WorkspaceQueries,ReviewSeals } fails { Fault } {
+    if !(c.person.role is .Client | .ProviderOperator) { fail denied() }
+    if endpoint == .VisitPhoto {
+        let random = std.sys.Random.bytes(44) ?? fail conflict("Protected capture unavailable. No draft was saved.")
+        let (draft,work) = seal_visit(s,c,until,random)?
+        let now = wall_seconds()
+        let result = std.sync.Shared.with_mutex<SessionBook,Result<(),Fault>>(sessions,|mut book: SessionBook| {
+            try store_visit(mut book,session,now,draft)
+        })
+        if result is .Err(e) { fail e }
+        return redirect(visit_path(c,work,"pending"))
+    }
+    let current = std.sync.Shared.with_mutex<SessionBook,Option<VisitDraft>>(sessions,|mut book: SessionBook| {
+        expire_visits(mut book,c.now)
+        if book.visits.get_view(session) is .Some(active) { return .Some(active.to_owned()) }
+        .None
+    })
+    if endpoint == .SubmitScreen { return visit_submission(s,c,sessions,session,current)? }
+    let id = c.query.require("id")?
+    if current is .Some(draft) && draft.topic == draft_topic(c,id) {
+        return visit_response(c,pending_visit(c,id,draft))
+    }
+    if c.query.text("tab") == "pending" { fail draft_expired() }
+    let view = WorkspaceQueries.get(c.tenant,.GetFieldVisit,field("work_item_id",id))?
+    visit_response(c,visit_page(c,view,until,visit_device(s),current.is_some())?)
+}
+
+priv fn visit_submission(s: Server,c: ViewContext,sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,
+    session: str,current: Option<VisitDraft>) -> http.Response needs { std.sys.Fs,std.sys.Clock,std.sys.Random,ReviewSeals } fails { Fault } {
+    provide { SessionActions(s,c) } {
+        match c.query.text("action") {
+            "decide_visit" => visit_submit(c)?
+            "sync_visit" | "discard_visit" => reconcile_visit(s,c,sessions,session,current ?? fail draft_expired())?
+            _ => fail denied()
+        }
+    }
+}

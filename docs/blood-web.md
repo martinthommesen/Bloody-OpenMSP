@@ -21,6 +21,6 @@ The fresh demo shows Casey two requests. To check paging, use a separate demo wi
 
 ## Trial scope
 
-The [selector](../workspace/navigation/renderer.blood) grants no access. Other roles, private workspaces, special tabs and POSTs keep their normal dispatch. [Acceptance and recovery](blood-web-acceptance.md) covers the comparison.
+The [selector](../workspace/core/renderer.blood) grants no access. Other roles, private workspaces, special tabs and POSTs keep their normal dispatch. [Acceptance and recovery](blood-web-acceptance.md) covers the comparison.
 
 The initial comparison used [OpenMSP at 6ce6a349](https://github.com/martinthommesen/Bloody-OpenMSP/commit/6ce6a3490ba50269d2caabe71659f22bf1528ca5) and [Blood Web at 328759da](https://github.com/anomalyco/blood-web/tree/328759dad33720f41270fd8295c7d2e09df8872e/pkg/web). The static renderer preserves ordinary links, forms and redirects. The [package lock](../package.lock) pins the source. The upstream [MIT notice](licenses/blood-web.txt) lives outside the package path and accompanies distributed copies and builds.
