@@ -4,7 +4,7 @@ namespace openmsp
 priv struct ReturnGateModel {}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum ReturnGateStep { Attempt, Decision, Source, Target, Retire, Stage }
+priv enum ReturnGateStep { Attempt, Decision, Source, Target, Retire, Stage, Receipt }
 
 @derive(Copy,Eq,Hash,Show)
 priv struct ReturnGateState {
@@ -14,6 +14,7 @@ priv struct ReturnGateState {
     priv target_changed: bool = false
     priv retired: bool = true
     priv waiting: bool = true
+    priv published: bool = false
 }
 
 impl verify.Named<ReturnGateStep> for ReturnGateModel {
@@ -34,6 +35,7 @@ impl verify.Model<ReturnGateState,ReturnGateStep> for ReturnGateModel {
             .Target => n.target_changed = !s.target_changed
             .Retire => n.retired = !s.retired
             .Stage => n.waiting = !s.waiting
+            .Receipt => n.published = !s.published
         }
         .Some(n)
     }
@@ -44,16 +46,114 @@ impl verify.Model<ReturnGateState,ReturnGateStep> for ReturnGateModel {
         if s.stale { offered.leg.generation = 2 }
         let a = if s.source_changed { digest("later receipt") } else { digest("a") }
         let b = if s.target_changed { digest("later edit") } else { digest("b") }
-        let allowed = return_ready(offered,current,s.consumed,a,b,
-            if s.retired { "retired" } else { "active" },if s.waiting { "waiting" } else { "active" })
-        let expected = s.retired && s.waiting && !(s.consumed || s.stale || s.source_changed || s.target_changed)
-        if allowed != expected { errors.push(verify.FailureId.invariant("ReturnGate",.Custom(std.text.show(s)))) }
+        let result = return_gate(offered,current,s.consumed,a,b,
+            if s.retired { "retired" } else { "active" },if s.waiting { "waiting" } else { "active" },s.published)
+        let matched = s.retired && !(s.stale || s.source_changed || s.target_changed)
+        let release = matched && s.waiting && !s.consumed && !s.published
+        let confirmed = matched && !s.waiting && s.consumed && s.published
+        if (result == .Ready) != release || (result == .Published) != confirmed {
+            errors.push(verify.FailureId.invariant("ReturnGate",.Custom(std.text.show(s))))
+        }
+        // An incomplete supervisor record never selects a release action.
+        // A completed stop can only confirm an existing publication.
+        for mask in 0..16 {
+            let mode = pair_mode((mask & 1) != 0,(mask & 2) != 0,(mask & 4) != 0,(mask & 8) != 0)
+            let publish = result == .Ready && (mode is .Ordinary | .Pause)
+            let retry = result == .Published && mode == .Confirm
+            if publish != (release && mask < 2) || retry != (confirmed && mask == 15) {
+                errors.push(verify.FailureId.invariant("ReturnGate",.Custom("supervisor files $mask")))
+            }
+        }
     }
 }
 
-test "model: v25 activation requires the unspent decision and two frozen matching generations" {
+test "model: v25 activation spends a decision once and confirmation requires its publication receipt" {
     let m = verify.spec<ReturnGateModel,ReturnGateState,ReturnGateStep>(ReturnGateModel {})
     let run = m.try_explore(.{ name:"ReturnGate",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 64 && run.space.generated_edges() == 384
+    assert run.space.states_len() == 128 && run.space.generated_edges() == 896
+}
+
+@derive(Copy)
+priv struct ReturnStageModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReturnName { Unused, Waiting, Existing, Journal, Wal, Shm, Broken }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReturnAttempt { Schema, Acme, Complete }
+
+// Reconstruct each starting name on its own simulated disk. Acme has a
+// receipt and no journal. West has a ticket after the interruption point.
+priv fn return_stage_step(s: ReturnName,a: ReturnAttempt) -> ReturnName
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,bsqlite.Error,std.sys.IoError } {
+    let server = cutover_fixture("/stage/source.db")?
+    let _ = test_owner(server,.SealMerkleAnchor,field("idempotency_key","idle"))?
+    let _ = cutover_ticket(server)?
+    let report = inspect_store(server.path,STORE_TEST_KEY,"")?
+    return_freeze(server.path,report)?
+    let source = std.sys.Fs.read(server.path)?
+    let owners = return_ledgers(server.path,report)?
+    if owners.len() != 3 || !owners[1].journal.is_empty() || owners[1].receipts.len() != 1 ||
+        owners[2].journal.len() != 1 { return .Broken }
+    let target = "/stage/target.db"
+    let previous = match s {
+        .Journal => "$target-journal"
+        .Wal => "$target-wal"
+        .Shm => "$target-shm"
+        _ => target.clone()
+    }
+    if s == .Waiting { return_write_held(target,owners,false)? }
+    else if s != .Unused { std.sys.write_text(previous,"preserve")? }
+    let saved: Vec<u8> = if s == .Unused { [] } else { std.sys.Fs.read(previous)? }
+    let expected = try {
+        if a == .Schema {
+            let db = return_open_stage(target)?
+            bsqlite.Database.close(move db)
+        } else { return_write_held(target,owners,a == .Acme)? }
+        s == .Unused && a != .Acme
+    } catch {
+        Fault { status:409,message,.. } if message == "interrupted after Acme" => s == .Unused && a == .Acme
+        Fault { status:409,message,.. } if message == "store already exists, check status with the original key" => s is .Existing | .Waiting
+        Fault { status:409,message,.. } if message == "database sidecar exists, check the selected volume" => s is .Journal | .Wal | .Shm
+        _ => ?
+    }
+    if !expected || std.sys.Fs.read(server.path)? != source { return .Broken }
+    if s != .Unused {
+        if std.sys.Fs.read(previous)? != saved || (previous != target && store_exists(target)?) { return .Broken }
+        return s
+    }
+    if a != .Complete { require_unused_store(target)?; return .Unused }
+    return_require_fence(target,"waiting")?
+    return_compare(owners,return_ledgers(target,inspect_store(target,STORE_TEST_KEY,"")?)?,false)?
+    .Waiting
+}
+
+impl verify.Named<ReturnAttempt> for ReturnStageModel {
+    fn action_name(_m: Self,a: ReturnAttempt) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ReturnName,ReturnAttempt> for ReturnStageModel {
+    fn init(_m: Self,mut out: Vec<ReturnName>) {
+        for s in [ReturnName.Unused,.Existing,.Journal,.Wal,.Shm] { out.push(s) }
+    }
+    fn actions(_m: Self,_s: ReturnName,mut out: Vec<ReturnAttempt>) {
+        for a in ReturnAttempt.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: ReturnName,a: ReturnAttempt) -> Option<ReturnName> {
+        let next = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            return_stage_step(s,a) ?? ReturnName.Broken
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReturnName,mut errors: Vec<verify.FailureId>) {
+        if s == .Broken { errors.push(verify.FailureId.invariant("ReturnStage",.Custom("partial or overwritten return"))) }
+    }
+}
+
+test "model: return staging preserves every occupied name and commits only a complete waiting copy" {
+    let model = verify.spec<ReturnStageModel,ReturnName,ReturnAttempt>(ReturnStageModel {})
+    let run = model.try_explore(.{ name:"ReturnStage",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 6 && run.space.generated_edges() == 18
 }

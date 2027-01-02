@@ -32,11 +32,32 @@ priv fn profile_text(path: str) -> str needs { std.sys.Fs } fails { Fault } {
 }
 
 priv fn network_failure(reason: openmsp.transport.Problem) -> Fault {
+    if reason == .Capacity {
+        return Fault { status:502,code:"transport",message:"Gateway startup lacked carrier capacity; reduce workers, setups or ready slots, or increase the process thread limit." }
+    }
     Fault { status:502, code:"transport", message:"secure connection failed (${std.text.show(reason)})" }
 }
 
+priv fn rpc_failure(op: Operation,reason: openmsp.transport.Problem) -> Fault {
+    if reason == .Unconfirmed && op.route().writes() {
+        return Fault {
+            status:503,code:"commit_unknown"
+            message:"Gateway did not confirm the write. Stop and inspect the gateway store with the original key before any keyed retry; reconcile no_receipt commands and external effects without repeating them."
+        }
+    }
+    network_failure(reason)
+}
+
+priv fn admission_refusal(reply: http.Reply) -> Option<Fault> {
+    if (reply.status == 503 || reply.status == 429) && reply.body.len() == openmsp.transport.ADMISSION_BACKOFF.len() &&
+        reply.body == std.bytes.of_str(openmsp.transport.ADMISSION_BACKOFF) && (http.reply_header(reply,"Retry-After") ?? "") == "1" {
+        return .Some(Fault { status:reply.status.to_u64(),code:"admission_busy",message:"gateway busy, retry the same command after one second" })
+    }
+    .None
+}
+
 priv fn remote_command(args: Vec<str>) -> u8
-    needs { std.sys.Host, openmsp.transport.NativeTls } fails { Fault } {
+    needs { std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Poll,openmsp.transport.NativeTls } fails { Fault } {
     if args.len() < 3 || args.len() > 4 { fail invalid(HELP) }
     let method = args[2]
     let op = operation(method)?
@@ -49,12 +70,16 @@ priv fn remote_command(args: Vec<str>) -> u8
     let body = command_body(args.get(3) ?? "{}")?
     defer std.text.zeroize(mut body)
     check_document(body,command_document_limits(op,DocumentLimits {}))?
-    let reply = endpoint.send(.Post,"/rpc/$method",headers,body) catch { reason => fail network_failure(reason) }
-    let raw = std.text.from_utf8(reply.body) ?? fail conflict("invalid gateway response")
+    let reply = endpoint.send(.Post,"/rpc/$method",headers,body) catch { reason => fail rpc_failure(op,reason) }
+    defer openmsp.transport.clear_reply(mut reply)
+    if admission_refusal(reply) is .Some(fault) { fail fault }
+    let raw = std.text.from_utf8(reply.body) ?? fail rpc_failure(op,.Unconfirmed)
+    defer std.text.zeroize(mut raw)
     if reply.status != 200 {
-        let fault = std.json.decode<Fault>(raw) ?? fail conflict("unexpected gateway response")
+        let fault = std.json.decode<Fault>(raw) ?? fail rpc_failure(op,.Unconfirmed)
+        if fault.status != reply.status.to_u64() { fail rpc_failure(op,.Unconfirmed) }
         fail fault
     }
-    let _ = parse(raw)?
+    let _ = parse(raw) ?? fail rpc_failure(op,.Unconfirmed)
     output(raw)
 }

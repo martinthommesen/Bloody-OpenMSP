@@ -1,0 +1,139 @@
+namespace openmsp
+
+priv const BUSINESS_SCHEMA: str = "business-qualification/2"
+
+priv fn business_catalog(directory: Partition) -> QualifiedRows fails { Fault } {
+    let index = QualifiedRows {}
+    directory.scan { family,id,_ =>
+        if family == "blueprint" {
+            if index.paths.len() == 8 { fail conflict("catalog exceeds qualification") }
+            index.paths.push("$family/$id")
+        } else if family != "tenant" { fail conflict("unsupported business directory") }
+    }?
+    index.content = qualified_content(directory,index.paths)?
+    index
+}
+
+priv fn load_business_catalog(mut db: openmsp.postgres.Session,mut t: Tx)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let directory = record_position(mut db,t.secret,"_provider",false)?
+    let index = directory.catalog ?? fail conflict("missing business catalog")
+    if index.paths.len() > 8 { fail conflict("catalog exceeds qualification") }
+    for path in index.paths {
+        let key = ordered_record_key(path)?
+        if key.family != "blueprint" { fail conflict("unexpected catalog family") }
+        load_document(mut db,t.secret,"_provider",mut t.directory,key.family,key.id)?
+    }
+    if qualified_content(t.directory,index.paths)? != index.content { fail conflict("stale business catalog") }
+}
+
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct BusinessSelection {
+    priv identity: QualifiedRows = QualifiedRows {}
+    priv plant: QualifiedRows = QualifiedRows {}
+    priv orders: QualifiedRows = QualifiedRows {}
+    priv files: QualifiedRows = QualifiedRows {}
+    priv charges: QualifiedRows = QualifiedRows {}
+}
+
+priv fn check_business_size(index: BusinessSelection) fails { Fault } {
+    let orders = index.orders.paths.len()+index.files.paths.len()
+    if index.identity.paths.len()+index.plant.paths.len()+orders+index.charges.paths.len() > QUALIFIED_ROW_LIMIT {
+        fail conflict("business dependencies exceed qualification")
+    }
+}
+
+priv fn business_selection(data: Partition) -> BusinessSelection fails { Fault } {
+    for entry in data.journal {
+        if entry.change.deleted { fail conflict("deleted records outside business qualification") }
+    }
+    let index = BusinessSelection {}
+    data.scan { family,id,_ =>
+        let path = "$family/$id"
+        match family {
+            "site" | "site_grant" | "subject" => index.identity.paths.push(move path)
+            "asset" | "inventory_source" | "inventory_manifest" | "service_resource" | "service_delivery" |
+            "assertion" => index.plant.paths.push(move path)
+            "site_catalog_key" | "site_offering" | "site_order" | "work_item" => index.orders.paths.push(move path)
+            "attachment" | "blob" => index.files.paths.push(move path)
+            "subscription_plan" | "commercial_subscription" | "subscription_charge" | "billing_adjustment" |
+            "site_bill" | "bill_delivery" | "bill_delivery_event" => index.charges.paths.push(move path)
+            "team" | "service_revision" | "asset_event" | "asset_purchase" | "asset_purchase_receipt" => {}
+            _ => fail conflict("unsupported business dependency: $family")
+        }
+        check_business_size(index)?
+    }?
+    index.identity.content = qualified_content(data,index.identity.paths)?
+    index.plant.content = qualified_content(data,index.plant.paths)?
+    index.orders.content = qualified_content(data,index.orders.paths)?
+    index.files.content = qualified_content(data,index.files.paths)?
+    index.charges.content = qualified_content(data,index.charges.paths)?
+    index
+}
+
+@derive(Copy,Eq)
+priv enum BusinessArea { Access, Plant, Orders, Charges }
+
+priv fn business_area(op: Operation) -> BusinessArea fails { Fault } {
+    match op {
+        .GrantSiteAccess | .RevokeSiteAccess | .GetSite | .RegisterSite |
+        .UpsertSubject | .BatchResolveSubjects => .Access
+        .RegisterInventorySource | .SetExpectedInventory | .GetInventorySource | .IngestAssertions | .GetServiceSubgraph |
+        .RegisterServiceResource | .RegisterServiceDelivery | .UpdateServiceDelivery | .GetServiceTopology => .Plant
+        .PlaceSiteOrder | .GetSiteOrder | .DecideSiteOrder |
+        .UploadAttachment | .CreateAttachmentDownloadUrl | .ReadAttachment => .Orders
+        .CreateSubscription | .RecordSubscriptionCharge | .ProposeBillingAdjustment | .DecideBillingAdjustment |
+        .PreviewSiteBill | .IssueSiteBill | .PrepareSiteBillDelivery | .ConfirmSiteBillDelivery |
+        .GetSiteBillDelivery => .Charges
+        _ => fail invalid("operation outside business qualification")
+    }
+}
+
+priv fn business_scope(who: Principal,op: Operation,q: Doc) -> str fails { Fault } {
+    if !who.valid() || !(who.role is .Owner | .Requester) { fail denied() }
+    let _ = business_area(op)?
+    if op.route().writes() { let _ = service_id_field(q,"idempotency_key")? }
+    if op == .IngestAssertions && q.items("assertions").len() > 8 { fail invalid("qualify at most eight assertions") }
+    if op == .SetExpectedInventory && q.num("expected_manifest_version") != 0 { fail invalid("qualify the initial manifest") }
+    resolve_scope(who,q,op.route())?
+}
+
+priv fn load_business_rows(mut db: openmsp.postgres.Session,mut t: Tx,p: RecordPosition,q: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Fs } fails { Fault,openmsp.postgres.Error } {
+    let checkpoint = p.business ?? fail conflict("missing business index")
+    let index = checkpoint.index
+    if p.incident.is_some() || p.credit.is_some() || p.catalog.is_some() || p.held.is_some() || !p.jobs.is_empty() {
+        fail conflict("unexpected business profile")
+    }
+    check_business_size(index)?
+    load_qualified_rows(mut db,mut t,index.identity)?
+    if !available(t,t.who.actor) { fail denied() }
+    let area = business_area(t.op)?
+    if area == .Plant { load_qualified_rows(mut db,mut t,index.plant)? }
+    if area == .Orders {
+        load_business_catalog(mut db,mut t)?
+        load_qualified_rows(mut db,mut t,index.orders)?
+        // Order detail follows the work item, never its private files.
+        // All writers still validate both selections before checkpointing.
+        if t.op != .GetSiteOrder { load_qualified_rows(mut db,mut t,index.files)? }
+    }
+    if area is .Orders | .Charges { load_qualified_rows(mut db,mut t,index.charges)? }
+    load_zones(mut t,q,p.zone_names)?
+}
+
+priv fn next_business_selection(prior: BusinessSelection,t: Tx) -> BusinessSelection fails { Fault } {
+    let slice = business_selection(t.data)?
+    let next = prior.clone()
+    match business_area(t.op)? {
+        .Access => next.identity = slice.identity
+        .Plant => next.plant = slice.plant
+        .Orders => {
+            next.orders = slice.orders
+            next.files = slice.files
+        }
+        .Charges => next.charges = slice.charges
+    }
+    check_business_size(next)?
+    next
+}

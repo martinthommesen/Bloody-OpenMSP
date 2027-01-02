@@ -1,0 +1,85 @@
+namespace openmsp
+
+priv fn run_second_incident(first: Doc) -> Doc {
+    let q = first.clone()
+    let records = first.items("content")
+    records[1].number("revision",2)
+    q.put("content",records)
+    q.set("csv",q.text("csv").replace("2021-01-01T00:00:00Z,3","2021-06-01T08:31:00Z,4"))
+    q
+}
+
+test "two same-second incident IDs survive separate SQLite writes, a reverse replay and unchanged-byte refusals" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("parallel-queue")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("queue.db")?)?
+        let site_input = field("code","north")
+        site_input.set("name","North")
+        site_input.set("idempotency_key","site")
+        let site = test_owner(s,.RegisterSite,site_input)?.child("site").require("id")?
+        let _ = test_owner(s,.UpsertTeam,queue_team())?
+        let _ = test_owner(s,.RegisterHubSubscription,hub_input("TMF621"))?
+        let data = import_export()?
+        let review = test_owner(s,.ReviewIncidentQueueImport,data)?.child("review")
+        let _ = test_owner(s,.StageIncidentQueueImport,queue_input(data,review,0,"stage"))?
+        let _ = test_owner(s,.ConfirmIncidentQueueImport,queue_approval(data,review,1))?
+        let initial = test_owner(s,.GetIncidentQueueImport,run_query())?.child("queue")
+        let _ = test_owner(s,.ResumeIncidentQueueSource,run_resume(initial,site,data))?
+        let first = run_edit(data,2)
+        let second = run_second_incident(first)
+        for i in 1u64..=2 {
+            let current = test_owner(s,.GetIncidentQueueImport,run_query())?.child("queue")
+            let q = run_controls(current,site,"at-$i")
+            let update = if i == 1 { first } else { second }
+            q.merge(update,IMPORT_FIELDS)
+            q.number("position",i)
+            q.merge(test_owner(s,.ReviewIncidentQueueImport,update)?.child("review"),"selection_digest")
+            let _ = test_owner(s,.RecordIncidentQueueUpdate,q)?
+        }
+        let queued = test_owner(s,.GetIncidentQueueImport,run_query())?.child("queue")
+        let edits = queued.child("run").items("updates")
+        assert queued.child("run").num("lag") == 2 && !queued.has("pending")
+        assert edits[0].text("source_id") == "r1" && edits[1].text("source_id") == "r2"
+        assert edits[0].text("source_updated_at") == edits[1].text("source_updated_at")
+        let _ = test_owner(s,.DeliverIncidentQueueUpdate,run_position(queued,site,1,"one"))?
+        let interrupted = test_owner(s,.GetIncidentQueueImport,run_query())?.child("queue")
+        assert interrupted.child("run").num("confirmed") == 1 && interrupted.child("run").num("lag") == 1
+        assert interrupted.items("bindings")[0].child("source").num("revision") == 2
+        assert interrupted.items("bindings")[1].child("source").num("revision") == 1
+        let work = interrupted.items("bindings")[0].only("work_item_id")
+        work.set("title","New OpenMSP title")
+        work.number("expected_version",2)
+        let bytes = std.sys.Fs.read(s.path)?
+        assert (try test_owner(s,.UpdateWorkItem,work)) is .Err(e) && e.status == 409
+        assert std.sys.Fs.read(s.path)? == bytes
+        let _ = test_owner(s,.FreezeIncidentQueue,run_position(interrupted,site,2,"stop"))?
+        for i in [2u64,1] {
+            let frozen = test_owner(s,.GetIncidentQueueImport,run_query())?.child("queue")
+            let saved = test_owner(s,.DeliverIncidentQueueUpdate,run_position(frozen,site,i,"again-$i"))?
+            assert saved.flag("duplicate") == (i == 1)
+            let drained = test_owner(s,.GetIncidentQueueImport,run_query())?.child("queue")
+            assert drained.text("writer") == "frozen" && drained.child("run").num("lag") == 0
+            for j in 0..2 {
+                let binding = drained.items("bindings")[j]
+                let original = initial.items("bindings")[j]
+                assert binding.text("work_item_id") == original.text("work_item_id")
+                assert binding.strings("attachment_ids") == original.strings("attachment_ids")
+                assert binding.child("source").text("source_id") == original.child("source").text("source_id")
+                assert binding.num("work_version") == 2 && binding.child("source").num("revision") == 2
+            }
+        }
+        let current = test_owner(s,.GetIncidentQueueImport,run_query())?.child("queue")
+        let switch = run_position(current,site,2,"switch")
+        switch.merge(second,IMPORT_FIELDS)
+        let _ = test_owner(s,.TransferIncidentQueue,switch)?
+        let local = test_owner(s,.GetIncidentQueueImport,run_query())?.child("queue")
+        assert local.text("writer") == "openmsp" && local.child("active").num("source_updates") == 2
+        let _ = test_owner(s,.UpdateWorkItem,work)?
+        let changed = std.sys.Fs.read(s.path)?
+        assert (try test_owner(s,.ResumeIncidentQueueSource,run_resume(local,site,second))) is .Err(e) && e.status == 409
+        assert std.sys.Fs.read(s.path)? == changed
+        let held = test_owner(s,.GetIncidentQueueImport,run_query())?.child("queue")
+        assert held.text("writer") == "openmsp" && held.child("run").num("unresolved") == 1
+    }
+}

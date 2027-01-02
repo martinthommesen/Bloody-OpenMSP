@@ -34,7 +34,9 @@ Choose **Cold storage** for another synthetic location. Use a declared temperatu
 
 ## Time the first company
 
-The proposed target is **less than one business day** from starting company registration to independent acceptance. Agree the working hours and time zone before the trial. Include waits and rework in elapsed time. Time active work separately by role; pause that timer while waiting. Record the first successful requester case as a separate confirmation.
+The proposed target is **less than one business day** from starting company registration to independent acceptance. Agree the working hours and time zone before the trial. Include waits and rework in elapsed time. Time active work separately by role; pause that timer while waiting. Record the first successful requester case as a separate confirmation. On an empty **Sites** page, **Next** names the administrator or owner who can register the first location.
+
+The checked-in [timing record](../evidence/first-site/timing.json) keeps every human-trial field `null` until someone observes a real trial. It stores the automated exercise separately so machine timings cannot be mistaken for hands-on time, waits or interventions.
 
 | Observation | Human trial |
 | --- | --- |
@@ -56,4 +58,4 @@ From the [development checkout](development.md#build-and-test):
 blood test tests/readiness/first_site.blood tests/workspace/handover/setup.blood tests/state/readiness/setup.blood --engine native
 ```
 
-The [two-device test](../tests/readiness/first_site.blood) reopens an encrypted disposable store with a simulated clock. It checks unchanged state on retries and refusals, then verifies the case and deadlines. It does not time a server restart. The [workspace tests](../tests/workspace/handover/setup.blood) cover form corrections, template selection, customer isolation and a cold-room report. The [finite model](verification/equipment.md#approve-replacements-and-hand-over-support) checks 56 states and 672 generated edges, not all possible site histories.
+The [two-device test](../tests/readiness/first_site.blood) reopens an encrypted disposable store with a simulated clock. It checks unchanged state on retries and refusals, then verifies the case and deadlines, and checks that the [timing record](../evidence/first-site/timing.json) leaves human observations unrecorded while keeping the automated exercise arithmetic separate. It does not time a server restart. The [workspace tests](../tests/workspace/handover/setup.blood) cover form corrections, template selection, customer isolation and a cold-room report. The [finite model](verification/equipment.md#approve-replacements-and-hand-over-support) checks 56 states and 672 generated edges, not all possible site histories.

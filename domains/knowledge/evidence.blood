@@ -1,0 +1,158 @@
+namespace openmsp
+
+priv const RUNBOOK_OUTCOME_LIMIT: u64 = 1024
+
+priv struct RunbookEvidence {
+    priv since: u64
+    priv used: Map<str,u64> = Map.new()
+    priv helped: Set<str> = Set.new()
+    priv failed: Set<str> = Set.new()
+    priv corrections: Set<str> = Set.new()
+    priv resolved: Map<str,u64> = Map.new()
+    priv reopened: Map<str,u64> = Map.new()
+    priv repeats: Set<str> = Set.new()
+    priv confirmed: Set<str> = Set.new()
+    priv reports: Vec<Doc> = []
+    priv latest: Doc = Doc {}
+    priv limited: bool = false
+}
+
+priv fn count_runbook_use(t: Tx,mut evidence: RunbookEvidence,row: Doc) fails { Fault } {
+    let work = citation_work(t,row) ?? return
+    let at = row.time("created_at")?
+    let report = row.only("work_item_id cited_version outcome created_at")
+    report.set("work_display_key",work.require("display_key")?)
+    // The retired link follows posting order even when the wall clock moves back.
+    evidence.latest = report.clone()
+    if at < evidence.since || at > t.now { return }
+    if evidence.reports.len() >= RUNBOOK_OUTCOME_LIMIT {
+        evidence.limited = true
+        return
+    }
+    let id = work.text("id")
+    if !evidence.used.contains(id) { evidence.used.insert(id.clone(),at) }
+    match row.read<RunbookOutcome>("outcome")? {
+        .Helped => { let _ = evidence.helped.insert(id) }
+        .Failed => { let _ = evidence.failed.insert(id) }
+        .NeedsCorrection => { let _ = evidence.corrections.insert(id) }
+    }
+    evidence.reports.push(report)
+}
+
+priv fn count_runbook_transition(t: Tx,mut evidence: RunbookEvidence,row: Doc) fails { Fault } {
+    if row.text("entry_type") != "status_change" || (try check_audience(t,row.text("visibility"))).is_err() { return }
+    let id = row.text("work_item_id")
+    let used = evidence.used.get(id) ?? return
+    let at = row.time("created_at")?
+    if at < used || at > t.now { return }
+    let after = row.text("to_lifecycle_state")
+    if after == "RESOLVED" { evidence.resolved.insert(id,evidence.reports.len()) }
+    else if after == "OPEN" && (row.text("from_lifecycle_state") is "RESOLVED" | "CLOSED") {
+        evidence.reopened.insert(id,evidence.reports.len())
+    }
+}
+
+priv fn count_runbook_repeat(t: Tx,mut evidence: RunbookEvidence,row: Doc) fails { Fault } {
+    if row.text("link_kind") != "duplicate_of" { return }
+    let a = row.text("source_work_item_id")
+    let b = row.text("target_work_item_id")
+    let (used,other) = if evidence.used.contains(b) { (b,a) } else { (a,b) }
+    let first = evidence.used.get(used) ?? return
+    let at = row.time("created_at")?
+    if at < first || at > t.now { return }
+    let work = t.data.lookup("work_item",other) ?? return
+    if work.text("id") == other && citation_access(t,work) {
+        let _ = evidence.repeats.insert(other)
+    }
+}
+
+priv fn pending_runbook_reviews(t: Tx,q: Doc,mut pending: Vec<Doc>,mut summary: Doc) fails { Fault } {
+    pending.sort_by { a,b =>
+        let due = a.text("due_at").cmp(b.text("due_at"))
+        if due != .Equal { due } else { a.text("id").cmp(b.text("id")) }
+    }
+    let (lo,hi,meta) = page_range(q,pending.len(),8)?
+    let revisions: Vec<Doc> = []
+    for i in lo..hi {
+        let row = t.get("runbook_revision",pending[i].text("id"))?
+        let work = citation_work(t,row) ?? fail missing("incident")
+        let view = row.only("id version cited_version title body_markdown requested_by review_owner due_at work_item_id")
+        view.set("work_display_key",work.text("display_key"))
+        view.toggle("overdue",t.now > row.time("due_at")?)
+        revisions.push(view)
+    }
+    summary.number("pending_revision_count",pending.len())
+    summary.put("pending_revisions",revisions)
+    summary.put("revision_page",meta)
+}
+
+priv fn runbook_summary(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"knowledge_entry_id window_days cited_version page")?
+    let id = service_id_field(q,"knowledge_entry_id")?
+    let target = runbook_target(t,id,true)?
+    let days = if q.has("window_days") { q.read<u64>("window_days")? } else { 30u64 }
+    if days == 0 || days > 90 { fail invalid("Choose a window of 1 to 90 days.") }
+    let revision = if q.has("cited_version") { q.read<u64>("cited_version")? } else { 0u64 }
+    if q.has("cited_version") && revision == 0 { fail invalid("Choose a published article revision.") }
+    if revision > target.version { fail missing("knowledge") }
+    let since = if t.now > days*86400 { t.now-days*86400 } else { 0 }
+    let evidence = RunbookEvidence { since }
+    let pending: Vec<Doc> = []
+    t.data.scan { kind,_,row =>
+        if !(kind is "timeline" | "link" | "runbook_outcome" | "knowledge_self_service" | "runbook_revision") { return }
+        if row.text("tenant_id") != t.tenant { return }
+        if kind == "timeline" { return count_runbook_transition(t,mut evidence,row)? }
+        if kind == "link" { return count_runbook_repeat(t,mut evidence,row)? }
+        if row.text("knowledge_entry_id") != id || (revision != 0 && row.num("cited_version") != revision) { return }
+        match kind {
+            "runbook_outcome" => count_runbook_use(t,mut evidence,row)?
+            "knowledge_self_service" => {
+                let at = row.time("created_at")?
+                if at < since || at > t.now { return }
+                let actor = row.require("confirmed_by")?
+                if evidence.confirmed.contains(actor) { return }
+                if evidence.confirmed.len() >= RUNBOOK_OUTCOME_LIMIT { evidence.limited = true }
+                else { let _ = evidence.confirmed.insert(actor) }
+            }
+            "runbook_revision" => {
+                if row.text("status") == "PENDING" && can_review_runbook(t.who,target.origin,row) &&
+                    citation_work(t,row).is_some() {
+                    pending.push(row.only("id due_at"))
+                }
+            }
+            _ => {}
+        }
+    }?
+    if target.retired && !evidence.latest.has("work_item_id") { fail missing("knowledge") }
+    let summary = field("knowledge_entry_id",id)
+    summary.number("article_version",target.version)
+    summary.toggle("retired",target.retired)
+    summary.toggle("shared",target.origin == .Provider)
+    if revision != 0 { summary.number("cited_version",revision) }
+    summary.number("window_days",days)
+    summary.set("since",stamp(since))
+    summary.set("through",stamp(t.now))
+    summary.number("explicit_outcomes",evidence.reports.len())
+    summary.number("reuse",evidence.used.len())
+    summary.number("reported_success",evidence.helped.len())
+    summary.number("failed",evidence.failed.len())
+    summary.number("needs_correction",evidence.corrections.len())
+    summary.number("resolved",evidence.resolved.len())
+    summary.number("reopens",evidence.reopened.len())
+    summary.number("linked_repeat_requests",evidence.repeats.len())
+    summary.number("confirmed_self_service",evidence.confirmed.len())
+    summary.toggle("outcomes_limited",evidence.limited)
+    if target.retired { summary.put("last_citation",evidence.latest) }
+    let recent: Vec<Doc> = []
+    for n in 0..std.num.min(evidence.reports.len(),16u64) {
+        let i = evidence.reports.len()-n-1
+        let view = evidence.reports[i].clone()
+        let work = view.text("work_item_id")
+        view.toggle("resolved",(evidence.resolved.get(work) ?? 0) > i)
+        view.toggle("reopened",(evidence.reopened.get(work) ?? 0) > i)
+        recent.push(view)
+    }
+    summary.put("recent_outcomes",recent)
+    pending_runbook_reviews(t,q,mut pending,mut summary)?
+    field("summary",summary)
+}

@@ -98,6 +98,8 @@ unset -f local_openmsp
 
 The commands reopen the store between calls. Expect the restored snapshot ID and one Oslo calendar. Only this single-user exercise copies a closed, standalone database. For an occupied installation, stop all writers and workers, account for sidecars and follow [store recovery](../store-recovery.md). Preserve the original database, matching build, original key and trusted pre-copy checkpoint. Never initialize a replacement after a failed start or missing mount. Stage upgrades separately and remove only verified, unused program directories.
 
+Before removing an unused program, [rehearse taking a private installation out of service](../verification/retire-native.md). The separate exercise uses a loopback listener, an order-only worker and a fresh installation copy.
+
 ## Check the stager
 
 From the checkout root run the [native examples and finite model](../../.agents/skills/guide-setup/native_stage_model.blood).

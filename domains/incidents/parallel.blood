@@ -1,0 +1,125 @@
+namespace openmsp
+
+priv fn queue_boundary(t: Tx) -> Doc {
+    let mark = field("actor",t.who.actor)
+    mark.set("at",stamp(t.now))
+    mark.number("seq",t.seq()+1)
+    mark
+}
+
+priv fn check_run_selection(queue: Doc,run: Doc,selection: QueueSelection) fails { Fault } {
+    let rows = selection.report.items("accepted")
+    let bindings = queue.read<Vec<Doc>>("bindings")?
+    if selection.report.text("queue_id") != queue.text("id") || rows.len() != bindings.len() ||
+        selection.report.only("teams").ordered() != run.only("teams").ordered() {
+        fail conflict("Queue membership or the reviewed team mapping changed.")
+    }
+    for i in 0..rows.len() {
+        let original = bindings[i].child("source")
+        if original.only("source_id source_number source_opened_at").ordered() !=
+            rows[i].only("source_id source_number source_opened_at").ordered() {
+            fail conflict("The source incident no longer matches its site and local binding.")
+        }
+    }
+}
+
+priv fn resume_incident_source(t: Tx,q: Doc,mut queue: Doc,mut run: Doc) fails { Fault } {
+    let active = queue.read<Doc>("active")?
+    if queue.text("writer") != "openmsp" || !q.read<bool>("source_ready")? ||
+        active.text("selection_digest") != q.text("selection_digest") || !queue_edits(t,queue)?.is_empty() {
+        fail conflict("Keep OpenMSP authoritative until the original desk has every local change.")
+    }
+    let selection = queue_selection(q,t)?
+    let bindings = queue.read<Vec<Doc>>("bindings")?
+    let ids: Vec<str> = []
+    for binding in bindings { ids.push(binding.child("source").require("source_id")?) }
+    if q.read<Vec<str>>("source_ids")? != ids { fail conflict("Check the site's exact incident list in source ID order.") }
+    if !queue.has("run") {
+        run.merge(q,"site_id site_version source_ids")
+        run.merge(selection.report,"teams")
+        run.put("origin",active.only("cutover_seq confirmed_by confirmed_at selection_digest"))
+        run.put<Vec<Doc>>("updates",[])
+        run.number("confirmed",0)
+        run.put("last_reconciled",active)
+    }
+    check_run_selection(queue,run,selection)?
+    let _ = transferred_queue(t,bindings,active)?
+    run.put("resumed",queue_boundary(t))
+    queue.set("writer","source")
+}
+
+priv fn freeze_incident_source(t: Tx,q: Doc,mut queue: Doc,mut run: Doc) fails { Fault } {
+    let updates = run.read<Vec<Doc>>("updates")?
+    let head = if updates.is_empty() { queue.child("active") } else { updates[updates.len()-1].clone() }
+    if queue.text("writer") != "source" || q.read<u64>("position")? != updates.len() ||
+        service_id_field(q,"selection_digest")? != head.text("selection_digest") {
+        fail conflict("Freeze only the latest source position and digest.")
+    }
+    let frozen = queue_boundary(t)
+    frozen.merge(q,"position selection_digest")
+    run.put("frozen",frozen)
+    queue.set("writer","frozen")
+}
+
+priv fn transfer_incident_queue(t: Tx,q: Doc,mut queue: Doc,mut run: Doc) fails { Fault } {
+    let frozen = run.child("frozen")
+    let last = run.read<Doc>("last_reconciled")?
+    if queue.text("writer") != "frozen" || !queue.items("pending").is_empty() ||
+        q.read<u64>("position")? != frozen.num("position") || run.num("confirmed") != frozen.num("position") ||
+        frozen.text("selection_digest") != last.text("selection_digest") || q.text("selection_digest") != last.text("selection_digest") {
+        fail conflict("Drain and reconcile through the frozen source position first.")
+    }
+    let selection = queue_selection(q,t)?
+    check_run_selection(queue,run,selection)?
+    let _ = transferred_queue(t,queue.read<Vec<Doc>>("bindings")?,last)?
+    let active = last.only("selection_digest reconciliation verified_bytes archived transferred")
+    active.number("source_updates",run.num("confirmed"))
+    active.number("cutover_seq",t.seq()+1)
+    active.set("confirmed_by",t.who.actor)
+    active.set("confirmed_at",stamp(t.now))
+    run.put("transferred",queue_boundary(t))
+    queue.put("active",active)
+    queue.set("writer","openmsp")
+}
+
+priv fn incident_queue_run(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let fields = "queue_id expected_version cutover_seq site_id site_version selection_digest"
+    match t.op {
+        .ResumeIncidentQueueSource => service_input(q,"$fields $IMPORT_FIELDS source_ready source_ids")?
+        .RecordIncidentQueueUpdate | .TransferIncidentQueue => service_input(q,"$fields $IMPORT_FIELDS position")?
+        .DeliverIncidentQueueUpdate | .FreezeIncidentQueue => service_input(q,"$fields position")?
+        .ResolveIncidentQueueConflict => service_input(q,"$fields position reason")?
+        _ => fail missing("operation")
+    }
+    if q.read<str>("tenant_id")? != t.tenant { fail denied() }
+    let queue = t.get("incident_queue",service_id_field(q,"queue_id")?)?
+    service_revision(queue,q)?
+    if queue.has("stage") || !queue.has("active") ||
+        q.read<u64>("cutover_seq")? != queue.child("active").read<u64>("cutover_seq")? {
+        fail conflict("Read the active import, not a stage or an old cutover.")
+    }
+    let run = queue.child("run")
+    let site = require_site(t,service_id_field(q,"site_id")?,.Administer)?
+    if site.read<u64>("version")? != q.read<u64>("site_version")? ||
+        (queue.has("run") && (site.text("id") != run.text("site_id") || site.num("version") != run.num("site_version"))) {
+        fail conflict("Site identity or revision changed. Stop and review membership.")
+    }
+    if !queue.has("run") && t.op != .ResumeIncidentQueueSource { fail conflict("Start the parallel run first.") }
+    if queue.has("run") && !run_teams_current(t,run)? { fail conflict("The reviewed team mapping changed.") }
+    if run.has("conflict") && t.op != .ResolveIncidentQueueConflict { fail conflict("Review the conflicting source edit first.") }
+    let changed = true
+    match t.op {
+        .ResumeIncidentQueueSource => resume_incident_source(t,q,mut queue,mut run)?
+        .FreezeIncidentQueue => freeze_incident_source(t,q,mut queue,mut run)?
+        .TransferIncidentQueue => transfer_incident_queue(t,q,mut queue,mut run)?
+        .RecordIncidentQueueUpdate => changed = record_queue_update(t,q,mut queue,mut run)?
+        .DeliverIncidentQueueUpdate => changed = deliver_queue_update(mut t,q,mut queue,mut run)?
+        .ResolveIncidentQueueConflict => resolve_queue_conflict(t,q,mut run)?
+        _ => fail missing("operation")
+    }
+    queue.put("run",run)
+    let result = if changed { queue_checkpoint(mut t,queue) } else { field("queue",queue.only("id version writer checkpoint")) }
+    result.toggle("duplicate",!changed)
+    result.put("progress",run.only("confirmed conflict resumed frozen transferred"))
+    result
+}

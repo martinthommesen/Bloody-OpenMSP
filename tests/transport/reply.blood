@@ -1,0 +1,249 @@
+namespace openmsp
+
+priv fn reply_ticket(padding: u64) -> Doc {
+    let q = sized_ticket(padding)
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","reply-commit-once")
+    q
+}
+
+priv fn candidate_length(q: Doc) -> u64 fails { Fault } {
+    let t = trial_tx()
+    let _ = commit_test(mut t,.RegisterHubSubscription,hub_input("TMF621"))?
+    t.who = Principal { tenant:"*",actor:"tester",role:.Owner }
+    let result = commit_test(mut t,.CreateWorkItem,q)?
+    let length = std.json.encode(result).len()
+    if length != record_json_bytes(result) || t.all("delivery").len() != 1 || t.data.receipts.len() != 1 {
+        fail conflict("expected an exact encoded reply, one staged notification and one receipt")
+    }
+    length
+}
+
+priv fn reply_exchange(dir: str,listener: std.os.Fd,client: openmsp.transport.Endpoint,q: Doc)
+    -> http.Reply needs { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks,http.App } fails { openmsp.transport.Problem } {
+    let headers = "Authorization: Bearer $TEST_OWNER\r\nContent-Type: application/json\r\n"
+    let body = std.json.encode(q)
+    let (served,answer) = scope {
+        let task = fork { try client.send(.Post,"/rpc/CreateWorkItem",headers,body) }
+        let served = try openmsp.transport.accept_for_test(dir,listener,1)
+        (served,std.tasks.Task.join_ok<Result<http.Reply,openmsp.transport.Problem>>(move task))
+    }
+    served?
+    answer?
+}
+
+priv fn one_ticket(s: Server,before: StoreInspection) -> (StoreInspection,Doc)
+    needs { std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error } {
+    let after = inspect_store(s.path,s.secret,"")?
+    assert after.receipts == before.receipts+1 && after.receipt_pages == before.receipt_pages+1
+    assert after.journal_entries == before.journal_entries+2
+    let reopened = reopen_segment_fixture(s.path,.Complete)?
+    let tickets = reopened.all("work_item")
+    let deliveries = reopened.all("delivery")
+    assert tickets.len() == 1 && deliveries.len() == 1
+    assert parse(deliveries[0].require("payload")?)?.child("event").require("id")? == tickets[0].require("id")?
+    (after,tickets[0].clone())
+}
+
+test "multibyte RPC replies at 4194304 and 4194305 bytes commit or refuse before publishing any rows" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gateway-reply-limit")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("tickets.db")?)?
+        let _ = boundary_worker(s)?
+        let before = inspect_store(s.path,s.secret,"")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+        let padding = 4194304-candidate_length(reply_ticket(0))?
+        let bad = reply_ticket(padding+1)
+        let good = reply_ticket(padding)
+        assert std.json.encode(bad).len() < 4194304
+        assert bad.require("description_md")? == "${good.require("description_md")?}x"
+        assert good.require("description_md")?.contains("å☃\n\"quoted\"\\edge")
+        assert candidate_length(bad)? == 4194305 && candidate_length(good)? == 4194304
+        provide { Web(s) } {
+            let refused = reply_exchange(dir.path(),listener,client,bad)?
+            assert refused.status == 422 && refused.body.len() < 256
+            let fault = std.json.decode<Fault>(std.text.from_utf8(refused.body)?)?
+            assert fault.status == 422 && fault.code == "reply_too_large" && !fault.message.contains("Snowfield")
+            assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+            let unchanged = reopen_segment_fixture(s.path,.Complete)?
+            assert unchanged.all("delivery").is_empty() && unchanged.all("work_item").is_empty()
+            let accepted = reply_exchange(dir.path(),listener,client,good)?
+            assert accepted.status == 200 && accepted.body.len() == 4194304
+            let result = parse(std.text.from_utf8(accepted.body)?)?
+            let (saved,ticket) = one_ticket(s,before)?
+            assert ticket.require("description_tokenized_md")? == good.require("description_md")?
+            assert ticket.require("id")? == result.child("work_item").require("id")?
+            let replay = reply_exchange(dir.path(),listener,client,good)?
+            assert replay.status == 200 && replay.body.len() == 4194304
+            assert parse(std.text.from_utf8(replay.body)?)?.ordered() == result.ordered()
+            assert inspect_store(s.path,s.secret,saved.snapshot_id)? == saved
+        }
+    }
+}
+
+priv layer MarkPublication(sent: std.sync.Atomic<bool>): http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let reply = http.App.handle(mut req)
+        if reply.status == 200 { sent.store(true,.Release) }
+        reply
+    }
+    ..
+}
+
+priv layer LoseResponse(sent: std.sync.Atomic<bool>): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd,tx: std.bytes.Bytes,start: u64) -> u64 fails { std.sys.IoError } {
+        if sent.load(.Acquire) { fail std.sys.io(std.sys.IoKind.BrokenPipe,"lost response") }
+        std.sys.Net.send_from(fd,tx,start)?
+    }
+    ..
+}
+
+priv fn remote_ticket(profile: str,body: str) -> Result<u8,Fault>
+    needs { std.sys.Net,std.sys.Fs,std.sys.Poll,std.sys.Clock,openmsp.transport.NativeTls } {
+    provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("OPENMSP_TOKEN",TEST_OWNER)
+        try remote_command(["request",profile.clone(),"CreateWorkItem",body.clone()])
+    }
+}
+
+priv fn remote_call(profile: str,method: str,body: str) -> Result<u8,Fault>
+    needs { std.sys.Net,std.sys.Fs,std.sys.Poll,std.sys.Clock,openmsp.transport.NativeTls } {
+    provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("OPENMSP_TOKEN",TEST_OWNER)
+        try remote_command(["request",profile.clone(),method.clone(),body.clone()])
+    }
+}
+
+priv layer FixedReply(status: u16,body: str): http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let _ = req
+        http.Response.bytes(status,std.bytes.of_str(body))
+    }
+    ..
+}
+
+priv fn serve_fixed(dir: str,listener: std.os.Fd,status: u16,body: str) -> Result<(),openmsp.transport.Problem>
+    needs { std.sys.Net,std.sys.Fs,std.sys.Poll,std.sys.Clock,openmsp.transport.NativeTls,http.App } {
+    provide { FixedReply(status,body) } { try openmsp.transport.accept_for_test(dir,listener,1) }
+}
+
+priv fn lose_published(dir: str,listener: std.os.Fd,sent: std.sync.Atomic<bool>) -> Result<(),openmsp.transport.Problem>
+    needs { std.sys.Net,std.sys.Fs,std.sys.Poll,std.sys.Clock,openmsp.transport.NativeTls,http.App } {
+    provide { MarkPublication(sent),LoseResponse(sent) } { try openmsp.transport.accept_for_test(dir,listener,1) }
+}
+
+test "losing a published response stops the remote writer and a fresh connection recovers only the original keyed result" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gateway-lost-response")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("tickets.db")?)?
+        let _ = boundary_worker(s)?
+        let before = inspect_store(s.path,s.secret,"")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+        let profile = dir.join("client.json")?
+        std.sys.write_text(profile,std.json.encode(client))?
+        let q = reply_ticket(0)
+        let body = std.json.encode(q)
+        let sent = std.sync.Atomic.new(false)
+        defer { let _ = std.sync.Atomic.into_inner(move sent) }
+        provide { Web(s) } {
+            let (server,command) = scope {
+                let task = fork { remote_ticket(profile,body) }
+                let server = lose_published(dir.path(),listener,sent)
+                (server,std.tasks.Task.join_ok<Result<u8,Fault>>(move task))
+            }
+            assert sent.load(.Acquire) && server is .Err(.Socket)
+            assert command is .Err(e) && e.status == 503 && e.code == "commit_unknown" && !edge_retryable(e)
+            let (saved,ticket) = one_ticket(s,before)?
+            let replay = reply_exchange(dir.path(),listener,client,q)?
+            assert replay.status == 200 && parse(std.text.from_utf8(replay.body)?)?.child("work_item").ordered() == ticket.ordered()
+            assert reply_exchange(dir.path(),listener,client,reply_ticket(1))?.status == 409
+            let (unchanged,original) = one_ticket(s,before)?
+            assert unchanged == saved && original.ordered() == ticket.ordered()
+        }
+    }
+}
+
+test "only an authenticated bounded refusal is definite and loss cannot turn a read into an uncertain write" {
+    let refused = bounded_reply(field("value","é"),1)
+    let .Err(fault) = refused else { fail conflict("expected a refusal") }
+    let reply = http.Reply { status:422,headers:"",body:std.bytes.of_str(std.json.encode(fault)) }
+    let rejection = edge_control_fault(.CompleteEdgeTask,reply)
+    assert rejection.code == "reply_too_large" && rejection.status == 422 && !edge_retryable(rejection)
+    for text in ["{",std.json.encode(conflict("wrong status")),std.text.repeat("x",EDGE_GATEWAY_FAULT_LIMIT+1)] {
+        reply.body = std.bytes.of_str(text)
+        let failed = edge_control_fault(.CompleteEdgeTask,reply)
+        assert failed.code == "commit_unknown" && !edge_retryable(failed)
+    }
+    assert rpc_failure(.ListWorkItems,.Unconfirmed).code == "transport"
+    assert rpc_failure(.CreateWorkItem,.Socket).code == "transport"
+    assert rpc_failure(.CreateWorkItem,.Unconfirmed).code == "commit_unknown"
+}
+
+test "ambiguous CLI replies are commit_unknown for writes and transport failures for reads" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gateway-ambiguous-cli")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("tickets.db")?)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+        let profile = dir.join("client.json")?
+        std.sys.write_text(profile,std.json.encode(client))?
+        let body = std.json.encode(reply_ticket(0))
+        let mismatch = std.json.encode(conflict("wrong status"))
+        let backoff = http.Reply { status:503,headers:"Retry-After: 1\r\n",body:std.bytes.of_str(openmsp.transport.ADMISSION_BACKOFF) }
+        assert admission_refusal(backoff) is .Some(fault) && fault.code == "admission_busy"
+        backoff.headers = ""
+        assert admission_refusal(backoff).is_none()
+        provide { Web(s) } {
+            for (status,text) in [(503u16,"{"),(200u16,"{"),(422u16,mismatch)] {
+                let (served,command) = scope {
+                    let task = fork { remote_call(profile,"CreateWorkItem",body.clone()) }
+                    let served = serve_fixed(dir.path(),listener,status,text)
+                    (served,std.tasks.Task.join_ok<Result<u8,Fault>>(move task))
+                }
+                assert served is .Ok(())
+                assert command is .Err(e) && e.status == 503 && e.code == "commit_unknown" && !edge_retryable(e)
+            }
+            let (served,command) = scope {
+                let task = fork { remote_call(profile,"ListWorkItems","{}") }
+                let served = serve_fixed(dir.path(),listener,503,"{")
+                (served,std.tasks.Task.join_ok<Result<u8,Fault>>(move task))
+            }
+            assert served is .Ok(())
+            assert command is .Err(e) && e.status == 502 && e.code == "transport"
+            let edge = edge_control_fault(.CompleteEdgeTask,http.Reply {
+                status:503,headers:"",body:std.bytes.of_str(std.json.encode(conflict("wrong status")))
+            })
+            assert edge.status == 503 && edge.code == "gateway" && !edge_retryable(edge)
+        }
+    }
+}
+
+test "a rejected projection releases the transaction root once and the next projection retains the full receipt" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gateway-projection")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("projected.db")?)?
+        let who = s.keys.get(TEST_OWNER) ?? fail denied()
+        let q = reply_ticket(0)
+        let before = inspect_store(s.path,s.secret,"")?
+        let life = RootLifetime { observe:true }
+        let rejected: Option<Doc> = try transact_projected(s.path,s.secret,who,.CreateWorkItem,q,StoreBudget {},.None,life,.None,CommandContext {}) { move result =>
+            bounded_reply(result.child("work_item"),1)
+        }
+        assert rejected.is_none() && released_once(life) && inspect_store(s.path,s.secret,before.snapshot_id)? == before
+        let short = gateway_reply(s,who,.CreateWorkItem,q,CommandContext {}) { move result => result.child("work_item").only("id") }?
+        assert short.fields.len() == 1
+        let published = inspect_store(s.path,s.secret,"")?
+        let replay = run_command(s.path,s.secret,who,.CreateWorkItem,q)?
+        assert replay.has("audit_seal") && replay.has("consistency") && replay.child("work_item").require("id")? == short.require("id")?
+        assert inspect_store(s.path,s.secret,published.snapshot_id)? == published && published.receipts == before.receipts+1
+    }
+}

@@ -1,0 +1,157 @@
+namespace openmsp
+
+priv fn credit_changed_bytes(before: Vec<Vec<str>>,after: Vec<Vec<str>>) -> u64 fails { Fault } {
+    let prior = Map.new<str,u64>()
+    for i in 0..before.len() { prior.insert("${before[i][0]}/${before[i][1]}",i) }
+    let inserted: Vec<str> = []
+    let updated: Vec<str> = []
+    let bytes = 0u64
+    for row in after {
+        if prior.remove("${row[0]}/${row[1]}") is .Some(i) {
+            if row == before[i] { continue }
+            let decision = row[0] == "service_decision"
+            if before[i][2] != (if decision { "7" } else { "2" }) ||
+                row[2] != (if decision { "8" } else { "3" }) || row[4] == before[i][4] {
+                fail conflict("unexpected credit revision")
+            }
+            updated.push(row[0].clone())
+        } else { inserted.push(row[0].clone()) }
+        bytes += std.num.parse_u64(row[3]) ?? fail conflict("invalid credit size")
+    }
+    if !prior.is_empty() || updated != ["position","service_decision"] ||
+        inserted != ["audit","audit","receipt_order","reply","row_order","service_decision_event"] {
+        fail conflict("unexpected credit writes")
+    }
+    bytes
+}
+
+priv fn measured_credit(mut db: openmsp.postgres.Session,f: CreditSample,reply: Doc,before: Vec<Vec<str>>,stale: bool)
+    -> str needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let q = if stale { stale_credit(f.approve) } else { f.approve.clone() }
+    let start = openmsp.postgres.session_work(db)
+    let attempt = process_record_credit(mut db,STORE_TEST_KEY,decision_financier(),.AuthorizeDecisionExport,q,.Submit) catch {
+        Fault { status,message,.. } if stale && status == 409 && message == "Review the original line balance and pending corrections." => Doc {}
+        _ => ?
+    }
+    let end = openmsp.postgres.session_work(db)
+    let queries = end.queries-start.queries
+    let rows = end.result_rows-start.result_rows
+    let bytes = end.result_bytes-start.result_bytes
+    let scans = openmsp.postgres.query(mut db,
+        c"SELECT sum(seq_tup_read)::text,sum(idx_tup_fetch)::text FROM pg_catalog.pg_stat_xact_user_tables WHERE schemaname='work' AND relname ~ '^incident_[0-9]+$'",
+        [],2,1)?
+    assert scans.len() == 1
+    let sequential = std.num.parse_u64(scans[0][0]) ?? fail missing("credit heap visits")
+    let indexed = std.num.parse_u64(scans[0][1]) ?? fail missing("credit index fetches")
+    let work = "queries=$queries rows=$rows bytes=$bytes scans=$sequential fetches=$indexed"
+    let writes = openmsp.postgres.query(mut db,
+        c"SELECT sum(n_tup_ins)::text,sum(n_tup_upd)::text,sum(n_tup_del)::text FROM pg_catalog.pg_stat_xact_user_tables WHERE schemaname='work'",
+        [],3,1)?
+    assert writes.len() == 1
+    let after = incident_records(mut db,STORE_TEST_KEY,"acme")?
+    if stale {
+        assert attempt.fields.is_empty()
+        assert queries == 47 && rows == 46
+        assert writes[0] == ["0","0","0"] && after == before
+        return "CREDIT_STALE writes=0 $work"
+    }
+    assert attempt.ordered() == reply.ordered() && writes[0] == ["6","2","0"]
+    assert queries == 55 && rows == 54
+    let sealed = credit_changed_bytes(before,after)?
+    "CREDIT_APPROVE inserts=6 updates=2 deletes=0 $work sealed=$sealed"
+}
+
+priv fn credit_failure(config: openmsp.postgres.Config,f: CreditSample,reply: Doc)
+    -> str needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Poll,std.sys.Clock,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let before = incident_census(config,STORE_TEST_KEY,"acme")?
+    let stale = {
+        let check = openmsp.postgres.connect(config)?
+        defer openmsp.postgres.close(move check)?
+        openmsp.postgres.start(mut check)?
+        measured_credit(mut check,f,reply,before,true)?
+    }
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let _ = measured_credit(mut db,f,reply,before,false)?
+    let fault = try openmsp.postgres.query(mut db,c"SELECT (1 / $1::integer)::text",["0"],1,1)
+    assert fault is .Err(.Failed) && (try openmsp.postgres.commit(mut db)) is .Err(.Failed)
+    stale
+}
+
+priv fn credit_rival(input: std.sync.Channel<openmsp.postgres.Session>,f: CreditSample) -> bool
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = input.recv() ?? fail missing("credit rival")
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let q = finance_request(f.approve,"racing-credit")
+    let lost = try {
+        let _ = process_record_credit(mut db,STORE_TEST_KEY,decision_financier(),.AuthorizeDecisionExport,q,.Submit)?
+        false
+    } catch {
+        openmsp.postgres.Error.Conflict(.Serialization) => true
+        _ => ?
+    }
+    lost && (try openmsp.postgres.commit(mut db)) is .Err(.Failed)
+}
+
+priv fn west_during_credit(config: openmsp.postgres.Config,q: Doc,expected: Doc,pid: u64) -> u64
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Poll,std.sys.Clock }
+    fails { Fault,openmsp.postgres.Error } {
+    if !incident_blocked(config,pid)? { fail conflict("credit rival did not block") }
+    let start = std.perf.now_ns()
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let reply = process_record_incident(mut db,STORE_TEST_KEY,incident_storage_staff("west"),.TransitionWorkItem,q,.Submit,true)?
+    if reply.ordered() != expected.ordered() { fail conflict("independent resolution differs") }
+    openmsp.postgres.commit(mut db)?
+    let elapsed = std.perf.now_ns()-start
+    if !incident_blocked(config,pid)? { fail conflict("credit rival escaped the lock") }
+    elapsed
+}
+
+priv fn credit_race(config: openmsp.postgres.Config,f: CreditSample,reply: Doc,west: Doc,expected: Doc)
+    needs { openmsp.postgres.Pg,openmsp.postgres.CommitResponsePg,std.sys.Env,std.sys.Fs,std.sys.Random,
+        std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let before = incident_census(config,STORE_TEST_KEY,"acme")?
+    let sessions = std.sync.Channel.new<openmsp.postgres.Session>(1)
+    defer sessions.close_drain(|move s: openmsp.postgres.Session| { let _ = try openmsp.postgres.close(move s) })
+    let rival = openmsp.postgres.connect(config)?
+    match sessions.try_send(move rival) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => { openmsp.postgres.close(move item)?; fail conflict("credit queue full") }
+        .Err(.Closed { item }) => { openmsp.postgres.close(move item)?; fail conflict("credit queue closed") }
+    }
+    sessions.close()
+    let winner = openmsp.postgres.connect(config)?
+    let (pid,report) = try {
+        openmsp.postgres.start(mut winner)?
+        let rows = openmsp.postgres.query(mut winner,c"SELECT pg_catalog.pg_backend_pid()::text",[],1,1)?
+        if rows.len() != 1 { fail conflict("missing credit writer") }
+        let pid = std.num.parse_u64(rows[0][0]) ?? fail conflict("invalid credit writer")
+        (pid,measured_credit(mut winner,f,reply,before,false)?)
+    } catch {
+        e => {
+            openmsp.postgres.close(move winner)?
+            fail e
+        }
+    }
+    let (elapsed,interrupted,lost) = scope {
+        let task = fork { credit_rival(sessions,f) ?? false }
+        let elapsed = west_during_credit(config,west,expected,pid) ?? 0
+        let interrupted = try openmsp.postgres.lose_incident_commit(move winner)
+        let lost = match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+            .Ok(result) => result
+            .Err { .. } => false
+        }
+        (elapsed,interrupted,lost)
+    }
+    assert elapsed > 0 && lost && record_problem(interrupted?).code == "commit_unknown"
+    assert output(report) == 0
+    assert output("CREDIT_RACE loser=40001 west=committed response=unread blocked_ns=$elapsed") == 0
+}
