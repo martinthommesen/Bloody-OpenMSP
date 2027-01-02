@@ -76,6 +76,20 @@ Staff also receive `nodes` in each view, root first, then each reachable input o
 
 When metrics have different retention limits, `evidence.measure_gaps` identifies missing readings by metric key. `incomplete` can be true even for a confirmed outage: an evicted informational reading does not invalidate a retained availability failure.
 
+## GetOutageTimeline
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Supply `site_id`, `node_id` and a positive whole Unix second `at` no later than now. Use the [map history](#reconstructservicemap) selectors. A provider owner, operator or currently assigned provider operator may start at a resource. Other readers must select one delivery at an active site with current `VIEW`. A missing or inaccessible target returns `403`. Unknown fields and future instants return `400`.
+
+The [outage timeline](../service-map.md#follow-an-outage) contains `timeline.incident` (revised assessment), `resource` and `deliveries`. A resource selects deliveries through the retained requirements at `at`, including standby and nested paths. Each delivery appears once with `site_id`, current `site_name`, `service_id`, `known`, `revised`, `current`, chronological `updates`, `cases` and `periods`. A missing definition yields no inferred links. The current map never supplies missing historical paths.
+
+- **Response.** For a recorded impact spanning `detected_at ≤ at < recovered_at` (or still active), provider staff see assessments, permission decisions and `checks`. A permission is not a case or a notice. Readers can see linked site inbox notices. Cases and customer clocks need `SUPPORT` and case access. Private reports are separate: only authorized staff or the reporter see a report opened during that episode or linked to its monitoring case. No message body is exported.
+- **Period.** Staff and authorized `SIGN_OFF` reviewers see decisions on this delivery for `starts_at ≤ at < ends_at`. When starting at a resource, the decision’s accepted dependencies must include that resource and revision. The `selected` result is for the whole period. `reported_loss` is the reported interval containing `at`, when present. Neither a map finding nor the duration of an impact is an availability calculation.
+- **Finance.** Only the provider owner sees supplier duties and progress, filing terms and `remedies`. A supplier event must have `occurred_at` equal to `at`; it appears only on its originating decision. Use the event reference to confirm the relationship: a time match alone cannot prove cause. Customer credits reference the reconciled [frozen line](subscriptions.md#getsitebillline) once authorized. `parent_id` links a separate reduction. Only `settlement_recorded: true` indicates an explicit matching [settlement](decision-finance.md#recorddecisionsettlement), not an actual funds transfer.
+
+The read and workspace JSON download each use a fresh authorized snapshot. Neither produces an accounting packet, issues a notice, acknowledges a message, updates a case or bill, or contacts another system. Map retention limits apply. More than 32 exposed deliveries, 256 updates per delivery or a 1 MiB timeline returns `409`; inspect a single delivery or its source histories instead.
+
 ## GetServiceTopology
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
