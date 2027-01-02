@@ -30,7 +30,7 @@ One ticket render uses a [read-only snapshot](../adapters/database/ticket_snapsh
 
 The [transport policy](../transport/policy/payload.blood) owns the webhook body limit. The [queue](../domains/deliveries/queue.blood) can refuse a ticket before commit without depending on sockets. The [worker](../worker/delivery.blood) and [sender](../transport/socket.blood) check again after commit. [Trace the rule, callers and rollback tests](rule-ownership.md) before changing a delivery policy.
 
-The [layer check](../.agents/skills/review-architecture/layers.blood) checks dependencies, declared effects and resolved boundary calls during the [build](development.md#build-and-test) and reports violations. The [model](verification/setup.md) describes its limits.
+The [layer check](../.agents/skills/review-architecture/layers.blood) checks dependencies, declared effects, resolved boundary calls and `worker`/`workspace` directory cycles during the [build](development.md#build-and-test) and reports violations. The [model](verification/setup.md) describes its limits.
 
 ## Which records move together?
 

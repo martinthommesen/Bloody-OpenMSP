@@ -270,7 +270,7 @@ blood test tests/state/orders/decision.blood --engine native
 blood test tests/orders tests/state/orders
 ```
 
-Blood 0.0.30 rejects `--list` combined with `--engine`. Check the test names and the executed and cached counts; a refusal leaves the selected tests unchecked.
+The first lists without running, the second explores on the native engine, and the third runs order scenarios and models with automatic engine selection. Blood 0.0.30 rejects `--list` combined with `--engine`. Check the test names and the executed and cached counts; a refusal leaves the selected tests unchecked.
 
 Run `blood test --last` in the same package to read the previous report. After a fix, `blood test --failed` reruns just those failures. Save the failing command and any [replay token](verification.md) before starting another selection.
 
@@ -412,6 +412,6 @@ The preview removes nothing. The size is an example, in GiB. Omitting `--dry-run
 
 ## Diagnose setup
 
-- If the wrong compiler runs, check `command -v blood` or `(Get-Command blood).Source`. Run `blood --version` in both package directories.
+- If the wrong compiler runs, check `command -v blood` or `(Get-Command blood).Source`. Run `blood --version` in both package directories and check both match the toolchain pin in `package.blood` and `.agents/skills/package.blood`.
 - If the linker cannot find OpenSSL, check `LIBRARY_PATH` on macOS and `$env:LIB` on Windows. Keep the CLI and libraries from one installation; on Windows keep the x64 static MD libraries together. Confirm `openssl version -a` satisfies the [native prerequisites](transport.md#dependencies).
 - A failed post-quantum handshake is a failed prerequisite. Keep the [transport policy](transport.md) intact. A local demo can use loopback. Remote endpoints require the configured mutually authenticated profile.
