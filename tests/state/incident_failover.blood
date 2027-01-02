@@ -1,0 +1,210 @@
+namespace openmsp
+
+priv fn failover_model_command(mut t: Tx,mut p: RecordPosition,op: Operation,q: Doc,intent: IncidentIntent = .Submit)
+    -> Doc fails { Fault } {
+    let _ = incident_delivery_scope(t.who,op,q,intent)?
+    t.op = op
+    let history = t.data.journal.clone()
+    t.data.journal = []
+    t.data.archived = record_prefix(p)
+    let plan = authorize_command(t,q)?
+    let result = try apply_incident_delivery(mut t,mut p,q,move plan,intent)
+    for entry in t.data.journal { history.push(entry.clone()) }
+    t.data.journal = move history
+    t.data.archived = JournalPrefix {}
+    p.sequence = t.seq()
+    p.head = t.head()
+    check_restored_partition(t,p)?
+    result?
+}
+
+priv fn failover_model_fixture() -> (Tx,RecordPosition,Doc,Doc) fails { Fault } {
+    let t = incident_storage_model_seed("acme")?
+    t.who = record_worker("first")
+    let p = incident_model_position(t)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let grant = failover_model_command(mut t,mut p,.ClaimDelivery,ask)?.read<Doc>("delivery")?
+    (t,p,ask,grant)
+}
+
+test "a confirmed receiver refusal retries the same incident job, an ambiguous send does not" {
+    let (t,p,ask,grant) = failover_model_fixture()?
+    let arm = delivery_report(grant,204).only("delivery_id lease")
+    let _ = failover_model_command(mut t,mut p,.CompleteDelivery,arm,.Dispatch)?
+    let initial = std.json.encode(t.data)
+    let checkpoint = std.json.encode(p)
+    for n in [0u64,99u64,600u64] {
+        let tx = t.clone()
+        let copy = p.clone()
+        let outcome = try failover_model_command(mut tx,mut copy,.CompleteDelivery,delivery_report(grant,n))
+        if n == 0 { assert outcome is .Err(e) && e.code == "reconciliation_required" }
+        else { assert outcome is .Err(e) && e.status == 400 }
+        assert std.json.encode(copy) == checkpoint && std.json.encode(tx.data) == initial
+    }
+    let retry = failover_model_command(mut t,mut p,.CompleteDelivery,delivery_report(grant,503))?
+    assert retry.text("status") == "pending" && p.dispatch.is_none()
+    let prior = std.json.encode(t.data)
+    t.now += 4
+    assert failover_model_command(mut t,mut p,.ClaimDelivery,ask)?.flag("idle")
+    assert std.json.encode(t.data) == prior
+    t.now += 1
+    let next = failover_model_command(mut t,mut p,.ClaimDelivery,ask)?.child("delivery")
+    assert next.num("attempt_count") == 2 && next.text("id") == grant.text("id")
+    assert next.require("lease")? != grant.require("lease")?
+}
+
+test "an incident worker never authorizes redelivery on interim evidence alone" {
+    for n in [100u64,103u64,199u64] {
+        let (t,p,ask,grant) = failover_model_fixture()?
+        let arm = delivery_report(grant,204).only("delivery_id lease")
+        let _ = failover_model_command(mut t,mut p,.CompleteDelivery,arm,.Dispatch)?
+        let initial = std.json.encode(t.data)
+        let checkpoint = std.json.encode(p)
+        let outcome = try failover_model_command(mut t,mut p,.CompleteDelivery,delivery_report(grant,n))
+        assert outcome is .Err(e) && e.status == 409 && e.code == "reconciliation_required"
+        assert std.json.encode(p) == checkpoint && std.json.encode(t.data) == initial
+        t.data = std.json.decode<Partition>(initial) ?? fail conflict("reopen deliveries")
+        let restored = std.json.decode<RecordPosition>(checkpoint) ?? fail conflict("reopen dispatch")
+        t.who = record_worker("second")
+        t.now += 5
+        let claimed = try failover_model_command(mut t,mut restored,.ClaimDelivery,ask)
+        assert claimed is .Err(e) && e.status == 409
+        assert std.json.encode(restored) == checkpoint && std.json.encode(t.data) == initial
+        t.now = grant.read<u64>("next_attempt_at")?
+        let replaced = try failover_model_command(mut t,mut restored,.ClaimDelivery,ask)
+        assert replaced is .Err(e) && e.status == 409 && e.code == "reconciliation_required"
+        assert std.json.encode(restored) == checkpoint && std.json.encode(t.data) == initial
+    }
+}
+
+test "the incident worker qualification refuses unsupported actors, routes and stale dispatch evidence" {
+    let (t,p,ask,grant) = failover_model_fixture()?
+    let before = std.json.encode(t.data)
+    let checkpoint = std.json.encode(p)
+    let unpinned = field<Vec<str>>("subscription_ids",[grant.require("subscription_id")?])
+    assert (try incident_delivery_scope(t.who,.ClaimDelivery,unpinned,.Submit)).is_err()
+    assert (try incident_delivery_scope(t.who,.ClaimDelivery,ask,.Observe)).is_err()
+    assert (try incident_delivery_scope(incident_storage_staff("acme"),.ClaimDelivery,ask,.Submit)).is_err()
+    let foreign = ask.clone()
+    foreign.set("tenant_id","west")
+    assert (try incident_delivery_scope(t.who,.ClaimDelivery,foreign,.Submit)) is .Err(e) && e.status == 403
+    let marker = p.jobs[0].clone()
+    marker.revision += 1
+    let changed = p.clone()
+    changed.dispatch = .Some(marker)
+    assert (try check_restored_partition(t,changed)).is_err()
+    assert (try incident_inventory(t.data)).is_err()
+    assert std.json.encode(t.data) == before && std.json.encode(p) == checkpoint
+}
+
+@derive(Copy)
+priv struct IncidentHandoffModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum IncidentHandoffOp { Claim, Arm, Accept, Expire, Finish, Late, Unknown, Restart }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum IncidentHandoffPhase { Leased, Armed, Accepted, Expired, Uncertain, Review, Complete }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct IncidentHandoff {
+    priv phase: IncidentHandoffPhase = .Leased
+    priv second: bool = false
+    priv broken: bool = false
+}
+
+priv fn incident_handoff_step(s: IncidentHandoff,a: IncidentHandoffOp) -> IncidentHandoff fails { Fault } {
+    let (t,p,ask,first) = failover_model_fixture()?
+    let grant = first.clone()
+    if s.second {
+        t.now = first.read<u64>("next_attempt_at")?
+        t.who = record_worker("second")
+        grant = failover_model_command(mut t,mut p,.ClaimDelivery,ask)?.read<Doc>("delivery")?
+    }
+    let report = delivery_report(grant,204)
+    let arm = report.only("delivery_id lease")
+    if !(s.phase is .Leased | .Expired) {
+        let _ = failover_model_command(mut t,mut p,.CompleteDelivery,arm,.Dispatch)?
+    }
+    if s.phase == .Complete { let _ = failover_model_command(mut t,mut p,.CompleteDelivery,report)? }
+    if s.phase is .Expired | .Uncertain | .Review { t.now = grant.read<u64>("next_attempt_at")? }
+    let copy = std.json.decode<RecordPosition>(std.json.encode(p)) ?? fail conflict("bad checkpoint")
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("bad partition")
+    check_restored_partition(t,copy)?
+    let next = s
+    if a == .Restart { return next }
+    if a == .Accept { next.phase = .Accepted; return next }
+    if a == .Expire {
+        next.phase = match s.phase { .Leased => .Expired, .Armed => .Uncertain, _ => .Review }
+        return next
+    }
+    let before = std.json.encode(t.data)
+    let initial = std.json.encode(copy)
+    let op = if a == .Claim { Operation.ClaimDelivery } else { Operation.CompleteDelivery }
+    let intent = if a == .Arm { IncidentIntent.Dispatch } else { IncidentIntent.Submit }
+    let request = match a {
+        .Claim => { t.who = record_worker("second"); ask.clone() }
+        .Arm => arm.clone()
+        .Unknown => delivery_report(grant,0)
+        .Late => { t.who = record_worker("first"); delivery_report(first,204) }
+        _ => report.clone()
+    }
+    let response = try failover_model_command(mut t,mut copy,op,request,intent)
+    let same = std.json.encode(t.data) == before && std.json.encode(copy) == initial
+    if a == .Claim && s.phase == .Expired {
+        let job = response?.read<Doc>("delivery")?
+        if job.text("id") != first.text("id") || job.num("attempt_count") != 2 ||
+            job.text("lease") == first.text("lease") || job.text("lease_actor") != "second" {
+            fail conflict("wrong replacement grant")
+        }
+        next.second = true
+        next.phase = .Leased
+    } else if a == .Arm && s.phase == .Leased {
+        if response?.text("delivery_id") != grant.text("id") || copy.dispatch.is_none() { fail conflict("send not fenced") }
+        next.phase = .Armed
+    } else if a == .Finish && s.phase == .Accepted {
+        if response?.text("status") != "delivered" || copy.dispatch.is_some() { fail conflict("completion failed") }
+        next.phase = .Complete
+    } else {
+        if !same { fail conflict("idle or refused action changed durable state") }
+        if a == .Claim && (s.phase is .Leased | .Complete) {
+            if !response?.flag("idle") { fail conflict("ineligible grant") }
+        } else if a == .Claim && (s.phase is .Review | .Uncertain) {
+            if !(response is .Err(e) && e.code == "reconciliation_required") { fail conflict("repeat not held") }
+        } else if response.is_ok() { fail conflict("unexpected dispatch or completion") }
+    }
+    next
+}
+
+impl verify.Named<IncidentHandoffOp> for IncidentHandoffModel {
+    fn action_name(_m: Self,a: IncidentHandoffOp) -> str { std.text.show(a) }
+}
+
+impl verify.Model<IncidentHandoff,IncidentHandoffOp> for IncidentHandoffModel {
+    fn init(_m: Self,mut out: Vec<IncidentHandoff>) { out.push(IncidentHandoff {}) }
+    fn actions(_m: Self,s: IncidentHandoff,mut out: Vec<IncidentHandoffOp>) {
+        out.push(.Claim)
+        out.push(.Arm)
+        out.push(.Restart)
+        out.push(.Unknown)
+        if s.phase != .Armed { out.push(.Finish) }
+        if s.second { out.push(.Late) }
+        if s.phase == .Armed { out.push(.Accept) }
+        if (s.phase == .Leased && !s.second) || (s.phase is .Armed | .Accepted) { out.push(.Expire) }
+    }
+    fn step(_m: Self,s: IncidentHandoff,a: IncidentHandoffOp) -> Option<IncidentHandoff> {
+        .Some(incident_handoff_step(s,a) ?? IncidentHandoff { broken:true })
+    }
+    fn check(_m: Self,s: IncidentHandoff,mut errors: Vec<verify.FailureId>) {
+        if s.broken || (s.second && s.phase == .Expired) {
+            errors.push(verify.FailureId.invariant("IncidentHandoff",.Custom("unsafe incident worker handoff")))
+        }
+    }
+}
+
+test "model: worker replacement cannot repeat an uncertain incident effect" {
+    let spec = verify.spec<IncidentHandoffModel,IncidentHandoff,IncidentHandoffOp>(IncidentHandoffModel {})
+    let run = spec.try_explore(.{ name:"incident handoff",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 13 && run.space.generated_edges() == 76
+}
