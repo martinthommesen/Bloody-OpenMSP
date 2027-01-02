@@ -39,8 +39,10 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Attachment evidence](verification/attachment-evidence.md) | Check stored bytes, private uploader principal bindings, public projection and declarations on download, confirmation and recovery. |
 | [Restored delivery queue](verification/recovery-direction.md) | Compare the restored checkpoint, a later edit and receipts with an independent destination ledger before authorizing a restart. |
 | [Verified source](verification/source.md) | Read a frozen snapshot in order and reject an incomplete transfer. |
+| [Offline release evidence](deployment/release-evidence.md) | Distinguish artifact verification, installed identity and independent review. Check the signed graph, expiry and unchanged files on Linux. |
 | [Store format rehearsal](verification/store-format.md) | Reconcile an incident, its service credit and pending notices across two different v25 layouts. Hold a return after a destination edit. |
 | [Single-server rehearsal](verification/private-install.md) | Check a private installation and compare an actual incident across restart, compatible upgrade and recovery. |
+| [Kubernetes qualification](verification/kubernetes.md) | Separate the disconnected `verify-runtime` Job from service failover. On-premises Kubernetes, EKS, AKS and GKE remain unqualified until authorized cluster trials and measurements exist. |
 | [Patch rehearsal record](verification/patch-rehearsal.md) | Check a synthetic patch incident, role handoffs, missing permissions and what still requires another engineer or a real release decision. |
 | [Return to a fresh v25 copy](verification/v25-return.md) | Check the one-use release decision, retain later work and hold stale backups with two companies on the indexed trace layout. |
 | [PostgreSQL client](verification/postgres.md) | Check the peer identity and the outcome of a database transaction. |
@@ -88,7 +90,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Subscriptions and site orders](verification/commerce.md) | Check customer offers, revisions, installation controls and included units. |
 | [Shared service decisions and period reviews](verification/decision-core.md) | Check access, evidence, escalation, rework, receipts and the executable acceptance matrix. |
 | [Carrier outage](verification/decision-carrier.md) | Check protected, interrupted, missing and shared-source reports against [independent answers](verification/decision-carrier-answers.md). Compare credit and supplier proposals after reopen. |
-| [Paired queue exercise](verification/queue-trial.md) | Compare equivalent tasks with an incumbent desk, account for staff effort and stop on lost work, disclosure or missing records. |
+| [Paired queue exercise](verification/queue-trial.md) | Compare equivalent tasks with an incumbent desk, account for staff effort, record unfilled roles and stop on lost work, disclosure or missing records. |
 | [One-queue trial decision](verification/queue-trial-decision.md) | Record costs, settlement evidence, unfilled roles and the expansion decision; rehearse the mechanics with [invented providers](../evidence/queue-trial/synthetic/README.md). |
 | [Service changes and exit exercises](verification/decision-transfer.md) | Check line acceptance, scope, timed exercises and retests. |
 | [Supplier commitments](verification/decision-renewals.md) | Trace offer, independent eligibility, execution evidence and read-only terms replay. |

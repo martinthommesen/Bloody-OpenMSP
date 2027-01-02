@@ -1,0 +1,154 @@
+namespace release_evidence
+
+@derive(std.Json)
+priv struct Control {
+    priv scope: str
+    priv owner: str
+    priv evidence_at: str
+    priv exclusions: str
+}
+
+@derive(std.Json)
+priv struct Review {
+    priv format: str = "openmsp-assessment-v1"
+    priv provenance_sha256: str
+    priv reviewer: str
+    priv independent: bool
+    priv releasable: bool
+    priv positive: bool
+    priv assessed_at: str
+    priv expires_at: str
+    priv controls: Vec<Control>
+}
+
+@derive(std.Json)
+priv struct Report {
+    priv evaluation_only: bool = true
+    priv build: Build
+    priv checked_at: str
+    priv provenance_sha256: str
+    priv bundle_verified: bool
+    priv installation: str
+    priv assessment_status: str
+    priv assessment: Option<Review>
+    priv admitted_for_evaluation: bool
+}
+
+priv fn openssl(provider: str,move args: Vec<str>) -> str needs { std.sys.Process } fails { Stop } {
+    let command = std.sys.command(provider)
+    command.args = move args
+    command.env = .Some(["OPENSSL_CONF=/dev/null"])
+    command.cwd = "/"
+    command.timeout_ns = 10000000000
+    let result = std.sys.Process.run(command) ?? fail Stop.Signature
+    if result.timed_out || !(result.status is .Code { code:0 }) { fail .Signature }
+    result.stdout.clone()
+}
+
+priv struct Signature { priv key: str, priv base: str }
+
+priv fn signed(provider: str,signature: Signature,content: str) -> str
+    needs { std.sys.Process,std.sys.Fs } fails { Stop } {
+    let key = signature.key
+    let base = signature.base
+    let pem = document(key,.Signature)?
+    let parsed = openssl(provider,["pkey","-pubin","-in",key.clone(),"-pubout","-text_pub"])?
+    if !parsed.starts_with("${pem}ML-DSA-87 Public-Key:\n") { fail .Signature }
+    let _ = read("$base.sig",8192,.Signature)?
+    let _ = openssl(provider,["pkeyutl","-verify","-pubin","-inkey",key.clone(),"-rawin",
+        "-in","$base.json","-sigfile","$base.sig"])?
+    if document("$base.json",.Signature)? != content || document(key,.Signature)? != pem { fail .Signature }
+    pem
+}
+
+priv fn status(review: Review,build: Build,reviewer: str,provenance: str,now: i64) -> str fails { Stop } {
+    if review.format != "openmsp-assessment-v1" || review.provenance_sha256 != provenance ||
+        !review.independent || !review.releasable || !visible(reviewer) || reviewer != review.reviewer ||
+        std.text.lower(build.builder) == std.text.lower(reviewer) { fail .Review }
+    let assessed = utc(review.assessed_at)?
+    let expires = utc(review.expires_at)?
+    if assessed < utc(build.built_at)? || assessed > now || expires <= assessed { fail .Review }
+    let scopes = ["storage","transport","key_custody","tenant_separation"]
+    if review.controls.len() != scopes.len() { fail .Review }
+    for i in 0..review.controls.len() {
+        let control = review.controls[i]
+        if control.scope != scopes[i] || !visible(control.owner) || !visible(control.exclusions) ||
+            utc(control.evidence_at)? > assessed { fail .Review }
+    }
+    if now >= expires { return "expired" }
+    if !review.positive { return "not_endorsed" }
+    "current"
+}
+
+priv struct Inputs {
+    priv bundle: str
+    priv trust: str
+    priv installed: Option<str>
+}
+
+priv fn assessment(paths: Inputs,provider: str,builder_key: str,build: Build,provenance: str,now: i64)
+    -> (str,Option<Review>) needs { std.sys.Fs,std.sys.Process } fails { Stop } {
+    let base = "${paths.bundle}/REVIEW"
+    let raw = document("$base.json",.Review)?
+    let key = signed(provider,Signature { key:"${paths.trust}/reviewer.pem",base },raw)?
+    if key == builder_key { fail .Review }
+    let review = std.json.decode<Review>(raw) ?? fail Stop.Review
+    if raw != "${std.json.encode(review)}\n" { fail .Review }
+    let name = document("${paths.trust}/reviewer.txt",.Review)?
+    let reviewer = name.strip_suffix("\n") ?? fail Stop.Review
+    let result = status(review,build,reviewer,provenance,now)?
+    (result,.Some(review))
+}
+
+priv fn separate(a: str,b: str) -> bool {
+    a != b && !a.starts_with("$b/") && !b.starts_with("$a/")
+}
+
+priv fn inspect(paths: Inputs,provider: str,now: std.time.Timestamp) -> Report
+    needs { std.sys.Fs,std.sys.Process } fails { Stop } {
+    let root = paths.bundle
+    if !private_directory(root) || !separate(root,paths.trust) || !separate(root,provider) { fail .Path }
+    if paths.installed is .Some(site) {
+        if !separate(root,site) || !separate(site,paths.trust) || !separate(site,provider) { fail .Path }
+    }
+    let build = selection(paths.trust,now.ns)?
+    let sbom = document("$root/SBOM.json",.Evidence)?
+    let proof = document("$root/PROVENANCE.json",.Evidence)?
+    if proof != statement(build,sbom) { fail .Evidence }
+    let signature = Signature { key:"${paths.trust}/builder.pem",base:"$root/PROVENANCE" }
+    let key = signed(provider,signature,proof)?
+    let provenance = digest(proof)
+    let entries = std.sys.Fs.list(root) ?? fail Stop.Path
+    let review_json = false
+    let review_sig = false
+    let unexpected = false
+    for entry in entries {
+        match entry.name {
+            "REVIEW.json" => review_json = true
+            "REVIEW.sig" => review_sig = true
+            "release" | "SBOM.json" | "PROVENANCE.json" | "PROVENANCE.sig" => {}
+            _ => unexpected = true
+        }
+    }
+    let absent: Option<Review> = .None
+    let (result,review) = if review_json && review_sig {
+        assessment(paths,provider,key,build,provenance,now.ns) ?? ("invalid",absent)
+    } else if review_json || review_sig { ("invalid",absent) }
+    else { ("unassessed",absent) }
+    let bundle_verified = !unexpected && (capture("$root/release",build) ?? "") == sbom
+    let installation = match paths.installed {
+        .None => "not_checked"
+        .Some(site) => if (capture(site,build) ?? "") == sbom { "matched" } else { "mismatch" }
+    }
+    let admitted_for_evaluation = bundle_verified && installation == "matched" && result == "current"
+    Report {
+        build,checked_at:std.time.format_rfc3339(now),provenance_sha256:provenance,
+        bundle_verified,installation,assessment_status:result,assessment:review,admitted_for_evaluation
+    }
+}
+
+priv fn outcome(report: Report) -> u8 {
+    if !report.bundle_verified || report.installation == "mismatch" || report.assessment_status == "invalid" { return 1 }
+    if report.assessment_status != "current" { return 3 }
+    0
+}

@@ -2,7 +2,7 @@
 
 Use this optional exercise to check a staged Linux x86-64-v3 image that includes `verify-runtime`. The Pod runs `/opt/openmsp/openmsp verify-runtime` once per start. It initializes a disposable store with synthetic data, runs a command, checks status, reopens the store and checks a named time zone. It needs no compiler, cloud identity, application credentials, external listener or persistent volume.
 
-**Scope.** This checks a local runtime in a sandbox. It does not provision a cluster or qualify any cloud, production readiness, throughput, backups or failover. Keep the [v25 store](../store-formats.md) off network filesystems. Never point this Job at an installation or use it to start replicas. See the [separate results and service recovery procedure](../verification/kubernetes.md) before interpreting a pass.
+**Scope.** This checks a local runtime in a sandbox. It does not provision a cluster or qualify any cloud, production readiness, throughput, backups or failover. Keep the [v25 store](../store-formats.md) off network filesystems. Never point this Job at an installation or use it to start replicas. See the [separate qualification plan, target matrix and service recovery procedure](../verification/kubernetes.md) before interpreting a pass.
 
 ## Decide whether the lab can run it
 
