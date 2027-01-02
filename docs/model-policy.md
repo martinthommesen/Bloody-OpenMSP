@@ -1,8 +1,8 @@
 # Limit a company's offline knowledge questions
 
 Every company starts disabled. A company administrator or owner can choose
-an exact local model, its allowed evidence types and a lifetime question
-ceiling. [Knowledge search](knowledge.md) works with assistance off.
+an exact local model, its allowed evidence types and a lifetime limit
+shared across tasks. [Knowledge search](knowledge.md) works with assistance off.
 
 | Model and version | What runs | What can come back |
 | --- | --- | --- |
@@ -13,6 +13,12 @@ Neither path loads user-supplied code, invokes another process, contacts a
 provider or falls back to a different model. There is no remote route. Any
 future remote integration requires separate approval and verified
 post-quantum transport with peer identity checks and refusal of downgrade.
+
+For service recurrence, choose `service_recurrence` on `local-quote` version `2`.
+This separate permission selects no articles.
+One [service forecast](preventive-analysis.md) uses one unit.
+Its prediction and human reviews stay in a staff record. Reading and reviewing
+the forecast spend no additional units.
 
 ## Check every reader before opting in
 
@@ -55,8 +61,10 @@ history or command-line arguments.
    `local-passage`. Separately, `incident_recovery` allows a
    [cited incident draft](incident-drafts.md) on `local-quote` version `2` only.
    It selects no articles. Article kinds alone never permit incident drafts.
-   The ceiling is a positive whole number of
-   questions shared by all eligible readers at the company. One reader can
+   For service recurrence alone, choose only `service_recurrence`
+   on `local-quote` version `2`.
+   The ceiling is a positive whole number of units shared by all eligible
+   users in the company. One user can
    spend the entire allowance. The preview shows what would be available **after** the change.
    It neither turns the policy on nor reserves capacity.
 
@@ -101,8 +109,9 @@ The local writer transaction checks the policy and counts prior units before
 selecting evidence. A successful answer, its one usage entry and the keyed
 receipt commit together. The receipt keeps the standard keyed input
 fingerprint and accounting metadata, never the question, answer or citations.
-An exact retry returns `already_charged` without regenerating text; changed
-input under that key conflicts. A disabled policy, unavailable model, exhausted
+An exact retry with current access and an active, available model returns
+`already_charged` without regenerating text. Changing the input under the
+same key causes a conflict. A disabled policy, unavailable model, exhausted
 budget or lack of eligible evidence refuses a new question without saving any
 charge or receipt. These units are **not** tokens or charges on a
 [monthly usage statement](usage.md).
@@ -125,7 +134,8 @@ four passes. The learned weights for title matches, passage matches, missing
 terms and bias are `0, 4, -4, -3`. The title can cover a missing term, but it
 earns no points on its own. The cited excerpt must contain at least one
 distinct question term after filtering. Inference selects the unique highest
-positive score. A title-only match, spelling-only match or weak evidence returns
+positive score. For this ranker, a title-only match, spelling-only match
+or weak evidence returns
 `no_permitted_evidence`. Tied positive leaders return `ambiguous_evidence`.
 Both outcomes leave usage unchanged. Select a narrower question or inspect
 the [source articles](knowledge.md) directly.
@@ -150,8 +160,8 @@ blood test tests/model_policy tests/state/model_policy.blood --engine native
 
 For each engine two independent writers start together on a one-unit ceiling
 in an encrypted v25 store. Require one answer and one
-`usage_ceiling_reached`. An exact retry must return the same usage ID without
-another answer. After disabling, both old and fresh keys must report
+`usage_ceiling_reached`. Before disabling, retry with the same permissions.
+Require the original usage ID and no second answer. After disabling, both old and fresh keys must report
 `policy_disabled` and the snapshot must stay unchanged. After a reviewed
 increase, two simultaneous copies of one request must share a single charge.
 The finite model checks 160 states and 1,920 generated edges. It excludes the

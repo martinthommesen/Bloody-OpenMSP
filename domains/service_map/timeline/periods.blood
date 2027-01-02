@@ -1,0 +1,132 @@
+namespace openmsp
+
+priv fn outage_line(t: Tx,scope: DecisionScope,period: PeriodCase,line: DecisionBillLine) -> Doc fails { Fault } {
+    let site = billing_site(t,field("site_id",scope.site_id))?
+    let source = frozen_line(t,site,line.bill_id,line.line_number)?
+    let entry = source.origin.entry
+    if source.currency != scope.currency || source.origin.digest != line.digest || !period_charge_matches(entry,scope,period)? {
+        fail conflict("Review the credit against the original monthly line.")
+    }
+    let balance = line_balance(t,source)?
+    let detail = field("bill_id",line.bill_id)
+    detail.number("line_number",line.line_number)
+    detail.set("digest",line.digest)
+    detail.set("subscription_id",scope.subscription_id)
+    detail.set("billing_period",source.origin.billing_period)
+    detail.put("amount_minor",entry.amount_minor)
+    detail.number("reserved_minor",balance.reserved)
+    detail.number("remaining_minor",balance.remaining)
+    detail.number("pending_count",balance.pending)
+    detail
+}
+
+priv fn outage_receipts(item: DecisionFinance,auth: DecisionAuthorization) -> Vec<Doc> fails { Fault } {
+    let status = DecisionMoneyState.Authorized
+    let previous = auth.at
+    let rows: Vec<Doc> = []
+    for receipt in item.receipts {
+        let at = exact_second(receipt.occurred_at)?
+        if receipt.proposal_id != item.id || receipt.export_reference != auth.export_reference ||
+            receipt.system_code != auth.system_code || receipt.amount_minor != item.amount_minor || receipt.currency != item.currency ||
+            at < previous || receipt.source_version == 0 || !evidence_reference(receipt.external_reference) {
+            fail conflict("Review the accounting receipt against the approved export.")
+        }
+        previous = at
+        status = decision_money_next(status,receipt.result) ?? fail conflict("Review the accounting receipt sequence.")
+        let row = field("result",receipt.result)
+        row.set("occurred_at",receipt.occurred_at)
+        row.set("external_reference",receipt.external_reference)
+        row.number("source_version",receipt.source_version)
+        rows.push(move row)
+    }
+    if status != item.status { fail conflict("Reconcile the outstanding export before reporting settlement.") }
+    rows
+}
+
+priv fn outage_remedies(t: Tx,record: ServiceDecision,period: PeriodCase,at: u64) -> Vec<Doc> fails { Fault } {
+    require_finance(t)?
+    let rows: Vec<Doc> = []
+    for item in record.finance {
+        let row = field("id",item.id)
+        row.put("kind",item.kind)
+        row.put("status",item.status)
+        row.number("amount_minor",item.amount_minor)
+        row.set("currency",item.currency)
+        row.number("proposed_at",item.proposed_at)
+        row.number("source_version",item.source_version)
+        if item.kind == .SupplierClaim {
+            let claim = period.claim ?? fail conflict("Review the supplier evidence.")
+            if exact_second(claim.occurred_at)? != at { continue }
+            if item.source != claim.event_id || item.source_version != claim.source_version ||
+                item.amount_minor != claim.amount_minor { fail conflict("Check the supplier claim reference.") }
+            row.set("supplier_id",period.supplier_party)
+            row.set("event_id",claim.event_id)
+            row.set("occurred_at",claim.occurred_at)
+            row.set("evidence_reference",claim.evidence_reference)
+        }
+        if !item.parent_id.is_empty() {
+            row.set("parent_id",item.parent_id)
+            row.set("evidence_reference",item.source)
+        }
+        if item.consent is .Some(vote) {
+            row.toggle("buyer_approved",vote.approved)
+            row.number("buyer_decided_at",vote.at)
+        }
+        if item.authorization is .Some(auth) {
+            row.number("decided_at",auth.at)
+            row.set("decided_by",auth.actor)
+            if auth.line is .Some(line) { row.put("line",outage_line(t,record.scope,period,line)?) }
+            if !auth.export_reference.is_empty() {
+                row.set("system_code",auth.system_code)
+                row.put("receipts",outage_receipts(item,auth)?)
+                row.toggle("settlement_recorded",item.status == .Settled)
+            }
+        }
+        if item.status == .Settled && !row.flag("settlement_recorded") { fail conflict("Missing settlement evidence.") }
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn outage_periods(t: Tx,mut trace: OutageTrace) fails { Fault } {
+    t.data.visit("service_decision") { row =>
+        if row.text("site_id") != trace.site || row.text("kind") != "PERIOD" { return }
+        let record = service_decision(t,trace.site,row.require("id")?)?
+        if record.scope.service_id != trace.service { return }
+        if trace.resource is .Some(key) && !record.scope.topology.dependencies.contains(key) { return }
+        let period = decision_payload<PeriodCase>(record.body)?
+        if trace.at < period.start || trace.at >= period.end { return }
+        let summary = field("id",record.id)
+        summary.set("duty",record.scope.duty)
+        summary.set("status",service_decision_status(record,trace.audience)?)
+        summary.number("starts_at",period.start)
+        summary.number("ends_at",period.end)
+        summary.number("challenge_by",period.challenge_by)
+        summary.put("comparison",period.comparison)
+        if period.selected is .Some(result) {
+            summary.put("selected",period_result(result,false))
+            if period.provider is .Some(report) {
+                for span in report.intervals {
+                    if trace.at >= span.start && trace.at < span.end { summary.put("reported_loss",span) }
+                }
+            }
+        }
+        for action in [period.approval.clone(),period.review.clone(),period.resolution.clone(),period.verified.clone()] {
+            if action is .Some(choice) {
+                let detail = field("decision_id",record.id)
+                detail.put("decision",choice.note.decision)
+                outage_update(mut trace,choice.at,"PERIOD_DECISION",detail)?
+            }
+        }
+        if trace.audience.finance {
+            if period.rule.standing is .Some(terms) {
+                summary.set("supplier_id",period.supplier_party)
+                summary.set("file_before",terms.file_before)
+                summary.set("supplier_agreement",terms.agreement_id)
+                summary.set("supplier_clause",terms.clause_id)
+            }
+            summary.put("remedies",outage_remedies(t,record,period,trace.at)?)
+        }
+        trace.periods.push(move summary)
+    }?
+}
