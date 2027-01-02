@@ -24,6 +24,10 @@ Open **History** and inspect an accepted report for exact source keys. History r
 3. Review the complete plan, give a reason and select **Save installation**. The form carries the unfinished plan. Navigating away discards the draft. Only the final [save](reference/inventory.md#setexpectedinventory) writes a new installation. If another operator changes it first, reopen the current plan and review your changes again.
 4. Collect a new report acquired in a **later second**. An earlier or same-second report stays in history without confirming this installation.
 
+**Correct a rejected position.** The error links back to the unit search, keys and reason. An invalid entry keeps both pages, the staged plan, the reason and the selected unit if its revision is still listed. Correct the keys and choose **Add position**, or choose **Discard pending position** to clear just the selection and both keys. Discard keeps your mapped positions, search, pages and reason. Check the plan before choosing **Save installation**.
+
+**Find units** applies any edited filters and returns to the first page. Paging through units moves focus to the new range. If the unit or page changed, use **Find units** and confirm its current placement before selecting again. A unit transferred away cannot be added here. The draft stays on the original site. If the installation changed, reopen it to review the latest plan.
+
 The installation must contain 1–1,024 distinct positions and deployed units. Parents must exist and form an acyclic hierarchy. Another enabled source cannot own the same unit. The server checks all these conditions and every asset revision in the save transaction. A preview never reserves equipment or changes custody.
 
 ## Resolve discrepancies
@@ -56,6 +60,6 @@ blood test tests/inventory tests/state/inventory tests/workspace/inventory tests
 blood lint
 ```
 
-The [draft proof](../tests/state/inventory_ui/draft.blood) exercises three reachable plans and ten production edits per state. It also checks a 1,024-position escaped form. The [authority proof](../tests/state/inventory_ui/actions.blood) checks nine forms for each of four roles against HTTP and an encrypted simulated store. [Native scenarios](../tests/workspace/inventory/) cover registration, site selection, changes to the installation, technical-history visibility and review after new evidence.
+The [draft proof](../tests/state/inventory_ui/draft.blood) exercises three reachable plans and ten production edits per state. It also checks a 1,024-position escaped form. The [authority proof](../tests/state/inventory_ui/actions.blood) checks ten scenarios for each of four roles against HTTP and an encrypted simulated store. The [paging proof](../tests/state/inventory_ui/paging.blood) and [HTTP scenarios](../tests/workspace/inventory/paging.blood) distinguish a legal numeric offset from a page with deployed units. See the [paired walkthrough](verification/enterprise-journeys.md) for the browser exercise and its limits.
 
 These checks use synthetic observations. They do not establish physical identity or confirm a supplier's data. The local browser journey should include a second company, a denied client, stale forms and a narrow display.
