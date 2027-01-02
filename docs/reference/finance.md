@@ -114,7 +114,7 @@ Start a [private software renewal review](../finance.md#review-a-software-renewa
 | --- | --- |
 | `statement` | `vendor`, `product`, `statement_ref`, three uppercase letters in `currency`, `issued_at` no later than now, future `renewal_at`, integer `purchased_seats` (1–100), positive `seat_price_minor` and their exact product `seat_total_minor`. |
 | `cloud` | `charge_ref`, the same `currency`, nonnegative `amount_minor`, a `driver` such as `core-hours` and `deliveries`: two distinct `{service_id, units}` entries. Use an existing company delivery and 0–1,000,000,000 whole units for each. |
-| `seats` | One entry per purchased seat: unique `seat_id`, one of those `service_id` values, Boolean `exempt`, and `usage`. For `VACANT` omit `subject_pseudonym_id`; otherwise supply an existing, non-erased company subject. `LAST_USED` requires `last_used_at` at or before issue. `NEVER`, `UNKNOWN` and `VACANT` forbid that field. |
+| `seats` | One entry per purchased seat: unique `seat_id`, one of those `service_id` values, Boolean `exempt`, and `usage`. For `VACANT` omit `subject_pseudonym_id`; otherwise supply an existing, non-erased company subject. `LAST_USED` requires `last_used_at` strictly after `1970-01-01T00:00:00Z` and no later than issue. `NEVER`, `UNKNOWN` and `VACANT` forbid that field. |
 
 Use whole-second RFC 3339 times, whole minor units within the signed 64-bit range and lowercase slugs (letters, digits and internal hyphens, 1–64 bytes) for vendor, product, references, driver and seat IDs. Statement references, cloud charge references and the vendor/product/renewal instant are each unique within company reviews. The import checks these against retained reviews. It does not post charges or allocate costs into another ledger.
 
@@ -138,7 +138,7 @@ Supply the [review controls](#importrenewalreview), `seat_id` and `decision` bef
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-For a proposed or approved `seat_id`, supply the [review controls](#importrenewalreview), `observed_at`, `usage` and, only for `LAST_USED`, `last_used_at` no later than observation. Observe strictly after proposal and any earlier check, not in the future. Prior known use cannot move backwards. A newer use, changed vacancy or unknown usage sets `BLOCKED` and removes the estimate, even after approval. Submit new evidence before comparing the next bill.
+For a proposed or approved `seat_id`, supply the [review controls](#importrenewalreview), `observed_at`, `usage` and, only for `LAST_USED`, `last_used_at` strictly after `1970-01-01T00:00:00Z` and no later than observation. Observe strictly after proposal and any earlier check, not in the future. Prior known use cannot move backwards. A newer use, changed vacancy or unknown usage sets `BLOCKED` and removes the estimate, even after approval. Submit new evidence before comparing the next bill.
 
 ## ReconcileRenewalStatement
 
