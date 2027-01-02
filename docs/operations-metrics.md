@@ -74,13 +74,17 @@ Require a zero exit and all three results.
 | --- | --- |
 | Compare | Acme has two enabled monitors without readings. West starts at zero and gains one without a reading. Both companies use the same site code. West’s journal advances while Acme’s counts and journal stay fixed. |
 | Interrupt | With all readers stopped and a verified backup, the exercise moves only its own closed lab file into `held/`. Both reads of the empty live directory exit 1 with `503 store_missing`, empty standard output and no replacement database. Record a collection gap. Never substitute West’s earlier zero or reuse a previous sample. |
-| Restore | A fresh copy in `restored/` rejects the earlier checkpoint with 409 and accepts the latest one. Both companies recover their latest counts and journal positions. The held file, backup and restored copy have identical bytes. |
+| Restore | A fresh copy in `restored/` rejects the earlier checkpoint with `409 aborted` for the expected snapshot mismatch and accepts the latest one. A busy or unreadable database also returns 409 and stops the exercise. Both companies recover their latest counts and journal positions. The held file, backup and restored copy have identical bytes. |
 
 Each comparison checks `GetSiteHealth` against the known monitor counts and releases `metrics acme 900` and `metrics west 1800` together. For each company it matches 39 samples against `GetCompanyOperations` at the same horizon. It checks the snapshot time separately between that report’s timestamp and the host clock. The checkpoint and closed database bytes must stay unchanged across the reads.
 
-On any failure keep the lab private, preserve every copy and check the selected build, volume, key and checkpoint before retrying in a new directory. The lab’s `key-directory` file records the private key directory path. After reconciliation retire only this disposable lab and its matching key directory. This exercise leaves listener access, downstream collector behavior, live failover and portfolio-scale load untested.
+Before copying or moving the database, the driver saves the post-change snapshot ID in the private file `$lab/checkpoint`. On failure preserve every copy and that file. The lab’s `key-directory` records the private key directory path. With the matching build and key, [verify each closed copy](store-recovery.md) against the saved ID. If the file is missing, incomplete or untrusted, stop until you can obtain an independent reference. Never take the expected ID from the copy under test.
+
+After reconciliation retire only this disposable lab and its matching key directory. Use a new directory for another run. This exercise leaves listener access, downstream collector behavior, live failover and portfolio-scale load untested.
 
 ### Observed on 1 January 2027
+
+This run predates the saved checkpoint file and the stricter refusal check.
 
 One disconnected, unprivileged Linux x86-64 container run passed on temporary memory-backed storage. Acme’s 900-second and West’s 1,800-second reads agreed before and after the West update. Both failed with `store_missing` and no samples during the gap. The restored copy rejected the pre-update checkpoint, accepted the latest one and reproduced both sets of gauges. All three closed copies matched.
 

@@ -162,6 +162,7 @@ def exercise(parent, build):
     print("Both company reads agreed. West changed from zero monitors to one. Acme retained two.")
 
     image = lab.closed(db)
+    lab.record_checkpoint(parent, checkpoint)
     backup = lab.copy(db, "backup", image)
     build.verify(backup, keys, checkpoint)
     # No service, writers or open database handles. Keep the original lab file.
@@ -176,10 +177,12 @@ def exercise(parent, build):
     print("Both unavailable reads reported store_missing with no samples or replacement database.")
 
     restored = lab.copy(backup, "restored", image)
-    build.run("verify-store", "--expect", previous, env=lab.environment(restored, keys), refusal=409)
+    lab.require_mismatch(build, restored, keys, previous)
+    lab.need(lab.closed(restored) == image, lab.STORE)
     build.verify(restored, keys, checkpoint)
     lab.need(read_pair(build, restored, keys, sites, counts) == (latest, checkpoint), GAUGES)
     lab.need(all(lab.closed(path) == image for path in (held, backup, restored)), lab.STORE)
+    lab.check_checkpoint(parent, checkpoint)
     print("The restored checkpoint and both gauge sets matched. All three closed copies agree.")
 
 
