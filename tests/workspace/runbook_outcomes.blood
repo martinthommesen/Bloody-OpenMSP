@@ -1,27 +1,22 @@
 namespace openmsp
 
-priv fn cited_form(page: str,action: str,selector: str,extras: str) -> str fails { Fault } {
+priv fn cited_form(page: str,action: str,selector: str) -> str fails { Fault } {
     for part in page.split("<form") {
         let fragment = part.split("</form>")[0].clone()
         if !fragment.contains("name='action' value='$action'") || !fragment.contains(selector) { continue }
-        let fields: Vec<str> = []
-        for key in "tenant csrf action_key action $extras".split(" ") {
-            fields.push("$key=${hidden_value(fragment,key)?}")
-        }
-        return std.text.join(fields,"&")
+        return help_payload(fragment,action)?
     }
     fail missing(selector)
 }
 
 priv fn cited_response(page: str,outcome: str) -> str fails { Fault } {
-    let fields = "work_item_id knowledge_entry_id cited_version"
-    if outcome == "draft" { return cited_form(page,"runbook_outcome","correction_title","$fields outcome")? }
-    let data = cited_form(page,"runbook_outcome","name=\"outcome\" value=\"$outcome\"",fields)?
+    if outcome == "draft" { return cited_form(page,"runbook_outcome","correction_title")? }
+    let data = cited_form(page,"runbook_outcome","name=\"outcome\" value=\"$outcome\"")?
     "$data&outcome=$outcome"
 }
 
 priv fn cited_decision(page: str,decision: str) -> str fails { Fault } {
-    cited_form(page,"review_revision","name='decision' value='$decision'","id version revision_id revision_version decision")?
+    cited_form(page,"review_revision","name='decision' value='$decision'")?
 }
 
 priv fn desk_incident(s: Server) -> str needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
@@ -30,6 +25,67 @@ priv fn desk_incident(s: Server) -> str needs { std.sys.Fs,std.sys.Clock,std.sys
     q.set("description_md","Private case narrative")
     let work = test_owner(s,.CreateWorkItem,q)?.child("work_item")
     address(.Detail,"acme",work.require("display_key")?)
+}
+
+test "feedback and private corrections keep the filtered work queue page after a save or refusal" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        std.sim.TapeCtrl.seed(582)
+        let s = desk_server()?
+        let _ = test_owner(s,.UpsertKnowledgeEntry,article_input("Relay checklist","Inspect the relay first."))?
+        for i in 0..26 {
+            let incident = field("kind","TROUBLE_TICKET")
+            incident.set("title","Relay is down $i")
+            incident.number("priority",3)
+            let _ = test_owner(s,.CreateWorkItem,incident)?
+        }
+        provide { Web(s) } {
+            let staff = desk_login("staff")?
+            let queue = "/app/queue?tenant=acme&tab=open&q=relay&sort=priority&kind=TROUBLE_TICKET&priority=3&state=OPEN&offset=25"
+            let item = reading_href(visit(queue,staff).body_text()?,"Relay is down")?
+            let context = "from_tab=open&from_q=relay&from_sort=priority&from_kind=TROUBLE_TICKET&from_priority=3&from_state=OPEN&from_offset=25"
+            assert item.contains("$context&id=INC-")
+            let detail = visit(item,staff).body_text()?
+            let resolve = reading_href(detail,"Resolve with guidance")?.split("#")[0].clone()
+            let panel = visit(resolve,staff).body_text()?
+            for choice in ["HELPED","FAILED","NEEDS_CORRECTION","draft"] {
+                let fields = cited_response(panel,choice)?
+                assert fields.contains(context)
+            }
+            let investigate = reading_href(detail,"Investigate incident")?
+            assert investigate.contains("$context&id=")
+            let found = visit("$investigate&guide=relay",staff).body_text()?
+            let draft = cited_response(found,"draft")?
+            let id = decode_form_fields(draft,32)?.require("work_item_id")?
+            assert html.decode_entities(found).contains("href='/app/item?tenant=acme&$context&id=$id'")
+            let correction = "$draft&correction_title=Relay+repair&correction_body_markdown=Check+the+fuse.&review_owner=tech&due_at=2027-01-16T09%3A00"
+            let helped = cited_response(panel,"HELPED")?
+            let before = std.sys.Fs.read(s.path)?
+            let invalid = desk_post(staff,correction.replace("2027-01-16","invalid"))
+            let stale = desk_post(staff,helped.replace("cited_version=1","cited_version=2"))
+            assert invalid.status == 400 && stale.status == 409
+            for page in [invalid.body_text()?,stale.body_text()?] {
+                assert reading_href(page,"Back to work queue")? == queue
+                assert !page.contains("Check the fuse") && !page.contains("Relay repair")
+            }
+            assert desk_post(staff,"$helped&from_tenant=west").status == 400
+            assert desk_post(staff,helped.replace("tenant=acme","tenant=west")).status == 403
+            assert std.sys.Fs.read(s.path)? == before
+            for form in [helped,correction.clone()] {
+                let saved = desk_post(staff,form)
+                assert saved.status == 303
+                let destination = saved.header("Location") ?? fail missing("incident")
+                assert destination == item
+                let ticket = visit(destination,staff).body_text()?
+                assert html.decode_entities(ticket).contains("href='$queue'")
+                assert reading_href(visit(queue,staff).body_text()?,"Relay is down")? == item
+            }
+            let after = std.sys.Fs.read(s.path)?
+            let replay = desk_post(staff,correction.replace("from_offset=25","from_offset=0"))
+            assert replay.status == 303 && replay.header("Location") == .Some(item.replace("from_offset=25","from_offset=0"))
+            assert std.sys.Fs.read(s.path)? == after
+        }
+    }
 }
 
 test "an incident can be resolved with or without feedback; retired links retain evidence only for a current operator" {
@@ -67,6 +123,7 @@ test "an incident can be resolved with or without feedback; retired links retain
                 assert actions.insert(parse_form_key(fields)?)
             }
             let helped = cited_response(panel,"HELPED")?
+            std.sim.ClockCtrl.set_wall_base(1800000002000000000)
             let response = desk_post(tech,helped)
             assert response.status == 303
             let recorded = std.sys.Fs.read(s.path)?
@@ -105,6 +162,15 @@ test "an incident can be resolved with or without feedback; retired links retain
             assert searched.contains("No matching guidance") && !searched.contains("Relay checklist") && !searched.contains("runbook_outcome")
             assert !visit("/app/knowledge?tenant=acme&q=relay",tech).body_text()?.contains("Relay checklist")
             assert reading_href(visit(first,tech).body_text()?,"Retired guidance")? == link
+            std.sim.ClockCtrl.set_wall_base(1800000001000000000)
+            let earlier = reading_href(visit(first,tech).body_text()?,"Retired guidance")?
+            let rolled = visit(earlier,tech)
+            assert rolled.status == 200 && visit(earlier,reader).status == 404
+            let evidence = rolled.body_text()?
+            assert evidence.contains("Last visible citation") && evidence.contains("Incidents citing this</dt><dd>0")
+            assert evidence.contains("Helped</dt><dd>0") && !evidence.contains("Inspect the relay")
+            assert std.sys.Fs.read(s.path)? == after
+            std.sim.ClockCtrl.set_wall_base(1800000002000000000)
             let history = visit(link,tech).body_text()?
             assert history.contains("Retired guidance · Revision 1") && history.contains("Helped</dt><dd>1")
             assert !history.contains("Inspect the relay") && !history.contains("Relay checklist") && !history.contains("Edit article")
@@ -120,6 +186,71 @@ test "an incident can be resolved with or without feedback; retired links retain
             let older = visit(link,renewed).body_text()?
             assert older.contains("Incidents citing this</dt><dd>0") && older.contains("Last visible citation · All time")
             assert older.contains("INC-2") && older.contains("Revision 1") && !older.contains("Inspect the relay")
+        }
+    }
+}
+
+test "an oversized library still allows scoped FAQ feedback and immediate resolution without feedback" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        std.sim.TapeCtrl.seed(583)
+        let s = desk_server()?
+        let t = trial_tx()
+        let article = save_article(mut t,article_input("Relay runbook","Inspect the relay."))?
+        let faq = save_article(mut t,article_input("Relay FAQ","Check the fuse.","PUBLIC_REQUESTER","faq"))?
+        let _ = save_article(mut t,article_input("Restricted relay","Internal wiring.","MSP_INTERNAL","faq"))?
+        // Exceed the count budget for runbooks alone. The FAQ group still fits.
+        let base = t.get("knowledge",article)?
+        for i in 0..1024 {
+            let copy = base.clone()
+            copy.set("id","copy-$i")
+            t.data.rows.insert("knowledge/copy-$i",copy)
+        }
+        save_office_company(s,t)?
+        let _ = desk_incident(s)?
+        let urgent = desk_incident(s)?
+        provide { Web(s) } {
+            let staff = desk_login("staff")?
+            let tech = desk_login("tech")?
+            let ticket = "/app/item?tenant=acme&from_q=relay&from_kind=TROUBLE_TICKET&id=INC-1"
+            let detail = visit(ticket,staff).body_text()?
+            let path = reading_href(detail,"Resolve with guidance")?.split("#")[0].clone()
+            let before = std.sys.Fs.read(s.path)?
+            let panel = visit(path,staff).body_text()?
+            assert panel.contains("too many articles") && !panel.contains("runbook_outcome")
+            let search = panel.split("action=\"/app/item#reading\"").get(1) ?? fail missing("incident search")
+            let form = search.split("</form>")[0]
+            assert hidden_value(form,"tenant")? == "acme" && hidden_value(form,"tab")? == "analysis"
+            assert hidden_value(form,"from_kind")? == "TROUBLE_TICKET" && hidden_value(form,"from_q")? == "relay"
+            assert form.contains("name=\"kind\"") && form.contains("value=\"faq\"") && form.contains("name=\"guide\"")
+            let id = hidden_value(form,"id")?
+            let query = "/app/item?tenant=acme&id=$id&tab=analysis&from_q=relay&from_kind=TROUBLE_TICKET&guide=relay"
+            let broad = visit("$query&kind=runbook",staff)
+            let limited = broad.body_text()?
+            assert broad.status == 200 && limited.contains("too many articles") && limited.contains("Save changes")
+            assert !limited.contains("runbook_outcome") && !limited.contains("Relay runbook")
+            assert help_choice(limited,"runbook") && limited.contains("value=\"relay\"")
+            assert visit("$query&kind=unlisted",staff).status == 400
+            let long = std.text.repeat("x",RETRIEVAL_QUERY_BYTES+1)
+            assert visit("$path&kind=faq&guide=$long",staff).status == 400
+            let found = visit("$query&kind=faq",staff).body_text()?
+            assert help_choice(found,"faq") && found.contains("Draft a private correction")
+            assert !found.contains("Restricted relay") && !found.contains("Internal wiring.") && !found.contains("Relay runbook")
+            let link = reading_href(found,"Relay FAQ")?
+            assert link == "/app/knowledge?tenant=acme&id=$faq&cited_version=1"
+            let helped = cited_response(found,"HELPED")?
+            assert desk_post(staff,helped.replace("cited_version=1","cited_version=2")).status == 409
+            assert std.sys.Fs.read(s.path)? == before
+            let saved = desk_post(staff,helped)
+            assert saved.status == 303 && saved.header("Location") == .Some(ticket)
+            assert reading_href(visit(ticket,staff).body_text()?,"Relay FAQ")? == link
+            assert visit(link,staff).body_text()?.contains("Helped</dt><dd>1")
+            let now = visit("$urgent&tab=analysis&guide=relay&kind=runbook",tech).body_text()?
+            assert now.contains("too many articles") && !now.contains("runbook_outcome")
+            let edit = desk_form(now,"edit")?
+            assert desk_post(tech,"$edit&priority=3&state=RESOLVED&reason=Restored").status == 303
+            let closed = visit(urgent,tech).body_text()?
+            assert closed.contains("Resolved") && !closed.contains("Cited guidance")
         }
     }
 }
