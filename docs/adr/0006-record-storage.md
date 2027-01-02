@@ -44,7 +44,7 @@ Use the [local libpq client](../verification/postgres.md) on a trusted Linux hos
 
 ## Conditions for cutover
 
-**No production PostgreSQL profile selected.** The [deployment comparison](../verification/postgres-profiles.md) separates the private Linux exercise from a bundled service, a customer database and a cloud service. Use the local store for the application. A different permanent backend needs a demonstrated customer or operating need and the same qualification as the first.
+**Keep v25 selected; no production PostgreSQL profile is qualified.** The [database profile decision](../database-profiles.md) records the selected store, one row per deployment profile and version, tested limits, unavailable environments, security requirements and the owner decisions still needed. The [private Linux trials](../verification/postgres-profiles.md) reproduce the bounded lab evidence. Use the local store for the application. A different permanent backend needs a demonstrated customer or operating need and the same qualification as the first.
 
 A whole-partition transaction is straightforward to restore and audit, but opening one alarm can require decoding unrelated records. The record path trades that work for more index entries, separate lookups and another database process. Measure the cost of both paths with the same data, authorization, durability and retry mix.
 
