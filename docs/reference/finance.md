@@ -132,11 +132,13 @@ Each cloud share includes `floor_minor`, `remainder_numerator` over `total_units
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-Supply the [review controls](#importrenewalreview), `seat_id` and `decision` before renewal. The importing owner may `RETAIN` a seat or `PROPOSE` an open, unused, non-exempt seat. A provider owner may `APPROVE` a proposed seat with a [later check](#recordrenewalusage) no more than 24 hours old. Approval records the actor, time and evidence. It does not execute a reclaim. Only proposed and approved seats contribute to the open estimate.
+Supply the [review controls](#importrenewalreview), `seat_id` and `decision` before renewal. The importing owner may `RETAIN` a seat or `PROPOSE` an open, unused, non-exempt seat. Any provider owner, including the importing owner, may `APPROVE` a proposed seat with a [later check](#recordrenewalusage) no more than 24 hours old. Approval records the actor, time and evidence. It does not execute a reclaim. Only proposed and approved seats contribute to the open estimate.
 
 ## RecordRenewalUsage
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Compare the current assignee with the seat’s original `subject_pseudonym_id`. If another person holds the seat or you cannot verify the assignment, report `usage` as `UNKNOWN`. The command records use and vacancy. It cannot detect a change from one person to another.
 
 For a proposed or approved `seat_id`, supply the [review controls](#importrenewalreview), `observed_at`, `usage` and, only for `LAST_USED`, `last_used_at` strictly after `1970-01-01T00:00:00Z` and no later than observation. Observe strictly after proposal and any earlier check, not in the future. Prior known use cannot move backwards. A newer use, changed vacancy or unknown usage sets `BLOCKED` and removes the estimate, even after approval. Submit new evidence before comparing the next bill.
 
