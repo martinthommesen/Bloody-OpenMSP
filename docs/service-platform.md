@@ -24,7 +24,7 @@ The scenarios follow a customer from site access and equipment purchases through
 
 ### Run the synthetic scenarios
 
-Use the [paired queue exercise](verification/queue-trial.md) to agree on the tasks, compare staff effort with an incumbent desk and record what remains unverified for each provider.
+Use the [paired queue exercise](verification/queue-trial.md) to agree on the tasks, compare staff effort with an incumbent desk and record what remains unverified for each provider. The [MSP qualification map](msp-qualification.md) tracks the trial, six decisions and 34 delivery tickets against merged evidence, simulations and pending human steps.
 
 The [proof index](verification.md#what-the-proofs-cover) links the verification guides for these journeys, including [shared outages](verification/agreements.md#assess-shared-outages). The warehouse has a radio backup. The cold store also depends on power from a depot. Restoring the carrier alone leaves the cold store’s case open. The [state check](../tests/state/journeys/shared.blood) varies radio availability, missing or expired evidence and reassessment.
 
