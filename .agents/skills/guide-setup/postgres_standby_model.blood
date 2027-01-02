@@ -1,0 +1,167 @@
+namespace pgcheck
+
+test "pgcheck reserves the replication account only for standby before any workspace setup" {
+    assert valid_user("openmsp_replica")
+    assert standby_selector(["/pg/bin","openmsp_replica"]) == .Some(false)
+    for target in ["/target/bin","directory","incident","incident-16","incident-64"] {
+        assert standby_selector(["/pg/bin","openmsp_replica",target.clone()]) == .Some(false)
+    }
+    assert standby_selector(["/pg/bin","qa-user","standby"]) == .Some(true)
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture,std.sim.SimDisk,std.sys.SimFs,std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/tmp")?
+            std.sys.Env.Test.push_arg("/pg/bin")
+            std.sys.Env.Test.push_arg("openmsp_replica")
+            std.sys.Env.Test.push_arg("standby")
+            assert main() == 2
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()? ==
+                "The standby trial reserves openmsp_replica for replication. Use a different OS username.\n"
+            assert std.sys.Fs.list("/tmp")?.is_empty()
+        }
+    }
+}
+
+test "standby initialization reports its stage without exposing child output or ignoring a shutdown marker" {
+    provide { std.sys.Host } {
+        for marker in ["","/tmp/test/data/postmaster.pid","/tmp/new/data/postmaster.pid","/tmp/new/.s.PGSQL.$PORT"] {
+            provide { std.sys.Process.Test,std.sys.Env.Test,std.sim.SimDisk,std.sys.SimFs,std.sys.Clock.Test,
+                std.sys.Signals.Test,std.sys.Stdio.Capture } {
+                std.sys.Fs.make_dir_all("/tmp/test/data")?
+                std.sys.Fs.make_dir_all("/tmp/new/data")?
+                if !marker.is_empty() { std.sys.write_text(marker,"uncertain")? }
+                let halt = std.sync.Atomic.new(0u64)
+                defer { let _ = std.sync.Atomic.into_inner(move halt) }
+                let watch: Option<std.sys.SignalWatcher> = .None
+                defer close_watch(move watch)
+                let progress = Progress {}
+                let result = provide { StderrProgram("private output","private error") } {
+                    exercise_standby(trial(),mut progress,fresh_deadline(),halt,watch)
+                }
+                if marker.is_empty() { assert result == .Some(0) } else {
+                    assert result.is_none() && std.sys.Fs.read_text(marker)? == "uncertain"
+                }
+                assert progress.report.is_empty() && std.sys.Stdio.Capture.stdout_text()?.is_empty()
+                assert std.sys.Stdio.Capture.stderr_text()? == "PostgreSQL standby initialization failed.\n"
+            }
+        }
+    }
+}
+
+test "standby spawn failures identify the server without publishing child details" {
+    for server in [StandbyServer.Primary,.Follower] {
+        provide { std.sys.Process.Test,std.sys.Stdio.Capture } {
+            assert !std.sys.allows_native_spawn()
+            let result = spawn_standby_server(trial(),server)
+            match move result {
+                .Some(child) => { child.abort(); assert false }
+                .None => {}
+            }
+            let expected = match server {
+                .Primary => "PostgreSQL standby primary spawn failed.\n"
+                .Follower => "PostgreSQL standby follower spawn failed.\n"
+            }
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()? == expected
+        }
+    }
+}
+
+test "standby identifies an exit or interruption before readiness even if stopping later fails" {
+    for server in [StandbyServer.Primary,.Follower] {
+        for outcome in [ReadyOutcome.Ready,.Failed,.Interrupted] {
+            provide { std.sys.Stdio.Capture } {
+                let ok = standby_ready(server,outcome)
+                assert ok == (outcome == .Ready)
+                let expected = if ok { "" } else {
+                    match server {
+                        .Primary => "PostgreSQL standby primary readiness failed.\n"
+                        .Follower => "PostgreSQL standby follower readiness failed.\n"
+                    }
+                }
+                assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+                assert std.sys.Stdio.Capture.stderr_text()? == expected
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct PromotionModel {}
+
+impl verify.Model<u64,u64> for PromotionModel {
+    fn init(_m: Self,mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Self,_s: u64,mut out: Vec<u64>) {
+        for bit in [1u64,2u64,4u64,8u64,16u64,32u64,64u64,128u64] { out.push(bit) }
+    }
+    fn step(_m: Self,s: u64,bit: u64) -> Option<u64> { .Some(s ^ bit) }
+    fn check(_m: Self,s: u64,mut failures: Vec<verify.FailureId>) {
+        let recovering = if s & 2 == 0 { "t" } else { "f" }
+        let pause = if s & 4 == 0 { "not paused" } else { "paused" }
+        let flushed = if s & 8 == 0 { "t" } else { "f" }
+        let replayed = if s & 16 == 0 { "t" } else { "f" }
+        let path = if s & 32 == 0 { "/tmp/test" } else { "/tmp/new" }
+        let expected = if s & 64 == 0 { std.text.repeat("a",64) } else { "" }
+        let found = if s & 128 == 0 { expected.clone() } else { std.text.repeat("b",64) }
+        let inventory = "$path/data|peer:qa-user|qa-user|qualification|incident|$found"
+        let cmd = promotion_command(trial(),s & 1 == 0,"$recovering|$pause|$flushed|$replayed",inventory,expected)
+        if cmd.is_some() != (s == 0) { failures.push(verify.FailureId.invariant("PostgresPromotion",.Custom("$s"))) }
+    }
+}
+
+test "model: promotion needs confirmed shutdown, replay to the barrier and the exact incident inventory" {
+    let spec = verify.spec<PromotionModel,u64,u64>(PromotionModel {})
+    let run = spec.try_explore(.{name:"PostgresPromotion",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 256 && run.space.generated_edges() == 2048
+}
+
+priv fn standby_refused_before_probe(mut t: Trial,deadline: u64,halt: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>,calls: std.sync.Atomic<u64>) -> bool
+    needs { std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Signals } {
+    provide { CountingPreflight(calls) } {
+        !preflight(mut t,supported_host(),deadline,halt,watch,true) && calls.load(.Relaxed) == 0
+    }
+}
+
+test "physical replication uses the private socket and a distinct peer role only in the standby trial" {
+    provide { std.sys.Process.Test,std.sys.Env.Test,std.sim.SimDisk,std.sys.SimFs,std.sys.Clock.Test,std.sys.Signals.Test } {
+        let t = trial()
+        let halt = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move halt) }
+        let watch: Option<std.sys.SignalWatcher> = .None
+        defer close_watch(move watch)
+        let deadline = fresh_deadline()
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        assert standby_refused_before_probe(mut t,deadline,halt,watch,calls)
+        t.target.bin = t.source.bin.clone()
+        t.user = REPLICA_ROLE
+        assert standby_refused_before_probe(mut t,deadline,halt,watch,calls)
+        t.user = "qa-user"
+        assert !standby_refused_before_probe(mut t,deadline,halt,watch,calls) && calls.load(.Relaxed) == 1
+        std.sys.Fs.make_dir_all("/tmp/test/data")?
+        provide { FreshCluster } { assert initialize(t.source,t.user,deadline,halt,watch,true) }
+        assert std.sys.Fs.read_text("/tmp/test/data/pg_hba.conf")? ==
+            "local replication openmsp_replica peer map=stream\nlocal qualification openmsp peer map=application\nlocal all \"qa-user\" peer\nlocal all all reject\nhost all all all reject\n"
+        assert std.sys.Fs.read_text("/tmp/test/data/pg_ident.conf")? ==
+            "application qa-user openmsp\nstream qa-user openmsp_replica\n"
+        let backup = physical_backup(t)
+        assert backup.program == "/approved/bin/pg_basebackup"
+        assert backup.args == ["-D","/tmp/new/data","--no-password","--checkpoint=fast","--wal-method=stream","--dbname",
+            "host=/tmp/test port=57543 user=openmsp_replica application_name=openmsp_standby requirepeer=qa-user require_auth=none passfile=/tmp/new/unused connect_timeout=5"]
+        assert isolated_env(backup.env,"/build/lib",false)
+        let prefix = "/tmp/test/data|peer:qa-user|qa-user|qualification|incident"
+        let digest = std.text.repeat("9",64)
+        let good = "$prefix|$digest"
+        for status in ["","f|not paused|t|t","t|paused|t|f","t|not paused|t|f","t|not paused|t|t\nextra"] {
+            assert promotion_command(t,true,status,good,digest).is_none()
+        }
+        for record in [good.replace("peer:qa-user","trust"),good.replace("qualification","postgres"),"$good\n$good"] {
+            assert promotion_command(t,true,"t|not paused|t|t",record,digest).is_none()
+        }
+        let result = promotion_command(t,true,"t|not paused|t|t",good,digest)
+        assert result is .Some(cmd) && cmd.program == "/approved/bin/psql" && cmd.args.contains("/tmp/test") &&
+            cmd.args.contains("SELECT pg_promote(true,30) WHERE pg_is_in_recovery()")
+    }
+}

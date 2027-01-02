@@ -1,0 +1,323 @@
+namespace openmsp
+
+priv fn delay_team(mut t: Tx,slug: str) -> str fails { Fault } {
+    let q = field("slug",slug)
+    q.set("display_name",slug)
+    commit_test(mut t,.UpsertTeam,q)?.child("team").require("id")?
+}
+
+priv fn delay_policy(mut t: Tx,name: str,calendar: str,pauses: Vec<WorkStatus>) -> str fails { Fault } {
+    let q = field("name",name)
+    q.put<Vec<TargetRule>>("target_rules",[TargetRule { response_target_secs:3600,resolution_target_secs:14400 }])
+    q.put("pause_on_states",pauses)
+    if !calendar.is_empty() { q.set("calendar_id",calendar) }
+    commit_test(mut t,.UpsertSlaPolicy,q)?.child("sla_policy").require("id")?
+}
+
+priv fn delay_calendar(mut t: Tx) -> str fails { Fault } {
+    let calendar = field("name","Morning hours")
+    calendar.set("iana_timezone","UTC")
+    calendar.set("weekly_windows_json",r#"[{"days":[1],"start":"08:00","end":"09:00"}]"#)
+    commit_test(mut t,.UpsertBusinessCalendar,calendar)?.child("calendar").require("id")?
+}
+
+priv fn delay_work(mut t: Tx,team: str,policy: str,title: str = "Link down",scope: str = "PUBLIC_REQUESTER") -> Doc fails { Fault } {
+    let q = field("kind","TROUBLE_TICKET")
+    q.set("title",title)
+    q.set("visibility",scope)
+    q.set("assigned_team_id",team)
+    q.set("sla_policy_id",policy)
+    commit_test(mut t,.CreateWorkItem,q)?.child("work_item")
+}
+
+priv fn delay_change(mut t: Tx,changes: Doc) -> Doc fails { Fault } {
+    let q = changes.clone()
+    q.set("work_item_id","INC-1")
+    q.number("expected_version",work_by_ref(t,"INC-1")?.num("version"))
+    let op = if q.has("target_lifecycle_state") { Operation.TransitionWorkItem } else { Operation.UpdateWorkItem }
+    commit_test(mut t,op,q)?.child("work_item")
+}
+
+priv fn delay_query(start: u64,end: u64) -> Doc {
+    let q = field("window_from",stamp(start))
+    q.set("window_to",stamp(end))
+    q
+}
+
+priv fn delay_read(mut t: Tx,q: Doc) -> Doc needs { std.test.Asserts } fails { Fault } {
+    let data = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let peers = std.json.encode(t.peers)
+    let result = commit_test(mut t,.GetIncidentProcessView,q)?
+    assert std.json.encode(t.data) == data && std.json.encode(t.directory) == directory && std.json.encode(t.peers) == peers
+    assert !result.has("audit_seal")
+    result
+}
+
+priv fn delay_boundary(mut t: Tx,team: str) -> Doc fails { Fault } {
+    let calendar = delay_calendar(mut t)?
+    let policy = delay_policy(mut t,"Desk",calendar,[.WaitingCustomer])?
+    let _ = delay_work(mut t,team,policy)?
+    t.now += 300
+    let _ = request_move(mut t,"INC-1","WAITING_CUSTOMER","Confirm service")?
+    t.now += 600
+    let resumed = request_move(mut t,"INC-1","IN_PROGRESS","Confirmed")?
+    t.now += 300
+    resumed
+}
+
+test "a 20 minute incident counts the five off-hours customer minutes once and reconciles both clocks" {
+    let t = trial_tx()
+    let start = exact_second("2026-11-02T08:50:00Z")?
+    t.now = start
+    let work = delay_boundary(mut t,"")?
+    let q = delay_query(start,t.now)
+    q.set("window_from","2026-11-02T09:50:00.999+01:00")
+    q.set("compare_from",stamp(start+300))
+    q.set("compare_to",stamp(start+900))
+    q.set("idempotency_key","read-only")
+    let result = delay_read(mut t,q)?
+    let summary = result.child("summary")
+    let d = summary.read<ProcessDurations>("durations")?
+    assert d == ProcessDurations { observed_seconds:1200,active_seconds:300,customer_wait_seconds:600,calendar_excluded_seconds:300 }
+    assert summary.read<ProcessClocks>("clocks")? == ProcessClocks {
+        first_response_seconds:300,resolution_seconds:300,paused_seconds:600,wait_outside_calendar_seconds:300
+    }
+    let timers = work.read<Vec<ServiceTimer>>("sla_timers")?
+    let response = clock_history_timer(timers,.FirstResponse)?
+    let resolution = clock_history_timer(timers,.Resolution)?
+    assert response.accumulated_active_secs == 300 && response.completed_at == "2026-11-02T09:05:00Z"
+    assert resolution.accumulated_active_secs == 300 && resolution.clock_running
+    let path = result.items("incidents")[0]
+    assert path.flag("open_at_end") && path.flag("history_complete")
+    assert path.child("targets").num("first_response_seconds") == 3600 && path.child("targets").text("first_response_completed_at") == response.completed_at
+    let intervals = path.items("intervals")
+    assert intervals.len() == 3 && intervals[1].text("started_at") == "2026-11-02T08:55:00Z"
+    assert intervals[1].text("ended_at") == "2026-11-02T09:05:00Z" && intervals[1].num("outside_calendar_seconds") == 300
+    assert intervals[1].text("service_from") == "2026-11-02T08:55:00Z" && intervals[1].text("service_until") == "2026-11-02T09:00:00Z"
+    assert intervals[1].flag("clock_paused") && intervals[2].num("outside_calendar_seconds") == 300
+    let compared = result.child("comparison").child("summary")
+    assert compared.read<ProcessDurations>("durations")? == ProcessDurations { observed_seconds:600,customer_wait_seconds:600 }
+    assert compared.child("clocks").num("wait_outside_calendar_seconds") == 300
+}
+
+test "a first response finished between polls cites the same 10:00 breach once and no finished target pages" {
+    for poll in [true,false] {
+        let t = trial_tx()
+        let start = exact_second("2026-01-02T09:58:20Z")?
+        t.now = start
+        let route = clock_history_route(mut t)?
+        let _ = clock_history_incident(mut t,route,.FirstResponse)?
+        t.now += 101
+        if poll { let _ = clock_history_tick(mut t)? }
+        let _ = request_move(mut t,"INC-1","IN_PROGRESS","Started")?
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("reload")
+        t.now += 10
+        let report = delay_read(mut t,delay_query(start,t.now))?
+        let path = report.items("incidents")[0]
+        assert path.read<ProcessClocks>("clocks")? == ProcessClocks { first_response_seconds:101,resolution_seconds:111 }
+        let hits = 0u64
+        for event in path.items("events") {
+            if event.text("entry_type") != "sla_threshold" { continue }
+            hits += 1
+            assert event.text("metric") == "first_response" && event.text("threshold") == "breached"
+            assert event.num("active_seconds") == 101 && event.num("target_seconds") == 100 && event.text("due") == "2026-01-02T10:00:00Z"
+            let lookup = field("entry_id",event.require("entry_id")?)
+            lookup.set("work_item_id","INC-1")
+            let source = commit_test(mut t,.ListTimelineEntries,lookup)?.items("entries")
+            assert source.len() == 1 && source[0].child("deadline").text("due") == event.text("due")
+        }
+        assert hits == 1 && t.all("page").len() == (if poll { 1 } else { 0 })
+        assert clock_history_tick(mut t)?.num("deadline_events") == 0 && clock_history_count(t,.FirstResponse) == 1
+    }
+}
+
+test "a hold stays continuous through reassignment, retries and transfers while an unpaused vendor wait accrues" {
+    let t = trial_tx()
+    let start = t.now
+    let alpha = delay_team(mut t,"alpha")?
+    let beta = delay_team(mut t,"beta")?
+    let policy = delay_policy(mut t,"Hold only","",[.Held])?
+    let _ = delay_work(mut t,alpha,policy)?
+    t.now += 120
+    let _ = request_move(mut t,"INC-1","HELD","")?
+    t.now += 1200
+    let move_team = field("assigned_team_id",beta)
+    move_team.set("work_item_id","INC-1")
+    move_team.number("expected_version",2)
+    move_team.set("idempotency_key","move-once")
+    let _ = commit_test(mut t,.UpdateWorkItem,move_team)?
+    let before = std.json.encode(t.data)
+    let _ = commit_test(mut t,.UpdateWorkItem,move_team)?
+    assert std.json.encode(t.data) == before
+    move_team.remove("idempotency_key")
+    assert refused_command(mut t,.UpdateWorkItem,move_team,409)
+    t.now += 600
+    let _ = delay_change(mut t,field("assignee_pseudonym_id","technician"))?
+    t.now += 900
+    let _ = delay_change(mut t,field("assigned_team_id",alpha))?
+    t.now += 900
+    let _ = request_move(mut t,"INC-1","WAITING_VENDOR","")?
+    t.now += 3700
+    let updated = request_move(mut t,"INC-1","IN_PROGRESS","Working")?
+    t.now += 1
+    let result = delay_read(mut t,delay_query(start,t.now))?
+    let row = result.items("incidents")[0]
+    assert row.num("handoff_count") == 3 && row.flag("history_complete")
+    assert row.child("durations").num("waiting_team_seconds") == 7300
+    let clocks = row.child("clocks")
+    assert clocks.num("paused_seconds") == 3600 && clocks.num("first_response_seconds") == 3820 && clocks.num("resolution_seconds") == 3821
+    let timer = clock_history_timer(updated.read<Vec<ServiceTimer>>("sla_timers")?,.FirstResponse)?
+    assert timer.accumulated_active_secs == clocks.num("first_response_seconds")
+    let observations = row.items("observations")
+    assert observations.len() == 3
+    for observation in observations {
+        assert observation.text("assessment") == "unusual_pattern" && !observation.flag("policy_violation")
+        let ids = observation.strings("evidence_entry_ids")
+        let transfer = observation.text("kind") == "repeated_transfer"
+        if transfer { assert ids.len() == 2 }
+        else { assert ids.len() == 1 && observation.num("seconds") == 3600 }
+        for id in ids {
+            let event = t.get("timeline",id)?
+            if transfer { assert event.text("from_team_id") != event.text("to_team_id") }
+            else { assert event.text("to_lifecycle_state") == "HELD" }
+        }
+    }
+}
+
+test "a policy switch uses the preceding calendar, preserves original targets and clips the clock at the window end" {
+    let t = trial_tx()
+    t.now = exact_second("2026-11-02T08:50:00Z")?
+    let start = t.now
+    let calendar = delay_calendar(mut t)?
+    let morning = delay_policy(mut t,"Morning",calendar,[.WaitingCustomer])?
+    let next = parse(r#"{"name":"Always","target_rules":[{"resolution_target_secs":30}],"pause_on_states":[]}"#)?
+    let continuous = commit_test(mut t,.UpsertSlaPolicy,next)?.child("sla_policy").require("id")?
+    let _ = delay_work(mut t,"",morning)?
+    t.now += 900
+    let switch = field("sla_policy_id",continuous)
+    switch.set("target_lifecycle_state","WAITING_CUSTOMER")
+    let _ = delay_change(mut t,switch)?
+    t.now += 600
+    let saved = request_move(mut t,"INC-1","IN_PROGRESS","Customer confirmed")?
+    t.now += 60
+    let q = delay_query(start,t.now)
+    q.set("compare_from",stamp(start))
+    q.set("compare_to",stamp(start+900))
+    let report = delay_read(mut t,q)?
+    let row = report.items("incidents")[0]
+    assert row.read<ProcessDurations>("durations")? == ProcessDurations {
+        observed_seconds:1560,active_seconds:660,customer_wait_seconds:600,calendar_excluded_seconds:300
+    }
+    assert row.read<ProcessClocks>("clocks")? == ProcessClocks { first_response_seconds:1200,resolution_seconds:1260 }
+    let timer = clock_history_timer(saved.read<Vec<ServiceTimer>>("sla_timers")?,.FirstResponse)?
+    assert timer.accumulated_active_secs == 1200 && timer.target_duration_secs == 3600
+    assert row.child("targets").num("first_response_seconds") == 3600 && row.child("targets").num("resolution_seconds") == 14400
+    assert row.items("observations").is_empty()
+    let previous = report.child("comparison").items("incidents")[0]
+    assert previous.num("handoff_count") == 0 && previous.items("events").len() == 1
+    assert !previous.child("targets").has("first_response_completed_at")
+    assert previous.items("intervals")[0].child("schedule").text("sla_policy_id") == morning
+    assert previous.child("clocks").num("resolution_seconds") == 600
+}
+
+test "only timing edits limit the provable prefix; assumptions survive neither a calendar change nor missing zone data" {
+    let t = trial_tx()
+    t.now = exact_second("2026-11-02T08:50:00Z")?
+    let start = t.now
+    let calendar = delay_calendar(mut t)?
+    let policy = delay_policy(mut t,"Desk",calendar,[.Held])?
+    let _ = delay_work(mut t,"",policy)?
+    t.now += 300
+    let edit = field("calendar_id",calendar)
+    edit.number("expected_version",1)
+    edit.set("name","Renamed")
+    let _ = commit_test(mut t,.UpsertBusinessCalendar,edit)?
+    let targets = field("sla_policy_id",policy)
+    targets.number("expected_version",1)
+    targets.set("name","Updated targets")
+    targets.put<Vec<TargetRule>>("target_rules",[TargetRule { resolution_target_secs:8 }])
+    let _ = commit_test(mut t,.UpsertSlaPolicy,targets)?
+    t.now += 600
+    let old = delay_read(mut t,delay_query(start,t.now))?.items("incidents")[0]
+    assert old.flag("history_complete") && old.child("durations").num("active_seconds") == 600
+    edit.number("expected_version",2)
+    edit.set("weekly_windows_json","[]")
+    let _ = commit_test(mut t,.UpsertBusinessCalendar,edit)?
+    assert refused_command(mut t,.UpsertBusinessCalendar,edit,409)
+    t.now += 300
+    let partial = delay_read(mut t,delay_query(start,t.now))?.items("incidents")[0]
+    assert partial.text("classification") == "partial" && partial.strings("incomplete_reasons").contains("calendar_transition")
+    assert partial.read<ProcessDurations>("durations")? == ProcessDurations {
+        observed_seconds:1200,active_seconds:300,unclassified_seconds:900
+    }
+    let recent = delay_read(mut t,delay_query(start+900,t.now))?.items("incidents")[0]
+    assert recent.flag("history_complete") && recent.child("durations").num("active_seconds") == 300
+    let damaged = t.get("calendar",calendar)?
+    damaged.set("iana_timezone","Missing/Zone")
+    t.data.rows.insert("calendar/$calendar",damaged)
+    let unavailable = delay_read(mut t,delay_query(start+900,t.now))?.items("incidents")[0]
+    assert unavailable.strings("incomplete_reasons").contains("schedule_unavailable")
+    assert unavailable.child("durations").num("unclassified_seconds") == 300
+}
+
+test "approval evidence stops at a decision or expiry, overlaps the clock and does not expose a justification" {
+    for cancel in [false,true] {
+        let t = elevation_setup(.ClientCustomerLockbox)?
+        let start = t.now
+        t.now += 120
+        let review = request_elevation(mut t)?.require("pending_approval_request_id")?
+        t.now += 300
+        t.who.role = .Admin
+        if cancel { let _ = request_move(mut t,"INC-1","RESOLVED","Completed")? }
+        t.now = start+1200
+        let q = delay_query(start,t.now)
+        q.set("compare_from",stamp(start+180))
+        q.set("compare_to",stamp(start+360))
+        let report = delay_read(mut t,q)?
+        let path = report.items("incidents")[0]
+        let approval = path.items("approvals")[0]
+        assert approval.text("approval_id") == review && approval.text("status") == (if cancel { "CANCELLED" } else { "EXPIRED" })
+        assert approval.num("wait_seconds") == (if cancel { 300 } else { 900 })
+        assert path.child("durations").num("observed_seconds") == (if cancel { 420 } else { 1200 })
+        let earlier = report.child("comparison").items("incidents")[0].items("approvals")[0]
+        assert earlier.text("status") == "PENDING" && earlier.num("wait_seconds") == 180 && !earlier.has("resolved_at")
+        assert !report.ordered().contains("Check remote gateway")
+        let damaged = t.get("approval",review)?
+        damaged.remove(if cancel { "resolved_at" } else { "expires_at" })
+        t.data.rows.insert("approval/$review",damaged)
+        let broken = delay_read(mut t,q)?.items("incidents")[0]
+        assert broken.items("approvals").is_empty() && broken.strings("incomplete_reasons").contains("missing_approval_clock")
+    }
+}
+
+test "the process command rejects malformed or foreign selectors before reading any duration" {
+    let t = trial_tx()
+    let other = commit_test(mut t,.CreateWorkItem,parse(r#"{"title":"Not an incident","kind":"PROBLEM"}"#)?)?.child("work_item")
+    let good = delay_query(t.now-100,t.now)
+    for bad in [
+        Doc {},field("window_from",1u64),field("window_to",1u64),delay_query(t.now,t.now),
+        delay_query(t.now,t.now-10),delay_query(1,31536002)
+    ] { assert refused_command(mut t,.GetIncidentProcessView,bad,400) }
+    for key in ["compare_from","compare_to","window_from","window_to","assigned_team_id","work_item_id","extra"] {
+        let bad = good.clone()
+        bad.toggle(key,true)
+        assert refused_command(mut t,.GetIncidentProcessView,bad,400)
+        bad.fields.insert(key.clone(),.Null)
+        assert refused_command(mut t,.GetIncidentProcessView,bad,400)
+    }
+    for key in ["assigned_team_id","work_item_id"] {
+        let padded = good.clone()
+        padded.set(key," padded ")
+        assert refused_command(mut t,.GetIncidentProcessView,padded,400)
+    }
+    let wrong_kind = good.clone()
+    wrong_kind.set("work_item_id",other.require("id")?)
+    assert refused_command(mut t,.GetIncidentProcessView,wrong_kind,400)
+    let cross = good.clone()
+    cross.set("tenant_id","west")
+    assert refused_command(mut t,.GetIncidentProcessView,cross,403)
+    t.who = Principal { actor:"unassigned",role:.ProviderOperator,tenant:"_provider" }
+    cross.set("tenant_id","acme")
+    assert refused_command(mut t,.GetIncidentProcessView,cross,403)
+}

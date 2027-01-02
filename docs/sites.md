@@ -6,6 +6,8 @@ For [commercial orders](site-orders.md), grant the buyer `VIEW` and `ORDER`. A d
 
 ## In the workspace
 
+For a new company, [start with a handover template](first-site.md). For an existing location, choose **Setup** on that site instead of registering it again.
+
 1. Open **Sites**. Search by name, code or address. The count and pages cover only sites you can view.
 2. As an owner or administrator, choose **Add site**. Check the company name. Choose a permanent site code such as `north-dock`. Use up to 64 lowercase letters, digits or interior hyphens. Enter a time zone such as `Europe/Oslo` or `UTC`. If **Check the time zone** appears, correct the highlighted field and choose **Create site** again.
 

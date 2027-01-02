@@ -16,6 +16,8 @@ Supply the current `expected_version` and a `settings` object with `model_id`, `
 
 The separate `service_report` permission enables report questions on `local-quote` version `1` or `2`. It grants no article access. Article permissions alone do not enable report questions.
 
+The separate `service_recurrence` permission enables service recurrence on `local-quote` version `2`. It grants no article access. Article permissions alone do not enable service recurrence.
+
 ## SetLocalModelPolicy
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
@@ -47,3 +49,21 @@ Write · Access `any` · Scope `tenant` · Retry `require_key`
 Send one [supported question](../service-reports.md) in `question` with a fresh `idempotency_key`. Give an unambiguous month in the question or `billing_period`. Optional filters are `site_id` and one of `service_name` or `service_id`. Only the provider owner can ask for one delivery's realized margin with the issued bill's `currency`. For “What was its margin?” send that currency and one unmodified `follow_up` instead of the period and filters. Inspect `interpretation`, `report` and `citations` before relying on `answer`. Each successful simulation uses one unit. An exact authorized retry returns accounting only. Clarifications, denied access and unsupported requests consume no unit.
 
 Named retries require a unique match to the original delivery and site. A follow-up rechecks the selected delivery even if the list covered the whole company. A lost or ambiguous match returns 403 without a new charge.
+
+## ForecastServiceRecurrence
+
+Write · Access `operations` · Scope `tenant` · Retry `require_key`
+
+Supply `site_id`, `service_id` and its active `objective_id`. Requires current staff access to the site and incidents, plus `service_recurrence` on `local-quote` version `2`. Freezes the [next UTC day's predictions](../preventive-analysis.md) and citations, returns `forecast_id`, `forecast` and simulated usage metadata, and consumes one shared unit. An authorized exact retry returns `already_charged` and the ID without the forecast. A second key cannot replace the trial.
+
+## GetServiceRecurrenceForecast
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+Supply `forecast_id` and optionally `days` (1–31, default 1). Returns the original predictions and review state in `forecast`, the selected window’s `score` and both methods’ `comparison` over this delivery and the requested UTC days ending with that window. Checks current evidence permissions and policy. Reading after the shared ceiling is reached costs no units.
+
+## ReviewServiceRecurrence
+
+Write · Access `operations` · Scope `tenant` · Retry `require_key`
+
+Supply `forecast_id`, `expected_version`, `decision` and a visible `reason`. Choose `DISMISS` or, before a warned window, `ACCEPT` with a reviewed `link_id`, `expected_problem_version` and `expected_target_version`. After that window the same owner can record `KEEP`, `REVISE` or `STOP` with `expected_problem_version` and `evidence_reference`. Returns `forecast_id`, `state` and `version`. This records decisions without changing work, links or service configuration.

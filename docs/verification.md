@@ -44,6 +44,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Single-server rehearsal](verification/private-install.md) | Check a private installation and compare an actual incident across restart, compatible upgrade and recovery. |
 | [Return to a fresh v25 copy](verification/v25-return.md) | Check the one-use release decision, retain later work and hold stale backups with two companies on the indexed trace layout. |
 | [PostgreSQL client](verification/postgres.md) | Check the peer identity and the outcome of a database transaction. |
+| [Database profiles](verification/postgres-profiles.md) | Compare operating limits and promote a caught-up standby after stopping a disposable primary. |
 | [PostgreSQL preflight](verification/postgres-preflight.md) | Verify the local peer, restricted login and read-only transaction before loading a fixture. |
 | [PostgreSQL incident recovery](verification/record-incident.md) | Race two resolutions, commit an independent reply, interrupt the winner's commit response and reconcile after a real restart. |
 | [Local commit outcome](verification/command-commit.md) | Check confirmed rollback, uncertain commit guidance, store initialization uncertainty, keyed replay, no-receipt reconciliation, edge 503 classification and workspace failure guidance on local stores. |
@@ -85,6 +86,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Subscriptions and site orders](verification/commerce.md) | Check customer offers, revisions, installation controls and included units. |
 | [Shared service decisions and period reviews](verification/decision-core.md) | Check access, evidence, escalation, rework, receipts and the executable acceptance matrix. |
 | [Carrier outage](verification/decision-carrier.md) | Check protected, interrupted, missing and shared-source reports against [independent answers](verification/decision-carrier-answers.md). Compare credit and supplier proposals after reopen. |
+| [Paired queue exercise](verification/queue-trial.md) | Compare equivalent tasks with an incumbent desk, account for staff effort and stop on lost work, disclosure or missing records. |
 | [Service changes and exit exercises](verification/decision-transfer.md) | Check line acceptance, scope, timed exercises and retests. |
 | [Supplier commitments](verification/decision-renewals.md) | Trace offer, independent eligibility, execution evidence and read-only terms replay. |
 | [Outcome units](verification/decision-outcome.md) | Follow proof and finality across attempts, reopening and a proposed charge. |

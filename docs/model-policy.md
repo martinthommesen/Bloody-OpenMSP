@@ -20,6 +20,12 @@ One answered [service or margin question](service-reports.md) uses one unit.
 The selection grants no access to a case or financial record. Direct reports
 work with assistance off.
 
+For service recurrence, choose `service_recurrence` on `local-quote` version `2`.
+This separate permission selects no articles.
+One [service forecast](preventive-analysis.md) uses one unit.
+Its prediction and human reviews stay in a staff record. Reading and reviewing
+the forecast spend no additional units.
+
 ## Check every reader before opting in
 
 **Use one matching build for every reader, writer, worker and recovery tool
@@ -63,6 +69,8 @@ history or command-line arguments.
    It selects no articles. Article kinds alone never permit incident drafts.
    For report questions alone, choose only `service_report`
    on `local-quote` version `1` or `2`.
+   For service recurrence alone, choose only `service_recurrence`
+   on `local-quote` version `2`.
    The ceiling is a positive whole number of units shared by all eligible
    users in the company. One user can
    spend the entire allowance. The preview shows what would be available **after** the change.
