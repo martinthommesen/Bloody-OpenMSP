@@ -1,0 +1,80 @@
+namespace openmsp.transport
+
+priv layer LimitedCarriers(fail_at: u64,checks: std.sync.Atomic<u64>): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn carrier_limit() -> u64 {
+        if checks.fetch_add(1,.Relaxed) >= fail_at { 4 } else { 5 }
+    }
+    ..
+}
+
+priv layer ObserveClose(closed: std.sync.Atomic<u64>): std.sys.Net needs { std.sys.Net } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.close(move fd)?
+        let _ = closed.fetch_add(1,.Relaxed)
+    }
+    ..
+}
+
+priv layer ListenerReady(ready: std.sync.WaitFlag): std.sys.Stdio needs { std.sys.Stdio } {
+    fn eprintln(s: str) {
+        if s == "OpenMSP gateway listening" { ready.notify_all() }
+        else { std.sys.Stdio.eprintln(s) }
+    }
+    ..
+}
+
+priv fn restricted_start(g: Gateway,fail_at: u64,checks: std.sync.Atomic<u64>,closed: std.sync.Atomic<u64>,ready: std.sync.WaitFlag)
+    needs { std.sys.Host,NativeTls,std.tasks.Tasks,http.App,ClientSource } fails { Problem } {
+    provide { LimitedCarriers(fail_at,checks),ObserveClose(closed),ListenerReady(ready) } { serve(g)? }
+}
+
+priv fn observed_start(g: Gateway,ready: std.sync.WaitFlag)
+    needs { std.sys.Host,NativeTls,std.tasks.Tasks,http.App,ClientSource } fails { Problem } {
+    provide { ListenerReady(ready) } { serve(g)? }
+}
+
+test "carrier refusal before binding and after two forks joins all lanes before a healthy restart" {
+    provide { std.sys.Host,NativeTls,Mirror } {
+        let dir = std.r#test.TempDir.with_prefix("gateway-startup")?
+        defer dir.close_quiet()
+        let g = test_listener(dir.path())?
+        let address = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        }
+        g.address = address.text()
+        assert g.carriers()? == 5
+        let ready = std.sync.WaitFlag.new()
+        defer ready.close()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            for fail_at in [0u64,3,5] {
+                let checks = std.sync.Atomic.new(0u64)
+                defer { let _ = std.sync.Atomic.into_inner(move checks) }
+                let closed = std.sync.Atomic.new(0u64)
+                defer { let _ = std.sync.Atomic.into_inner(move closed) }
+                assert (try restricted_start(g,fail_at,checks,closed,ready)) is .Err(.Capacity)
+                assert !ready.is_set() && checks.load(.Relaxed) == fail_at+1
+                assert closed.load(.Relaxed) == (if fail_at == 0 { 0u64 } else { 1u64 })
+            }
+        }
+        provide { std.tasks.Tasks.Deterministic } {
+            assert (try observed_start(g,ready)) is .Err(.Capacity)
+            assert !ready.is_set()
+        }
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let path = dir.path().clone()
+            let (ok,received) = scope {
+                let stop = std.tasks.scope_token()
+                let task = fork {
+                    let reply = ready.wait_timeout(5000000000) && (call_mirror(path,address) ?? false)
+                    stop.cancel()
+                    reply
+                }
+                let ok = (try observed_start(g,ready)).is_ok()
+                (ok,std.tasks.Task.join_ok<bool>(move task))
+            }
+            assert ok && received
+        }
+    }
+}

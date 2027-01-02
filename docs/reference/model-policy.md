@@ -16,6 +16,8 @@ Supply the current `expected_version` and a `settings` object with `model_id`, `
 
 The separate `workflow_request` permission enables workflow proposals on `local-quote` version `1` or `2`. It grants no article access. Article permissions alone do not enable workflow proposals.
 
+The separate `service_report` permission enables report questions on `local-quote` version `1` or `2`. It grants no article access. Article permissions alone do not enable report questions.
+
 The separate `service_recurrence` permission enables service recurrence on `local-quote` version `2`. It grants no article access. Article permissions alone do not enable service recurrence.
 
 ## SetLocalModelPolicy
@@ -60,6 +62,14 @@ Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
 Repeat the reviewed input with `expected_plan_digest` and a new `idempotency_key`. The writer repeats the checks and saves only the reviewed company draft. Stale reviews conflict. Returns `blueprint_id`, `action`, `status`, `manifest_sha256` and `live_effects: false`. A retry returns that original result while authorized. Use [independent release review](../service-workflows.md#try-both-views) for publication.
 
+## AskServiceReport
+
+Write · Access `any` · Scope `tenant` · Retry `require_key`
+
+Send one [supported question](../service-reports.md) in `question` with a fresh `idempotency_key`. Give an unambiguous month in the question or `billing_period`. Optional filters are `site_id` and one of `service_name` or `service_id`. Only the provider owner can ask for one delivery's realized margin with the issued bill's `currency`. For “What was its margin?” send that currency and one unmodified `follow_up` instead of the period and filters. Inspect `interpretation`, `report` and `citations` before relying on `answer`. Each successful simulation uses one unit. An exact authorized retry returns accounting only. Clarifications, denied access and unsupported requests consume no unit.
+
+Named retries require a unique match to the original delivery and site. A follow-up rechecks the selected delivery even if the list covered the whole company. A lost or ambiguous match returns 403 without a new charge.
+
 ## ForecastServiceRecurrence
 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
@@ -76,4 +86,4 @@ Supply `forecast_id` and optionally `days` (1–31, default 1). Returns the orig
 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
-Supply `forecast_id`, `expected_version`, `decision` and a visible `reason`. Choose `DISMISS` or, before a warned window, `ACCEPT` with a reviewed `link_id`, `expected_problem_version` and `expected_target_version`. After that window the same owner can record `KEEP`, `REVISE` or `STOP` with `expected_problem_version` and `evidence_reference`. Returns `forecast_id`, `state` and `version`. This records decisions without changing work, links or service configuration.
+Supply `forecast_id`, `expected_version`, `decision` and a visible `reason`. Choose `DISMISS` or, before a warned window, `ACCEPT` with a reviewed `link_id`, `expected_problem_version` and `expected_target_version`. `ACCEPT` requires `model_warning` to be `true`; a frequency-only warning (`frequency_warning` is `true` and `model_warning` is `false`) cannot be accepted. Use the [ordinary problem workflow](../work.md#trace-a-suspected-cause) for manual review in that case. After that window the same owner can record `KEEP`, `REVISE` or `STOP` with `expected_problem_version` and `evidence_reference`; the follow-up records the window's `coverage` and `reported_recurrences`. Returns `forecast_id`, `state` and `version`. This records decisions without changing work, links or service configuration, and recurrence counts do not establish causation.

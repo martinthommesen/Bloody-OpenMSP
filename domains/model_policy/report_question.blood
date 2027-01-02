@@ -1,0 +1,146 @@
+namespace openmsp
+
+/// A small grammar chooses a report, never a table, field, expression or
+/// executable query. The selected model cannot expand this vocabulary.
+@derive(Copy,Eq)
+priv enum ReportMeasure { Deadlines, RealizedMargin, FollowUp }
+
+priv struct ReportQuestion {
+    priv measure: ReportMeasure
+    priv name: str = ""
+    priv month: str = ""
+}
+
+priv fn clarify_report(message: str) -> Fault {
+    Fault { status:400,code:"clarification_required",message:message.clone() }
+}
+
+priv fn clarify_month() -> Fault {
+    clarify_report("Choose one closed UTC month. Say last month or give a billing_period in YYYY-MM.")
+}
+
+priv fn clarify_service() -> Fault {
+    clarify_report("Choose one delivery by service_id in the selected company.")
+}
+
+priv fn report_grammar(q: Doc) -> ReportQuestion fails { Fault } {
+    let raw = q.read<str>("question")?
+    if raw.is_empty() || raw.len() > 256 || !openmsp.input.exact_line(raw) { fail invalid("Use a short single-line question.") }
+    let phrase = std.text.lower(raw.trim())
+    if phrase.ends_with("?") { phrase = phrase[0..(phrase.len()-1)].trim() }
+    if phrase.contains(" for company ") || phrase.contains(" for customer ") {
+        fail clarify_report("Select one company by tenant_id instead of a name.")
+    }
+    if phrase == "what was its margin" || phrase == "what was its realized margin" {
+        return ReportQuestion { measure:.FollowUp }
+    }
+    let month = ""
+    if phrase.ends_with(" last month") {
+        phrase = phrase[0..(phrase.len()-11)].clone()
+        month = "last month"
+    } else if phrase.contains(" in ") {
+        let parts = phrase.split(" in ")
+        if parts.len() != 2 || parts[1].is_empty() { fail clarify_month() }
+        phrase = parts[0].clone()
+        month = parts[1].clone()
+    }
+    for subject in ["services","deliveries"] {
+        for promise in ["their deadline","their deadlines","a deadline"] {
+            if phrase == "which $subject missed $promise" {
+                return ReportQuestion { measure:.Deadlines,month }
+            }
+        }
+    }
+    if phrase == "what was the realized margin" {
+        return ReportQuestion { measure:.RealizedMargin,month }
+    }
+    if (try phrase.strip_prefix("what was the realized margin for ")).ok() is .Some(name) {
+        if name.is_empty() || name != name.trim() { fail clarify_service() }
+        return ReportQuestion { measure:.RealizedMargin,name,month }
+    }
+    if phrase.starts_with("what was the margin") || phrase.starts_with("how did ") {
+        fail clarify_report("Which measure do you want? Specify a report and one month.")
+    }
+    if phrase.starts_with("which services missed ") || phrase.starts_with("which deliveries missed ") {
+        fail clarify_month()
+    }
+    fail invalid("Unsupported report question.")
+}
+
+priv fn report_month(t: Tx,q: Doc,month: str) -> str fails { Fault } {
+    let value = month.clone()
+    if value == "last month" {
+        let start = usage_month(t.now).start
+        if start == 0 { fail clarify_month() }
+        value = stamp(start-1)[0..7].clone()
+    }
+    if q.has("billing_period") {
+        let supplied = q.read<str>("billing_period")?
+        if !value.is_empty() && supplied != value { fail clarify_month() }
+        value = supplied
+    }
+    let range = commercial_month(field("billing_period",value)) ?? fail clarify_month()
+    if range.end > t.now { fail clarify_month() }
+    value
+}
+
+/// Resolve a label only after restricting it to the caller's active sites.
+/// A missing and a non-unique match have the same clarification.
+priv fn named_report_delivery(t: Tx,q: Doc,name: str) -> str fails { Fault } {
+    if q.has("service_id") { fail clarify_service() }
+    let sites = deadline_report_sites(t,q)?
+    let found = ""
+    t.data.visit("service_delivery") { service =>
+        if service.text("tenant_id") != t.tenant || !sites.contains(service.text("site_id")) { return }
+        if std.text.lower(service.text("name")) != name { return }
+        if !found.is_empty() { fail clarify_service() }
+        found = service.require("id")?
+    }?
+    if found.is_empty() { fail clarify_service() }
+    found
+}
+
+priv fn service_report_question(t: Tx,q: Doc,grant: LocalModelGrant) -> ReportQuestion fails { Fault } {
+    service_input(q,"question company_name billing_period site_id service_id service_name currency follow_up")?
+    if grant.profile.model_id != "local-quote" || !grant.settings.evidence_types.contains(.ServiceReport) {
+        fail Fault { status:409,code:"no_permitted_evidence",message:"This policy does not allow service reports." }
+    }
+    if q.has("company_name") { fail clarify_report("Select one company by tenant_id instead of a name.") }
+    let question = report_grammar(q)?
+    if question.measure != .Deadlines {
+        require_finance(t)?
+        if question.measure == .FollowUp && !q.has("follow_up") {
+            fail clarify_report("Choose one follow_up from the delivery list.")
+        }
+        if !q.has("currency") { fail clarify_report("Give the three-letter currency of the issued bill.") }
+        let _ = billing_currency(q)?
+    } else if q.has("currency") { fail invalid("A deadline count has no currency.") }
+    if question.measure == .FollowUp {
+        service_input(q,"question currency follow_up")?
+    } else if q.has("follow_up") { fail invalid("Use the follow-up question with a selected delivery.") }
+    question
+}
+
+priv fn report_name(q: Doc,question: ReportQuestion) -> str fails { Fault } {
+    let name = question.name.clone()
+    if q.has("service_name") {
+        if !name.is_empty() { fail clarify_service() }
+        name = std.text.lower(service_text(q,"service_name")?)
+    }
+    name
+}
+
+priv fn report_selectors(t: Tx,q: Doc,question: ReportQuestion) -> Doc fails { Fault } {
+    let params = q.only("site_id service_id")
+    params.set("tenant_id",t.tenant)
+    params.set("billing_period",report_month(t,q,question.month)?)
+    let name = report_name(q,question)?
+    if !name.is_empty() { params.set("service_id",named_report_delivery(t,q,name)?) }
+    if question.measure == .RealizedMargin {
+        if !params.has("service_id") { fail clarify_service() }
+        let _ = deadline_report_sites(t,params)?
+        params.remove("site_id")
+        params.set("currency",billing_currency(q)?)
+    }
+    params
+}

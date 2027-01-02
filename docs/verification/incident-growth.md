@@ -22,6 +22,17 @@ The [trial](../../tests/incident_growth/trial.blood) runs three rounds in one pr
 
 For each operation compare every size with baseline and busy with idle. Report the first tested increment with at least twice the control p95 and at least 5 ms extra in **each** matched round as a material slowdown. To replicate the report, run the optimized command three times in separate processes, one at a time. Check all nine rounds; do not average percentiles. Compare each invocation’s 102-sample page and reply p95 separately to the proposed 200 ms target from [#554](https://github.com/martinthommesen/Bloody-OpenMSP/issues/554); a slow completion is not a timeout. A crossing is a reason to investigate, not a supported deployment boundary.
 
+Label each raw output and normalize the three runs into the published TSV. Then validate the rows, their arithmetic and the matched slowdown matrix. The reporter rejects missing or duplicate rows, wrong fixture plans, incomplete samples, inconsistent retries or phases and quiet-case retries. The tests include synthetic arithmetic controls and the published evidence.
+
+```sh
+python3 -I evidence/incident-growth/report.py --labeled A=run-A.log --labeled B=run-B.log \
+  --labeled C=run-C.log > runs.tsv
+python3 -I evidence/incident-growth/report.py --check-tsv evidence/incident-growth/runs.tsv --slowdown
+python3 -I evidence/incident-growth/test_report.py
+```
+
+The tests check the current `runs.tsv` and the preserved 1 January `runs-20270101.tsv` against their published aggregates and slowdown matrices.
+
 ## What stays fixed
 
 The [fixture](../../tests/incident_growth/fixture.blood) starts at Unix second `1800000000`. Acme has 24 other requester tickets, a TMF621 subscription, then priority-2 `INC-25`. West has one ticket. Both have one site. The business clock advances one second per reading round, then stays at `1800000024`. Seed `627554` resets the synthetic session and form draws on each journey. The host still supplies store encryption and query hash randomness. Each growth command goes through domain execution, then the fixture saves each company once, reopens it to check counts and inspects the store. **Preparation is not application timing.**
@@ -61,4 +72,4 @@ The timing includes probe overhead. It excludes sockets, browser rendering, exte
 
 The [identity checks](../../tests/incident_growth/identity.blood) reject a substituted ticket even if the same page appears in every run and still contains 25 rows. The document check consumes each expected company, key and title once. The HTML check pairs the title and display key with its destination. These checks run outside the timed request. Earlier [measurements](incident-growth-results.md) used the original count and whole-page digest checks.
 
-The [finite model](../../tests/state/incident_growth.blood) requires exhaustive `Proved`: 18 states and 162 edges. Six selected-company cases (base, one to three monitor/resource/service triples with two readings each, one private note or one private file) cross exact retry, changed body and foreign scope. Each checks the queue, private projections, journal, single keyed reply and unchanged partition after replay or refusal. It excludes real storage, large sizes, neighbor traffic, worker scheduling, arbitrary faults and timing. [Native smoke tests](../../tests/incident_growth/smoke.blood) separately check refusal with unchanged encrypted bytes and inspection, overlapping writes, reconciliation and invalid measurements. An offline control also checks the baseline image and requester against the [PostgreSQL drill’s](record-incident.md) source and role restrictions. It does not connect to PostgreSQL.
+The [finite model](../../tests/state/incident_growth.blood) requires exhaustive `Proved`: 18 states and 162 edges. Six selected-company cases (base, one to three monitor/resource/service triples with two readings each, one private note or one private file) cross exact retry, changed body and foreign scope. Each checks the queue, private projections, journal, single keyed reply and unchanged partition after replay or refusal. It excludes real storage, large sizes, neighbor traffic, worker scheduling, arbitrary faults and timing. [Native smoke tests](../../tests/incident_growth/smoke.blood) separately check refusal with unchanged encrypted bytes and inspection, overlapping writes, reconciliation and invalid measurements. An offline control also checks the baseline image and requester against the [PostgreSQL drill’s](record-incident.md) source and role restrictions, and checks that queue, detail, requester reply and delivery operations remain outside the qualified PostgreSQL scope. It does not connect to PostgreSQL.
