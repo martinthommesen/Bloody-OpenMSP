@@ -173,6 +173,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Fixed
 
+- **Interrupted release rehearsal.** A [trusted test supervisor](docs/verification/v25-return.md#stop-before-the-release-marker) can confirm a completed v25 release after an interrupted reply when it independently verified that no work started. The retry leaves both copies and the decision unchanged. ([#648](https://github.com/martinthommesen/Bloody-OpenMSP/issues/648))
 - **Return rehearsal.** Operators testing a [v25 return](docs/verification/v25-return.md#check-the-first-staging-commit) now get the complete waiting copy and its writer fence in the first commit. The drill preserves occupied names and checks both outcomes of a lost commit reply. ([#648](https://github.com/martinthommesen/Bloody-OpenMSP/issues/648))
 - **Service impact checks.** The stored evidence test now initializes the required file index, restoring the full build and test run after the attachment and service impact changes landed together.
 - **Monitored cases.** Customers and staff now see a confirmed outage on a case opened for impairment. Staff can review priority while the original notice and opening reason stay on record. ([#621](https://github.com/martinthommesen/Bloody-OpenMSP/issues/621))
