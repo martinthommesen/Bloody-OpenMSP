@@ -1,0 +1,213 @@
+namespace openmsp
+
+priv fn growth_queue_case(name: str) -> GrowthCase fails { Fault } {
+    if name == "baseline" { return .Baseline }
+    if name == "selected95" { return .Selected95 }
+    if name == "history" { return .History }
+    if name == "attachments" { return .Attachments }
+    fail invalid("unknown growth queue case")
+}
+
+priv fn growth_queue_request() -> Doc {
+    let q = field("tenant_id","acme")
+    q.set("queue","open")
+    q.set("sort","priority")
+    q.number("priority",0)
+    q.set("search_query","")
+    let page = field("page_size",25u64)
+    page.number("offset",0)
+    q.put("page",page)
+    q
+}
+
+priv fn growth_queue_server(path: str) -> Server {
+    let keys = Map.new<str,Principal>()
+    keys.insert(TEST_OWNER.clone(),Principal { role:.Owner,tenant:"*",actor:"tester" })
+    keys.insert(TEST_CLIENT.clone(),Principal { role:.Requester,tenant:"acme",actor:"client" })
+    Server { path:path.clone(),secret:STORE_TEST_KEY,keys }
+}
+
+priv fn growth_queue_scan_partition(path: str) -> Partition
+    needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    let data = read_partition(mut db,STORE_TEST_KEY,"acme",.Current)?
+    let _ = db.exec("COMMIT")?
+    data
+}
+
+priv fn seed_growth_queue(dir: str,name: str)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Stdio } fails { Fault,bsqlite.Error,std.sys.IoError } {
+    let c = growth_queue_case(name)?
+    let src = "$dir/$name-source.db"
+    let f = growth_store(src,growth_size(c,true))?
+    let bytes = std.sys.Fs.read(f.server.path)?
+    std.sys.Fs.write("$dir/$name-indexed.db",bytes)?
+    std.sys.Fs.write("$dir/$name-scan.db",bytes)?
+    let data = growth_queue_scan_partition(f.server.path)?
+    if data.incidents.is_empty() { fail conflict("growth fixture has no incident index") }
+    data.incidents = Map.new()
+    flush_segment_fixture("$dir/$name-scan.db",data)?
+    let indexed_company = stored_text("$dir/$name-indexed.db","acme")?.len()
+    let indexed_directory = stored_text("$dir/$name-indexed.db","_provider")?.len()
+    let scan_company = stored_text("$dir/$name-scan.db","acme")?.len()
+    let scan_directory = stored_text("$dir/$name-scan.db","_provider")?.len()
+    std.sys.Stdio.eprintln("GROWTH_QUEUE_SEED $name file=${bytes.len()} indexed=$indexed_company/$indexed_directory scan=$scan_company/$scan_directory work=${data.all("work_item").len()}")
+}
+
+priv fn growth_queue_detail(s: Server,who: Principal,ticket: str) -> (str,str,Doc)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let open_start = incident_sample()
+    let snapshot = provide { GatewayTime(GROWTH_NOW) } { open_ticket_snapshot(s.path,s.secret,who,"acme")? }
+    let open_cost = incident_cost(open_start)
+    let query_start = incident_sample()
+    let query = field("id_or_display_key",ticket)
+    query.set("tenant_id","acme")
+    let queried = try ticket_query(snapshot,.GetWorkItem,query)
+    let query_cost = incident_cost(query_start)
+    close_ticket_snapshot(move snapshot)
+    let result = queried?
+    (open_cost,query_cost,result)
+}
+
+priv fn measure_growth_queue_local(s: Server,who: Principal,sample: u64,name: str,method: str)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Stdio } fails { Fault,bsqlite.Error } {
+    let q = growth_queue_request()
+    let first = incident_sample()
+    let t = provide { GatewayTime(GROWTH_NOW) } { opened_incidents(s,who)? }
+    let open = incident_cost(first)
+    let opened_peak = std.perf.peak_rss_bytes() ?? 0
+    let _ = authorize_command(t,q)?
+    load_zones(mut t,q)?
+    let reference = QueueCost {}
+    let expected = incident_reference(t,q,mut reference)?
+    let cost = QueueCost {}
+    let start = incident_sample()
+    let result = select_work(t,q,mut cost)?
+    let select = incident_cost(start)
+    let select_peak = std.perf.peak_rss_bytes() ?? 0
+    if result.ordered() != expected.ordered() || cost.clocks != 0 || cost.work != 25 ||
+        (method == "indexed" && cost.scanned != 0) || (method == "scan" && cost.scanned == 0) {
+        fail conflict("unexpected growth queue selection")
+    }
+    let rows = result.read<Vec<Doc>>("work_items")?
+    if rows.len() != 25 || rows[0].text("display_key") != GROWTH_ITEM { fail conflict("unexpected growth queue page") }
+    let detail_before = std.perf.peak_rss_bytes() ?? 0
+    let (detail_open,detail_query,detail) = growth_queue_detail(s,who,GROWTH_ITEM)?
+    let detail_peak = std.perf.peak_rss_bytes() ?? 0
+    if detail.child("work_item").ordered() != rows[0].ordered() { fail conflict("growth detail mismatch") }
+    let totals = result.child("totals")
+    std.sys.Stdio.eprintln("GROWTH_QUEUE_READ $name $method $sample open=$open select=$select peak=$opened_peak/$select_peak scanned=${cost.scanned} work=${cost.work} clocks=${cost.clocks} totals=${totals.num("open")}/${totals.num("mine")}/${totals.num("unassigned")}/${totals.num("closed")}")
+    std.sys.Stdio.eprintln("GROWTH_QUEUE_DETAIL $name $method $sample ticket=$GROWTH_ITEM open=$detail_open query=$detail_query peak=$detail_before/$detail_peak")
+}
+
+priv fn growth_queue_http_request(s: Server,op: GrowthOp,cookie: str,meter: std.sync.Mutex<GrowthMeter>) -> GrowthSample
+    needs { http.App,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    std.sync.Mutex.with<GrowthMeter,()>(meter,|mut m: GrowthMeter| { m = GrowthMeter { armed:true } })
+    let allocated = std.perf.heap_bytes()
+    let begin = std.perf.now_ns()
+    let response = if op == .Queue { visit("/app/queue?tenant=acme",cookie) } else { visit(GROWTH_DETAIL,cookie) }
+    let end = std.perf.now_ns()
+    let heap = std.perf.heap_bytes()-allocated
+    let stamps = std.sync.Mutex.with<GrowthMeter,GrowthMeter>(meter,|mut m: GrowthMeter| {
+        m.armed = false
+        m.clone()
+    })
+    if response.error.is_some() { fail conflict("failed incident HTTP exchange") }
+    let page = response.body_text() ?? fail conflict("invalid page text")
+    if response.status != 200 || !page.contains("Growth target incident") || !page.contains(GROWTH_ITEM) ||
+        page.contains("Private history") || page.contains("private-") || page.contains("West incident") {
+        fail conflict("incorrect incident page")
+    }
+    if op == .Queue && !growth_queue_html(page) { fail conflict("unexpected queue identities") }
+    growth_sample(mut stamps,op,begin,end,heap,0)?
+}
+
+priv fn measure_growth_queue_http(s: Server,sample: u64,name: str,method: str,meter: std.sync.Mutex<GrowthMeter>)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Stdio } fails { Fault } {
+    provide { GatewayTime(GROWTH_NOW),std.sim.SimTapeStore } {
+        std.sim.TapeCtrl.seed(GROWTH_SEED)
+        provide { GrowthDraws(meter),GrowthClock(meter),GrowthFiles(s.path,meter),Web(s) } {
+            let cookie = desk_login(TEST_CLIENT)?
+            for op in [GrowthOp.Queue,GrowthOp.Detail] {
+                let before_peak = std.perf.peak_rss_bytes() ?? 0
+                let cost = growth_queue_http_request(s,op,cookie,meter)?
+                let after_peak = std.perf.peak_rss_bytes() ?? 0
+                std.sys.Stdio.eprintln("GROWTH_QUEUE_HTTP $name $method $sample op=${std.text.show(op)} elapsed=${cost.elapsed} heap=${cost.heap} opens=${cost.opens} file_opens=${cost.file_opens} reader=${cost.reader_ns} load=${cost.load_ns} command=${cost.command_ns} open_bytes=${cost.open_bytes} load_bytes=${cost.load_bytes} read_bytes=${cost.read_bytes} peak=$before_peak/$after_peak")
+            }
+        }
+    }
+}
+
+priv fn measure_growth_queue(dir: str,name: str,method: str)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Stdio } fails { Fault,bsqlite.Error } {
+    let path = "$dir/$name-$method.db"
+    let s = growth_queue_server(path)
+    let who = site_principal("client")
+    let company = stored_text(path,"acme")?.len()
+    let directory = stored_text(path,"_provider")?.len()
+    let meter = std.sync.Mutex.new<GrowthMeter>(GrowthMeter {})
+    defer { let _ = std.sync.Mutex.into_inner(move meter) }
+    std.sys.Stdio.eprintln("GROWTH_QUEUE_BYTES $name $method company=$company directory=$directory")
+    for sample in 0..3 {
+        measure_growth_queue_local(s,who,sample,name,method)?
+        measure_growth_queue_http(s,sample,name,method,meter)?
+    }
+}
+
+@tag("measure")
+test "measure the indexed incident queue on the company growth fixtures" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("OPENMSP_QUEUE_ROOT") ?? ""
+        let name = std.sys.Env.var("OPENMSP_GROWTH_QUEUE_CASE") ?? ""
+        let method = std.sys.Env.var("OPENMSP_GROWTH_QUEUE_METHOD") ?? ""
+        let cases: Vec<str> = ["baseline","selected95","history","attachments"]
+        let seed = method == "seed" && name.is_empty()
+        let read = cases.contains(name) && among(method,"scan indexed")
+        assert if root.is_empty() { name.is_empty() && method.is_empty() } else { seed || read }
+        if !root.is_empty() {
+            let dir = "$root/growth-queue"
+            if seed {
+                std.sys.Fs.create_dir_mode(dir,0o700)?
+                for c in cases { seed_growth_queue(dir,c)? }
+            } else {
+                measure_growth_queue(dir,name,method)?
+            }
+        }
+    }
+}
+
+test "growth queue probe matches the reference page and fresh detail without writing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("growth-queue")?
+        defer dir.close_quiet()
+        let f = growth_store(dir.join("base.db")?,growth_size(.Baseline,false))?
+        let s = f.server
+        let before = std.sys.Fs.read(s.path)?
+        let who = site_principal("client")
+        let q = growth_queue_request()
+        let t = provide { GatewayTime(GROWTH_NOW) } { opened_incidents(s,who)? }
+        let _ = authorize_command(t,q)?
+        load_zones(mut t,q)?
+        let reference = QueueCost {}
+        let expected = incident_reference(t,q,mut reference)?
+        let cost = QueueCost {}
+        let actual = select_work(t,q,mut cost)?
+        if actual.ordered() != expected.ordered() || cost.scanned != 0 || cost.work != 25 || cost.clocks != 0 {
+            fail conflict("growth queue mismatch")
+        }
+        let rows = actual.read<Vec<Doc>>("work_items")?
+        if rows.len() != 25 || rows[0].text("display_key") != GROWTH_ITEM { fail conflict("wrong growth page") }
+        let detail = provide { GatewayTime(GROWTH_NOW) } {
+            let snapshot = open_ticket_snapshot(s.path,s.secret,who,"acme")?
+            let query = field("id_or_display_key",GROWTH_ITEM)
+            query.set("tenant_id","acme")
+            let queried = try ticket_query(snapshot,.GetWorkItem,query)
+            close_ticket_snapshot(move snapshot)
+            queried?
+        }
+        if detail.child("work_item").ordered() != rows[0].ordered() { fail conflict("wrong growth detail") }
+        if std.sys.Fs.read(s.path)? != before { fail conflict("growth queue read changed the store") }
+    }
+}
