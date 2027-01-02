@@ -73,7 +73,8 @@ Supply its returned link ID and both versions when accepting. A stale review
 requires another look at both records. If the clock moves behind the latest
 objective measurement, check the host clock before trying again. Once the
 objective has reached the forecast day, moving the clock back cannot reopen
-the acceptance window. An authorized retry of an earlier acceptance still
+the acceptance window. Ending or replacing the forecast objective also
+closes that window. An authorized retry of an earlier acceptance still
 returns the recorded decision.
 
 ```sh
@@ -156,7 +157,8 @@ The [recovery tests](../tests/recurrence/recovery.blood) compare a four-second
 hold with immediate recovery, then repeat the same failure two seconds
 after midnight. The [decision tests](../tests/recurrence/review.blood)
 roll the clock back after a healthy sample and compare a new acceptance
-with a retry of a decision recorded before the sample.
+with a retry of a decision recorded before the sample. They repeat the
+check after replacing the objective on the same delivery.
 
 The [forecast test](../tests/recurrence/forecast.blood) adds a late report
 about an observation before the cutoff and reloads the prediction. The
