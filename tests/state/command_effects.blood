@@ -14,26 +14,57 @@ priv fn check_delivery_list(f: IncidentStorageFixture) needs { std.sys.Fs,std.sy
     let query = field("idempotency_key","ignored-on-read")
     let page = run_command(f.path,f.secret,admin,.ListWebhookDeliveries,query)?
     let listed = page.read<Vec<Doc>>("deliveries")?
+    let stored_rows = data.all("delivery")
     let ids = Set.new<str>()
-    if listed.is_empty() || listed.len() != data.all("delivery").len() || page.has("audit_seal") ||
-        page.read<Doc>("consistency")?.read<u64>("jetstream_seq")? != data.sequence() {
+    if listed.is_empty() || listed.len() != stored_rows.len() || page.has("audit_seal") ||
+        page.read<Doc>("consistency")?.read<u64>("jetstream_seq")? != data.sequence() ||
+        page.read<Doc>("consistency")?.text("store_epoch_id").is_empty() {
         fail conflict("list count or journal position")
+    }
+    let subscription_id = listed[0].read<str>("subscription_id")?
+    let status_name = listed[0].read<str>("status")?
+    let subscription_count = 0u64
+    let status_count = 0u64
+    for stored_row in stored_rows {
+        if stored_row.text("subscription_id") == subscription_id { subscription_count += 1 }
+        if stored_row.text("status") == status_name { status_count += 1 }
     }
     for row in listed {
         let id = row.read<str>("id")?
         let stored = data.get("delivery",id)?
+        let no_extra = !row.has("payload") && !row.has("lease") && !row.has("lease_hash") &&
+            !row.has("lease_actor") && !row.has("impact_id") && !row.has("retried_by") && !row.has("retry_reason")
+        let same_page = row.has("page_id") == stored.has("page_id") &&
+            (!row.has("page_id") || row.text("page_id") == stored.text("page_id"))
+        let same_http = row.has("last_http_status") == stored.has("last_http_status") &&
+            (!row.has("last_http_status") || row.num("last_http_status") == stored.num("last_http_status"))
         // The enum decoder also accepts object labels. The delivery API requires a string.
-        if !ids.insert(id) || row.has("payload") || row.has("lease") || row.has("lease_hash") ||
+        if !ids.insert(id) || !no_extra || !same_page || !same_http ||
+            row.read<str>("subscription_id")? != stored.read<str>("subscription_id")? ||
             row.read<u64>("jetstream_seq")? != stored.read<u64>("jetstream_seq")? ||
             row.read<u64>("attempt_count")? != stored.read<u64>("attempt_count")? ||
             row.read<str>("status")? != stored.read<str>("status")? ||
-            row.read<DeliveryStatus>("status")? != stored.read<DeliveryStatus>("status")? {
+            row.read<DeliveryStatus>("status")? != stored.read<DeliveryStatus>("status")? ||
+            row.read<u64>("next_attempt_at")? != stored.read<u64>("next_attempt_at")? {
             fail conflict("list projection does not match saved deliveries")
         }
     }
     if inspect_store(f.path,f.secret,"")? != before { fail conflict("authorized list wrote state") }
+    let filtered_subscription = run_command(f.path,f.secret,admin,.ListWebhookDeliveries,
+        field("subscription_id",subscription_id))?
+    let filtered_status = run_command(f.path,f.secret,admin,.ListWebhookDeliveries,
+        field("status",status_name))?
+    if filtered_subscription.read<Vec<Doc>>("deliveries")?.len() != subscription_count ||
+        filtered_status.read<Vec<Doc>>("deliveries")?.len() != status_count ||
+        inspect_store(f.path,f.secret,"")? != before {
+        fail conflict("delivery filters changed the selection or wrote state")
+    }
+    let missing = run_command(f.path,f.secret,admin,.ListWebhookDeliveries,
+        field("subscription_id","missing-subscription"))?
     let empty = run_command(f.path,f.secret,admin,.ListWebhookDeliveries,field("status","dead_letter"))?
-    if !empty.read<Vec<Doc>>("deliveries")?.is_empty() || inspect_store(f.path,f.secret,"")? != before {
+    if !missing.read<Vec<Doc>>("deliveries")?.is_empty() ||
+        !empty.read<Vec<Doc>>("deliveries")?.is_empty() ||
+        inspect_store(f.path,f.secret,"")? != before {
         fail conflict("empty delivery filter wrote state or returned work")
     }
 }
@@ -45,10 +76,28 @@ priv fn check_delivery_claim(f: IncidentStorageFixture,stage: CommandCheckpoint)
     if queued.len() != 1 || queued[0].num("version") != 1 || queued[0].has("lease_hash") {
         fail conflict("expected one unclaimed creation delivery")
     }
-    let request = field<Vec<str>>("subscription_ids",[queued[0].require("subscription_id")?])
+    let start = inspect_store(f.path,f.secret,"")?
+    let unselected = run_command(f.path,f.secret,worker,.ClaimDelivery,Doc {})?
+    if !unselected.flag("idle") || unselected.has("delivery") ||
+        unselected.read<u64>("unavailable")? != 0 || unselected.read<u64>("expired_deliveries")? != 0 ||
+        inspect_store(f.path,f.secret,"")? != start {
+        fail conflict("claim without a selector must stay idle without writing")
+    }
+    let subscription_id = queued[0].require("subscription_id")?
+    let current = incident_storage_partition(f.path,f.secret,"acme")?
+    let subscription = current.get("subscription",subscription_id.clone())?
+    let mismatched = ApprovedPeer { id:subscription_id.clone(), version:subscription.num("version")+1,
+        url:subscription.require("callback_url")?, secret_ref_uri:subscription.text("hmac_secret_ref_uri") }
+    let unavailable = run_command(f.path,f.secret,worker,.ClaimDelivery,
+        field<Vec<ApprovedPeer>>("destinations",[mismatched]))?
+    if !unavailable.flag("idle") || unavailable.has("delivery") ||
+        unavailable.read<u64>("unavailable")? != 1 || unavailable.read<u64>("expired_deliveries")? != 0 ||
+        inspect_store(f.path,f.secret,"")? != start {
+        fail conflict("stale destination must count unavailable work without claiming")
+    }
+    let request = field<Vec<str>>("subscription_ids",[subscription_id])
     let keyed = request.clone()
     keyed.set("idempotency_key","not-replayable")
-    let start = inspect_store(f.path,f.secret,"")?
     let refused = try run_command(f.path,f.secret,worker,.ClaimDelivery,keyed)
     if !(refused is .Err(e) && e.status == 400) || inspect_store(f.path,f.secret,"")? != start {
         fail conflict("keyed claim must refuse without granting work")
@@ -60,7 +109,9 @@ priv fn check_delivery_claim(f: IncidentStorageFixture,stage: CommandCheckpoint)
             std.sim.ClockCtrl.advance(59000000000)
             let before = inspect_store(f.path,f.secret,"")?
             let early = run_command(f.path,f.secret,worker,.ClaimDelivery,request)?
-            if !early.flag("idle") || early.has("delivery") || inspect_store(f.path,f.secret,"")? != before {
+            if !early.flag("idle") || early.has("delivery") ||
+                early.read<u64>("unavailable")? != 0 || early.read<u64>("expired_deliveries")? != 0 ||
+                inspect_store(f.path,f.secret,"")? != before {
                 fail conflict("live lease must not be replaced")
             }
             if stage == .Early { return }
@@ -70,6 +121,7 @@ priv fn check_delivery_claim(f: IncidentStorageFixture,stage: CommandCheckpoint)
         let lease = grant.read<str>("lease")?
         let current = incident_storage_partition(f.path,f.secret,"acme")?
         let saved = current.get("delivery",queued[0].require("id")?)?
+        let subscription = current.get("subscription",queued[0].require("subscription_id")?)?
         let after = inspect_store(f.path,f.secret,"")?
         if after.journal_entries != start.journal_entries+attempt || after.receipts != start.receipts ||
             after.receipt_pages != start.receipt_pages || current.all("delivery").len() != 1 ||
@@ -78,6 +130,10 @@ priv fn check_delivery_claim(f: IncidentStorageFixture,stage: CommandCheckpoint)
         let claimed_at = stamp(INCIDENT_STORAGE_INITIAL_TIME+(attempt-1)*60)
         if change.operation != "ClaimDelivery" || change.collection != "delivery" || change.actor != worker.actor ||
             change.entity_id != saved.text("id") || grant.text("id") != change.entity_id ||
+            grant.flag("idle") || grant.read<u64>("unavailable")? != 0 ||
+            grant.read<u64>("expired_deliveries")? != 0 ||
+            grant.read<u64>("subscription_version")? != subscription.num("version") ||
+            grant.read<str>("callback_url")? != subscription.require("callback_url")? ||
             saved.read<u64>("version")? != attempt+1 || grant.read<u64>("version")? != attempt+1 ||
             saved.read<u64>("attempt_count")? != attempt || grant.read<u64>("attempt_count")? != attempt ||
             saved.read<str>("status")? != "sending" || grant.read<str>("status")? != "sending" ||
@@ -100,6 +156,14 @@ priv fn check_transition_replay(f: IncidentStorageFixture,stage: CommandCheckpoi
     let initial = incident_storage_baseline(f,"acme",f.acme_incident)?
     let before = inspect_store(f.path,f.secret,"")?
     let q = incident_storage_transition_request("acme",f.acme_incident,1,"RESOLVED","Recovered","résolu-東京")
+    q.set("title","Resolved in acme")
+    q.number("priority",4)
+    let blocked = incident_storage_transition_request("acme",f.acme_incident,1,"CLOSED",
+        "Premature close","closing-refusée-東京")
+    let disallowed = try run_command(f.path,f.secret,client,.TransitionWorkItem,blocked)
+    if !(disallowed is .Err(e) && e.status == 409) || inspect_store(f.path,f.secret,"")? != before {
+        fail conflict("disallowed transition changed work or history")
+    }
     let stale = q.clone()
     stale.number("expected_version",2)
     let refused = try run_command(f.path,f.secret,client,.TransitionWorkItem,stale)
@@ -111,7 +175,12 @@ priv fn check_transition_replay(f: IncidentStorageFixture,stage: CommandCheckpoi
     let expected = incident_storage_resolved_expectation("acme",f.acme_incident,initial,
         INCIDENT_STORAGE_RESOLUTION_TIME,INCIDENT_STORAGE_ACTIVE_SECONDS,before.receipts+1)
     let observed = incident_storage_observe(f,"acme",f.acme_incident,initial)?
-    if first.child("work_item").num("version") != 2 || !incident_storage_observation_matches(observed,expected) {
+    let stored = incident_storage_partition(f.path,f.secret,"acme")?.get("work_item",f.acme_incident)?
+    if first.child("work_item").num("version") != 2 ||
+        first.child("work_item").text("title") != "Resolved in acme" ||
+        first.child("work_item").num("priority") != 4 ||
+        stored.num("version") != 2 || stored.text("title") != "Resolved in acme" ||
+        stored.num("priority") != 4 || !incident_storage_observation_matches(observed,expected) {
         fail conflict("transition must settle one clock and add one status, delivery and receipt")
     }
     for version in [2u64,3u64,4u64] {
