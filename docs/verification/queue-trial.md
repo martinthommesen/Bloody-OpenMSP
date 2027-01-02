@@ -62,11 +62,40 @@ Setup is reported separately. For the ten critical case pairs, divide 3,600 time
 
 The proposed screen holds a comparison for an incomplete setup, unavailable task, missed or assisted critical case in OpenMSP, increase in any error or help count, slower first correct update, undefined baseline or either gain below 25%. A completed calculation with no blocks still requires independent judgment. Keep the individual records to inspect variation and learning effects.
 
-## Decide separately, then compare
+## Compare costs for one provider
 
 For **each provider and each tool**, use the same horizon and currency. Record deployment and training, integration, desk labor, ongoing topology repairs, support, hosting and exit effort as separate costs. Multiply time by its agreed loaded rate once. Where the same work covers several categories, allocate it once. Keep unknown amounts unknown.
 
 Compare net cost as the sum of those costs and documented losses less recoveries with independent settlement evidence. Report unrecovered loss separately. Track proposed customer credits, proposed supplier claims and estimated errors avoided beside the calculation, without treating them as cash. Keep each party's liability separate. Record the evidence reference and who checked the settlement in the private record.
+
+The optional cost sheet uses the [same offline scorer](../../evidence/queue-trial/score.py). Work in a private copy with synthetic cases only. Keep amounts, observations, reference codes and reports out of the repository.
+
+1. Run `python3 -I evidence/queue-trial/score.py --blank-costs A` and save its output in a new private JSON file. Use `B` for the other provider. Each file belongs with just one observation packet. Match the build, dates and exercise in the observer's records before scoring. The program can check the provider and evidence type, but it cannot distinguish two runs by the same provider.
+2. Set `start` and `end` to dates in `YYYY-MM-DD` format. Include the start date and exclude the end date. Use the same three-letter currency and scale for both tools. With `currency` set to `GBP` and `digits` to 2, enter £35 as 3500. Check the currency and scale with finance. Use whole minor units and explicit zeroes where there is no cost.
+3. Enter each role's loaded hourly rate in `hourly_minor`. The scorer prices all active staff seconds, including setup and failed or assisted attempts. It sums across roles before rounding to the nearest minor unit, with halves rounded up. In each tool's `additional_minor`, enter only costs outside that labor. Include training in `deployment` and any additional service desk costs in `desk`. Leave unknown estimates in `excluded_minor` as `null`.
+4. Enter `[]` in `losses` if there are no losses. Otherwise enter one record per loss. Use positive integer codes for parties, people, losses and receipts. The same party must have the same code in both tools. A loss without settlement has an empty `recoveries` list. Each receipt applies to one loss, once per tool. The recorder and checker must be different people. Finance must verify their independence and the evidence before entering `true`.
+
+For example, a £16 loss with one independently verified £6 settlement leaves £10 outstanding. The corresponding `losses` value is
+
+```json
+[
+  {
+    "party": 41, "loss_ref": 201, "amount_minor": 1600,
+    "recoveries": [
+      {
+        "receipt": 301, "amount_minor": 600, "status": "settled",
+        "recorded_by": 8, "checked_by": 9, "independent_review": true
+      }
+    ]
+  }
+]
+```
+
+Supply the completed CSV on standard input to `python3 -I evidence/queue-trial/score.py --costs PATH`, replacing `PATH` with the matching private file. The sheet has a 64 KiB UTF-8 limit. A safety stop leaves the sheet unread and returns only the stop record. For a refusal, check the original observations, dates, units and missing or repeated entries before trying again. Keep the original observations unchanged.
+
+The report adds `costs` to the ordinary score. Party numbers in the report follow ascending private codes across both tools. A negative `openmsp_minus_incumbent_minor` means lower cost for this rehearsal. In the [invented controls](../../evidence/queue-trial/test_costs.py), provider B costs £40.60 less with OpenMSP but still has a missed case, an intervention and a false notice. Keep every quality hold in the decision.
+
+## Decide separately, then compare
 
 | Decision record | Provider A | Provider B |
 | --- | --- | --- |
