@@ -1,6 +1,6 @@
 # Compare tenant placement in a stored workload
 
-This is a local command trial for [issue 654](https://github.com/martinthommesen/Bloody-OpenMSP/issues/654), **not** a supported tenant count or a PostgreSQL result. Use the [HTTP exercise](../incident-latency.md) for queue and detail pages. The trials have different start points and different work per offer.
+This is a local command trial for [issue 654](https://github.com/martinthommesen/Bloody-OpenMSP/issues/654), **not** a supported tenant count or a PostgreSQL result. Use the [HTTP exercise](../incident-latency.md) for queue and detail pages. The trials have different start points and different work per offer. Use the [scale preparation guide](stored-scale.md) for bounded fixtures through Stress, the sizing worksheet and what remains unauthorized or unrun.
 
 **At 200 offers/s, public replies missed the 200 ms p95 target in all four eight-worker bursts.** In the first concentrated burst, p95 was 56.85 ms overall but 417.90 ms for replies. The quiet company and provider both finished all ten reads by cutoff in every leg. For this mix, start with the lower 50 offers/s pilot and watch replies separately. Do not infer that more workers raise the write ceiling.
 
@@ -50,7 +50,8 @@ Installation took 212,382,183 / 7,138,272,020 / 221,581,622 ns respectively. The
 - The [earlier pilot](https://github.com/martinthommesen/Bloody-OpenMSP/blob/659dff4f1f6d4e90e32bf64d2c8e55d8102d4919/docs/verification/workload-pilot.md) describes a development build, one-company smoke with 500 inventory records, 50 historical tickets, three swarm tickets and five monitors. The reported three on-time offers out of five leave two outside that count, not necessarily rejected or lost. No per-ID evidence here resolves them. Neither the old in-memory surveys nor this differently shaped release trial fills that gap.
 - Repeated the [incident control](../incident-latency.md) at 50 ms on the repaired base, before this matrix. All 800 HTTP offers over a quiet and busy pair reconciled, including 400 writes. With the host otherwise idle, busy p95 in ns was 83,488,423 queue, 77,090,132 detail, 92,230,943 reply and 89,526,828 neighboring reply. Seven results including five writes arrived after the five-second cutoff. A separate run overlapping compilation had 27 late results and missed the 200 ms target. Keep the original 60 + 40/s burst tied to its revision, not a sustained budget.
 - [Issue 627](https://github.com/martinthommesen/Bloody-OpenMSP/issues/627) holds ticket content fixed while varying company growth. Here the working set, command mix and rates change between Small and the crossover. No HTTP page-selection, clock-count or indexed-open improvement can be inferred.
-- Still untested here: live indexed record migration, realistic long histories and retention, approvals and balance changes, exports, telemetry ingestion, integrations, concurrent durable workers, enforced fairness and connection limits, process loss and independent recovery. No external connection, replica, paid service or operator acceptance was involved.
+- The [mixed-domain isolation exercise](stored-scale.md#mixed-domain-isolation-exercise) extends the five-company fixture functionally with a pending temporary-access approval, monitor and sample, alarm, hub subscription, generated usage statement, provider operations and a competing-writer alarm retry. It checks tenant reads and cross-tenant refusal; it is not a timing run.
+- The [scale preparation guide](stored-scale.md) defines bounded fixtures through Stress, the sizing worksheet and the authorized-run procedure. No Medium, Reference or Stress store, dedicated-capacity run, live migration, long-history retention or operator acceptance has been executed. Still untested here: approval decisions and balance changes, live integration delivery, concurrent durable workers, enforced fairness and connection limits, process loss and independent recovery.
 
 ## Reproduce on Linux
 
@@ -74,6 +75,14 @@ done
 ```
 
 Stop on a nonzero exit, unverified copy, missing output or cached test. Require one executed test per log. The [headroom check](../../tests/stored_load/meter.blood) requires `/usr/bin/df` and `/proc/meminfo`, at least 4 GiB available on the temporary volume and 4 GiB available RAM before installation and each crossover leg. It cannot see a tighter container quota or reserve resources. Check your own limits, other writers and [compiler cache space](../development.md#manage-the-build-cache) separately. Run the three modes sequentially.
+
+Recompute the published matrix and its accounting from the checked-in observations with Python 3:
+
+```sh
+python3 -I evidence/stored-load/test_reconcile.py
+python3 -I evidence/stored-load/reconcile.py \
+  evidence/stored-load/offers.tsv evidence/stored-load/runs.jsonl
+```
 
 ## What goes on disk
 
