@@ -1,0 +1,171 @@
+namespace openmsp
+
+priv fn import_export() -> Doc needs { std.sys.Fs } fails { Fault,std.sys.IoError,std.Malformed } {
+    parse(std.sys.Fs.read_text("tests/incidents/import.json")?)?
+}
+
+priv fn queue_input(data: Doc,report: Doc,version: u64,key: str) -> Doc {
+    let q = data.clone()
+    q.merge(report,"queue_id selection_digest")
+    q.number("expected_version",version)
+    q.set("idempotency_key",key)
+    q
+}
+
+priv fn queue_approval(data: Doc,report: Doc,version: u64) -> Doc {
+    let q = queue_input(data,report,version,"confirm-$version")
+    q.toggle("source_frozen",true)
+    q
+}
+
+priv fn queue_return(report: Doc,version: u64) -> Doc {
+    let q = queue_input(field("tenant_id","acme"),report,version,"return-$version")
+    q.toggle("source_ready",true)
+    q
+}
+
+priv fn exchange_file_ids(data: Doc) -> Doc {
+    let q = data.clone()
+    q.set("csv",q.text("csv").replace(",f1",",temp").replace(",f2",",f1").replace(",temp",",f2"))
+    q
+}
+
+test "a two-file import resumes privately, verifies bytes and read-only history after reopen, then returns the queue" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("import")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("queue.db")?)?
+        let team = test_owner(s,.UpsertTeam,queue_team())?.child("team")
+        let data = import_export()?
+        let before = std.sys.Fs.read(s.path)?
+        let review = test_owner(s,.ReviewIncidentQueueImport,data)?.child("review")
+        assert review.flag("reconciled") && review.num("archived") == 1 && review.num("verified_bytes") == 18
+        assert review.child("reconciliation").child("observed").ordered() == data.child("control_totals").ordered()
+        assert std.sys.Fs.read(s.path)? == before
+        let first = queue_input(data,review,0,"first")
+        first.number("batch_size",1)
+        let interrupted = test_owner(s,.StageIncidentQueueImport,first)?
+        let stage = interrupted.child("queue").child("stage")
+        assert stage.num("staged") == 1 && !stage.flag("ready")
+        let checkpoint = std.sys.Fs.read(s.path)?
+        let select = review.only("queue_id")
+        let paused = test_owner(s,.GetIncidentQueueImport,select)?.child("queue")
+        assert paused.text("writer") == "source" && !paused.has("pending") && !paused.has("bindings")
+        assert test_owner(s,.StageIncidentQueueImport,first)?.ordered() == interrupted.ordered()
+        assert (try test_owner(s,.ConfirmIncidentQueueImport,queue_approval(data,review,1))) is .Err(e) && e.status == 409
+        assert test_owner(s,.ListWorkItems,Doc {})?.items("work_items").is_empty()
+        assert std.sys.Fs.read(s.path)? == checkpoint
+        let next = queue_input(data,review,paused.num("version"),"resume")
+        let ready = test_owner(s,.StageIncidentQueueImport,next)?.child("queue")
+        assert ready.child("stage").flag("ready") && ready.child("stage").num("staged") == 2
+        let sealed = std.sys.Fs.read(s.path)?
+        let swapped = queue_approval(exchange_file_ids(data),review,2)
+        assert (try test_owner(s,.ConfirmIncidentQueueImport,swapped)) is .Err(e) && e.status == 409
+        assert std.sys.Fs.read(s.path)? == sealed
+        let confirm = queue_approval(data,review,2)
+        let executed = test_owner(s,.ConfirmIncidentQueueImport,confirm)?
+        assert executed.child("queue").child("active").num("applied") == 2
+        assert executed.child("queue").child("active").child("transferred").ordered() == data.child("control_totals").ordered()
+        assert visible_import_output(executed)
+        let active = test_owner(s,.GetIncidentQueueImport,select)?.child("queue")
+        assert active.text("writer") == "openmsp" && active.num("version") == 3 && !active.has("stage")
+        let rows = active.items("bindings")
+        assert rows.len() == 2 && rows[0].text("work_item_id") != rows[1].text("work_item_id")
+        for i in 0..2 {
+            let source = rows[i].child("source")
+            let original = data.items("content")[i]
+            assert source.text("source_id") == original.text("source_id") && source.num("revision") == 1
+            assert source.only("history").ordered() == original.only("history").ordered()
+            let item = field("id_or_display_key",rows[i].require("work_item_id")?)
+            let work = test_owner(s,.GetWorkItem,item)?.child("work_item")
+            assert work.text("title") == source.text("source_number") && work.text("assigned_team_id") == team.text("id")
+            assert work.num("priority") == source.num("priority") && !work.has("sla_timers")
+            assert work.text("lifecycle_state") == if i == 0 { "PENDING" } else { "CLOSED" }
+            let parent = rows[i].only("work_item_id")
+            assert test_owner(s,.ListTimelineEntries,parent)?.items("entries").is_empty()
+            let files = test_owner(s,.ListAttachments,parent)?.items("attachments")
+            assert files.len() == 1 && files[0].text("id") == rows[i].strings("attachment_ids")[0]
+            let reference = original.items("files")[0]
+            assert source.items("files")[0].text("id") == reference.text("id") && !files[0].has("uploaded_by")
+            assert files[0].text("sha256_digest") == reference.text("sha256_digest")
+            let grant = projection_file_request(files[0].require("presigned_get_url")?)?
+            assert test_owner(s,.ReadAttachment,grant)?.text("data") == reference.text("data")
+        }
+        let imported = inspect_store(s.path,s.secret,"")?
+        assert test_owner(s,.ConfirmIncidentQueueImport,confirm)?.ordered() == executed.ordered()
+        assert inspect_store(s.path,s.secret,"")? == imported
+        let undo = queue_return(review,3)
+        let result = test_owner(s,.RollbackIncidentQueueImport,undo)?
+        assert result.child("queue").text("writer") == "source"
+        assert test_owner(s,.RollbackIncidentQueueImport,undo)?.ordered() == result.ordered()
+        let returned = order_storage(s)?
+        for kind in ["work_item","attachment","blob","timeline","delivery"] { assert returned.all(kind).is_empty() }
+        assert returned.lookups.files.is_empty() && returned.lookups.work.is_empty()
+        assert inspect_store(s.path,s.secret,"")?.rows < imported.rows
+    }
+}
+
+priv fn visible_import_output(output: Doc) -> bool {
+    let text = output.ordered()
+    !text.contains("bGluZSBvbmUK") && !text.contains("Waiting for circuit test.") && !text.contains("north,desk")
+}
+
+test "unsupported and mismatched content is held without revealing the payload or changing either partition" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = import_export()?
+        let _ = commit_test(mut t,.UpsertTeam,queue_team())?
+        let review = commit_test(mut t,.ReviewIncidentQueueImport,data)?.child("review")
+        let before = std.json.encode(t.data)
+        for attempt in [ImportAttempt.MissingBytes,.BadHistory,.SwappedBytes,.Unsupported] {
+            let bad = altered_content(data,attempt)
+            let held = commit_test(mut t,.ReviewIncidentQueueImport,bad)?.child("review")
+            assert !held.flag("reconciled") && !held.has("selection_digest") && visible_import_output(held)
+            assert held.items("held").len() == if attempt == .SwappedBytes { 2 } else { 1 }
+            assert held.items("held")[0].text("reason") == "content" && !held.items("held")[0].text("action").is_empty()
+            assert refused_command(mut t,.StageIncidentQueueImport,queue_input(bad,review,0,"bad"),409)
+        }
+        let mixed = queue_sample(data,.OtherQueue)
+        let missing = commit_test(mut t,.ReviewIncidentQueueImport,mixed)?.child("review")
+        assert missing.num("excluded") == 1 && missing.num("unmatched_content") == 1 && missing.num("archived") == 1
+        assert missing.child("reconciliation").strings("missing_source_ids") == ["r1"] && !missing.flag("reconciled")
+        let stage = queue_input(data,review,0,"stage")
+        stage.remove("idempotency_key")
+        assert refused_command(mut t,.StageIncidentQueueImport,stage,400)
+        stage.set("idempotency_key","stage")
+        let wrong = stage.clone()
+        wrong.set("tenant_id","elsewhere")
+        assert refused_command(mut t,.StageIncidentQueueImport,wrong,403)
+        t.who.role = .Operator
+        assert refused_command(mut t,.StageIncidentQueueImport,stage,403)
+        assert refused_command(mut t,.ReviewIncidentQueueImport,data,403)
+        assert std.json.encode(t.data) == before
+    }
+}
+
+test "recreating a mapped team requires a new review and explicit restart" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = import_export()?
+        let team = commit_test(mut t,.UpsertTeam,queue_team())?.child("team")
+        let review = commit_test(mut t,.ReviewIncidentQueueImport,data)?.child("review")
+        let step = queue_input(data,review,0,"first")
+        let _ = commit_test(mut t,.StageIncidentQueueImport,step)?
+        let remove = field("team_id",team.text("id"))
+        remove.number("expected_version",1)
+        let _ = commit_test(mut t,.DeleteTeam,remove)?
+        let replacement = commit_test(mut t,.UpsertTeam,queue_team())?.child("team")
+        assert replacement.text("id") != team.text("id")
+        assert refused_command(mut t,.ConfirmIncidentQueueImport,queue_approval(data,review,1),409)
+        let fresh = commit_test(mut t,.ReviewIncidentQueueImport,data)?.child("review")
+        let restart = queue_input(data,fresh,1,"redo")
+        assert refused_command(mut t,.StageIncidentQueueImport,restart,409)
+        restart.toggle("restart",true)
+        let _ = commit_test(mut t,.StageIncidentQueueImport,restart)?
+        let _ = commit_test(mut t,.ConfirmIncidentQueueImport,queue_approval(data,fresh,2))?
+        for work in t.all("work_item") { assert work.text("assigned_team_id") == replacement.text("id") }
+        t.who.role = .Requester
+        assert refused_command(mut t,.GetIncidentQueueImport,queue_query(fresh),403)
+        assert commit_test(mut t,.ListWorkItems,Doc {})?.items("work_items").is_empty()
+    }
+}

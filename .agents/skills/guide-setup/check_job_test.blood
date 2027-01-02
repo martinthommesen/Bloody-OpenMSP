@@ -1,0 +1,163 @@
+namespace job_inputs
+
+priv const FIXTURE: str = r#"{"os":"linux","architecture":"amd64","config":{"User":"10001:10001","Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],"Entrypoint":["/opt/openmsp/openmsp"],"Cmd":["verify-runtime"],"WorkingDir":"/opt/openmsp"}}"#
+
+priv fn hash(text: str) -> str {
+    "sha256:${std.enc.hex_32(std.crypto.sha256(text))}"
+}
+
+priv fn index_for(pin: str,size: u64) -> str {
+    let child = "{\"mediaType\":\"$MANIFEST\",\"digest\":\"$pin\",\"size\":$size,\"platform\":{\"os\":\"linux\",\"architecture\":\"amd64\"}}"
+    "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[$child]}"
+}
+
+priv fn put(dir: str,body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pin = hash(body)
+    std.sys.write_text("$dir/${pin[7..]}",body)?
+    pin
+}
+
+test "the Job input check reads every referenced blob and refuses a different or damaged image without repair" {
+    if std.os.target() != .Linux { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("job-image")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let config = put(dir,FIXTURE)?
+        let first = put(dir,"one")?
+        let last = put(dir,"two")?
+        let layer = "{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"size\":3,\"digest\":\"$first\"}"
+        let settings = "{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"size\":${FIXTURE.len()},\"digest\":\"$config\"}"
+        let image = "{\"schemaVersion\":2,\"mediaType\":\"$MANIFEST\",\"config\":$settings,\"layers\":[$layer,${layer.replace(first,last)}]}"
+        let pin = put(dir,image)?
+        let id = put(dir,index_for(pin,image.len()))?
+        assert image_matches(dir,id,pin)
+        for wrong in [id.clone(),config.clone(),first.clone(),hash("unrelated"),"latest","sha256:../outside"] {
+            assert !image_matches(dir,id,wrong)
+        }
+        assert !image_matches(dir,pin,pin)
+        assert !image_matches(dir,put(dir,index_for(pin,image.len()+1))?,pin)
+        for bad in [image.replace("gzip","zstd"),image.replace("\"size\":3","\"size\":4"),image.replace(first,"../file")] {
+            let other = put(dir,bad)?
+            assert !image_matches(dir,put(dir,index_for(other,bad.len()))?,other)
+        }
+        for damaged in [config,first,last,pin.clone(),id.clone()] {
+            let file = "$dir/${damaged[7..]}"
+            let original = std.sys.Fs.read_text(file)?
+            let changed = "x${original[1..]}"
+            std.sys.write_text(file,changed)?
+            assert !image_matches(dir,id,pin) && std.sys.Fs.read_text(file)? == changed
+            std.sys.Fs.remove(file)?
+            assert !image_matches(dir,id,pin) && !std.sys.Fs.exists(file)?
+            std.sys.write_text(file,original)?
+            assert image_matches(dir,id,pin)
+        }
+    }
+}
+
+test "an offline Job transfer needs exactly the reviewed resources and the selected platform reference" {
+    if std.os.target() != .Linux { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("job-transfer")?
+        defer tmp.close_quiet()
+        let dir = tmp.join("bundle")?
+        std.sys.Fs.create_dir_mode(dir,448)?
+        let root = "../../deploy/kubernetes"
+        let pin = hash("linux-amd64")
+        let template = std.json.Value.parse(std.sys.Fs.read_text("$root/job.json.in")?)?.encode()
+        let job = "${template.replace("MANIFEST_DIGEST",pin)}\n"
+        std.sys.write_text("$dir/job.json",job)?
+        let resources = ["namespace.json","network-policy.json","resource-quota.json","service-account.json"]
+        for name in resources { std.sys.write_text("$dir/$name",std.sys.Fs.read_text("$root/$name")?)? }
+        assert bundle_matches(root,dir,pin) && !bundle_matches(root,dir,hash("another"))
+        for name in resources {
+            let path = "$dir/$name"
+            let original = std.sys.Fs.read_text(path)?
+            std.sys.Fs.remove(path)?
+            assert !bundle_matches(root,dir,pin)
+            std.sys.write_text(path,"{}")?
+            assert !bundle_matches(root,dir,pin) && std.sys.Fs.read_text(path)? == "{}"
+            std.sys.write_text(path,original)?
+        }
+        for bad in [job.replace("Never","Always"),job.replace("verify-runtime","serve"),job.replace("false","true"),"$job$job"] {
+            std.sys.write_text("$dir/job.json",bad)?
+            assert !bundle_matches(root,dir,pin) && std.sys.Fs.read_text("$dir/job.json")? == bad
+        }
+        std.sys.write_text("$dir/job.json",job)?
+        std.sys.write_text("$dir/extra.json","{}")?
+        assert !bundle_matches(root,dir,pin)
+        std.sys.Fs.remove("$dir/extra.json")?
+        std.sys.Fs.remove("$dir/job.json")?
+        let outside = tmp.join("other.json")?
+        std.sys.write_text(outside,job)?
+        std.sys.Fs.symlink(outside,"$dir/job.json")?
+        assert !bundle_matches(root,dir,pin)
+        std.sys.Fs.remove("$dir/job.json")?
+        std.sys.write_text("$dir/job.json",job)?
+        assert bundle_matches(root,dir,pin)
+    }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Selection { Match, Missing, Duplicate, Different, WrongType, WrongVersion, Oversize }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Runtime { Match, Root, Arm, Windows, Entry, Command, Environment, Directory, Volume, Duplicate }
+
+@derive(Copy,Eq,Hash)
+priv struct Choice { priv index: Selection, priv image: Runtime }
+
+@derive(Copy)
+priv struct JobInputModel {}
+
+priv fn matches(s: Choice) -> bool {
+    let pin = hash("candidate")
+    let index = std.json.decode<Index>(index_for(pin,123)) ?? return false
+    match s.index {
+        .Match => {}
+        .Missing => index.manifests.clear()
+        .Duplicate => index.manifests.push(index.manifests[0].clone())
+        .Different => index.manifests[0].digest = hash("config")
+        .WrongType => index.manifests[0].kind = "application/vnd.oci.image.index.v1+json"
+        .WrongVersion => index.version = 1
+        .Oversize => index.manifests[0].size = MAX_METADATA+1
+    }
+    let config = match s.image {
+        .Match => FIXTURE.clone()
+        .Root => FIXTURE.replace("10001:10001","0:0")
+        .Arm => FIXTURE.replace("amd64","arm64")
+        .Windows => FIXTURE.replace("linux","windows")
+        .Entry => FIXTURE.replace("/opt/openmsp/openmsp","/bin/sh")
+        .Command => FIXTURE.replace("verify-runtime","serve")
+        .Environment => FIXTURE.replace("PATH=","OTHER=")
+        .Directory => FIXTURE.replace("/opt/openmsp\"","/tmp\"")
+        .Volume => FIXTURE.replace("\"User\":","\"Volumes\":{},\"User\":")
+        .Duplicate => FIXTURE.replace("\"User\":","\"User\":\"0:0\",\"User\":")
+    }
+    selected(index,pin) == .Some(123) && runtime(std.json.decode<Config>(config) ?? return false)
+}
+
+impl verify.Named<Choice> for JobInputModel {
+    fn action_name(_m: Self,a: Choice) -> str { "${std.text.show(a.index)}:${std.text.show(a.image)}" }
+}
+
+impl verify.Model<Choice,Choice> for JobInputModel {
+    fn init(_m: Self,mut out: Vec<Choice>) { out.push(Choice { index:.Match,image:.Match }) }
+    fn actions(_m: Self,s: Choice,mut out: Vec<Choice>) {
+        for index in Selection.values() { out.push(Choice { index,image:s.image }) }
+        for image in Runtime.values() { out.push(Choice { index:s.index,image }) }
+    }
+    fn step(_m: Self,_s: Choice,a: Choice) -> Option<Choice> { .Some(a) }
+    fn check(_m: Self,s: Choice,mut errors: Vec<verify.FailureId>) {
+        if matches(s) != (s.index == .Match && s.image == .Match) {
+            errors.push(verify.FailureId.invariant("JobInputs",.Custom("selection")))
+        }
+    }
+}
+
+test "model: only the selected platform and disconnected runtime can pass the Job preflight" {
+    let spec = verify.spec<JobInputModel,Choice,Choice>(JobInputModel {})
+    let run = spec.try_explore(.{ name:"JobInputs",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 70 && run.space.generated_edges() == 1190
+}

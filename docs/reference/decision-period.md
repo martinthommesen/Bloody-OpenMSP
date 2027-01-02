@@ -10,7 +10,9 @@ For an approval, review, finding or repair check, `input` includes `decision`, a
 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
-A provider selects a scope and proposes one half-open grid in one effective term, starting no earlier than the current second. The delivery, clause and subscription revisions are fixed. The schedule covers at most 366 days and 527,040 slots. Each slot is 1–86,400 seconds and divides the period exactly. Use `MINUTE` with a 60-second step for exact downtime, or `SAMPLE` for a sample ratio. One active schedule per overlapping service, item, duty and term is allowed. Split the period at a term change.
+A provider selects a scope and proposes one half-open grid in one effective term, starting no earlier than the current second. The delivery, clause and subscription revisions are fixed. The schedule covers at most 366 days and 527,040 slots. Each slot is 1–86,400 seconds and divides the period exactly. Use `MINUTE` with a 60-second step for exact downtime, or `SAMPLE` for a sample ratio. Split the period at a term change.
+
+Schedules for the same delivery, item, duty and agreement cannot overlap within one purchased subscription term. Two purchases may cover the same dates. Check `activation_id` and `activation_version` on the list, detail and history before approving: they identify the signed assignment at proposal time, not the latest assignment. This does not expose the provider's purchase terms or permit duplicate supplier claims.
 
 This synthetic `input` covers 30 days. Choose future dates and replace the witness and reviewer with current authorized people. A 99.9% target is 999,000 parts per million. A 5% credit rule is 500 basis points. A credit-bearing period must fit one UTC billing month and one monthly line. The server checks the basis in currency minor units against the prorated value of that term before accepting a schedule. Set both credit fields to zero when there is no such rule.
 
@@ -45,6 +47,8 @@ Only an owner can include a private `standing` object for a separate supplier cl
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
 A different customer signatory gives `APPROVE` or `DECLINE`. A credit rule additionally requires `APPROVE` and `BILLING` site rights. Approve no later than the first instant of the period. A changed or expired draft can still be declined and replaced. A declined schedule remains in history. An approved schedule starts at `MEASURING`, including when there are no incidents. A later change of approval authority requires review.
+
+An exact retry rechecks the rights for that schedule, even after a decline. Recovering the original receipt does not renew the earlier approval. A new request with the old revision conflicts.
 
 ## RecordPeriodEvidence
 

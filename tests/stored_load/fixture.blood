@@ -1,0 +1,157 @@
+namespace openmsp
+
+@derive(Copy,Eq,Show,std.Enum)
+priv enum LoadTier { Pilot, Small, Medium, Reference, Stress }
+
+@derive(Copy)
+priv struct LoadShape {
+    priv companies: u64
+    priv sites: u64
+    priv links: u64
+}
+
+priv fn load_shape(tier: LoadTier) -> LoadShape {
+    match tier {
+        .Pilot => LoadShape { companies:5,sites:1,links:200 }
+        .Small => LoadShape { companies:1,sites:30,links:200 }
+        .Medium => LoadShape { companies:30,sites:100,links:300 }
+        .Reference => LoadShape { companies:300,sites:300,links:300 }
+        .Stress => LoadShape { companies:1000,sites:500,links:600 }
+    }
+}
+
+priv fn load_tenant(company: u64) -> str { "firm-$company" }
+
+priv fn load_uri(company: u64,site: u64,node: u64) -> str { "sid:42:$company:$site:$node" }
+
+priv fn load_node(company: u64,site: u64,node: u64) -> Doc {
+    let layer = if node < 64 { "RESOURCE" } else if node < 76 { "RESOURCE_FACING_SERVICE" }
+        else { "CUSTOMER_FACING_SERVICE" }
+    evidence_node(load_uri(company,site,node),layer,86400)
+}
+
+priv fn load_assertions(tier: LoadTier,company: u64,site: u64) -> Vec<Doc> fails { Fault } {
+    let shape = load_shape(tier)
+    if company >= shape.companies || site >= shape.sites { fail invalid("inventory coordinate") }
+    let rows: Vec<Doc> = []
+    for node in 0..80 { rows.push(load_node(company,site,node)) }
+    let degrees: Vec<u64> = match shape.links {
+        200 => [1,2,6,10]
+        300 => [1,4,8,17]
+        _ => [2,8,16,34]
+    }
+    for node in 0..80 {
+        let (group,first,width) = if node < 40 { (0u64,40u64,24u64) }
+            else if node < 64 { (1u64,0u64,40u64) }
+            else if node < 76 { (2u64,40u64,24u64) }
+            else { (3u64,40u64,36u64) }
+        for edge in 0..degrees[group] {
+            let remote = rows.len()%10 == 9 && tier != .Pilot
+            let destination = if remote { site/5*5+(site+1)%5 } else { site }
+            let target = first+(42+node+edge)%width
+            let row = evidence_edge(rows[node],"DEPENDS_ON",load_node(company,destination,target),86400)
+            rows.push(row)
+        }
+    }
+    if rows.len() != shape.links+80 { fail conflict("inventory degree mismatch") }
+    rows
+}
+
+priv fn load_order(company: u64,site: u64,id: str) -> Doc fails { Fault } {
+    let order = goods_order(id,"order-$site")?
+    let lines = order.read<Vec<Doc>>("lines")?
+    lines[0].number("quantity",20)
+    order.put("lines",lines)
+    order.number("expected_quantity",20)
+    order.number("amount_minor",240000)
+    let units: Vec<Doc> = []
+    for n in 0..20 { units.push(field("serial","stock-$company-$site-$n")) }
+    replace_goods_units(mut order,units)?
+    order.set("idempotency_key","buy-$site")
+    order
+}
+
+priv fn load_provider() -> Principal { Principal { tenant:"*",actor:"coordinator",role:.Owner } }
+
+priv fn load_fixture(path: str,tier: LoadTier) -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    if !(tier is .Pilot | .Small) { fail invalid("unqualified storage tier") }
+    let s = Server { path:path.clone(),secret:STORE_TEST_KEY,keys:Map.new() }
+    initialize_disposable_store(path,s.secret)?
+    let shape = load_shape(tier)
+    for company in 0..shape.companies {
+        let tenant = load_tenant(company)
+        let customer = field("slug",tenant)
+        customer.set("display_name","Cold storage $company")
+        let _ = run_command(path,s.secret,load_provider(),.CreateTenant,customer)?
+        let person = incident_person(tenant)
+        let ticket = field("kind","TROUBLE_TICKET")
+        ticket.set("title","Sensor outage $tenant")
+        ticket.set("requester_pseudonym_id","client-$tenant")
+        let _ = run_command(path,s.secret,person,.CreateWorkItem,ticket)?
+        for site in 0..shape.sites {
+            let registration = site_input("","store-$site")
+            registration.set("tenant_id",tenant)
+            registration.set("idempotency_key","register-$site")
+            let location = run_command(path,s.secret,load_provider(),.RegisterSite,registration)?.child("site")
+            let order = load_order(company,site,location.require("id")?)?
+            let preview = run_command(path,s.secret,person,.PreviewAssetPurchase,order)?
+            order.set("review_token",preview.require("review_token")?)
+            let purchase = run_command(path,s.secret,person,.ImportAssetPurchase,order)?
+            if purchase.items("assets").len() != 20 { fail conflict("incomplete delivery") }
+            let graph = field("assertions",load_assertions(tier,company,site)?)
+            graph.set("idempotency_key","ingest-$site")
+            let saved = run_command(path,s.secret,person,.IngestAssertions,graph)?
+            if saved.num("accepted_count") != 80+shape.links { fail conflict("incomplete topology") }
+        }
+    }
+    move s
+}
+
+priv fn verify_load_inventory(data: Partition,tier: LoadTier,company: u64) fails { Fault } {
+    let shape = load_shape(tier)
+    let expected = Set.new<str>()
+    for site in 0..shape.sites {
+        for n in 0..20 { let _ = expected.insert("stock-$company-$site-$n") }
+        for row in move load_assertions(tier,company,site)? {
+            let key = "${row.text("subject_uri")}/${row.text("object_uri")}"
+            if !expected.insert(key) { fail conflict("duplicate inventory record") }
+        }
+    }
+    for asset in move data.all("asset") {
+        if asset.text("tenant_id") != load_tenant(company) || !expected.remove(asset.text("serial")) {
+            fail conflict("unexpected stock")
+        }
+    }
+    for row in move data.all("assertion") {
+        let key = "${row.text("subject_uri")}/${row.text("object_uri")}"
+        if row.text("tenant_id") != load_tenant(company) || !expected.remove(key) { fail conflict("unexpected topology") }
+    }
+    if !expected.is_empty() { fail conflict("missing inventory") }
+}
+
+test "stored load tiers generate bounded site inputs, not storage claims" {
+    for (tier,assets,nodes,links) in [(LoadTier.Small,600u64,2400u64,6000u64),(.Medium,60000,240000,900000),
+        (.Reference,1800000,7200000,27000000),(.Stress,10000000,40000000,300000000)] {
+        let shape = load_shape(tier)
+        let sites = shape.companies*shape.sites
+        assert sites*20 == assets && sites*80 == nodes && sites*shape.links == links
+        let company = shape.companies-1
+        let site = shape.sites-1
+        let request = load_order(company,site,"sample")?
+        assert request.items("lines")[0].items("units").len() == 20
+        let unique = Set.new<str>()
+        let remote = 0u64
+        for row in move load_assertions(tier,company,site)? {
+            if !row.has("object_uri") { continue }
+            let destination = row.text("object_uri")
+            let source = row.text("subject_uri")
+            assert source.starts_with("sid:42:$company:$site:") && source != destination
+            assert unique.insert("$source/$destination")
+            if destination.starts_with("sid:42:$company:${site-4}:") { remote += 1 }
+            else { assert destination.starts_with("sid:42:$company:$site:") }
+        }
+        assert unique.len() == shape.links && 10*remote == shape.links
+        assert (try load_assertions(tier,company,shape.sites)).is_err()
+        assert (try load_assertions(tier,shape.companies,site)).is_err()
+    }
+}

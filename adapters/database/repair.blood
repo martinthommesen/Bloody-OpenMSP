@@ -1,0 +1,79 @@
+namespace openmsp
+
+priv fn read_repair_record<T: std.Json>(mut db: bsqlite.Database,id: str) -> T needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
+    let rows = db.query_params("SELECT state FROM repair_exercise WHERE id=?",[bsqlite.OwnedVal.text(id)])?
+    let .Some(.Text(bytes)) = rows.cell(0,0) else { fail conflict("Missing repair exercise record.") }
+    let raw = std.text.from_utf8_slice(bytes) ?? fail conflict("Unreadable repair exercise.")
+    std.json.decode<T>(raw) ?? fail conflict("Invalid repair exercise record.")
+}
+
+priv fn save_repair_record<T: std.Json>(mut db: bsqlite.Database,id: str,data: T) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let values = [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(std.json.encode(data))]
+    let _ = db.exec_params("INSERT OR REPLACE INTO repair_exercise VALUES(?,?)",values)?
+}
+
+priv fn unused_repair_file(path: str) needs { std.sys.Fs } fails { Fault } {
+    require_unused_store(path) ?? fail conflict("Use a new file without sidecars or inspect the existing exercise with openmsp rehearse-repair FILE.")
+}
+
+priv fn require_repair_commit(outcome: CommitFinish) fails { bsqlite.Error,Fault } {
+    match outcome {
+        .Committed => {}
+        .RolledBack(error) => fail error
+        .Uncertain => fail Fault {
+            status:503,code:"commit_unknown",
+            message:"Exercise commit outcome unknown. Stop writers and inspect with openmsp rehearse-repair FILE. Do not resend."
+        }
+    }
+}
+
+priv fn repair_held() -> Fault {
+    Fault {
+        status:503,code:"repair_held",
+        message:"The repair attempt was reserved but its result was not recorded. Inspect with openmsp rehearse-repair FILE. Do not resend."
+    }
+}
+
+priv fn publish_repair(mut db: bsqlite.Database,mut worker: RepairWorker,mut supplier: RolloutController,command: RepairStep)
+    -> CommitFinish needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
+    begin_partition_access(mut db,true)?
+    let held = read_repair_record<RepairWorker>(mut db,"worker")?
+    if std.json.encode(held) != std.json.encode(worker) { fail repair_held() }
+    supplier = read_repair_record<RolloutController>(mut db,"supplier")?
+    send_reserved_repair(mut worker,mut supplier,command)?
+    save_repair_record(mut db,"supplier",supplier)?
+    save_repair_record(mut db,"worker",worker)?
+    finish_commit(mut db)
+}
+
+priv fn run_repair(path: str,initialize: bool,step: Option<RepairStep>) -> Doc
+    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
+    if initialize { unused_repair_file(path)? }
+    else if !store_exists(path)? { fail missing("repair exercise") }
+    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+    let write = initialize || step.is_some()
+    let db = open_partition_access(path,key,write)?
+    defer bsqlite.Database.close(move db)
+    if initialize {
+        unused_repair_file(path)?
+        let worker = simulate_repair()?
+        let supplier = RolloutController {}
+        let _ = db.exec("CREATE TABLE repair_exercise (id TEXT PRIMARY KEY, state TEXT NOT NULL)")?
+        save_repair_record(mut db,"worker",worker)?
+        save_repair_record(mut db,"supplier",supplier)?
+        require_repair_commit(finish_commit(mut db))?
+        return repair_report(worker,supplier)
+    }
+    let worker = read_repair_record<RepairWorker>(mut db,"worker")?
+    let supplier = read_repair_record<RolloutController>(mut db,"supplier")?
+    let command = step ?? return repair_report(worker,supplier)
+    advance_repair(mut worker,supplier,command)?
+    save_repair_record(mut db,"worker",worker)?
+    require_repair_commit(finish_commit(mut db))?
+    if command.action == .Apply {
+        let finish = publish_repair(mut db,mut worker,mut supplier,command) ?? fail repair_held()
+        if finish is .RolledBack(_) { fail repair_held() }
+        require_repair_commit(finish)?
+    }
+    repair_report(worker,supplier)
+}
