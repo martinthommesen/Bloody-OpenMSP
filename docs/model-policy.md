@@ -1,8 +1,8 @@
 # Limit a company's offline knowledge questions
 
 Every company starts disabled. A company administrator or owner can review a
-specific local fixture, the article types it may use and a lifetime ceiling in
-questions. This is **deterministic simulation**, not inference. The only
+specific local fixture, the evidence types it may use and a lifetime ceiling in
+units. This is **deterministic simulation**, not inference. The only
 admitted models are compiled-in versions of `local-quote`: `1` quotes one
 matching passage and `2` quotes up to three. Neither loads weights, invokes a
 process, contacts a provider or falls back to another model. No real local
@@ -10,15 +10,32 @@ model or remote peer is qualified. Any future remote integration would need
 separate approval and verified post-quantum transport, including peer identity
 and refusal of downgrade. There is no such route or configuration switch here.
 
+## Check every reader before opting in
+
+**Use one matching build for every reader, writer, worker and recovery tool
+before choosing a new evidence type.** Keep that build with its backups.
+The database label is still v25; the allowed evidence names are a closed list
+in the executable. An older build may open the store but fail even on ordinary
+knowledge questions. Previewing is safe; saving the selection changes the
+company's persisted settings.
+
+On disposable copies, the earlier `b1a30c3f` binary could read an article-only
+policy and answer a question. With `["runbook","incident_recovery"]` enabled,
+both `GetLocalModelPolicy` and `AskLocalKnowledgeQuestion` returned 400
+`invalid settings` without changing the copy. Disabling stops questions but
+**retains** the selected types. It is not a downgrade or a migration.
+
+If a reader fails, stop mismatched processes and use the matching build to
+inspect the policy. With that build, an administrator can preview and approve a
+new article-only selection if appropriate. The earlier binary could then read
+the policy and answer on a **copy**. This does not establish that earlier
+software can safely resume the entire store: old receipts, history and other
+records remain. Follow the [store recovery checks](store-recovery.md) on an
+isolated copy with the matching key and executable. Never reset the original.
+
 ## Review, activate and stop
 
-Use one matching build for all readers, writers, workers and recovery
-tools before saving a new evidence type. Keep that build with its backups.
-An older reader can open the store yet reject the saved settings, even
-for ordinary knowledge questions. Disabling assistance retains the selected
-types. If a reader fails, stop the mismatched processes and follow the
-[store recovery checks](store-recovery.md) on an isolated copy with the
-matching build and key. Preserve the original.
+Before saving `service_recurrence`, [check every reader and recovery build](#check-every-reader-before-opting-in).
 
 Use the [command interface](commands.md) with synthetic data on a fresh
 [private store](../README.md#try-a-private-local-database). The local CLI runs
@@ -33,8 +50,11 @@ history or command-line arguments.
    For recurrence forecasts alone, select only `service_recurrence` on
    `local-quote` version `2`. For knowledge questions, select
    `runbook`, `faq`, `known_error`, `postmortem` or explicitly
-   `provider_shared_runbook`. The ceiling is a positive whole number of
-   questions shared by all eligible readers at the company. One reader can
+   `provider_shared_runbook`. Separately, `incident_recovery` allows a
+   [cited incident draft](incident-drafts.md) on version `2` only. It selects
+   no articles, and article kinds alone never permit incident drafts.
+   The ceiling is a positive whole number of units shared by all eligible
+   users at the company. One user can
    spend the entire allowance. The preview shows what would be available **after** the change.
    It neither turns the policy on nor reserves capacity.
 
