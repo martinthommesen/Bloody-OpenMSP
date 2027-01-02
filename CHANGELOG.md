@@ -171,6 +171,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Fixed
 
+- **PostgreSQL test selection.** Contributors running the [incident failover drill](docs/verification/incident-failover.md) directly get an error before connecting if another fixture is selected or a worker requests a restart. ([#551](https://github.com/martinthommesen/Bloody-OpenMSP/issues/551))
 - **Service impact checks.** The stored evidence test now initializes the required file index, restoring the full build and test run after the attachment and service impact changes landed together.
 - **Monitored cases.** Customers and staff now see a confirmed outage on a case opened for impairment. Staff can review priority while the original notice and opening reason stay on record. ([#621](https://github.com/martinthommesen/Bloody-OpenMSP/issues/621))
 - **Work queues.** `ListWorkItems` rejects malformed text and SLA filters with `400 invalid_argument`, even on an empty queue. Previously a wrong type could silently remove a filter.
