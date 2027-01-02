@@ -22,7 +22,7 @@ Check the [synthetic export and content](../incident-queue.md#transfer-a-synthet
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Resubmit the complete reviewed input, its `queue_id`, `selection_digest` and `expected_version` (0 for a new queue). Each call stores the next `batch_size` incidents privately (1–16, default 16). Check `queue.stage.staged`, `ready` and `queue.version` before resuming. `restart: true` explicitly replaces pending content after a fresh review, never active work.
+Resubmit the complete reviewed input, its `queue_id`, `selection_digest` and `expected_version` (0 for a new queue). Each call stores the next `batch_size` incidents privately (1 to 16, default 16). Check `queue.stage.staged`, `ready` and `queue.version` before resuming. `restart: true` explicitly replaces pending content after a fresh review, never active work.
 
 ## ConfirmIncidentQueueImport
 

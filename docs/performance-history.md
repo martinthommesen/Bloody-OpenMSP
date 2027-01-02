@@ -4,7 +4,7 @@ Use summaries to follow a measurement after its individual readings expire. A ra
 
 ## Choose a retention policy
 
-In **Monitoring → Add monitor** or **Settings**, set **Summary interval (s)** and **Retained segments per measurement**. Leave both fields blank to keep only raw history. Saving a change starts a new monitor revision. Open **History → Open revision** to inspect the previous policy.
+In **Monitoring**, choose **Add monitor** or **Settings**, then set **Summary interval (s)** and **Retained segments per measurement**. Leave both fields blank to keep only raw history. Saving a change starts a new monitor revision. Open **History**, then **Open revision** to inspect the previous policy.
 
 API clients put `summary` alongside `interval_secs` and `measures` in the [monitor profile](monitoring.md#enrol-a-source).
 
@@ -20,7 +20,7 @@ API clients put `summary` alongside `interval_secs` and `measures` in the [monit
 | Setting | Bounds |
 | --- | --- |
 | Interval | At least the collection interval and at most 2,678,400 seconds (31 days) |
-| Segments per measurement | 1–366 |
+| Segments per measurement | 1 to 366 |
 | Segments per revision | Number of measurements × segments per measurement ≤ 4,096 |
 
 A segment contains the observations from one collection period within one UTC interval. Intervals begin at multiples of `bucket_secs` since the Unix epoch. A measurement at exactly the boundary starts a new interval. Suspending and resuming a site starts a new collection period. Its next reading starts a separate segment even if it falls inside the previous UTC interval.
@@ -29,7 +29,7 @@ No record is allocated solely because time passed. An empty interval therefore c
 
 ## Interpret the evidence
 
-Open **History → Summary history** and choose a measurement. The chart plots one range bar and mean per segment in time order. Segments take equal horizontal space. A cross marks an interval with observations but no numeric reading. Dashed markers call attention to long gaps, missing values or resets. Check the dates and the newest-first table before drawing conclusions about elapsed time.
+Open **History**, then **Summary history** and choose a measurement. The chart plots one range bar and mean per segment in time order. Segments take equal horizontal space. A cross marks an interval with observations but no numeric reading. Dashed markers call attention to long gaps, missing values or resets. Check the dates and the newest-first table before drawing conclusions about elapsed time.
 
 - Gauge means weight each numeric observation equally. Counter means divide the total valid change by the total elapsed seconds of the corresponding rates. A change of 21 over four seconds followed by 11 over seven seconds gives `32/11` units per second. Averaging the two displayed rates would overweight the shorter interval.
 - A counter rate belongs to the interval containing its final **observation time**. Keep its full elapsed time even if the baseline fell in an earlier interval. Baselines, absent readings and discontinuities contribute no rate. A resumed site needs a fresh baseline.
@@ -37,7 +37,7 @@ Open **History → Summary history** and choose a measurement. The chart plots o
 - Receipt lag is the delay from observation to server receipt. A stale boundary occurs when receipt of the current sample is at least the freshness limit after the previous observation. Two samples acquired five seconds apart can cross a 20-second freshness boundary when the second reaches the server 15 seconds late.
 - Raised and cleared counts reflect actual alarm transitions. Active sample counts describe the alarm at observation time. They do not measure outage duration, service availability or contractual performance.
 
-No value is inferred for a silent interval. `empty_buckets_before` counts whole UTC intervals skipped before a later observation. `epoch_changed` records a change from the prior observed collection period, including across a long gap. If a site resumed repeatedly without reporting, only its last resume time is available. Check the site’s history for intervening changes. On a current revision the workspace warns when collection is paused, stale or waiting for the first observation after a resume.
+No value is inferred for a silent interval. `empty_buckets_before` counts whole UTC intervals skipped before a later observation. `epoch_changed` records a change from the prior observed collection period, including across a long gap. If a site resumed repeatedly without reporting, only its last resume time is available. Check the site's history for intervening changes. On a current revision the workspace warns when collection is paused, stale or waiting for the first observation after a resume.
 
 ## Read the API
 
@@ -59,7 +59,7 @@ Pages are newest first. `since` is an inclusive Unix second. The response includ
 
 ## Storage and checks
 
-Only the exact mean fraction is persisted; chart coordinates are scaled for display while the table preserves the fractions. The journal, other revisions, database serialization and transport have separate storage and runtime costs, so a profile’s retention limit does not bound the entire store.
+Only the exact mean fraction is persisted; chart coordinates are scaled for display while the table preserves the fractions. The journal, other revisions, database serialization and transport have separate storage and runtime costs, so a profile's retention limit does not bound the entire store.
 
 Push, frame and poll receipts all apply summary changes in the transaction that saves the raw reading. A retry that contributes no new measurement leaves both histories unchanged, and a rejected write discards provisional updates. Never repair a head or slot mismatch by inserting a fabricated reading.
 

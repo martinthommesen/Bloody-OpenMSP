@@ -28,7 +28,7 @@ The £100 customer credit and £35 supplier claim are separate **proposals**, ne
 
 Use the [0.0.23 baseline](https://github.com/martinthommesen/Bloody-OpenMSP/commit/2e3fcebda3ae50e2e0060d3da9ee78bd8f508107) and [0.0.30 migration](https://github.com/martinthommesen/Bloody-OpenMSP/commit/a648a8c8349d38eac017bdae8abbc7a2e6da5251). Both include the [same fixtures](https://github.com/martinthommesen/Bloody-OpenMSP/commit/fdaa708158be829c04ff5f7e3f952dd131726b81), the [impact fixture fix](https://github.com/martinthommesen/Bloody-OpenMSP/pull/693) and [test-only verification dependencies](dependencies.md). Before that fixture fix, both compilers rejected `Partition {}` because its required `lookups` field was missing.
 
-The counts and method comparison below apply to **that pair**, not later `main`. Both predate [indexed execution traces](../store-formats.md#check-an-existing-installation). The same v25 label does not make a later store readable by either build. Repeat the checks with a separate, fresh store for the revision actually under review.
+The counts and method comparison below apply to **that pair**, not later `main`. Both predate [indexed execution traces](../store-formats.md#check-an-existing-installation). The same v25 label does not make a later store readable by either build. Repeat the checks with a separate, fresh store for the revision under review.
 
 Use [safe external review](../../CONTRIBUTING.md#review-external-changes-safely) for contributed work. For trusted code, use separate fresh worktrees and follow **each revision's** [host setup](../development.md) in a new shell. The three contributor targets are Linux x86-64, Apple Silicon macOS and x64 Windows (experimental upstream); a pass on one does not qualify another.
 
@@ -90,14 +90,14 @@ compare_examples "$record"
 git diff --exit-code HEAD -- package.lock .agents/skills/package.lock
 ```
 
-Set `base` and `candidate` to the two result directories. `diff -u "$base/outcomes" "$candidate/outcomes"` and `diff -u "$base/methods.json" "$candidate/methods.json"` must be empty. Each outcome line is a label, a space and a JSON object with stable business fields. Compare both with the keys above, not just each other. The sorted Linux records had SHA-256 `4076ff3bd9919e546a66b44339c554b511fa5f761f41141a097bda08bfe7a96d`. Do not compare ciphertext, database pages or generated IDs. The [incident](../../tests/state/incident_storage.blood), [shared path](../../tests/state/topology/shared.blood) and [period evidence](../../tests/state/decisions/period/evidence.blood) models separately require exhaustive `Proved` over 4/20, 512/8,704 and 1,210/33,880 states/edges.
+Set `base` and `candidate` to the two result directories. `diff -u "$base/outcomes" "$candidate/outcomes"` and `diff -u "$base/methods.json" "$candidate/methods.json"` must be empty. Each outcome line is a label, a space and a JSON object with stable business fields. Compare both with the keys above as well as with each other. The sorted Linux records had SHA-256 `4076ff3bd9919e546a66b44339c554b511fa5f761f41141a097bda08bfe7a96d`. Do not compare ciphertext, database pages or generated IDs. The [incident](../../tests/state/incident_storage.blood), [shared path](../../tests/state/topology/shared.blood) and [period evidence](../../tests/state/decisions/period/evidence.blood) models separately require exhaustive `Proved` over 4/20, 512/8,704 and 1,210/33,880 states/edges.
 
 ## Reject a bad candidate
 
 Use two more **disposable candidate checkouts**, neither containing a prior binary. Keep the original answer keys and both result directories outside them.
 
 1. Change only `expected.delivery_count` in the copied incident JSON from `2` to `3`. Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/incident_storage/v25.blood -k 'a keyed incident resolution' --engine native --show-output`. The rehearsal exited 1 with `incident.delivery_count: expected 3, observed 2`. A different failure or no executed test is not this control.
-2. In the other copy remove only `source: .Blood,` from the `http` → `schedule` grant in [package.blood](../../package.blood). Run `blood build --dev -o openmsp`. The rehearsal exited 2 with `Grant needs a field 'source'` and produced no executable. Never run a leftover binary as evidence of a successful build.
+2. In the other copy remove only `source: .Blood,` from the `http` to `schedule` grant in [package.blood](../../package.blood). Run `blood build --dev -o openmsp`. The rehearsal exited 2 with `Grant needs a field 'source'` and produced no executable. Never run a leftover binary as evidence of a successful build.
 3. Refuse promotion for a failed build, lock drift, missing observation, unexpected difference or incomplete native suite. Stop candidate processes. Return to the unchanged **baseline** shell and checkout. Recheck the compiler, locks and original binary, then exercise fresh synthetic stores. Do not reset, downgrade or copy a candidate store over the baseline.
 
 ```bash

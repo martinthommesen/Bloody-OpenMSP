@@ -6,7 +6,7 @@ Use the [operator workspace](monitoring-workspace.md) to inspect alerts, view ch
 
 ## Enrol a source
 
-For 1–128 planned registrations under one policy, [review and enroll a batch](monitor-enrollment.md). Each monitor gets its own identity and empty history.
+For 1 to 128 planned registrations under one policy, [review and enroll a batch](monitor-enrollment.md). Each monitor gets its own identity and empty history.
 
 An owner or company administrator chooses an active site, a unique monitor code, a resource identifier and a collector. Use the exact authenticated worker actor for `source_actor`. Only a worker can push, claim or complete a measurement. An owner with a matching name cannot act as that worker. Keep each actor and credential dedicated to its source and company. A monitor definition contains no credential or executable address. A resource identifier names a thing and is never fetched. Bind a stable identifier. An existing alias resolves at registration.
 
@@ -36,7 +36,7 @@ Send `RegisterMonitor` after replacing the site ID and actor. This example measu
 }
 ```
 
-Save `monitor.id` and `monitor.version`. A profile contains 1–16 distinct lowercase metric slugs. The interval is 1–86,400 seconds. Each metric's freshness period must exceed the interval. Set `AVAILABILITY` for a failure signal and `PERFORMANCE` for a degraded condition. Both require thresholds. Use `INFORMATIONAL` without a threshold for a chart alone. `PUSH` accepts measurements from the assigned actor. A `POLL` profile rejects pushes and needs a separately configured polling worker. Registration alone contacts no peer.
+Save `monitor.id` and `monitor.version`. A profile contains 1 to 16 distinct lowercase metric slugs. The interval is 1 to 86,400 seconds. Each metric's freshness period must exceed the interval. Set `AVAILABILITY` for a failure signal and `PERFORMANCE` for a degraded condition. Both require thresholds. Use `INFORMATIONAL` without a threshold for a chart alone. `PUSH` accepts measurements from the assigned actor. A `POLL` profile rejects pushes and needs a separately configured polling worker. Registration alone contacts no peer.
 
 To retain trends beyond the raw sample limit, enable [performance summaries](performance-history.md) in the profile. Every measurement can retain a bounded set of UTC segments. Counter rates keep the full elapsed time between valid observations.
 
@@ -69,7 +69,7 @@ Use `RecordMonitorFrame` when a collector measures multiple resources at the sam
 }
 ```
 
-Include 1–128 distinct push monitors from one company assigned to this worker. Use the same complete `values` or `snapshot` as for an individual reading. The server processes monitors in ID order. A stale version, invalid reading, suspended site or unauthorized monitor aborts the whole frame. Omit the idempotency key. Retry the same set and timestamp after an uncertain response. A full replay of retained samples returns `duplicate: true` and zero new samples. A mix of new and already recorded readings fails.
+Include 1 to 128 distinct push monitors from one company assigned to this worker. Use the same complete `values` or `snapshot` as for an individual reading. The server processes monitors in ID order. A stale version, invalid reading, suspended site or unauthorized monitor aborts the whole frame. Omit the idempotency key. Retry the same set and timestamp after an uncertain response. A full replay of retained samples returns `duplicate: true` and zero new samples. A mix of new and already recorded readings fails.
 
 Keep redundant paths together. Separate frames, separate collectors and polled measurements make independent assessments. Never combine readings from different times to save requests.
 
@@ -175,13 +175,13 @@ The same development binary handled both paths. Times include the server process
 
 To compare the old row layout and the [checked columns](../domains/telemetry/columnar.blood), use a fresh encrypted database for each version. With development builds on Linux and memory-backed storage, the following loopback run used one direct service per monitor, no action policy and the same IETF/OpenConfig split. Each push frame contained one availability value and one incoming octet counter per monitor. Keep 64 readings per measurement. Fail every fifth interface on frame 2 and every 16 frames thereafter. Recover on the next frame. Use a new observation second on every frame.
 
-Restart the server after frames 3, 16, 32, 48 and 64. Divide the final server process’s user plus system CPU seconds by the number of additional interface observations. Measure file size after it exits. Leave provisioning and post-run checks outside that process.
+Restart the server after frames 3, 16, 32, 48 and 64. Divide the final server process's user plus system CPU seconds by the number of additional interface observations. Measure file size after it exits. Leave provisioning and post-run checks outside that process.
 
 | Format | Interfaces | Total frames | Frames timed | CPU ms per interface observation | Final file bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| v15 | 64 | 72 | 65–72 | 9.42 | 9,203,712 |
-| v16 | 64 | 72 | 65–72 | 3.02 | 7,327,744 |
-| v16 | 128 | 128 | 65–128 | 3.40 | 23,703,552 |
+| v15 | 64 | 72 | 65 to 72 | 9.42 | 9,203,712 |
+| v16 | 64 | 72 | 65 to 72 | 3.02 | 7,327,744 |
+| v16 | 128 | 128 | 65 to 128 | 3.40 | 23,703,552 |
 
 Both 64-interface runs raised and cleared 65 alerts. The 128-interface run raised and cleared 208. Each store reopened healthy, retained 64 readings on both measures of the first and last interfaces and recognized a full-frame replay as a duplicate without another journal entry. The [restore check](store-recovery.md) verified 9,605 journal entries across both partitions at 64 interfaces and 33,699 at 128. These single runs measure one workload. Journal storage continues to grow as readings rotate.
 

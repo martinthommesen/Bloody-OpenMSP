@@ -33,7 +33,7 @@ review=$(./openmsp call PreviewSubscriptionPlan "$plan")
 printf '%s\n' "$review" | jq -e '.review'
 ```
 
-Check the proposed terms and affected purchases. When they match the [intended plan](publication.md), publish with this owner’s token.
+Check the proposed terms and affected purchases. When they match the [intended plan](publication.md), publish with this owner's token.
 
 ```sh
 request=$(jq -cn --argjson plan "$plan" --argjson review "$review" '$plan + {review_token:$review.review_token,idempotency_key:"care-plan"}')
@@ -155,9 +155,9 @@ For a USD 14.00 February line with no earlier reversal, propose a USD 5.25 credi
 }
 ```
 
-Approval leaves 875 minor units available. Pending proposals do not reserve this amount. If two proposals used the same balance, the first approval makes the other stale even when both amounts would fit. Reject and re-propose against the new balance. A retry of an earlier write returns that write’s receipt. Read the line again for its current balance.
+Approval leaves 875 minor units available. Pending proposals do not reserve this amount. If two proposals used the same balance, the first approval makes the other stale even when both amounts would fit. Reject and re-propose against the new balance. A retry of an earlier write returns that write's receipt. Read the line again for its current balance.
 
-A correction is a new entry. An approved reversal of a credit creates a debit after customer acceptance. It leaves the earlier charge’s consumed allowance intact. Trace `origin.bill_id` and `origin.line_number` one step at a time to inspect a longer history. A `GOODWILL` credit or an `UNBILLED` debit stands on its own and must omit all four reversal fields.
+A correction is a new entry. An approved reversal of a credit creates a debit after customer acceptance. It leaves the earlier charge's consumed allowance intact. Trace `origin.bill_id` and `origin.line_number` one step at a time to inspect a longer history. A `GOODWILL` credit or an `UNBILLED` debit stands on its own and must omit all four reversal fields.
 
 ## Verify or extend
 

@@ -22,7 +22,7 @@ Use the display key from creation if this tenant already has work. The order sho
 
 ## Submit and route
 
-- Send 1 to 128 lines. Give each line a unique `item_code` of 1–128 ASCII letters, digits, dots, underscores or hyphens. Start with a letter or digit. Omitting the field in a direct order generates `item-1`, `item-2` and so on by submission position. An empty string fails validation.
+- Send 1 to 128 lines. Give each line a unique `item_code` of 1 to 128 ASCII letters, digits, dots, underscores or hyphens. Start with a letter or digit. Omitting the field in a direct order generates `item-1`, `item-2` and so on by submission position. An empty string fails validation.
 - List prerequisite codes in `relies_on_item_codes` using the same syntax and exact case. Each must name a different line. OpenMSP rejects malformed names before checking for unknown references or cycles. It never trims or invents references. Repeated dependencies and duplicate destinations also reject the order.
 - Supply a published `blueprint_id` or key on each line. The first submitted line selects the parent rules. A top-level `blueprint_id` may select another offering in this submission. If several lines match, the first submitted match supplies the rule inputs. Execution order can differ. Deletion and verification rules evaluate the stored characteristics of the selected target. The request carries no new fields for those actions.
 - `service_characteristics_json` is an object encoded as text, up to 64 KiB before normalization. Each line pins its offering revision, effective specification digest, override identity, provisioner and connector version. A request can include an `expected_spec_digest` from its form.
@@ -51,11 +51,11 @@ When tracing a claim, check the [active operation](../domains/orders/commands.bl
 
 ```text
 ClaimOrderStep
-  progress → local step or recorded outcome committed
-  dispatch → send the supplied operation once → ReportOrderStep
-  review   → keep locks and ask for independent evidence
-  blocked  → inspect the named order and its guard or binding
-  idle     → no eligible step
+  progress: local step or recorded outcome committed
+  dispatch: send the supplied operation once, then ReportOrderStep
+  review:   keep locks and ask for independent evidence
+  blocked:  inspect the named order and its guard or binding
+  idle:     no eligible step
 ```
 
 The [operations worker](worker.md) handles this loop. For a separate integration, use a worker principal. Include an `order_work_item_id` to inspect one request or omit it to find eligible work. Provide the IDs of permitted connectors in `connector_binding_ids`. The default permits only local actions. Local actions, including a verification, commit in one transaction. An active reservation blocks a second claim. A recorded receipt lets any worker finish publication without sending the external request again.
@@ -70,8 +70,8 @@ A provider can act before its reply reaches the worker. Once the 120-second dead
 
 1. Use the same worker identity that reserved the operation. Only a worker dispatch supports a later report. Keep the original `operation_id`, `connector_binding_id`, `connector_binding_version` and `payload_digest` from the dispatch. Keep these values private. Do not forward them to a new connector or recover an expired lease.
 2. Call [GetOrderDispatchProgress](reference/fulfillment.md#getorderdispatchprogress) with those four fields. Only the original worker can read the two revisions. A missing or changed dispatch, a previous decision or another provider result stops the flow. A changed endpoint cannot replace the original reservation.
-3. Call [RecordDelayedOrderReceipt](reference/fulfillment.md#recorddelayedorderreceipt) with the same identifiers, `expected_order_version`, `expected_version` and the provider’s typed `receipt`. Omit the lease and any idempotency key. An exact retry returns the original review acknowledgement while both revisions still match. A stale version requires a new check. Never repeat the provider operation.
-4. Open **Work queue → Order reviews**. The **Delayed reply** label leads to a protected journal with the provider’s report and arrival time. Compare the operation, original connector, target, grant terms and resource identities against an independent source. Obtain a separate evidence reference. The person who dispatched the operation cannot reconcile it. A reversal also excludes the worker who dispatched the original change.
+3. Call [RecordDelayedOrderReceipt](reference/fulfillment.md#recorddelayedorderreceipt) with the same identifiers, `expected_order_version`, `expected_version` and the provider's typed `receipt`. Omit the lease and any idempotency key. An exact retry returns the original review acknowledgement while both revisions still match. A stale version requires a new check. Never repeat the provider operation.
+4. Open **Work queue**, then **Order reviews**. The **Delayed reply** label leads to a protected journal with the provider's report and arrival time. Compare the operation, original connector, target, grant terms and resource identities against an independent source. Obtain a separate evidence reference. The person who dispatched the operation cannot reconcile it. A reversal also excludes the worker who dispatched the original change.
 5. If the evidence is missing or contradictory, keep the order under review and escalate privately to the provider and service owner. When verified, follow [the decision rules](#cancel-and-reconcile). A late report cannot publish an order, start a dependent line, retain a failed reversal or release reservations.
 
 The journal accepts one late report for an elapsed dispatch or a step already frozen without a definitive result. A bare timeout has no receipt. The normal worker pass still opens review. A reversal blocked before dispatch has no provider report channel. If the worker crashes before saving an answer or the gateway is unavailable, recover the evidence independently. There is no durable worker outbox for late replies.
@@ -101,7 +101,7 @@ Assessment pauses new dispatch while the provider result is recorded. Pending ca
 
 Use `GetOrderJournal` as an administrator. Compare the operation ID and the pinned connector revision with the record and current state at that provider. A changed connector can block a reversal before a worker sends anything. Confirm the result at the original provider in that case.
 
-Only an administrator independent of the dispatching worker can submit `ReconcileOrderStep`. A reversal also excludes the original worker. The journal's `review_rights` field describes the viewer’s current options. The command checks the actor, active operation, phase and both revisions in one transaction. Include all of the following fields.
+Only an administrator independent of the dispatching worker can submit `ReconcileOrderStep`. A reversal also excludes the original worker. The journal's `review_rights` field describes the viewer's current options. The command checks the actor, active operation, phase and both revisions in one transaction. Include all of the following fields.
 
 | Field | Source |
 | --- | --- |

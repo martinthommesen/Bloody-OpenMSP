@@ -7,7 +7,7 @@ An owner can rehearse one request before deciding whether to save its blueprint.
 The optional local fixture builds an editable company draft from a short English request. It uses a fixed grammar and makes no network calls. The manual editor remains available with assistance off.
 
 1. Confirm that all readers, workers and recovery tools use the matching build. In the [company model policy](model-policy.md#review-activate-and-stop), preview and enable `local-quote` version `1` or `2` with `workflow_request` in `evidence_types`. This can be the only evidence type. Use an allowance of two units for this exercise. An article-only policy leaves the manual editor unchanged.
-2. As the owner, open **Service catalog → Design workflow → Describe a company workflow**. Use the starter title, company key, source and version. Enter **get manager approval**. The editor asks for an independent team and a deadline. A clarification charges nothing.
+2. As the owner, open **Service catalog**, then **Design workflow**, then **Describe a company workflow**. Use the starter title, company key, source and version. Enter **get manager approval**. The editor asks for an independent team and a deadline. A clarification charges nothing.
 3. Use the example below and choose **Open proposal**. Check the assumptions and the comparison of approval authority, simulated operation and recovery routes. The company draft starts in the diagram. In another tab, choose the same company under **Owner** and use the manual starter. Compare the four outcomes and manifest digests after **Review and test all paths**.
 4. Select **Discard proposal**. No blueprint exists yet. A generated proposal consumes one unit even if discarded. The service retains an accounting receipt without the request, proposal or token. A retry of that key cannot reopen the proposal.
 5. Generate a second proposal. Edit the deadline, team or paths. Review and save as described below. Alternatively, save a change to the same key in the manual tab first. The previous proposal now conflicts, even before its first review. Changing the company, owner, model policy or source also invalidates a proposal. Start afresh from the latest revision.
@@ -29,7 +29,7 @@ The [three proposal commands](reference/model-policy.md#draftblueprintworkflow) 
 
 ## Try both views
 
-1. As a provider owner, open a company, then **Service catalog → Design workflow**. Choose **Provider** or the current company. Use a fresh key for a new definition. The starting example matches [access.trial.json](../catalog/access.trial.json).
+1. As a provider owner, open a company, then **Service catalog**, then **Design workflow**. Choose **Provider** or the current company. Use a fresh key for a new definition. The starting example matches [access.trial.json](../catalog/access.trial.json).
 2. Tab through the numbered steps. Use arrow keys in the selectors and Enter on a button. A matching request goes to an approver other than the requester. Set the team slug, deadline in seconds, refusal and timeout destinations, simulated operation and recovery instruction. **Use structured view** presents the same fields in a linear form. Switching views keeps the edits but discards any prior confirmation.
 3. Set **Example field value** to `production` and choose **Review and test all paths**. Compare the four lists with the table below. The numbered summary describes every branch in words. Expand **Manifest, source changes and company impacts** to inspect the normalized input, differences and affected companies. An assisted proposal shows **Manifest and source changes**. The release plan checks company overrides. Only a different owner can publish the saved draft. Use `staging` to check the non-matching branch. None of those examples should reach approval.
 4. With **Review as** set to **Draft**, confirm and choose **Save reviewed draft**. Follow the exact revision under **Saved workflows**. Reopening restores the saved graph; the disposable example value defaults to the condition value. Review in the other view and compare paths and manifest SHA-256.
@@ -37,11 +37,11 @@ The [three proposal commands](reference/model-policy.md#draftblueprintworkflow) 
 
 | Example | Steps visited in the starter definition | Outcome |
 | --- | --- | --- |
-| Approved | Check → Approve → Fulfill → Close | `FULFILLED` |
-| Refused | Check → Approve → Decline | `REFUSED` |
-| Deadline reached | Check → Approve → Recover → Decline | `TIMED_OUT` |
-| Fulfillment failed | Check → Approve → Fulfill → Recover → Decline | `FULFILLMENT_FAILED` |
-| Wrong environment | Check → Decline | `NOT_ELIGIBLE` |
+| Approved | Check, then Approve, then Fulfill, then Close | `FULFILLED` |
+| Refused | Check, then Approve, then Decline | `REFUSED` |
+| Deadline reached | Check, then Approve, then Recover, then Decline | `TIMED_OUT` |
+| Fulfillment failed | Check, then Approve, then Fulfill, then Recover, then Decline | `FULFILLMENT_FAILED` |
+| Wrong environment | Check, then Decline | `NOT_ELIGIBLE` |
 
 **Remove decline step** redirects its incoming paths to Close. **Add decline step** routes refusal to the new sixth step. Choose the other destinations again if needed. Step seven is rejected, never truncated. Keep the timeout path populated and at least one path to Decline when present. For an invalid step, follow **Go to step**, correct the named field and review again. The form cannot save an invalid draft.
 

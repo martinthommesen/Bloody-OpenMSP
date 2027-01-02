@@ -41,7 +41,7 @@ With `simulation: "timeout"` the reply is also uncertain but no note was written
 
 ## For integration authors
 
-The [typed peer](../domains/integrations/desk_peer.blood) takes a `DeskUpdate` and an exact `DeskTarget`. Both IDs use 1–64 lowercase ASCII letters, digits or hyphens with no leading or trailing hyphen. Use a single unpadded line of 1–256 UTF-8 bytes for the note. The peer stores one `DeskReceipt` per request ID, including both target and payload. The [sandbox](../domains/integrations/sandbox.blood) permits one outstanding update per company and checks the pin before queue and dispatch.
+The [typed peer](../domains/integrations/desk_peer.blood) takes a `DeskUpdate` and an exact `DeskTarget`. Both IDs use 1 to 64 lowercase ASCII letters, digits or hyphens with no leading or trailing hyphen. Use a single unpadded line of 1 to 256 UTF-8 bytes for the note. The peer stores one `DeskReceipt` per request ID, including both target and payload. The [sandbox](../domains/integrations/sandbox.blood) permits one outstanding update per company and checks the pin before queue and dispatch.
 
 With the right binding revision and a pending request, a malformed `request_id` returns `400 invalid_argument`. A valid ID that differs from the pending request returns `409 aborted`. Neither refusal consumes the retry key.
 

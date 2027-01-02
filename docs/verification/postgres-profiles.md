@@ -4,7 +4,7 @@
 
 ## Rehearse database failover
 
-Use a trusted Linux x86-64 checkout and the [staged runner build](record-linux.md#exercise-the-private-database), including both locked package fetches, the exported private `BLOOD_PKG_CACHE` and two sealed installations. The `standby` selector additionally requires each installation's own `pg_basebackup`. Substitute the absolute binary directories. Run serially after other tests in that checkout finish.
+Use a trusted Linux x86-64 checkout and the [staged runner build](record-linux.md#exercise-the-private-database), including both locked package fetches, the exported private `BLOOD_PKG_CACHE` and two sealed installations. The `standby` selector also requires each installation's own `pg_basebackup`. Substitute the absolute binary directories. Run serially after other tests in that checkout finish.
 
 Only `standby` reserves `openmsp_replica` for replication. If you pass it as the OS username, `pgcheck` explains the conflict and exits 2 before creating either private directory. Run the trial under a different unprivileged account and pass that account's actual name. Other modes keep their existing account checks.
 
@@ -55,7 +55,7 @@ Both promoted databases retained 242 records, the sealed source header, three de
 | --- | --- | --- |
 | [Incident restart](record-incident.md), 0 / 16 / 64 extra teams | Resolution 25 queries, 9 inserts, 2 updates; 10,665 / 10,677 / 10,677 changed sealed bytes. Reply 20 queries, 5 inserts, 1 update; 4,146 B throughout | Same counts and bytes. Both versions rolled back an injected SQL failure, rejected the losing writer with `40001`, allowed the other company to commit and recovered the unread commit reply |
 | [Provider directory](record-directory.md), 0 / 1,024 / 30,000 unrelated records per scope | 16,384 / 16,385 B needed 1 / 2 queries; 0.933 / 0.966 ms at largest. Transaction through probes 1.427 s | Same queries; 0.738 / 0.768 ms at largest. Transaction 1.512 s. Both below 30 s; no mixed revision; zero committed filler |
-| [Alarm restart, rollback and clean logical restore](record-linux.md#reopen-rollback-and-restore) | 17.12 → 17.12 passed in 144.23 s; 17.12 → 18.7 in 172.33 s | 18.7 → 18.7 passed in 150.86 s |
+| [Alarm restart, rollback and clean logical restore](record-linux.md#reopen-rollback-and-restore) | 17.12 to 17.12 passed in 144.23 s; 17.12 to 18.7 in 172.33 s | 18.7 to 18.7 passed in 150.86 s |
 
 Restore times are for the **whole runner**, including native tests, not upgrade downtime. Target-version dump and restore tools recreated only the alarm fixture in an independently initialized cluster. Physical standby recovery did not cross major versions. All 13 exercises removed both private directories per run.
 
@@ -85,7 +85,7 @@ Reported WAL initialization write and sync time fell from 78.052 to 0.682 ms per
 
 ### Expected refusals
 
-For the dependency controls, the runner rejected a missing, group-writable or wrong-version `pg_basebackup`, a database URI in place of a prefix, ambient host or port, an extra target argument, simultaneous measurement, the reserved replication username and a reverse 18.7 → 17.12 restore. None published a pass. Restoring the correct binary and permissions on the same disposable 18.7 prefix allowed the full standby trial to pass.
+For the dependency controls, the runner rejected a missing, group-writable or wrong-version `pg_basebackup`, a database URI in place of a prefix, ambient host or port, an extra target argument, simultaneous measurement, the reserved replication username and a reverse 18.7 to 17.12 restore. None published a pass. Restoring the correct binary and permissions on the same disposable 18.7 prefix allowed the full standby trial to pass.
 
 Those are expected safety refusals. A separate **coverage gap** was observed on both versions: the [incident adapter](record-incident.md) explicitly refuses a v25 directory with company sign-in enrollment, leaving the target empty. That limits the adapter, not the engine.
 

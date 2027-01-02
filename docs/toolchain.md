@@ -8,7 +8,7 @@ For Apple Silicon or x64 Windows, follow [native contributor setup](development.
 
 ## Install in a private directory
 
-Use a fresh Bash shell as the unprivileged build account on Linux. The [pinned compiler archive](https://github.com/anomalyco/blood/blob/v0.0.30/tools/build-linux-compiler-release.sh#L11-L23) requires an x86-64-v3 CPU and glibc 2.27 or newer; the recipe’s `uname -sm` guard cannot confirm CPU features or glibc.
+Use a fresh Bash shell as the unprivileged build account on Linux. The [pinned compiler archive](https://github.com/anomalyco/blood/blob/v0.0.30/tools/build-linux-compiler-release.sh#L11-L23) requires an x86-64-v3 CPU and glibc 2.27 or newer; the recipe's `uname -sm` guard cannot confirm CPU features or glibc.
 
 Install Git, the [native prerequisites](transport.md#dependencies), curl 8.4 or newer, GNU coreutils, findutils, gzip and tar. The installation uses `sha256sum` from GNU coreutils. Keep `shasum` on `PATH` too. The [native archive test](../tests/state/native_archives.blood) runs the macOS checksum step on Linux.
 
@@ -63,7 +63,7 @@ blood test guide-setup/postgres_toolchain_probe.blood --engine native --all-erro
 
 ## Install a private compiler from the release archive
 
-Choose an absolute private parent on persistent storage for a lasting installation, or use the temporary parent shown below. The CI [Install pinned Blood](../.github/workflows/blood.yml) step is the CI reference; use the local procedure below rather than copying it. The commands use the pinned installer, digests, size checks and private-tree guards with local `$parent`, `$root` and `$tools`; they change only this shell’s `PATH`. Run them in a fresh Bash shell as the unprivileged build account.
+Choose an absolute private parent on persistent storage for a lasting installation, or use the temporary parent shown below. The CI [Install pinned Blood](../.github/workflows/blood.yml) step is the CI reference; use the local procedure below rather than copying it. The commands use the pinned installer, digests, size checks and private-tree guards with local `$parent`, `$root` and `$tools`; they change only this shell's `PATH`. Run them in a fresh Bash shell as the unprivileged build account.
 
 ```bash
 set -euo pipefail
@@ -149,7 +149,7 @@ blood --version
 
 Keep `$tools` first on `PATH` and preserve `$root` for the entire build. Leave the bundled `std-store` files read-only; the development runtime also needs owner execute permission.
 
-When [reusing the installation](development.md#use-an-existing-installation) in another Bash shell, run `unset BLOOD_STD_STORE` to use the compiler’s bundled standard library; an empty value disables it. `blood --version` can succeed even when the configured store is missing.
+When [reusing the installation](development.md#use-an-existing-installation) in another Bash shell, run `unset BLOOD_STD_STORE` to use the compiler's bundled standard library; an empty value disables it. `blood --version` can succeed even when the configured store is missing.
 
 ### What the installer can consume
 

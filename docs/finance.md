@@ -45,9 +45,9 @@ Choose an open month after the original bill, through the current UTC month. App
 
 For compensation beyond the price of the service, choose **Separate goodwill credit or unbilled item**. This also lets you add a debit for an omitted service. **Correct** on a preview opens the same independent options. These proposals do not consume an issued line.
 
-Under **Corrections**, the customer can accept or dispute the proposal. Every debit needs customer acceptance. An independent provider owner can approve an accepted debit or an undisputed credit. The proposer cannot authorize their own correction. The person giving a customer decision cannot also decide as provider. A disputed correction blocks that month’s bill until a finance owner rejects it. Use a new reference for revised terms.
+Under **Corrections**, the customer can accept or dispute the proposal. Every debit needs customer acceptance. An independent provider owner can approve an accepted debit or an undisputed credit. The proposer cannot authorize their own correction. The person giving a customer decision cannot also decide as provider. A disputed correction blocks that month's bill until a finance owner rejects it. Use a new reference for revised terms.
 
-Adjustment reasons are visible to both parties. OpenMSP replaces each token delimited by ASCII controls (bytes 0–32) or Unicode White_Space and containing `@` or a case-insensitive marker from `[subject:`, `{{subject:`, `[pii:` or `{{pii:` with `[redacted]` before saving and in stored or replayed views, independent of the directory; the original delimiter bytes and ordinary punctuation or multibyte text outside those tokens are preserved. Provider views keep authorized actor attribution; customer views omit it. Exported statements omit free-text reasons and actor identities.
+Adjustment reasons are visible to both parties. OpenMSP replaces each token delimited by ASCII controls (bytes 0 to 32) or Unicode White_Space and containing `@` or a case-insensitive marker from `[subject:`, `{{subject:`, `[pii:` or `{{pii:` with `[redacted]` before saving and in stored or replayed views, independent of the directory; the original delimiter bytes and ordinary punctuation or multibyte text outside those tokens are preserved. Provider views keep authorized actor attribution; customer views omit it. Exported statements omit free-text reasons and actor identities.
 
 When the month ends and every correction is decided, review the first open month's full preview. **Issue bill** freezes that statement. A concurrent change to the reviewed amount or its sources invalidates the preview. Reload before issuing again.
 
@@ -71,7 +71,7 @@ A pending file can be downloaded again at the same version. An old form cannot o
 
 A negative issued bill represents credit owed to the customer. **Record acceptance** confirms that accounting imported it. The credit remains outstanding until a provider owner records separate evidence of an application or a refund. OpenMSP never sends money, adjusts a bank account or invokes a payment service.
 
-1. Open the issued credit under **Billing → Bills**. Check the amount and source lines, then follow **Credit history**.
+1. Open the issued credit under **Billing**, then **Bills**. Check the amount and source lines, then follow **Credit history**.
 2. Match the receipt in the accounting system. If it shows a completed refund, select **Record refund**. For a completed application, select **Choose bill for application**. Match the month, amount and acceptance receipt on the positive statement.
 3. Enter the amount in integer minor units, the receipt reference and the time in UTC. Confirm only after verifying the receipt. Accounting references are private. The customer can see amounts, times and the other statement.
 4. Keep the same request key on an API retry. If a browser reply is lost, reopen **Credit history** before resubmitting. Never assign a new reference to a receipt that was already recorded. After any balance conflict, check both statements and the external ledger.

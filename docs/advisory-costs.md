@@ -19,12 +19,12 @@ These come from project documents, not a price list or market survey. They defin
 
 ### Illustrative assumptions
 
-All rates, monthly staffing and usage, infrastructure and exit amounts below are assumptions in fictional CU. Third-party list prices are not copied because plans and currencies change and do not match these workloads. Each MSP runs one installation. Use the same monthly inputs for all three options: ordinary → peak (July and August). All options allow **unlimited requester accounts at no charge**, not unlimited capacity.
+All rates, monthly staffing and usage, infrastructure and exit amounts below are assumptions in fictional CU. Third-party list prices are not copied because plans and currencies change and do not match these workloads. Each MSP runs one installation. Use the same monthly inputs for all three options: ordinary and peak (July and August). All options allow **unlimited requester accounts at no charge**, not unlimited capacity.
 
 | MSP | Requesters | Technicians T | New tickets V | Advice hours H | MSP host hours before upgrades | Compute + storage + backups (CU) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Small | 200 → 400 | 5 → 8 | 450 → 1,400 | 1 → 3 | 4 → 6 | 80 + 25 + 15 |
-| Larger | 2,000 → 3,500 | 18 → 30 | 1,800 → 4,200 | 2 → 5 | 10 → 16 | 260 + 90 + 50 |
+| Small | 200 to 400 | 5 to 8 | 450 to 1,400 | 1 to 3 | 4 to 6 | 80 + 25 + 15 |
+| Larger | 2,000 to 3,500 | 18 to 30 | 1,800 to 4,200 | 2 to 5 | 10 to 16 | 260 + 90 + 50 |
 
 The monthly split adds up to the published annual hours: advice `10 × 1 + 2 × 3 + 6 + 4 = 26` small and `10 × 2 + 2 × 5 + 6 + 4 = 40` larger; MSP operations `10 × 4 + 2 × 6 + 4 × 2 = 60` small and `10 × 10 + 2 × 16 + 4 × 2 = 140` larger.
 
@@ -36,7 +36,7 @@ The monthly split adds up to the published annual hours: advice `10 × 1 + 2 × 
 
 For usage, agree the company list and sum `trouble_tickets_count` from one [verified revision](usage.md#export-verified-usage) per company per closed UTC month. Never sum revisions. Pause disputed charges and agree any correction against the previous calculation.
 
-Assume troubleshooting and patch guidance on weekdays, 09:00–17:00 Europe/Oslo excluding agreed holidays. No on-call duty, hands-on fixes or guaranteed response.
+Assume troubleshooting and patch guidance on weekdays, 09:00 to 17:00 Europe/Oslo excluding agreed holidays. No on-call duty, hands-on fixes or guaranteed response.
 
 1. **Support and overages:** Two advice hours are included monthly, with no carryover. Up to three extra whole hours require prior MSP approval; further work needs a new agreement. All extras here are approved, so add `100 × max(0, H − 2)` to the base.
 2. **Year-one bill and upgrades:** Add ten ordinary and two peak invoices plus 600 for six hours of setup advice in January (the six hours of administration in the published annual workload). The published annual advice hours include four hours of upgrade review. Assume one hour of upgrade planning in each of March, June, September and December is covered by the recurring base at no extra invoice charge, separate from H.
@@ -78,9 +78,9 @@ No upgrade falls in July or August. Upgrade planning and the two MSP host hours 
 ## What could change the choice?
 
 - **Requesters:** Accounts alone change nothing. With 100 requester-only accounts in each peak and no additional technicians, all six ordinary, peak and annual totals stay unchanged. With 100 more tickets in each peak, only usage rises: `0.20 × 100 = 20` per peak, `40` per year for either MSP.
-- **Monthly ties:** At equal advice hours, flat matches technician at `T = 10` technicians (`50 × 10 = 500`); flat costs less above 10 and technician costs less below. Flat matches usage at `V = 1,500` tickets (`260 + 0.20 × 1,200 = 500`); usage costs less below and flat costs less above. Usage matches technician at `V = 250 × max(6, T) − 1,000`: 500 → 1,000 tickets for the small MSP (T = 5 → 8) and 3,500 → 6,500 for the larger one (T = 18 → 30). Below each threshold usage costs less; above it technician costs less.
+- **Monthly ties:** At equal advice hours, flat matches technician at `T = 10` technicians (`50 × 10 = 500`); flat costs less above 10 and technician costs less below. Flat matches usage at `V = 1,500` tickets (`260 + 0.20 × 1,200 = 500`); usage costs less below and flat costs less above. Usage matches technician at `V = 250 × max(6, T) − 1,000`: 500 to 1,000 tickets for the small MSP (T = 5 to 8) and 3,500 to 6,500 for the larger one (T = 18 to 30). Below each threshold usage costs less; above it technician costs less.
 - **Seasonal hiring:** The small MSP saves 60 annually with technician over usage (`4,660 − 4,600`). A ninth technician in both peaks adds `2 × 50 = 100`, making technician `4,700` and usage cheaper by 40. For the small MSP at ordinary ticket volume 450, peak volume of 1,250 makes technician and usage tie for the year; lower peak volume favours usage.
-- **Predictability:** Flat costs the small MSP 2,200 more than technician in year one (`6,800 − 4,600`) but costs least for the larger MSP (`7,200` bill versus `8,880` usage and `13,200` technician). Its monthly invoice of 500–800 gives a first-year bill range of `12 × 500 + 600 = 6,600` to `12 × 800 + 600 = 10,200` before optional exit. Neither variable base nor the MSP's own operating costs have a ceiling.
+- **Predictability:** Flat costs the small MSP 2,200 more than technician in year one (`6,800 − 4,600`) but costs least for the larger MSP (`7,200` bill versus `8,880` usage and `13,200` technician). Its monthly invoice of 500 to 800 gives a first-year bill range of `12 × 500 + 600 = 6,600` to `12 × 800 + 600 = 10,200` before optional exit. Neither variable base nor the MSP's own operating costs have a ceiling.
 - **Uncertainty:** The small MSP's choice between technician and usage turns on one additional seasonal technician or about 150 fewer peak tickets. The flat option depends on small buyers accepting a 2,200 CU first-year premium and on renewals funding delivery and core maintenance. The larger MSP's flat advantage holds across the assumed volumes and staffing, but depends on actual advice demand beyond five hours per month, which needs a new agreement, and on measured hosting, advisory and exit costs for the MSP budget.
 
 ## Decision status and missing evidence

@@ -4,7 +4,7 @@ Use the [pinned toolchain](../toolchain.md) and the [staged PostgreSQL runner](p
 
 ## Exercise the private database
 
-The runner covers fresh creation, restart and logical restore for the approved pairs `17.12→17.12`, `17.12→18.7` and `18.7→18.7` (the CI recovery matrix qualifies `17.12→18.7` and `18.7→18.7`), plus the fresh temporary and qualification controls and the reopened rollback check. Follow [the runner procedure](postgres-runner.md#exercise-the-private-database) for the complete requirements and use cases.
+The runner covers fresh creation, restart and logical restore for the approved pairs `17.12 to 17.12`, `17.12 to 18.7` and `18.7 to 18.7` (the CI recovery matrix qualifies `17.12 to 18.7` and `18.7 to 18.7`), plus the fresh temporary and qualification controls and the reopened rollback check. Follow [the runner procedure](postgres-runner.md#exercise-the-private-database) for the complete requirements and use cases.
 
 Build and run the runner from the checkout root on Linux x86-64 with an unprivileged account, sealed prefixes owned by that account, a clean environment and one private `0700` `BLOOD_PKG_CACHE` outside the checkout. Fetch the locked packages in both the checkout root and `.agents/skills`, verify both `package.lock` files remain unchanged, build `pgcheck.main`, and run the built executable with two or three positional arguments directly; never insert `--`.
 

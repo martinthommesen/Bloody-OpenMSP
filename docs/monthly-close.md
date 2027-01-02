@@ -1,6 +1,6 @@
 # Close and reconcile a company month
 
-Open **Billing → Monthly close** as the provider owner. Choose one company, a UTC month and a currency. You can issue up to 50 site bills together and compare them with an accounting report. Each bill still belongs to exactly one site. Customers continue to use [site billing](finance.md).
+Open **Billing**, then **Monthly close** as the provider owner. Choose one company, a UTC month and a currency. You can issue up to 50 site bills together and compare them with an accounting report. Each bill still belongs to exactly one site. Customers continue to use [site billing](finance.md).
 
 Before you start, post all known [meter readings](meter-import.md), check one-time charges and resolve [corrections](finance.md#resolve-differences). Closing a period permanently freezes it. A correction after issue goes into a later open period.
 

@@ -14,9 +14,9 @@ OpenMSP is a service management workspace for providers and enterprise teams. Re
 
 ## Build
 
-Reviewing an external change? [Inspect it and isolate checks](CONTRIBUTING.md#review-external-changes-safely) before setup or commands.
+Before setup or any command, [inspect an external change and isolate its checks](CONTRIBUTING.md#review-external-changes-safely).
 
-Start with the [Linux, macOS and Windows contributor guide](docs/development.md). Install [Blood](https://github.com/anomalyco/blood) 0.0.30, Clang 16+ on x64 or Apple Clang 17+ (upstream Clang 18+) on Apple Silicon, and a threaded OpenSSL 3.5+ build in the 3.x series with development libraries and CLI. The [manifest](package.blood) and [lockfile](package.lock) pin the language and Blood packages. On Linux install the [libpq development files and private toolchain](docs/toolchain.md) before building. The host provides OpenSSL for [post-quantum connections](docs/transport.md).
+Follow the [Linux, macOS and Windows contributor guide](docs/development.md). Install [Blood](https://github.com/anomalyco/blood) 0.0.30, Clang 16+ on x64 or Apple Clang 17+ (upstream Clang 18+) on Apple Silicon, and a threaded OpenSSL 3.5+ build in the 3.x series with development libraries and CLI. The [manifest](package.blood) and [lockfile](package.lock) pin the language and Blood packages. On Linux install the [libpq development files and private toolchain](docs/toolchain.md) before building. The host provides OpenSSL for [post-quantum connections](docs/transport.md).
 
 ```sh
 blood run .agents/skills/check.blood
@@ -43,7 +43,7 @@ To check a build before selecting a store, run the [disposable runtime check](do
 
 On Linux, [keep a private workspace across restarts](docs/private-install.md) or [time a single-server installation, compatible upgrade and rollback](docs/deployment/single-server.md) with two staged builds.
 
-In Bash, start in the checkout root with a fresh shell. On Windows, follow the [same exercise in PowerShell](docs/development.md#try-a-private-store-in-powershell). Both examples create a disposable encrypted database for Acme and submit the same ticket twice. For a guide that needs an empty tenant, stop after `CreateTenant`.
+In Bash, start in the checkout root with a fresh shell. On Windows, follow the [same exercise in PowerShell](docs/development.md#try-a-private-store-in-powershell). Both examples create a disposable encrypted database for Acme and submit the same ticket twice. Keep the generated key separate from the database; losing it makes encrypted content unreadable. For a guide that needs an empty tenant, stop after `CreateTenant`.
 
 **Existing installation?** Use the [matching build](docs/store-formats.md#check-an-existing-installation) with the original absolute `OPENMSP_DB` filename and the original [store key](docs/runtime.md#select-the-store-key). If the file is missing, check the mount and path before resuming traffic. Never initialize a replacement to clear a failed check.
 
@@ -68,7 +68,7 @@ ticket='{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Lost access","idemp
 ./openmsp call VerifyAuditChain '{"tenant_id":"acme"}'
 ```
 
-Both calls return `INC-1`. The second call replays the first receipt. Check for one ticket in `work_items` and `chain_intact` set to `true`. Local `call` has owner authority. Keep the random 32-byte key separate from the database. Losing it makes encrypted content unreadable. If the [store format is unsupported](docs/store-formats.md#when-the-format-check-fails), preserve the original and [verify a copy](docs/store-recovery.md) with its matching build and key. Use an unused path for a new installation.
+Both calls return `INC-1`. The second call replays the first receipt. Check for one ticket in `work_items` and `chain_intact` set to `true`. Local `call` has owner authority. If the [store format is unsupported](docs/store-formats.md#when-the-format-check-fails), preserve the original and [verify a copy](docs/store-recovery.md) with its matching build and key. Use an unused path for a new installation.
 
 To open the ticket in your browser, stop the demo and keep this shell open. Generate a separate sign-in key for the Acme administrator. Have `TOKEN` ready to enter before starting the server. Keep it out of URLs, logs and screenshots.
 
@@ -93,4 +93,4 @@ Use the [mutual TLS guide](docs/transport.md) to provision a gateway and client.
 
 See the [service integration guide](docs/protocols.md) for SCIM 2.0 provisioning, CloudEvents alarm ingestion and TM Forum API projections.
 
-[Check the four connections](docs/interoperability.md) before planning a trial. Trace a synthetic carrier outage through Chrome to one simulated desk update, then check the reproducible compatibility record that keeps end-to-end support open until real installations pass.
+Before planning a trial, [check the four connections](docs/interoperability.md). Trace a synthetic carrier outage through Chrome to one simulated desk update. Then check the reproducible compatibility record, which keeps end-to-end support open until real installations pass.

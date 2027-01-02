@@ -19,14 +19,14 @@ One pending or active offer can exist per resource and recipient. Sending an inv
 
 Open **Incoming** as the receiving administrator. Verify the label and deadline against an independent agreement. If the label is ambiguous, resolve it through your normal contact before approving. The software cannot verify a human description.
 
-- A different administrator must decide if you proposed this offer. Each reviewer opens the invitation in their own session. A forwarded review token cannot substitute for the recipient’s own review.
+- A different administrator must decide if you proposed this offer. Each reviewer opens the invitation in their own session. A forwarded review token cannot substitute for the recipient's own review.
 - To decline, record a reason and an evidence reference. No local resource is required. The receiving administrator can also close a pending invitation for an administrative reason, for example when an agreement has ended. This records a withdrawal without a decision.
 - To accept, choose **Connect a resource**. Select your own site and an empty resource there. It must have no monitor, equipment, dependency or current supply. Temporary supplier downtime does not release an occupied resource. Check the local revision, record the reason and evidence reference and confirm.
 - To resolve a stale decision, reopen the invitation, check both revisions and choose again. An expired or superseded invitation needs a new offer.
 
 ## Coordinate an interruption
 
-**Outages** belongs to the provider owner operating in the supplying company. Filter by outcome. Each row reports the supplier’s detection time, observed failure, worst condition and any escalation, recovery or end. Times use UTC. Follow **Current recipients** for the companies with accepted connections to that resource now. Membership can change after detection. A shared interruption alone does not establish customer impact. Check each delivery and its alternatives separately.
+**Outages** belongs to the provider owner operating in the supplying company. Filter by outcome. Each row reports the supplier's detection time, observed failure, worst condition and any escalation, recovery or end. Times use UTC. Follow **Current recipients** for the companies with accepted connections to that resource now. Membership can change after detection. A shared interruption alone does not establish customer impact. Check each delivery and its alternatives separately.
 
 A new connection needs a fresh reading after acceptance. **Unknown** means there is no usable current reading. Missing or stale evidence cannot recover an outage. **Recovered** requires later healthy evidence. **Ended** means monitoring of that episode stopped without establishing recovery. [Shared infrastructure](sharing.md) explains the clocks and lifecycle.
 
@@ -35,7 +35,7 @@ Either side can disconnect an accepted supply with a reason. The company keeps i
 ### Record an accountable response
 
 1. Choose **Coordinate outage**. The left column includes one row per connection that could receive an impaired or failed signal during this interruption. The time is the first such observation for that connection. This list can grow after detection. Disconnecting does not erase it.
-2. Claim responsibility with a reason and evidence reference. A new coordinator can take over from the current revision. **History** shows both operators’ records. An update stays in the supplier company.
+2. Claim responsibility with a reason and evidence reference. A new coordinator can take over from the current revision. **History** shows both operators' records. An update stays in the supplier company.
 3. Choose **Compare current impacts** to check up to eight connections per page. OpenMSP checks each receiving company independently. The most urgent results on this page appear first. Unavailable rows have no counts or links. Two connections can support the same service, so avoid adding their counts. The first exposure time comes from the supplier. Each separate check has its own time.
 4. Choose **Review current services** to enter a connected company. OpenMSP checks access to that company separately. An expired grant, a disconnected signal or a suspended receiving site blocks the review. A recipient may already have recovered or have a working backup. Compare fresh health with the time of the recorded impact, then follow links to customer cases and notices.
 5. Record an escalation or monitoring update. Close coordination only after the supplier outage recovers or ends. If measurement ended without verified recovery, retain a separate follow-up and cite it in the closing entry. Customer work and clocks continue independently.
@@ -46,4 +46,4 @@ For example, a provider selling two paths may see one outage in the carrier comp
 
 - [Command selection](../domains/service_map/) enforces access, filters and signal freshness. [Service queries](../domains/service_map/queries.blood) apply sharing eligibility before counts and paging.
 - [Workspace](../workspace/components/sharing/sharing_model.blood) routes the forms. [Two-company HTTP tests](../tests/workspace/sharing/) cover decisions, isolation and recovery.
-- Run `blood test tests/coordination tests/state/coordination tests/shared tests/state/shared tests/workspace/sharing tests/state/sharing_ui --engine native`. The [finite scopes](verification.md) cover command and form transitions with synthetic data. They do not certify a physical connection or a third party’s claims.
+- Run `blood test tests/coordination tests/state/coordination tests/shared tests/state/shared tests/workspace/sharing tests/state/sharing_ui --engine native`. The [finite scopes](verification.md) cover command and form transitions with synthetic data. They do not certify a physical connection or a third party's claims.

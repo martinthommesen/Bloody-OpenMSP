@@ -4,7 +4,7 @@ To register a location or limit a customer's access, see [Company sites and dele
 
 ## Try two views of one portal
 
-Run the [workspace demo](workspace.md) and sign in as Alex Kim. Open **Directory → Organization**, keep the organization name and set a portal name, **Indigo** and `help.northstar.example`. Save and sign out. As Casey Liu, open **My requests** and check the new header and link color. Open the account menu, choose **Dark** and **Compact**, save, then reload. Use **System** and **Comfortable** to restore the defaults.
+Run the [workspace demo](workspace.md) and sign in as Alex Kim. Open **Directory**, then **Organization**. Keep the organization name and set a portal name, **Indigo** and `help.northstar.example`. Save and sign out. As Casey Liu, open **My requests** and check the new header and link color. Open the account menu, choose **Dark** and **Compact**, save, then reload. Use **System** and **Comfortable** to restore the defaults.
 
 The [preference cookie](../workspace/core/preferences.blood) lasts up to one year. It stores just those two choices and applies to anyone using the same browser profile on that host, including other local ports. Signing out removes the session and leaves appearance preferences intact. Invalid values restore both defaults. See the [session limits](workspace.md#use-a-private-local-store) before using a private store.
 
@@ -22,9 +22,9 @@ Only owners can change the provider name or suspend and restore a tenant. Expand
 
 ## Explore a reporting line
 
-As an owner, open **Organizations → Structure**. Choose **Explore** on a group to see its direct child groups and companies. Choose **All levels** to include nested entries. Use **Name or code** and **Show** to search the selected scope. The totals cover all matching entries. A group's direct and descendant counts still describe its whole branch.
+As an owner, open **Organizations**, then **Structure**. Choose **Explore** on a group to see its direct child groups and companies. Choose **All levels** to include nested entries. Use **Name or code** and **Show** to search the selected scope. The totals cover all matching entries. A group's direct and descendant counts still describe its whole branch.
 
-Open **Manage company** to change the group or **Open company structure** to enter an active company. A company administrator starts at **Directory → Structure**. Both routes enforce the company's current access policy.
+Open **Manage company** to change the group or **Open company structure** to enter an active company. A company administrator starts at **Directory**, then **Structure**. Both routes enforce the company's current access policy.
 
 A department can contain teams and other departments. The company root also shows company-wide teams and sites. On a department, select its site count to see the sites it uses. On a site, choose the department count to see the departments present there. Both counts describe direct associations. Use **Open team** or **Open site** for changes.
 
@@ -32,9 +32,9 @@ A department can contain teams and other departments. The company root also show
 
 Each organization represents one company and has its own tenant. Follow the [company structure](service-platform.md#company-structure) to keep reporting, service delivery and authority separate.
 
-1. As provider owner, open **Organizations → Company groups**. Give the group a unique lowercase code and a display name. Choose a parent if this is a subgroup. A group can have several children. Moving a parent under its descendant fails.
+1. As provider owner, open **Organizations**, then **Company groups**. Give the group a unique lowercase code and a display name. Choose a parent if this is a subgroup. A group can have several children. Moving a parent under its descendant fails.
 2. Return to **Organizations**, expand **Company group** for one company, choose the group and save. Choose **Independent company** to detach it. Each group's count covers direct members. Move those members and child groups before deleting a group.
-3. As a company administrator, open **Directory → Departments**. Add a department with an optional parent. The type describes its purpose. A department can be present at several [sites](sites.md). The company owns every site.
+3. As a company administrator, open **Directory**, then **Departments**. Add a department with an optional parent. The type describes its purpose. A department can be present at several [sites](sites.md). The company owns every site.
 4. Open **Teams**. Choose a department when creating a team or use **Reporting line** on an existing team. **Company-wide** clears the reporting link. A move preserves membership, paging routes and historical assignments. SCIM still controls a managed team's name and membership.
 
 For a long list, choose **Find options** before editing. Search by name or code and use **More options** and **Previous options** to page through matches. Changing the search reloads the page. It leaves the current assignment selected even if it falls outside the results. Open an editor from **Structure** to exclude that unit and every descendant from its parent choices. The server checks the current reporting line again at save time.
@@ -47,27 +47,27 @@ The [portal settings](../workspace/administration/branding.blood) and [automatio
 
 - Leave **Portal name** blank to inherit the provider name. The optional display domain uses at least two lowercase [DNS labels](../transport/policy/profile.blood) and cannot be a numeric address. It appears as text and does not configure a hostname, a link or a certificate.
 - Choose **Teal**, **Indigo**, **Plum** or **Forest**. The [stylesheet](../workspace/components/styles/tokens.blood) defines the palette. [Branding validation](../domains/directory/branding.blood) rejects additional properties such as styles and image URLs.
-- Set autonomy, approval, access and spending rules under **Directory → Automation policy**. Choose an [incident recovery](recovery.md) mode. Disabled blocks recovery plans, supervised requires human review and automatic applies the tenant’s approval rules and spending limits. Time values are seconds. Use the exact [tool identifiers](../domains/actions/tools.blood) and one protected resource URI per line. Read the [action policy](actions.md) before changing automatic dispatch or temporary access. Requiring just-in-time access means owners and operators need a current grant for tenant work.
+- Set autonomy, approval, access and spending rules under **Directory**, then **Automation policy**. Choose an [incident recovery](recovery.md) mode. Disabled blocks recovery plans, supervised requires human review and automatic applies the tenant's approval rules and spending limits. Time values are seconds. Use the exact [tool identifiers](../domains/actions/tools.blood) and one protected resource URI per line. Read the [action policy](actions.md) before changing automatic dispatch or temporary access. Requiring just-in-time access means owners and operators need a current grant for tenant work.
 
 ## Local model policy
 
-Open **Directory → Local model** as a company administrator. Assistance starts disabled and never contacts an external provider, remote peer or fallback model. Choose an approved local model and version, permitted evidence types and a lifetime question ceiling, then **Preview settings** to see the engine, evidence scope and remaining units before confirming activation. The workspace binds the preview to the signed-in administrator and current policy revision; changing the settings or a stale preview fails without changing the policy.
+Open **Directory**, then **Local model** as a company administrator. Assistance starts disabled and never contacts an external provider, remote peer or fallback model. Choose an approved local model and version, permitted evidence types and a lifetime question ceiling, then **Preview settings** to see the engine, evidence scope and remaining units before confirming activation. The workspace binds the preview to the signed-in administrator and current policy revision; changing the settings or a stale preview fails without changing the policy.
 
-When the policy is available, **Ask a knowledge question** returns a cited answer from the caller’s current company and audience and records one unit. The question, answer and citation text are not stored. An exhausted ceiling, missing model or disabled policy shows an unavailable result without charging. **Disable local model policy** stops new questions while retaining the selected settings and recorded usage. See [local model policy](model-policy.md).
+When the policy is available, **Ask a knowledge question** returns a cited answer from the caller's current company and audience and records one unit. The question, answer and citation text are not stored. An exhausted ceiling, missing model or disabled policy shows an unavailable result without charging. **Disable local model policy** stops new questions while retaining the selected settings and recorded usage. See [local model policy](model-policy.md).
 
 ## Review company sign-in
 
-For a company-bound test responder, open **Directory → Company sign-in** on the [offline fixture](company-sign-in.md). Bind the issuer and subject to one operator, choose the MFA requirement and set the review interval. Record a reason to retain or revoke access. A review that reaches its deadline pauses access. This is distinct from provisioning a user or assigning a shared provider shift.
+For a company-bound test responder, open **Directory**, then **Company sign-in** on the [offline fixture](company-sign-in.md). Bind the issuer and subject to one operator, choose the MFA requirement and set the review interval. Record a reason to retain or revoke access. A review that reaches its deadline pauses access. This is distinct from provisioning a user or assigning a shared provider shift.
 
 ## Assign a provider operator
 
 Use a company-bound `operator` for a responder working for one company. For a shared service desk, give each person a [separate credential](runtime.md#bind-an-identity) with role `provider_operator`, tenant `_provider` and a stable, unique actor ID. The credential alone grants no customer access. Reserve the wildcard for the provider owner. Never share a credential across responders.
 
-Open **Directory → Operator assignments** as the owner or a company administrator. Search for an operator and filter by status to find a shift. Open it to compare the period, proposer, reasons and recorded decision.
+Open **Directory**, then **Operator assignments** as the owner or a company administrator. Search for an operator and filter by status to find a shift. Open it to compare the period, proposer, reasons and recorded decision.
 
-1. The owner selects **Send for company review**. This calls [ProposeOperatorAssignment](reference/organization.md#proposeoperatorassignment) for one company. Enter the operator’s exact actor ID, start, end and reason. The interval includes the start and excludes the end.
-2. A company administrator opens the proposal, verifies the identity and duty period and selects **Record decision** to approve or reject those terms. The workspace binds the returned token to the reviewer’s session. The administrator must be independent of both the requester and the operator.
-3. During the shift, the operator opens **Assigned companies** or calls `ListAuthorizedTenants` to find companies and shift times. Choose [Service operations](provider-operations.md) to rank urgent work across current assignments. Select a queue or overview to work in one company. Use the company name in the sidebar to return to the list. Pass one explicit `tenant_id` per company command. Each approval covers operations and support across that company’s sites. It does not grant administration, raw ingestion, billing, provider ownership or access to another group member.
+1. The owner selects **Send for company review**. This calls [ProposeOperatorAssignment](reference/organization.md#proposeoperatorassignment) for one company. Enter the operator's exact actor ID, start, end and reason. The interval includes the start and excludes the end.
+2. A company administrator opens the proposal, verifies the identity and duty period and selects **Record decision** to approve or reject those terms. The workspace binds the returned token to the reviewer's session. The administrator must be independent of both the requester and the operator.
+3. During the shift, the operator opens **Assigned companies** or calls `ListAuthorizedTenants` to find companies and shift times. Choose [Service operations](provider-operations.md) to rank urgent work across current assignments. Select a queue or overview to work in one company. Use the company name in the sidebar to return to the list. Pass one explicit `tenant_id` per company command. Each approval covers operations and support across that company's sites. It does not grant administration, raw ingestion, billing, provider ownership or access to another group member.
 4. If policy requires temporary access, choose **Check ticket access** and follow the [ticket access workflow](actions.md#temporary-support-access). The lease and any pending review end no later than the shift. Even adjacent shifts need separate requests. A retry key from the previous assignment cannot replay a reply or perform the same write again.
 5. Either the owner or the company administrator can expand **End assignment** to [revoke an assignment](reference/organization.md#revokeoperatorassignment). A suspension invalidates existing proposals and approvals. Reactivation requires a new proposal and company approval.
 
@@ -105,7 +105,7 @@ Choose the relationship before counting results.
 
 A reporting query excludes the anchor itself. Optionally supply `kind` and `exclude_branch_id`. Excluding a parent drops its entire subtree, useful when choosing a new parent. A company-wide team and every site appear at the company root. A department's presence at a site adds no reporting line. The two presence queries show only direct associations and take neither filter.
 
-For example, find every team with “support” in its name or code under a division. Replace the sample ID with the department's `id`.
+For example, find every team with "support" in its name or code under a division. Replace the sample ID with the department's `id`.
 
 ```json
 {"view":"DESCENDANTS","anchor_id":"division-id","kind":"TEAM","search":"support","page":{"page_size":25}}

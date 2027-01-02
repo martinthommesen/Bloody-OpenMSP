@@ -23,14 +23,14 @@ The mark establishes a break in continuity. It cannot establish the number of in
 
 ## Use the review queue
 
-Open **Operations → Service impacts**. Search by site, delivery or service code. From a service detail, **Service impacts** opens its own history. The counts reflect your filters before pagination. [ListImpactQueue](reference/impacts.md#listimpactqueue) provides the same view.
+Open **Operations**, then **Service impacts**. Search by site, delivery or service code. From a service detail, **Service impacts** opens its own history. The counts reflect your filters before pagination. [ListImpactQueue](reference/impacts.md#listimpactqueue) provides the same view.
 
 Compare **Current health** with **Recorded finding**. The first uses the service map at the displayed check time. The second shows the latest assessment of that impact or the evidence that opened an investigation. If a failed reading expires while timers are stopped, the queue can show **Unknown** beside **Outage**. Reading the queue does not reassess the impact.
 
 If current evidence no longer supports the recorded finding, reviewing it returns a conflict. Resume the timer worker or choose **Reassess company**, then open the latest revision. A missing reading can change the finding to **Uncertain** and open an investigation. Repeating the assessment with the same evidence leaves that investigation open without duplicating it. Fresh healthy readings can restore the service while the investigation remains open.
 
 1. Open an active impact. Inspect the recorded time, service revision and measurements. **Related impacts** finds any recorded impact revision that named the same input at the same version. **Earlier match** tells you the input is absent from the latest assessment. Investigations keep their opening evidence. A possible cause shared by two services can leave one unavailable and the other operating with less backup.
-2. Choose **Record operator review** to document what happened. Check **Review decisions and permissions** to see the cases and notices actually created and the terms used at the time. A **Check response** entry may need new sign-off, a subscription review or resolution of a blocked ticket.
+2. Choose **Record operator review** to document what happened. Check **Review decisions and permissions** to see the cases and notices created and the terms used at the time. A **Check response** entry may need new sign-off, a subscription review or resolution of a blocked ticket.
 3. Open **Unclaimed** to claim an investigation or **My reviews** to finish one. Check the original evidence against the current impact. An administrator can take over an assigned review with a reason. Record a conclusion and its supporting reference even after recovery.
 4. For a manual check choose **Reassess company**. This evaluates every enabled service in the company, including those outside the current filter. It can open or resolve cases and publish notices.
 

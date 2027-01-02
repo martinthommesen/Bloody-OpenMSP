@@ -6,7 +6,7 @@ This local evaluation accepts synthetic data. Only provider owners can import or
 
 ## Prepare a report
 
-1. Choose **Billing → Charges → Add charge** at the receiving site. Set the occurrence in UTC and load effective rates. Select a subscription, then open **Prepare a meter file** for its ID, current version, meter codes and units.
+1. Choose **Billing**, then **Charges**, then **Add charge** at the receiving site. Set the occurrence in UTC and load effective rates. Select a subscription, then open **Prepare a meter file** for its ID, current version, meter codes and units.
 2. Export only billable increments for one company site, UTC month and currency. Convert cumulative counters to verified increments upstream. Keep included use, estimates and corrections separate. A plan with an allowance can also have a paid meter. OpenMSP bills the full quantities you submit here.
 3. Obtain a row count independently from the source report. If available, record the total expected charges in integer minor units. Keep the original CSV for comparison and retries.
 
@@ -42,7 +42,7 @@ depot-2,REPLACE-WITH-ID,2,service,"visit, night",2,2026-02-15T00:00:00Z
 
 ## Check and post
 
-Open **Billing → Charges → Import usage**. Select the file, enter the source code and batch reference, choose the month and currency, then supply the source row count and optional amount. Use a source code of up to 64 lowercase ASCII letters, digits and internal hyphens. Identify one report with a stable batch reference of up to 150 characters. For larger files, split at complete records with distinct batch references and independent counts.
+Open **Billing**, then **Charges**, then **Import usage**. Select the file, enter the source code and batch reference, choose the month and currency, then supply the source row count and optional amount. Use a source code of up to 64 lowercase ASCII letters, digits and internal hyphens. Identify one report with a stable batch reference of up to 150 characters. For larger files, split at complete records with distinct batch references and independent counts.
 
 Choose **Check readings**. Compare the file SHA-256, row count, total, before and after amounts and each contracted rate. The month includes known recurring charges, previously posted items and approved adjustments. Pending corrections stay separate. Confirm the quantities are billable and choose **Post usage** once. Open the receipt to check the time, operator, charge IDs and exact file evidence. Review the [monthly bill](finance.md) before closing the period.
 

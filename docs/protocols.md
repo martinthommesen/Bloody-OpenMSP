@@ -49,7 +49,7 @@ For every user and group POST, PUT or PATCH, the [JSON reader](../kernel/documen
 | 4,096 items | Count the elements of each array separately. |
 | 256 bytes | Count the UTF-8 bytes of each decoded key, including any schema prefix. |
 
-The reader counts nested edits, metadata and ignored extension data, rejects malformed UTF-8 and unpaired UTF-16 surrogates, and rejects duplicate decoded member names before decoding a resource. SCIM duplicate matching applies the existing `scim_name` normalization through the named SCIM preflight adapter before resource decoding; a duplicate decoded member found during the bounded walk is reported before trailing data, including nested normalized matches inside ignored extensions. The adapter accepts core attribute names without regard to ASCII case and preserves its canonical attribute spellings. It skips top-level `urn:` extension data and read-only fields such as `id` and `meta` on resource writes. A PATCH envelope carries `Operations` and optional `schemas`. An unsupported top-level attribute or an exceeded limit returns HTTP 400 with a SCIM error and leaves the directory unchanged.
+The reader counts nested edits, metadata and ignored extension data. It rejects malformed UTF-8 and unpaired UTF-16 surrogates, and rejects duplicate decoded member names before decoding a resource. SCIM duplicate matching applies the existing `scim_name` normalization through the named SCIM preflight adapter before resource decoding. A duplicate decoded member found during the bounded walk is reported before trailing data, including nested normalized matches inside ignored extensions. The adapter accepts core attribute names without regard to ASCII case and preserves its canonical attribute spellings. It skips top-level `urn:` extension data and read-only fields such as `id` and `meta` on resource writes. A PATCH envelope carries `Operations` and optional `schemas`. An unsupported top-level attribute or an exceeded limit returns HTTP 400 with a SCIM error and leaves the directory unchanged.
 
 ### Provision or edit a profile
 
@@ -63,9 +63,17 @@ The [PATCH interpreter](../domains/directory/patch.blood) checks each of up to 2
 
 A PATCH to `name.givenName`, `name.familyName` or the corresponding fields of a `name` object keeps omitted components. Adding the stored value again preserves the label, `name.formatted`, profile version and modification time. A genuine change recomposes the label, falling back to the login when both parts are gone. An explicit formatted name or display name can override the label. A PUT replaces the profile. Both components support string filters and remain inside the encrypted profile.
 
-A user’s external identity is immutable. A live directory user row, including one with `active=false`, reserves its login and external identity until deletion. Creating or renaming to a duplicate live login, or creating with a duplicate live external identity, returns 409 with `scimType` set to `uniqueness`; when both login and external identity collide with a live row, the login conflict is reported first. Removing `userName` rejects the whole patch. Deleting a user withdraws their directory link but leaves the sealed subject and its historical references intact. Profile erasure is a separate retention-checked command.
+A user's external identity is immutable. A live directory user row, including one with `active=false`, reserves its login and external identity until deletion. Creating or renaming to a duplicate live login, or creating with a duplicate live external identity, returns 409 with `scimType` set to `uniqueness`. When both login and external identity collide with a live row, the login conflict is reported first. Removing `userName` rejects the whole patch. Deleting a user withdraws their directory link but leaves the sealed subject and its historical references intact. Profile erasure is a separate retention-checked command.
 
-Provisioning resolves the subject by the request identity: an explicit `externalId` when present, otherwise the login-derived identity. An explicit `externalId` equal to a retained profile’s stored SCIM external ID restores that retained subject for an authorized `ProvisionUser` caller (owner, administrator or scoped SCIM token), updates its SCIM profile fields and does not restore old contacts. A login-derived identity that matches a retained subject without a matching `externalId` returns 409 with `scimType` set to `uniqueness`; when the request identity resolves to a retained subject and the supplied `externalId` does not match that profile’s stored SCIM external ID, the same conflict kind is returned with a distinct detail. A live directory row, including `active=false`, reserves its login and external identity until deletion; after deletion, a distinct identity may independently use the same historical name: a new `externalId`, or a login whose identity does not resolve to a retained subject, creates an independent subject without inheriting the retained profile or history. Renaming a live user changes only that live subject and never transfers another subject’s history; it still conflicts with any live row’s login, including an inactive one. An administrator resolves a conflict by choosing a different login or new external identity for the new person, or by restoring a retained subject with its exact stored external ID when one exists.
+Provisioning resolves the subject from the request identity. It uses an explicit `externalId` when present; otherwise it uses the login-derived identity.
+
+An explicit `externalId` equal to a retained profile's stored SCIM external ID restores that retained subject for an authorized `ProvisionUser` caller (owner, administrator or scoped SCIM token). It updates the subject's SCIM profile fields and does not restore old contacts.
+
+A login-derived identity that matches a retained subject without a matching `externalId` returns 409 with `scimType` set to `uniqueness`. The same conflict kind is returned with a distinct detail when the request identity resolves to a retained subject and the supplied `externalId` does not match that profile's stored SCIM external ID.
+
+A live directory row, including `active=false`, reserves its login and external identity until deletion. After deletion, a distinct identity may independently use the same historical name. A new `externalId`, or a login whose identity does not resolve to a retained subject, creates an independent subject without inheriting the retained profile or history.
+
+Renaming a live user changes only that live subject and never transfers another subject's history. It still conflicts with any live row's login, including an inactive one. An administrator resolves a conflict by choosing a different login or new external identity for the new person. When one exists, the administrator can instead restore a retained subject with its exact stored external ID.
 
 ### Manage email addresses
 
@@ -77,13 +85,13 @@ User names are independent of primary email addresses. Only an explicit `emails`
 
 Each request can supply **4,096 member references** across all operations. A repeated member counts every time, even when a later operation replaces the whole list. An add, replace or removal list costs one per entry. A removal by filter costs one and takes no value. Clearing all members costs zero. The rule applies equally to bare, schema-qualified and pathless changes and to direct `ProvisionGroup` calls.
 
-A PATCH can contain 1–256 operations. Each step can produce up to 4,096 distinct members. Rechecking the staged group uses no additional references. Only the final membership updates the team and its mapped roles.
+A PATCH can contain 1 to 256 operations. Each step can produce up to 4,096 distinct members. Rechecking the staged group uses no additional references. Only the final membership updates the team and its mapped roles.
 
 If a batch exceeds a limit, read the current group and send smaller ordered additions and removals. Retry a failed batch after correcting it. Each successful request commits independently. Keep an atomic replacement in a single request because a later replacement discards the earlier list.
 
 A group owns a team and optionally a role mapping. Only active users inherit membership and mapped roles. Independent role grants survive a directory change. Adding a group member again preserves member order, revision, team and `meta.lastModified` unless another operation in the same request requires a write.
 
-To clear a group’s optional external ID, PATCH its `meta.location` with `{"Operations":[{"op":"remove","path":"externalId"}]}`. The group ID, display name and membership remain intact. You can assign another external ID later in the same PATCH. Removing the required `displayName` rejects the entire batch.
+To clear a group's optional external ID, PATCH its `meta.location` with `{"Operations":[{"op":"remove","path":"externalId"}]}`. The group ID, display name and membership remain intact. You can assign another external ID later in the same PATCH. Removing the required `displayName` rejects the entire batch.
 
 The [resource table](../domains/directory/resource.blood) maps each collection to its commands. The [route checks](../tests/scim/routes.blood) compare it with the command registry. The [HTTP model](../tests/state/scim/routing.blood) follows creation, search, retrieval, replacement, partial edits and deletion through simulated storage.
 
@@ -95,7 +103,9 @@ blood test domains/directory/scim_filter.blood tests/scim tests/state/scim tests
 
 For local comparisons with earlier builds, select a [fresh database](architecture.md#storage-protection) before starting the server.
 
-POST a structured CloudEvents 1.0 JSON object to `/ingest/v1/cloudevents`. The entry authenticates the bearer, checks `Operation.IngestAlarm.route().access` with `Principal.allows` (a wrong-role caller receives 403 before body limits) and then measures the complete body with the [shared document reader](../kernel/document_limits.blood); trailing data, decoded duplicate names and unpaired surrogates return 400 without an alarm or receipt. A refused event consumes no event ID: retrying the corrected event with the same source and ID creates one alarm and one receipt, and an identical reordered replay returns the same result without another receipt or effect. Full tenant, JIT, SCIM identity, assignment and retry checks remain transactional in `run_command`. For example, an authenticated ingestion worker for one tenant can send this event.
+POST a structured CloudEvents 1.0 JSON object to `/ingest/v1/cloudevents`. The entry authenticates the bearer and checks `Operation.IngestAlarm.route().access` with `Principal.allows`. A wrong-role caller receives 403 before body limits. The entry then measures the complete body with the [shared document reader](../kernel/document_limits.blood). Trailing data, decoded duplicate names and unpaired surrogates return 400 without an alarm or receipt.
+
+A refused event consumes no event ID. Retrying the corrected event with the same source and ID creates one alarm and one receipt. An identical reordered replay returns the same result without another receipt or effect. Full tenant, JIT, SCIM identity, assignment and retry checks remain transactional in `run_command`. For example, an authenticated ingestion worker for one tenant can send this event.
 
 ```json
 {"specversion":"1.0","source":"urn:monitor:site-a","type":"network.unavailable","id":"event-42","subject":"sid:link-oslo","data":{"severity":"major","summary":"Link down"}}
@@ -105,7 +115,7 @@ The following fields are optional strings. Sending `null`, a number, a Boolean, 
 
 | Field | When omitted |
 | --- | --- |
-| `tenantid` | Use `data.tenantId` if supplied. Otherwise use the authenticated worker’s tenant. Nonempty tenant fields must agree with each other and the worker’s scope. |
+| `tenantid` | Use `data.tenantId` if supplied. Otherwise use the authenticated worker's tenant. Nonempty tenant fields must agree with each other and the worker's scope. |
 | `data.probableCause` | Use the event type. |
 | `data.summary` | Use the event type followed by `from` and the source, for example `network.unavailable from urn:monitor:site-a`. |
 
@@ -115,7 +125,7 @@ Omitting `data.severity` selects warning. Explicit values must be known. In desc
 
 A successful ingestion returns 202 and an alarm ID. Use a nonempty string for `id`. Each character counts, including spaces at the beginning or end. The server stores that exact string as `external_alarm_id`. A retry from the same principal with the same source and event ID reuses its receipt. Changing the command under that ID returns 409.
 
-To update or clear an [active condition](../tests/state/condition_identity.blood), send a **new** event ID and retain the source and subject. Set `data.cleared` to true to clear it. The server resolves `data.sidUri` against the reporting tenant’s current aliases. An alias and its canonical SID select the same resource. Omit `data.sidUri` to use the subject itself. Supplied subjects and resource names must be nonempty strings. If neither is present, the event type distinguishes conditions at the source.
+To update or clear an [active condition](../tests/state/condition_identity.blood), send a **new** event ID and retain the source and subject. Set `data.cleared` to true to clear it. The server resolves `data.sidUri` against the reporting tenant's current aliases. An alias and its canonical SID select the same resource. Omit `data.sidUri` to use the subject itself. Supplied subjects and resource names must be nonempty strings. If neither is present, the event type distinguishes conditions at the source.
 
 For example, an administrator [registers](reference/context.md#upsertentityaliases) `meter:floor/2` as an alias of `sid:link-oslo`. This event clears the alarm raised above.
 
@@ -139,7 +149,7 @@ To acknowledge an active alarm, send `AcknowledgeAlarm` with `alarm_id`, `expect
 
 For a saved platform usage revision or every revision in one UTC month, follow the [TMF635 export guide](usage.md#tmf635). CSV uses a dedicated, verified response. The page and field selectors below apply to JSON.
 
-Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute any code below for `TMF621`. `info.version` identifies the OpenMSP profile; `info.x-tmf-reference-version` identifies the **comparison** specification. Neither the route version nor the comparison implies conformance. See the [versioned evidence and gaps](verification/service-standards.md). Each [resource](../domains/integrations/resources.blood) supports GET on the collection and a single item. The [write rules](../adapters/tmf/resources.blood) apply to POST on the collection and PATCH on an item. A hub supports subscriptions to that resource’s events.
+Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute any code below for `TMF621`. `info.version` identifies the OpenMSP profile; `info.x-tmf-reference-version` identifies the **comparison** specification. Neither the route version nor the comparison implies conformance. See the [versioned evidence and gaps](verification/service-standards.md). Each [resource](../domains/integrations/resources.blood) supports GET on the collection and a single item. The [write rules](../adapters/tmf/resources.blood) apply to POST on the collection and PATCH on an item. A hub supports subscriptions to that resource's events.
 
 | API code | Collection path after `/tmf-api/` | Writes | Hub |
 | --- | --- | --- | --- |
@@ -155,15 +165,15 @@ Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute any 
 | `TMF656` | `serviceProblemManagement/v5/serviceProblem` | POST, PATCH | Yes |
 | `TMF669` | `partyRoleManagement/v5/partyRole` | Read only | No |
 
-[Request handling](../adapters/tmf/http.blood) still checks the caller’s role and company. A requester cannot read or change service problems or change requests. Hub registration has [its own requirements](#subscribe-to-events).
+[Request handling](../adapters/tmf/http.blood) still checks the caller's role and company. A requester cannot read or change service problems or change requests. Hub registration has [its own requirements](#subscribe-to-events).
 
 ### Read a collection or item
 
 For TMF632 Organization, `?tenantId=acme` narrows the list and its counts to the authorized company `acme`. A detail path for another company returns 404 with that selector. Omit it to list all visible companies. An owner can inspect suspended companies. A provider operator sees only active companies with a current assignment.
 
-Collections use `tenantId`, `limit`, `offset` and optional comma-separated `fields`. A page starts at zero-based `offset`. The default and maximum `limit` are 500. A limit of zero returns count headers and an empty array. A selection such as `fields=name,status` always includes `id`, `href` and `@type`. Follow the response’s `href` using the same tenant.
+Collections use `tenantId`, `limit`, `offset` and optional comma-separated `fields`. A page starts at zero-based `offset`. The default and maximum `limit` are 500. A limit of zero returns count headers and an empty array. A selection such as `fields=name,status` always includes `id`, `href` and `@type`. Follow the response's `href` using the same tenant.
 
-For [service and resource inventory](../tests/tmf/read.blood), follow the complete `href` and append `?tenantId=acme` for company `acme`. The `id` field remains the exact SID. A selector starting with `~` stands for a SID that starts with `~`, cannot fit safely in one route segment or exceeds 4,096 bytes after URL encoding. This keeps room for the route, tenant, authorization and validator in Blood’s 8,192-byte request head. Keep the selector intact. A literal percent sign already has its own encoding. An ambiguous link returns 409 without an item or validator. A plain alias resolves to the canonical SID in the same company. The response uses the canonical link.
+For [service and resource inventory](../tests/tmf/read.blood), follow the complete `href` and append `?tenantId=acme` for company `acme`. The `id` field remains the exact SID. A selector starting with `~` stands for a SID that starts with `~`, cannot fit safely in one route segment or exceeds 4,096 bytes after URL encoding. This keeps room for the route, tenant, authorization and validator in Blood's 8,192-byte request head. Keep the selector intact. A literal percent sign already has its own encoding. An ambiguous link returns 409 without an item or validator. A plain alias resolves to the canonical SID in the same company. The response uses the canonical link.
 
 Each JSON detail GET uses one authorized snapshot, including a miss. Use an internal ID or display key for work and the returned link for other resources. The adapter uses [secondary indexes](../kernel/lookups.blood) and checks the resource kind, current visibility and any billing period before evaluating validators. Inventory reads project only facts and stored nodes in the requested SID's bucket. The cost still includes opening the encrypted partitions and processing that subject's history. A collection's offset and page size do not affect a detail request.
 
@@ -173,7 +183,7 @@ Send the last detail `ETag` as `If-None-Match` on GET. Only an authorized read c
 
 Creation, hub registration, merge patch and ordered JSON Patch share the [document limits](#document-limits). The complete input counts, including discarded creation fields, nested service characteristics and all patch operations. The shared reader also rejects malformed UTF-8, unpaired surrogates and decoded duplicate names in discarded fields and nested extensions. A size or document error returns 400 before a write. A rejected creation leaves the retry key available for the corrected request.
 
-On creation, the adapter ignores unrecognized fields. An edit to an unknown field returns 400. Each add or replace must supply the field’s expected type even if a later edit overwrites it. Use a priority from 1 through 5. A JSON Patch array takes 1–100 operations. A failed test returns 409. Service characteristics retain array order and exact JSON numbers until the catalog validates the selected schema.
+On creation, the adapter ignores unrecognized fields. An edit to an unknown field returns 400. Each add or replace must supply the field's expected type even if a later edit overwrites it. Use a priority from 1 through 5. A JSON Patch array takes 1 to 100 operations. A failed test returns 409. Service characteristics retain array order and exact JSON numbers until the catalog validates the selected schema.
 
 When [creating a ticket](../tests/tmf/creation.blood), use the same company in the `tenantId` query, body and any `relatedParty` with role `customer`. A disagreement returns 403. Retry with the same `Idempotency-Key` header. If you also send `idempotencyKey` in the body, it must match or creation returns 400.
 

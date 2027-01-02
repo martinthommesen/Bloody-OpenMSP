@@ -2,7 +2,7 @@
 
 [Shared request and access rules](decision-core.md) · [Worked example](../service-decisions.md#shared-carrier-example) · [Verification](../verification/decision-core.md)
 
-One accepted service, purchased item and customer duty define the scope. Every write takes the [shared envelope](decision-core.md#submit-a-decision). Use UTC timestamps at whole seconds. A versioned evidence reference starts with a letter or digit and contains up to 160 ASCII letters, digits, underscores, hyphens, periods or slashes. Use references cleared for the customer. Keep operational notes and supplier records private.
+One accepted service, purchased item and customer duty define the scope. Every write takes the [shared envelope](decision-core.md). Use UTC timestamps at whole seconds. A versioned evidence reference starts with a letter or digit and contains up to 160 ASCII letters, digits, underscores, hyphens, periods or slashes. Use references cleared for the customer. Keep operational notes and supplier records private.
 
 For an approval, review, finding or repair check, `input` includes `decision`, a one-line `reason`, `evidence_reference` and positive `source_version`. Only `REPAIR` and `VERIFIED` include `work_item_id` and `work_version`.
 
@@ -10,7 +10,7 @@ For an approval, review, finding or repair check, `input` includes `decision`, a
 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
-A provider selects a scope and proposes one half-open grid in one effective term, starting no earlier than the current second. The delivery, clause and subscription revisions are fixed. The schedule covers at most 366 days and 527,040 slots. Each slot is 1–86,400 seconds and divides the period exactly. Use `MINUTE` with a 60-second step for exact downtime, or `SAMPLE` for a sample ratio. Split the period at a term change.
+A provider selects a scope and proposes one half-open grid in one effective term, starting no earlier than the current second. The delivery, clause and subscription revisions are fixed. The schedule covers at most 366 days and 527,040 slots. Each slot is 1 to 86,400 seconds and divides the period exactly. Use `MINUTE` with a 60-second step for exact downtime, or `SAMPLE` for a sample ratio. Split the period at a term change.
 
 Schedules for the same delivery, item, duty and agreement cannot overlap within one purchased subscription term. Two purchases may cover the same dates. Check `activation_id` and `activation_version` on the list, detail and history before approving: they identify the signed assignment at proposal time, not the latest assignment. This does not expose the provider's purchase terms or permit duplicate supplier claims.
 
@@ -46,7 +46,7 @@ Only an owner can include a private `standing` object for a separate supplier cl
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-A different customer signatory gives `APPROVE` or `DECLINE`. A credit rule additionally requires `APPROVE` and `BILLING` site rights. Approve no later than the first instant of the period. A changed or expired draft can still be declined and replaced. A declined schedule remains in history. An approved schedule starts at `MEASURING`, including when there are no incidents. A later change of approval authority requires review.
+A different customer signatory gives `APPROVE` or `DECLINE`. A credit rule also requires `APPROVE` and `BILLING` site rights. Approve no later than the first instant of the period. A changed or expired draft can still be declined and replaced. A declined schedule remains in history. An approved schedule starts at `MEASURING`, including when there are no incidents. A later change of approval authority requires review.
 
 An exact retry rechecks the rights for that schedule, even after a decline. Recovering the original receipt does not renew the earlier approval. A new request with the old revision conflicts.
 

@@ -47,7 +47,7 @@ This history explains why each change required a fresh store. There is no migrat
 | Version | Evidence the format preserves |
 | ---: | --- |
 | 25 | [Service decisions](service-decisions.md) reserve approved credits against a specific issued line. A v24 reader would omit that reservation from the remaining balance. |
-| 24 | [Site onboarding](readiness.md) records the designated lead’s decision over the precise installation and support scope before customer sign-off. |
+| 24 | [Site onboarding](readiness.md) records the designated lead's decision over the precise installation and support scope before customer sign-off. |
 | 23 | [Action roles](actions.md#worker-contract) distinguish who proposed and dispatched an action, including after a lost reply. |
 | 22 | [Secondary keys](../kernel/lookups.blood) connect work, catalog and inventory lookups to the current records. The audit compares both representations. |
 | 21 | [Sparse observation blocks](shadow.md#how-evidence-is-stored) distinguish recorded comparisons from missing intervals. |

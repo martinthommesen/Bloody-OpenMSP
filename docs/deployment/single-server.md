@@ -7,7 +7,7 @@ Use one unprivileged account on an isolated Linux host and synthetic data. River
 ## 1. Receive two selected builds
 
 1. Prepare a Linux x86-64-v3 host with procfs (including `net/tcp` and `net/tcp6`), writable local storage with SQLite locking, a private account, `/tmp`, writable memory-backed `/dev/shm`, system tzdata including Europe/Oslo and matching libraries. Include threaded OpenSSL 3.5+ in the 3.x series, libpq when linked, Bash, coreutils, jq and Python 3.11+ with its standard library. No compiler is needed here.
-2. On the build host [stage each release separately](native.md#stage-on-the-build-host). Select two different source revisions and executables that each support [the tested installed check](https://github.com/martinthommesen/Bloody-OpenMSP/blob/d5a8619c96089906b048b831e0f37b40a8d8c4ef/docs/deployment/verify-release.md). If either lacks `verify-release --expect`, stop; `verify-runtime` alone is not enough. Keep the source commit, executable SHA-256 and the **stager's** SHA-256 of `SHA256SUMS` independently for each. Use trusted builds only; a receipt isn't a publisher signature.
+2. On the build host [stage each release separately](native.md#stage-on-the-build-host). Select two different source revisions and executables that each support [the tested installed check](https://github.com/martinthommesen/Bloody-OpenMSP/blob/d5a8619c96089906b048b831e0f37b40a8d8c4ef/docs/deployment/verify-release.md). If either lacks `verify-release --expect`, stop; `verify-runtime` alone is not enough. Keep the source commit, executable SHA-256 and the **stager's** SHA-256 of `SHA256SUMS` independently for each. Use trusted builds only; a receipt is not a publisher signature.
 3. Transfer both complete directories privately, preserving modes. Perform the [receiving checks](native.md#verify-without-blood) for **each** before executing it. Verify the approved source, library selection and executable digest as well as the manifest. Keep the directories read-only or exclusively controlled throughout. Do not take expected values from the received files.
 4. Stop the demo. Reserve port 3000 and disable remote forwarding. Check the intended persistent mount is local storage and has available quota; allow at least 64 MiB free for this tiny four-copy lab, not as production sizing. Verify that the original keys can be protected separately. The exercise uses temporary keys, **lost on reboot** unless secured separately. Use a fresh shell without inherited `OPENMSP_*` settings or tracing.
 
@@ -44,29 +44,17 @@ Record `seconds.install` against the proposed 900 s and `seconds.upgrade` agains
 
 ### Optional process exercise
 
-For a new isolated run, reserve loopback ports 3000 and 3001, allow 128 MiB
-free and add `--processes` to the command in step 2. Use a private network
-namespace or an isolated test host. Only the driver should have access to this
-lab. The driver first completes the timed rehearsal. It then runs the candidate
-on three separate copies of the verified backup. It signals only children it
-started. No commands target an existing service.
+For a new isolated run, reserve loopback ports 3000 and 3001, allow 128 MiB free and add `--processes` to the command in step 2. Use a private network namespace or an isolated test host. Only the driver should have access to this lab. The driver first completes the timed rehearsal. It then runs the candidate on three separate copies of the verified backup. It signals only children it started. No commands target an existing service.
 
 | Copy | Interruption | Evidence required |
 | --- | --- | --- |
-| `pair` | After the primary accepts Ada’s edit, the driver kills that process and retries the same request on the second listener. | The entire saved result matches, including the consistency position and audit seal. River reads revision 3, and the receipt count increases by one. A fresh `after-edit` restore returns that same result without another change. |
-| `dependency` | While the only listener is idle, the driver moves this copy’s directory aside, checks health, then restores the directory. | Readiness goes from 200 to 503 and back to 200. The liveness probe returns 200 once during the outage. `status` reports `store_missing`, no replacement appears, and the original checkpoint still verifies. |
+| `pair` | After the primary accepts Ada's edit, the driver kills that process and retries the same request on the second listener. | The entire saved result matches, including the consistency position and audit seal. River reads revision 3, and the receipt count increases by one. A fresh `after-edit` restore returns that same result without another change. |
+| `dependency` | While the only listener is idle, the driver moves this copy's directory aside, checks health, then restores the directory. | Readiness goes from 200 to 503 and back to 200. The liveness probe returns 200 once during the outage. `status` reports `store_missing`, no replacement appears, and the original checkpoint still verifies. |
 | `workers` | One worker completes one of three local inventory orders, then the driver kills it. Two new worker processes each have a one-order budget. | Each worker reports one change and no supplier handoff. Each order reaches revision 2 with a single published journal step, a matching local receipt and a different worker. A restarted worker changes nothing. |
 
-Require exit 0, the final `process_exercise` report and unchanged `live`,
-`backup`, `upgraded` and `restored` copies. On failure stop, preserve the
-whole lab including any `offline` directory and compare the original backup
-with its checkpoint. Never promote one of the three test copies, recreate the
-missing path or rerun an order to clear an error.
+Require exit 0, the final `process_exercise` report and unchanged `live`, `backup`, `upgraded` and `restored` copies. On failure stop, preserve the whole lab including any `offline` directory and compare the original backup with its checkpoint. Never promote one of the three test copies, recreate the missing path or rerun an order to clear an error.
 
-These checks cover a local service after a **confirmed** response and a
-worker **between** cycles. They cannot establish delivery to an external
-destination, recovery from an in-flight claim, database failover or Kubernetes
-availability. Use local storage only. Never share v25 over a network filesystem.
+These checks cover a local service after a **confirmed** response and a worker **between** cycles. They cannot establish delivery to an external destination, recovery from an in-flight claim, database failover or Kubernetes availability. Use local storage only. Never share v25 over a network filesystem.
 
 ## 3. Reopen the recovered workspace
 
@@ -118,7 +106,7 @@ OPENMSP_KEYS="{\"$ada\":{\"actor\":\"ada\",\"role\":\"admin\",\"tenant\":\"acme\
   OPENMSP_SECRET=$(<"$keys/database") ./openmsp serve 3000
 ```
 
-Use [local sign-in](../private-install.md#exchange-a-ticket-and-restart) with River's access key only. Check **My requests → INC-1** without submitting again. Stop with Ctrl+C. A new write changes the recovery point: take a new verified backup rather than expecting the old checkpoint to match forever.
+Use [local sign-in](../private-install.md#exchange-a-ticket-and-restart) with River's access key only. Check **My requests**, then **INC-1** without submitting again. Stop with Ctrl+C. A new write changes the recovery point: take a new verified backup rather than expecting the old checkpoint to match forever.
 
 ## If a check fails
 

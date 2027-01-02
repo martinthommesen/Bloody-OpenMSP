@@ -14,13 +14,13 @@ code OpenMSP.code-workspace
 
 The first VS Code process can [supply its environment to later windows](https://code.visualstudio.com/docs/configure/command-line). If a task selects a different compiler from your terminal, save your work, quit VS Code and launch it from the configured shell.
 
-Choose **Terminal → Run Build Task** in the [OpenMSP workspace](../OpenMSP.code-workspace). The workspace provides **Check this computer**, **Check the application**, **Check contributor tools and guides** and **Run all checks**; the [build and test table](development.md#build-and-test) describes each selection. Each task starts Blood directly from the checkout root. No task runs automatically. You can also use the [equivalent terminal commands](development.md#build-and-test) in any editor.
+Choose **Terminal**, then **Run Build Task** in the [OpenMSP workspace](../OpenMSP.code-workspace). The workspace provides **Check this computer**, **Check the application**, **Check contributor tools and guides** and **Run all checks**; the [build and test table](development.md#build-and-test) describes each selection. Each task starts Blood directly from the checkout root. No task runs automatically. You can also use the [equivalent terminal commands](development.md#build-and-test) in any editor.
 
 Read the first failing command in the task terminal. Retry it in the directory shown in brackets. A task builds the same files as the terminal command, so finish one build before starting another. On Windows stop a running development binary before replacing it.
 
-## Run tests for the file you’re editing
+## Run tests for the file you're editing
 
-Save the Blood file. Choose **Terminal → Run Task** and select **Run tests for active Blood file**. Try the [order model](../tests/state/orders/decision.blood) and then the [editor task check](../.agents/skills/tests/editor.blood). Both should pass. In any editor, run the same checks from the checkout root in Bash or PowerShell.
+Save the Blood file. Choose **Terminal**, then **Run Task** and select **Run tests for active Blood file**. Try the [order model](../tests/state/orders/decision.blood) and then the [editor task check](../.agents/skills/tests/editor.blood). Both should pass. In any editor, run the same checks from the checkout root in Bash or PowerShell.
 
 ```sh
 blood run .agents/skills/check.blood -- file tests/state/orders/decision.blood
@@ -60,4 +60,4 @@ For a larger change, [trace a request](commands.md) from its public command thro
 
 Rerun the command Blood prints on failure, in the same package and with the same engine. Preserve the seed or tape for generated failures. Use [the proof guides](verification.md) to find a related state model. Work with disposable data and keep credentials and private records out of logs.
 
-For Linux or Apple Silicon, see [Blood’s CodeLLDB setup and limitations](https://github.com/anomalyco/blood/blob/v0.0.30/editors/textmate/README.md#debug-a-program). Use a development build with `--symbols`. The upstream guide reports limited variable display and no source-line debugging on Windows. A temporary `dbg` call on a synthetic value with `std.Show` can help in a development build. Remove it before committing.
+For Linux or Apple Silicon, see [Blood's CodeLLDB setup and limitations](https://github.com/anomalyco/blood/blob/v0.0.30/editors/textmate/README.md#debug-a-program). Use a development build with `--symbols`. The upstream guide reports limited variable display and no source-line debugging on Windows. A temporary `dbg` call on a synthetic value with `std.Show` can help in a development build. Remove it before committing.

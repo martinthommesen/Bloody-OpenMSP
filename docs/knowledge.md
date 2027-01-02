@@ -2,7 +2,7 @@
 
 The workspace, local CLI and RPC gateway read the same articles. Search looks for exact words and overlapping spellings. Intent uses those results for citations and a separate, stricter test to suggest one catalog offering. Both commands are read-only. Neither requires an account at a model provider, an index build or an outbound connection.
 
-Administrators can separately [limit offline questions](model-policy.md) to selected article types and a fixed company budget under **Directory → Local model**. Choose a trained local passage ranker or a quote simulation. Search and intent remain available when both are off.
+Administrators can separately [limit offline questions](model-policy.md) to selected article types and a fixed company budget under **Directory**, then **Local model**. Choose a trained local passage ranker or a quote simulation. Search and intent remain available when both are off.
 
 ## Try a search
 
@@ -27,10 +27,10 @@ In **Knowledge**, each ranked excerpt shows its article revision. A search resul
 
 | Retrieval setting | Default | Allowed integers |
 | --- | ---: | --- |
-| `lexical_weight` | 3 | 0–100 |
-| `trigram_weight` | 2 | 0–100 |
-| `rank_constant` | 60 | 1–1,000 |
-| `snippet_chars` | 320 | 32–600 Unicode scalars |
+| `lexical_weight` | 3 | 0 to 100 |
+| `trigram_weight` | 2 | 0 to 100 |
+| `rank_constant` | 60 | 1 to 1,000 |
+| `snippet_chars` | 320 | 32 to 600 Unicode scalars |
 
 Set one weight to zero to disable that channel. Keep at least one positive. For example, rerun the misspelled query with `"retrieval":{"trigram_weight":0}` to see exact matches only.
 
@@ -97,7 +97,7 @@ For the CLI, use the shared copy's ID and version from the publication response 
 ./openmsp call WithdrawSharedKnowledgeEntry '{"knowledge_entry_id":"<shared-copy-id>","expected_version":1,"reason":"Superseded procedure","idempotency_key":"withdraw-review-1"}'
 ```
 
-The version must be a positive integer. Enter a [visible explanation](operational-reviews.md) of 1–512 UTF-8 bytes after trimming. Reuse the key only for the same request. A successful response includes `withdrawn: true`, the new version and an audit seal. An owner retry with the same key returns the original response. A changed payload conflicts.
+The version must be a positive integer. Enter a [visible explanation](operational-reviews.md) of 1 to 512 UTF-8 bytes after trimming. Reuse the key only for the same request. A successful response includes `withdrawn: true`, the new version and an audit seal. An owner retry with the same key returns the original response. A changed payload conflicts.
 
 Withdrawal removes the shared content from article links, lists, search and new citations across organizations. Existing local articles, other publications and text already delivered to a reader are unaffected. The provider retains the publication ID, version, digest, actor, time and reason in its encrypted audit record. Tenant readers receive none of that evidence.
 

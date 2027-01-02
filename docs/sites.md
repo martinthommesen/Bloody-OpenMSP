@@ -13,9 +13,9 @@ For a new company, [start with a handover template](first-site.md). For an exist
 
    Associate departments if useful. Change those links later in **Settings**. For a long list, search by name or code with **Find options** before editing. Existing departments stay visible and checked outside the results. The edit form accepts up to 256 checked departments together with its search and identity fields. Save each set of additions before changing the search. Use [Structure](administration.md#explore-a-reporting-line) to see every site a department uses.
 3. Open the site and select **Access**. Use **Grant site access** for a customer account. Choose an account ID and role, permissions and a UTC interval. To let the recipient grant a subset to someone else, include **Delegate site access**. The recipient expands **Delegate from this grant** under their own grant. Use the separate **Designate an onboarding lead** form to appoint the operator who reviews the [installation](readiness.md).
-4. For company-wide access use **Sites → Company access**. Type the exact company ID to confirm. Review the scope on the grant before revoking it. Revoking a company-wide grant affects every site, even when you reach the control through one site.
+4. For company-wide access use **Sites**, then **Company access**. Type the exact company ID to confirm. Review the scope on the grant before revoking it. Revoking a company-wide grant affects every site, even when you reach the control through one site.
 
-Open **View assets → Site spaces** to [locate installed units](spaces.md) within the site. Only provider staff and company administrators can see spaces.
+Open **View assets**, then **Site spaces** to [locate installed units](spaces.md) within the site. Only provider staff and company administrators can see spaces.
 
 **Overview** shows equipment health from the [site's monitors](monitoring.md). An empty site has no readings to report. Suspended sites pause collection. A failed monitor can have a working backup path.
 
@@ -65,7 +65,7 @@ Use `SIGN_OFF` to [accept or withdraw a handover](readiness.md). Use `APPROVE` f
 
 ## Designate an onboarding lead
 
-As provider owner or company administrator, open the site’s **Access** tab. Under **Designate an onboarding lead**, enter another operator’s exact account ID, role and UTC interval. Choose **Designate lead**. Only one lead can hold the site at a time. Revoke an overlapping appointment or start the next one when it ends.
+As provider owner or company administrator, open the site's **Access** tab. Under **Designate an onboarding lead**, enter another operator's exact account ID, role and UTC interval. Choose **Designate lead**. Only one lead can hold the site at a time. Revoke an overlapping appointment or start the next one when it ends.
 
 For [GrantSiteAccess](reference/organization.md#grantsiteaccess), use the same interval fields as above with `site_id`, `subject_role` set to `operator` or `provider_operator` and exactly `["VIEW", "ONBOARDING_LEAD"]`. A provider operator also needs a current [company assignment](administration.md#assign-a-provider-operator). The designation is site-specific and cannot be delegated. Ownership, team leadership and customer permissions alone never authorize [lead approval](readiness.md#obtain-lead-approval).
 

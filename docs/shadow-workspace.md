@@ -1,6 +1,6 @@
 # Compare monitoring runs in the workspace
 
-Open **Monitoring → Parallel runs**. Use synthetic feeds in a disposable company. The workspace collects evidence and records a review. No action here changes production routing, promotes a monitor or disables alerts.
+Open **Monitoring**, then **Parallel runs**. Use synthetic feeds in a disposable company. The workspace collects evidence and records a review. No action here changes production routing, promotes a monitor or disables alerts.
 
 ## Check company coverage
 
@@ -26,7 +26,7 @@ Use **Change evidence criteria** to select the minimum run, maximum age and refe
 | Health and measurement | Review every input, including standby members. Refresh stale observations after equipment changes or maintenance. Rebind a changed monitor. A node whose health comes entirely from other inputs needs no separate monitor. |
 | Confirmed conditions | Inspect each availability and performance condition on the bound revision. Informational values do not count. A confirmed run that began at or before the last path change stays visible. Repeat it against the current path. |
 | Suspended sites | Ask an administrator to check the suspension. The count covers hidden inputs. The page omits their names and links. |
-| Supplier checks | Check the supplier’s own parallel run separately. A [shared signal](sharing.md) can never establish that its supplier tested the collector independently. |
+| Supplier checks | Check the supplier's own parallel run separately. A [shared signal](sharing.md) can never establish that its supplier tested the collector independently. |
 
 **Local evidence complete** requires current response tracking, no open impact, sign-off on every input and a healthy path. The path must have at least one local alarm condition. Every condition must have a current confirmation under the selected criteria from a run that began strictly after the last path change. A suspended, external or unmeasured input always prevents this result. The last change considers revisions throughout the path and evidence boundaries from equipment and maintenance.
 
@@ -43,7 +43,7 @@ A local pass cannot authorize production cutover. Verify [customer impact and re
    | Choice | Use it to check | Verify separately |
    | --- | --- | --- |
    | A second enrolled monitor | Whether adapters such as IETF and OpenConfig agree on the same service condition | They use the same Blood evaluator. A shared implementation error could affect both. |
-   | Reported reference | Whether a separate producer’s reported transitions agree with the candidate | Collection independence, interpretation of measurements and trust in the external producer |
+   | Reported reference | Whether a separate producer's reported transitions agree with the candidate | Collection independence, interpretation of measurements and trust in the external producer |
 
    A reported reference requires the exact worker actor, stable external feed ID, positive revision and metric key. The worker must send a [reference observation](reference/shadow.md#recordshadowevidence) for each interval. The form neither connects to devices nor accepts credentials.
 
@@ -80,7 +80,7 @@ Inspect every condition and its reference mode. Check coverage, false positives,
 
 A reviewer may **Confirm** a passed report while all original bindings remain current. Use **Investigate** to record follow-up for any result. A changed monitor, suspended site or resumed collection epoch can prevent confirmation after sealing. The original report stays intact.
 
-Record a reason and an evidence reference such as `review/42`. The reference must start with an ASCII letter or digit. It may contain letters, digits, slash, period, underscore and hyphen, up to 160 bytes. No link is opened.
+Record a reason and an evidence reference such as `review/42`. The reference must start with an ASCII letter or digit. It may contain letters, digits, slash, period, `_` and hyphen, up to 160 bytes. No link is opened.
 
 ## Verify a change
 

@@ -1,10 +1,10 @@
 # Find delays in incident resolution
 
-In a company’s **Work queue**, choose **Incident delays**. The initial period is the last seven days. Set **From** and **Until** in UTC, then choose **Show paths**. To compare periods, fill in both comparison dates. **Current team** and **Incident key or ID** apply to both periods. A team filter selects incidents assigned to that team **now**; it does not discard time spent with earlier teams.
+In a company's **Work queue**, choose **Incident delays**. The initial period is the last seven days. Set **From** and **Until** in UTC, then choose **Show paths**. To compare periods, fill in both comparison dates. **Current team** and **Incident key or ID** apply to both periods. A team filter selects incidents assigned to that team **now**; it does not discard time spent with earlier teams.
 
 Expand a path to see where the time went. Follow a linked event to the exact activity entry, even if newer notes have pushed it off the first page. **All activity** opens the current timeline. **Incident delays** in the breadcrumb returns to the same company, periods and filters.
 
-An approval can be pending in the selected period but expired when you follow its link. The ticket, selected source and access checks use [one snapshot](adr/0009-ticket-read-snapshot.md) at the ticket’s **Updated** time. Refreshing checks access again. An approval or activity entry from another ticket cannot be shown on this one.
+An approval can be pending in the selected period but expired when you follow its link. The ticket, selected source and access checks use [one snapshot](adr/0009-ticket-read-snapshot.md) at the ticket's **Updated** time. Refreshing checks access again. An approval or activity entry from another ticket cannot be shown on this one.
 
 The [read command](reference/workspace.md#getincidentprocessview) accepts [Unix seconds and RFC 3339 timestamps](reference/timestamps.md). Each period includes its start and excludes its end. Fractional timestamps round down to a whole second. The maximum span is 365 days. `observed_until` is the earlier of the requested end and the read time. A future period has no observations.
 
@@ -18,12 +18,12 @@ The fixture uses a Monday calendar open from 08:00 to 09:00 UTC. An incident sta
 
 | UTC interval | Work state | Service calendar | Count once as | First response / resolution |
 | --- | --- | --- | --- | --- |
-| 08:50–08:55 | Open | In hours | 5 min active | 5 min / 5 min |
-| 08:55–09:00 | Waiting for customer | In hours | 5 min customer wait | Paused / paused |
-| 09:00–09:05 | Waiting for customer | Outside hours | 5 min customer wait | Paused / paused |
-| 09:05–09:10 | In progress | Outside hours | 5 min excluded | Complete / 0 min |
+| 08:50 to 08:55 | Open | In hours | 5 min active | 5 min / 5 min |
+| 08:55 to 09:00 | Waiting for customer | In hours | 5 min customer wait | Paused / paused |
+| 09:00 to 09:05 | Waiting for customer | Outside hours | 5 min customer wait | Paused / paused |
+| 09:05 to 09:10 | In progress | Outside hours | 5 min excluded | Complete / 0 min |
 
-**5 active + 10 waiting + 5 excluded = 20 minutes.** The ten-minute wait contains five minutes outside service hours. In the interval evidence, the wait runs 08:55–09:05, its single in-hours span ends at 09:00 and `outside_calendar_seconds` is 300. Those 300 seconds are already in `customer_wait_seconds`. Do not add them to the excluded bucket or add the clock totals to the wall time.
+**5 active + 10 waiting + 5 excluded = 20 minutes.** The ten-minute wait contains five minutes outside service hours. In the interval evidence, the wait runs 08:55 to 09:05, its single in-hours span ends at 09:00 and `outside_calendar_seconds` is 300. Those 300 seconds are already in `customer_wait_seconds`. Do not add them to the excluded bucket or add the clock totals to the wall time.
 
 ## Read totals and evidence
 
@@ -31,7 +31,7 @@ The summary covers all matching visible incidents, not only the ten longest path
 
 Each `durations` object reconciles `observed_seconds` to the sum of:
 
-- `active_seconds`: running work inside service hours, not a measurement of an individual’s effort.
+- `active_seconds`: running work inside service hours, not a measurement of an individual's effort.
 - `waiting_team_seconds`: held, pending, vendor or change waits and other non-customer states that pause a live clock.
 - `customer_wait_seconds`: waiting for a customer, client information or client sign-off.
 - `calendar_excluded_seconds`: only off-hours seconds **outside** waits.
@@ -39,7 +39,7 @@ Each `durations` object reconciles `observed_seconds` to the sum of:
 
 `terminal_seconds` is separate. A resolution ends the active interval. Reopening resumes the remaining resolution obligation, not a completed response clock. Status and handoff events in the same second apply in posting order and add no intervening seconds. A period ending at a transition reports the preceding state.
 
-**Service clocks.** The `clocks` totals use the local [SLA policy and calendar](deadlines.md), not separate [customer or supplier agreements](work-deadlines.md). A wait still counts as a wait when the policy does not pause it. An untimed incident has no clock pause. `paused_seconds` counts a pause once, even if two obligations pause together. `wait_outside_calendar_seconds` records the overlap. The period’s first-response charge stops at the stored completion instant. A policy handoff uses the previous calendar up to the change and the new hours and pauses afterwards. The `targets` on each path are the original obligations, not the latest policy defaults or new budgets for each period. The report uses current names for teams, policies and calendars.
+**Service clocks.** The `clocks` totals use the local [SLA policy and calendar](deadlines.md), not separate [customer or supplier agreements](work-deadlines.md). A wait still counts as a wait when the policy does not pause it. An untimed incident has no clock pause. `paused_seconds` counts a pause once, even if two obligations pause together. `wait_outside_calendar_seconds` records the overlap. The period's first-response charge stops at the stored completion instant. A policy handoff uses the previous calendar up to the change and the new hours and pauses afterwards. The `targets` on each path are the original obligations, not the latest policy defaults or new budgets for each period. The report uses current names for teams, policies and calendars.
 
 `sla_threshold` links are recorded clock events, not conclusions drawn from a long elapsed time. For the [missed-poll example](https://github.com/martinthommesen/Bloody-OpenMSP/issues/604), a 100-second response target starting at 09:58:20 completes at 10:00:01. With or without a poll immediately before completion, the history contains one breach at 101 active seconds with a 10:00:00 due time. Only the poll while still running can page. A later poll cannot page the completed target.
 

@@ -14,11 +14,9 @@ An owner, company operator or currently assigned provider operator selects the s
 | `EXIT` | `SIGN_OFF` | `PlanServiceExit` |
 | `OUTCOME` | `SIGN_OFF` and `BILLING` | `ProposeServiceOutcome` |
 
-Every actor must remain available. A suspended account cannot read, write or recover a saved reply. A provider operator’s evidence remains tied to the reviewed assignment. A customer needs additional rights for particular decisions. Authority can expire or be withdrawn, including through a parent grant. A replacement grant leaves the earlier approval tied to its original authority.
+Every actor must remain available. A suspended account cannot read, write or recover a saved reply. A provider operator's evidence remains tied to the reviewed assignment. A customer needs additional rights for particular decisions. Authority can expire or be withdrawn, including through a parent grant. A replacement grant leaves the earlier approval tied to its original authority.
 
-### Submit a decision
-
-Send an object containing `site_id`, a new `idempotency_key` and the documented `input`. Owners and assigned provider operators must also specify `tenant_id`. Use the acting principal's `scope_token` on a new proposal. For later edits, replace it with `decision_id`, `expected_version` and the acting principal's `review_token`. The following example shows the outer shape of a review. Substitute the current site, ID, version, key and token.
+**Submit a decision.** Send an object containing `site_id`, a new `idempotency_key` and the documented `input`. Owners and assigned provider operators must also specify `tenant_id`. Use the acting principal's `scope_token` on a new proposal. For later edits, replace it with `decision_id`, `expected_version` and the acting principal's `review_token`. The following example shows the outer shape of a review. Substitute the current site, ID, version, key and token.
 
 ```json
 {

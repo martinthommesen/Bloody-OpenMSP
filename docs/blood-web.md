@@ -1,6 +1,6 @@
-# Try Blood Web on the requester’s queue
+# Try Blood Web on the requester's queue
 
-Blood Web is an opt-in trial for Casey’s **My requests** list and **New request** form in the synthetic demo. Work item detail and failed submissions still use the original renderer. The default remains unchanged.
+Blood Web is an opt-in trial for Casey's **My requests** list and **New request** form in the synthetic demo. Work item detail and failed submissions still use the original renderer. The default remains unchanged.
 
 ## Compare the two views
 

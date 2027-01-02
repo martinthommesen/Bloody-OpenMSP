@@ -10,7 +10,7 @@ To compare what two enrolled endpoints report, use [observed connections](observ
 
 ## Build the graph
 
-Use the [input types](../domains/topology/input.blood). A `Graph` has a `company_id` and `nodes`. Each node has a unique `id`, matching `company_id`, a `kind` of `SERVICE` or `RESOURCE` and zero or more named `requirements`. All requirements of a node apply. Each requirement names distinct members and the `minimum` count needed to serve. List a dependency once in a group. Reuse it in other groups or services when the equipment really is shared.
+Use the [input types](../domains/topology/input.blood). A `Graph` has a `company_id` and `nodes`. Each node has a unique `id`, matching `company_id`, a `kind` of `SERVICE` or `RESOURCE` and zero or more named `requirements`. All requirements of a node apply. Each requirement names distinct members and the `minimum` count needed to serve. List a dependency once in a group. Reuse it in other groups or services when the equipment is shared.
 
 ```json
 {
@@ -64,7 +64,7 @@ Expect `report.nodes.get("branch")` to contain `REDUNDANCY_LOST`, with `a` suppo
 
 Follow each requirement's `guaranteed` witness to the member IDs. A healthy result needs just the minimum supporting members. Failure needs enough limiting members to rule out every working quorum. Impairment needs both. The evaluator favors members that show both facts and breaks ties by ID. If the bounds differ, inspect `possible` as well. For lost redundancy, `reduced_by` gives one affected member.
 
-Use `dependent_services` for reverse lookup. It lists every other service that needs this node directly or indirectly, once per service. Check each service’s own status before concluding that customers have lost service. A backup can keep the service online.
+Use `dependent_services` for reverse lookup. It lists every other service that needs this node directly or indirectly, once per service. Check each service's own status before concluding that customers have lost service. A backup can keep the service online.
 
 Follow `root_candidates` to the deepest relevant observations along each contributing branch. An internal reading stays visible when downstream evidence explains the same outcome. A direct failure still counts if the only downstream fault affected an otherwise sufficient backup. Candidate IDs are distinct, including when paths converge. See `shared_dependencies` for nodes reachable by two or more routes, even while healthy. [Symptoms and causes](https://sre.google/sre-book/monitoring-distributed-systems/) can differ. These candidates guide investigation. They do not establish external causality.
 
@@ -79,7 +79,7 @@ The report's eligibility index is private. The caller can project node results, 
 
 ## Bounds and verification
 
-IDs and names must fit [one exact line](../kernel/identifier.blood) of 1–256 UTF-8 bytes without outer whitespace. Comparisons preserve case and punctuation. Requirement names are unique within a node. The [validator](../domains/topology/validation.blood) enforces both local and company limits.
+IDs and names must fit [one exact line](../kernel/identifier.blood) of 1 to 256 UTF-8 bytes without outer whitespace. Comparisons preserve case and punctuation. Requirement names are unique within a node. The [validator](../domains/topology/validation.blood) enforces both local and company limits.
 
 | Scope | Limit |
 | --- | --- |

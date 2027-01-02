@@ -16,7 +16,7 @@ Company group (optional)
         └── Space (optional, can contain other spaces)
 ```
 
-Each company owns its sites. One department can use several sites, and a site can host several departments. Moving departments leaves the site’s identity and service history intact. A business with one location can start with a company and a site. [Site spaces](spaces.md) describe physical containment inside the site.
+Each company owns its sites. One department can use several sites, and a site can host several departments. Moving departments leaves the site's identity and service history intact. A business with one location can start with a company and a site. [Site spaces](spaces.md) describe physical containment inside the site.
 
 ## Acceptance journeys
 
@@ -26,7 +26,7 @@ The scenarios follow a customer from site access and equipment purchases through
 
 Use the [paired queue exercise and proposed trial brief](verification/queue-trial.md) to check partner selection criteria, agree on the tasks, compare staff effort with an incumbent desk and record unfilled roles and what remains unverified for each provider. Record the costs, settlement evidence and expansion outcome in the [trial decision](verification/queue-trial-decision.md). The [MSP qualification map](msp-qualification.md) tracks the trial, six decisions and 34 delivery tickets against merged evidence, simulations and pending human steps.
 
-The [proof index](verification.md#what-the-proofs-cover) links the verification guides for these journeys, including [shared outages](verification/agreements.md#assess-shared-outages). The warehouse has a radio backup. The cold store also depends on power from a depot. Restoring the carrier alone leaves the cold store’s case open. The [state check](../tests/state/journeys/shared.blood) varies radio availability, missing or expired evidence and reassessment.
+The [proof index](verification.md#what-the-proofs-cover) links the verification guides for these journeys, including [shared outages](verification/agreements.md#assess-shared-outages). The warehouse has a radio backup. The cold store also depends on power from a depot. Restoring the carrier alone leaves the cold store's case open. The [state check](../tests/state/journeys/shared.blood) varies radio availability, missing or expired evidence and reassessment.
 
 [Compare repairs, procurement and onboarding](service-comparison.md) as possible follow-ups to the managed-network trial. [Replay the same private request](verification/repair-replay.md) for connectivity, cold storage and office ventilation to see why a healthy signal cannot close a reported problem.
 

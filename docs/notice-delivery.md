@@ -4,7 +4,7 @@ A store manager wants their operations system to receive an interruption and its
 
 ## Set up delivery in the workspace
 
-Open the delivered service and choose **Response settings → Notice destinations**. The provider owner selects **Propose a destination**, enters the receiving system and consent deadline and sends the request for approval. In **Delivery settings**, adjust the lease and retry limits if needed.
+Open the delivered service and choose **Response settings**, then **Notice destinations**. The provider owner selects **Propose a destination**, enters the receiving system and consent deadline and sends the request for approval. In **Delivery settings**, adjust the lease and retry limits if needed.
 
 A different company administrator opens the same destination. Check the site and service, exact HTTPS address, worker account and signing key reference. Under **Company review**, approve or reject the terms with a reason. After approval, use the destination ID and revision on the page to [configure the worker](worker.md#approve-a-destination).
 
@@ -14,8 +14,8 @@ Open the destination again to inspect **Deliveries**. Use **Retry delivery** onl
 
 1. A provider owner calls [ProposeServiceNoticeRoute](reference/assurance.md#proposeservicenoticeroute). Replace the selectors below with an active service and an approved HTTPS destination. Use a future deadline. The optional signing reference belongs to this company. Keep the key on the worker.
 2. A company administrator reads [GetServiceNoticeRoute](reference/assurance.md#getservicenoticeroute) with the site, service and route IDs. Check the service revision, exact URL, worker account, consent deadline, delivery policy and maximum age. The reviewer must be different from both the proposer and the worker.
-3. Send the returned token and version to [DecideServiceNoticeRoute](reference/assurance.md#decideservicenoticeroute). Choose `APPROVE` or `REJECT` with a reason. A changed proposal or another administrator’s token fails. No earlier notices are sent.
-4. Pin the approved ID, version, destination and optional signing reference in a [worker event peer](worker.md#approve-a-destination). Use the approved actor and the receiver’s exact name, numeric address and post-quantum trust material. A subscription ID on its own cannot claim a service notice.
+3. Send the returned token and version to [DecideServiceNoticeRoute](reference/assurance.md#decideservicenoticeroute). Choose `APPROVE` or `REJECT` with a reason. A changed proposal or another administrator's token fails. No earlier notices are sent.
+4. Pin the approved ID, version, destination and optional signing reference in a [worker event peer](worker.md#approve-a-destination). Use the approved actor and the receiver's exact name, numeric address and post-quantum trust material. A subscription ID on its own cannot claim a service notice.
 
 ```json
 {
@@ -33,11 +33,11 @@ Open the destination again to inspect **Deliveries**. Use **Retry delivery** onl
 }
 ```
 
-An active service may reserve up to 16 distinct destinations across active and proposed routes. The optional `delivery_policy` uses the [webhook retry settings](worker.md#event-contract). The proposal and review show the effective lease. Entering 31 seconds requests a 32-second lease. Set `max_age_seconds` above that length and no higher than 86,400. Consent must extend strictly past that lease at proposal, approval and each claim. A proposed change to the service revision, worker, terms or receiver needs a new route. Use [RevokeServiceNoticeRoute](reference/assurance.md#revokeservicenoticeroute) to stop an old route. Either the company administrator or provider owner can stop it. Changing a site’s address preserves consent. Suspending and resuming the site invalidates it.
+An active service may reserve up to 16 distinct destinations across active and proposed routes. The optional `delivery_policy` uses the [webhook retry settings](worker.md#event-contract). The proposal and review show the effective lease. Entering 31 seconds requests a 32-second lease. Set `max_age_seconds` above that length and no higher than 86,400. Consent must extend strictly past that lease at proposal, approval and each claim. A proposed change to the service revision, worker, terms or receiver needs a new route. Use [RevokeServiceNoticeRoute](reference/assurance.md#revokeservicenoticeroute) to stop an old route. Either the company administrator or provider owner can stop it. Changing a site's address preserves consent. Suspending and resuming the site invalidates it.
 
 A destination that records a shorter lease than the worker now requires shows `CHANGED`. The worker stops new attempts under that consent. Review and approve a new proposal with the effective lease. A previously issued attempt keeps its original deadline.
 
-Every notice reason — proposal, company decision, revocation and delivery retry — is visible to both companies. OpenMSP replaces each token delimited by ASCII controls (bytes 0–32) or Unicode White_Space and containing `@` or a case-insensitive marker from `[subject:`, `{{subject:`, `[pii:` or `{{pii:` with `[redacted]` before saving and when projecting stored reasons or saved replies, independent of the directory; the original delimiter bytes and ordinary punctuation or multibyte text outside those tokens are preserved. Actor fields stay visible to authorized administrators. A rejected edit leaves the previous reason and delivery state unchanged.
+Every notice reason, including proposal, company decision, revocation and delivery retry, is visible to both companies. OpenMSP replaces each token delimited by ASCII controls (bytes 0 to 32) or Unicode White_Space and containing `@` or a case-insensitive marker from `[subject:`, `{{subject:`, `[pii:` or `{{pii:` with `[redacted]` before saving and when projecting stored reasons or saved replies, independent of the directory; the original delimiter bytes and ordinary punctuation or multibyte text outside those tokens are preserved. Actor fields stay visible to authorized administrators. A rejected edit leaves the previous reason and delivery state unchanged.
 
 ## Receive the event
 
@@ -66,7 +66,7 @@ The notice kind is `OUTAGE`, `IMPAIRED` or `RESTORED`. A newer notice replaces u
 
 ## Resolve a failed delivery
 
-Open [GetServiceNoticeRoute](reference/assurance.md#getservicenoticeroute) to inspect the newest attempts. A 2xx records receipt by the system. A person’s acknowledgement is separate.
+Open [GetServiceNoticeRoute](reference/assurance.md#getservicenoticeroute) to inspect the newest attempts. A 2xx records receipt by the system. A person's acknowledgement is separate.
 
 - **Pending** means the worker can consider the next attempt at `next_attempt_at`. Check its assignment, pinned destination, credentials and trust material.
 - **Sending** means the named worker holds a lease. A report after expiry cannot complete a later attempt.

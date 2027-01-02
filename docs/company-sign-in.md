@@ -20,15 +20,15 @@ export OPENMSP_FIXTURE_IDP="[
 
 Have `TOKEN` and `CODE` available for private entry. Start `./openmsp serve 3000` in the same shell. Open `http://127.0.0.1:3000/` in two separate browser profiles that support secure cookies on loopback. Do not forward the port. `demo` ignores the fixture and `gateway` rejects it.
 
-1. In the **administrator** profile, select **Use an access key instead** and sign in with `TOKEN`. In **Directory → Company sign-in**, enter operator `responder`, issuer `desk-id`, subject `id-73`, **Security key only** and a seven-day review interval. Confirm and grant access. The first grant fixes the operator account; verify it before saving. `local` is reserved for recovery.
+1. In the **administrator** profile, select **Use an access key instead** and sign in with `TOKEN`. Open **Directory**, then **Company sign-in**, and enter operator `responder`, issuer `desk-id`, subject `id-73`, **Security key only** and a seven-day review interval. Confirm and grant access. The first grant fixes the operator account; verify it before saving. `local` is reserved for recovery.
 2. In the **responder** profile, enter organization `acme` and the value of `CODE`, not its digest. Open the account menu. Check the operator name, verified issuer, subject, company and second factor. Open `INC-1` and add an internal note. Keep the ticket open.
 3. As administrator, review the account, choose **Revoke access now**, enter a reason, confirm and record the decision. Check the reviewer and time under **Access reviews**. Refresh the responder's page. The first protected request should return 403 and clear the session; a later navigation asks for sign-in. A new unused code for this grant cannot sign in either.
 
-For multiple profiles, prepare a JSON array with a fresh code digest per profile before starting. Supply 1–64 distinct rows, at most 65,536 bytes total. Use 64 lowercase hex characters for each code and digest. Trusted startup configuration supplies the evidence; the form accepts only the company and code. The optional `email` is discarded. Never reuse a fixture after restart: redeemed codes and sessions are held only in this process.
+For multiple profiles, prepare a JSON array with a fresh code digest per profile before starting. Supply 1 to 64 distinct rows, at most 65,536 bytes total. Use 64 lowercase hex characters for each code and digest. Trusted startup configuration supplies the evidence; the form accepts only the company and code. The optional `email` is discarded. Never reuse a fixture after restart: redeemed codes and sessions are held only in this process.
 
 ## Check which identity is allowed
 
-The [grant](reference/organization.md#configurecompanysignin) fixes an issuer, provider subject and operator in one company. IDs are 1–64 lowercase ASCII letters, digits or hyphens, with no leading or trailing hyphen. The audience must be `openmsp:` followed by the company ID. The issue and expiry times are Unix seconds. The server accepts the issue instant but not the expiry instant, with a maximum lifetime of one hour. A session lasts no longer than the evidence or the [session limit](runtime.md#settings).
+The [grant](reference/organization.md#configurecompanysignin) fixes an issuer, provider subject and operator in one company. IDs are 1 to 64 lowercase ASCII letters, digits or hyphens, with no leading or trailing hyphen. The audience must be `openmsp:` followed by the company ID. The issue and expiry times are Unix seconds. The server accepts the issue instant but not the expiry instant, with a maximum lifetime of one hour. A session lasts no longer than the evidence or the [session limit](runtime.md#settings).
 
 | Administrator's choice | Required provider evidence |
 | --- | --- |
@@ -39,7 +39,7 @@ A missing factor or `NONE` never suffices. An unknown issuer, wrong subject, wro
 
 ## Review or recover access
 
-Choose **Retain access** to schedule the next review 1–365 days from the decision, using the configured interval. The clock, not a background job or notification, determines when the review is due. Access pauses at the deadline. A late retain changes the grant and requires evidence issued **after** the missed deadline. A suspended and restored company needs revocation and a replacement grant. An operator cannot review their own access.
+Choose **Retain access** to schedule the next review 1 to 365 days from the decision, using the configured interval. The clock, not a background job or notification, determines when the review is due. Access pauses at the deadline. A late retain changes the grant and requires evidence issued **after** the missed deadline. A suspended and restored company needs revocation and a replacement grant. An operator cannot review their own access.
 
 Revocation applies to the next authorization check, including downloads and retries. A command that already obtained a snapshot may finish. OpenMSP sends `Cache-Control: no-store` and checks conditional reads, but cannot erase an already rendered page, a browser's restored snapshot, downloaded files or saved copies. There is no push logout. Close stale views on the device.
 
@@ -60,22 +60,11 @@ Check `REVOKED` and the recorded reviewer `local`. If the version changed, revie
 
 ## Check a replacement issuer after restore
 
-Use this [installed exercise](../evidence/private-install/issuer.py) to
-verify which decisions survive a restore. It creates two synthetic
-companies on a new desk and uses the offline provider only. It cannot
-qualify a remote provider, physical factor or browser.
+Use this [installed exercise](../evidence/private-install/issuer.py) to verify which decisions survive a restore. It creates two synthetic companies on a new desk and uses the offline provider only. It cannot qualify a remote provider, physical factor or browser.
 
-Use an isolated, unprivileged [Linux x86-64-v3 lab](deployment/single-server.md#1-receive-two-selected-builds)
-with Python 3.11 or later, Bash, GNU coreutils, procfs and a private
-memory-backed `/dev/shm`. Reserve `127.0.0.1:3000` without forwarding.
-Use a clean shell without `OPENMSP_*` settings. Set `volume` to the
-canonical absolute path of a private local volume with at least 64 MiB free.
+Use an isolated, unprivileged [Linux x86-64-v3 lab](deployment/single-server.md#1-receive-two-selected-builds) with Python 3.11 or later, Bash, GNU coreutils, procfs and a private memory-backed `/dev/shm`. Reserve `127.0.0.1:3000` without forwarding. Use a clean shell without `OPENMSP_*` settings. Set `volume` to the canonical absolute path of a private local volume with at least 64 MiB free.
 
-[Stage and verify one build](deployment/native.md#stage-on-the-build-host).
-Set `STAGE` to its canonical absolute directory. Use the trusted build
-record for the full source commit `REVISION`, executable SHA-256 `EXE_SHA`
-and SHA-256 of `SHA256SUMS` in `MANIFEST_SHA`. From the reviewed checkout
-root, copy both scripts to a fresh directory.
+[Stage and verify one build](deployment/native.md#stage-on-the-build-host). Set `STAGE` to its canonical absolute directory. Use the trusted build record for the full source commit `REVISION`, executable SHA-256 `EXE_SHA` and SHA-256 of `SHA256SUMS` in `MANIFEST_SHA`. From the reviewed checkout root, copy both scripts to a fresh directory.
 
 ```bash
 set +x
@@ -89,25 +78,11 @@ python3 -I -B "$run/issuer.py" "$run/desk" \
   --stage "${STAGE:?}" "${REVISION:?}" "${EXE_SHA:?}" "${MANIFEST_SHA:?}"
 ```
 
-1. Acme revokes the original grant, enrolls the same responder with a new
-   issuer and subject, then retains the new grant. West retains its own
-   grant. The driver records the verified checkpoint in `desk/checkpoint`
-   before copying. A closed backup and a separate restored copy must both
-   verify against it.
-2. Expect both active grants and all three review decisions in the
-   restored desk. The check compares the full policies and review records,
-   including grant IDs, reviewer, reason, times and next review dates.
-3. A fresh company sign-in must show the new issuer, subject and factor
-   alongside Acme's original `INC-1`. The driver checks the installed
-   workspace over loopback. The original, backup and restored database
-   must still match byte for byte.
+1. Acme revokes the original grant, enrolls the same responder with a new issuer and subject, then retains the new grant. West retains its own grant. The driver records the verified checkpoint in `desk/checkpoint` before copying. A closed backup and a separate restored copy must both verify against it.
+2. Expect both active grants and all three review decisions in the restored desk. The check compares the full policies and review records, including grant IDs, reviewer, reason, times and next review dates.
+3. A fresh company sign-in must show the new issuer, subject and factor alongside Acme's original `INC-1`. The driver checks the installed workspace over loopback. The original, backup and restored database must still match byte for byte.
 
-Stop on any mismatch. Preserve the run directory and the separate keys
-named by `desk/key-directory` before reboot. Check the build, saved
-checkpoint and review history. If the checkpoint is missing, hold the
-copy and repeat in a fresh directory. Never derive the expected checkpoint
-from the copy under review. After reviewing the results, dispose of the
-lab and temporary keys privately.
+Stop on any mismatch. Preserve the run directory and the separate keys named by `desk/key-directory` before reboot. Check the build, saved checkpoint and review history. If the checkpoint is missing, hold the copy and repeat in a fresh directory. Never derive the expected checkpoint from the copy under review. After reviewing the results, dispose of the lab and temporary keys privately.
 
 ## Tested combinations
 

@@ -26,7 +26,7 @@ Supply `alias_uri` and `expected_revision` to remove the current mapping. A chan
 
 Write · Access `ingest` · Scope `tenant` · Retry `replay`
 
-Supply 1–1,000 `assertions` with `assertion_kind`, `subject_layer` and `subject_uri`. An edge also needs `predicate`, `object_layer` and `object_uri` in the same tenant. For connector input provide `connector_binding_id` and `connector_binding_version`. Customer-facing services can set [one of five environment labels](../actions.md#service-environments) in `attributes_json`. An invalid label rejects the batch. Manual input is limited to owners, administrators and operators. [Validity and freshness](../protocols.md#interpret-assertion-history) govern when each observation appears and when it becomes stale. Returns `accepted_count` and `latest_jetstream_seq`.
+Supply 1 to 1,000 `assertions` with `assertion_kind`, `subject_layer` and `subject_uri`. An edge also needs `predicate`, `object_layer` and `object_uri` in the same tenant. For connector input provide `connector_binding_id` and `connector_binding_version`. Customer-facing services can set [one of five environment labels](../actions.md#service-environments) in `attributes_json`. An invalid label rejects the batch. Manual input is limited to owners, administrators and operators. [Validity and freshness](../protocols.md#interpret-assertion-history) govern when each observation appears and when it becomes stale. Returns `accepted_count` and `latest_jetstream_seq`.
 
 Omit both binding fields for manual input. Empty IDs and versions without IDs are invalid. A matching retry rechecks manual authority or the enabled binding's company, identity and exact revision. It returns the saved acknowledgement without ingesting the batch again. Observation expiry alone does not invalidate that acknowledgement.
 
@@ -94,4 +94,4 @@ Pass `origin_sid_uri` to find nearby `changes` linked by modification evidence. 
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Read `services` for the tenant. The result includes service references from subscriptions and provisioned orders, deduplicated by URI with display names. Supply `page` to receive only the selected services with page metadata. Omit `page` for the whole set. Creating a requester ticket checks the selected URI against current company eligibility, not just the page that was displayed.
+Read `services` for the tenant. The result includes service references from subscriptions and provisioned orders, deduplicated by URI with display names. Supply `page` to receive only the selected services with page metadata. Omit `page` for the whole set. Creating a requester ticket checks the selected URI against current company eligibility rather than the page that was displayed.

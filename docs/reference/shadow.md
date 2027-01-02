@@ -8,7 +8,7 @@ Use the [comparison guide](../shadow.md) to enroll independent streams. Internal
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Compare recorded alarm pages with a proposed grouping rule in one ended interval `[started_at, ends_at)` of at most 86,400 seconds. Use positive Unix seconds. Supply `policy.grouping_window_secs` (1–3,600) and optional `policy.max_depth` (1–3, default 1). Each of the 1–16 `impacts` needs an exact unique `key`, in-window `started_at`, `evidence_class` and `alarm_ids`. Use at most 128 bytes per key or ID and 32 distinct alarms total. An impact can have no alarm. Label every alarm raised in the interval exactly once, no earlier than its impact onset.
+Compare recorded alarm pages with a proposed grouping rule in one ended interval `[started_at, ends_at)` of at most 86,400 seconds. Use positive Unix seconds. Supply `policy.grouping_window_secs` (1 to 3,600) and optional `policy.max_depth` (1 to 3, default 1). Each of the 1 to 16 `impacts` needs an exact unique `key`, in-window `started_at`, `evidence_class` and `alarm_ids`. Use at most 128 bytes per key or ID and 32 distinct alarms total. An impact can have no alarm. Label every alarm raised in the interval exactly once, no earlier than its impact onset.
 
 Malformed inputs return 400, unauthorized callers 403 and unknown alarms 404. A future end, incomplete alarm or page coverage, inconsistent evidence, over 512 alarm pages in the interval or over 32 upstream resources for one alarm returns 409 instead of a partial score. Include the original alarm raise in the interval for every in-window alarm page.
 
@@ -36,7 +36,7 @@ Only a `REPORTED` entity accepts this command. An `ENROLLED` reference is captur
 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
-At or after `close_at`, provide `comparison_id` and `expected_version`. A source contributor cannot seal the run. Returns the updated `comparison` and immutable `report`. Every entry in `report.assessment.assessments` records the entity’s `reference_mode`. A failed or incomplete run can always be reported. A second seal cannot replace the first.
+At or after `close_at`, provide `comparison_id` and `expected_version`. A source contributor cannot seal the run. Returns the updated `comparison` and immutable `report`. Every entry in `report.assessment.assessments` records the entity's `reference_mode`. A failed or incomplete run can always be reported. A second seal cannot replace the first.
 
 ## ReviewShadowReport
 

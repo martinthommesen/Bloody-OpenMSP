@@ -2,7 +2,7 @@
 
 [Command reference](../reference.md) · [Activation](service-activation.md) · [Signed handover](readiness.md) · [Verification](../verification/decision-transfer.md)
 
-These commands record decisions on existing services. They never migrate credentials, change an assignment or contract, send a page, create a live case, alter an invoice or move money. Use synthetic data and opaque evidence references. A reference uses 1–64 lowercase letters, digits or internal hyphens. Keep reasons to one line of at most 128 characters. Dates are whole-second RFC 3339 timestamps.
+These commands record decisions on existing services. They never migrate credentials, change an assignment or contract, send a page, create a live case, alter an invoice or move money. Use synthetic data and opaque evidence references. A reference uses 1 to 64 lowercase letters, digits or internal hyphens. Keep reasons to one line of at most 128 characters. Dates are whole-second RFC 3339 timestamps.
 
 Every command takes `site_id`, a fresh `idempotency_key` and a nested `input`. For a proposal or exit plan, include the current actor's `scope_token` from `ListServiceDecisionScopes`. For later actions, include `decision_id`, `expected_version` and the current actor's `review_token` from `GetServiceDecision`. A retry of the same request returns the original acknowledgement with current access. Read the decision again to see current status and details. Each new decision requires a signed handover, an accepted purchase and an active customer duty on the same delivery.
 

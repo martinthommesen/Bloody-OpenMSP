@@ -28,7 +28,7 @@ Pass `alarm_id` to read the current `alarm`, including its state and any linked 
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `alarms`. For `work_item_id`, copy the linked ticket’s `id` exactly. A display key such as `INC-1` does not match. Matching is literal: surrounding whitespace, control characters or nonbreaking spaces are not trimmed or normalized and select no alarms. Omit the field or send an empty string to leave this filter open. A non-string value, including `null`, returns 400.
+Returns a page of `alarms`. For `work_item_id`, copy the linked ticket's `id` exactly. A display key such as `INC-1` does not match. Matching is literal: surrounding whitespace, control characters or nonbreaking spaces are not trimmed or normalized and select no alarms. Omit the field or send an empty string to leave this filter open. A non-string value, including `null`, returns 400.
 
 For `affected_resource_uri`, supply a nonblank string. The command trims surrounding whitespace and resolves resource aliases. Use a `states` array containing `RAISED`, `UPDATED` or `CLEARED`. An empty array leaves the state unrestricted; unknown state names are valid strings and select no alarms. Wrong types, including `null`, return 400 before selection.
 
@@ -56,7 +56,7 @@ The same source and policy reuse a triggered or acknowledged page. A keyed retry
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read visible `pages` with their delivery status, newest first. Set `only_mine` to the JSON boolean `true` to match the page’s recorded responder, even after another person resolves it. Omit it or send `false` to include other responders. Acknowledgement and external delivery have separate states.
+Read visible `pages` with their delivery status, newest first. Set `only_mine` to the JSON boolean `true` to match the page's recorded responder, even after another person resolves it. Omit it or send `false` to include other responders. Acknowledgement and external delivery have separate states.
 
 Filter by exact `team_id`, `work_item_id`, `alarm_id` or `escalation_policy_id`. Use the [same ID rules as the roster](coverage.md#listoncallschedules) and omit unused IDs. Supply `statuses` as an array of `TRIGGERED`, `ACKNOWLEDGED`, `EXHAUSTED` or `RESOLVED`. An empty array includes every status. The service applies all filters before counting and paging. Malformed IDs, wrong types and unknown statuses return 400 even when no pages are visible.
 
@@ -120,17 +120,17 @@ Provider staff supply `master_work_item_id`, `child_work_item_id` and the curren
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-Pass `master_work_item_id` (ID or display key) and optional `page` for the newest decisions first. Returns `as_of`, `command`, `audiences`, `decisions` and `page` for one [major incident](../incident-command.md). Use the canonical `command.master_work_item_id` for writes. Before start, use each audience’s `membership_id` to prepare the schedules. In progress, read the deadline independently of `delivery`, `last_delivery` and `escalations`. Each permitted destination has a scoped `preview_token` and `message`; an empty `previews` means no new send. Closed reports retain the service summaries instead. Reads do not advance the timer worker.
+Pass `master_work_item_id` (ID or display key) and optional `page` for the newest decisions first. Returns `as_of`, `command`, `audiences`, `decisions` and `page` for one [major incident](../incident-command.md). Use the canonical `command.master_work_item_id` for writes. Before start, use each audience's `membership_id` to prepare the schedules. In progress, read the deadline independently of `delivery`, `last_delivery` and `escalations`. Each permitted destination has a scoped `preview_token` and `message`; an empty `previews` means no new send. Closed reports retain the service summaries instead. Reads do not advance the timer worker.
 
 ## UpdateIncidentCommand
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-Pass `master_work_item_id`, `expected_version` (zero on start), `idempotency_key` and an `action` below. Include an internal `reason` of 1–150 visible-line characters except on `SEND`. Returns the master `id` and new command `version`. Reload for current permissions, previews and delivery receipts. The selected company and all linked companies must still admit the owner.
+Pass `master_work_item_id`, `expected_version` (zero on start), `idempotency_key` and an `action` below. Include an internal `reason` of 1 to 150 visible-line characters except on `SEND`. Returns the master `id` and new command `version`. Reload for current permissions, previews and delivery receipts. The selected company and all linked companies must still admit the owner.
 
 | Action | Fields and authority |
 | --- | --- |
-| `START` | The caller takes command. Set `technical_lead`, `communications_lead` and `schedules`: one `{membership_id, due_at, interval_minutes}` per child. Use UTC timestamps and 1–1,440 minutes. |
+| `START` | The caller takes command. Set `technical_lead`, `communications_lead` and `schedules`: one `{membership_id, due_at, interval_minutes}` per child. Use UTC timestamps and 1 to 1,440 minutes. |
 | `DECIDE` | Any current lead records a private decision. |
 | `REQUEST` / `WITHDRAW` | Only the incident lead may request a different `incoming_lead` or withdraw the pending transfer. |
 | `ACKNOWLEDGE` | Only that incoming actor can accept the current transfer. |

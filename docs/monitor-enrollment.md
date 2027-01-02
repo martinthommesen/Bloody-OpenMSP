@@ -26,7 +26,7 @@ north,north-primary,North primary,urn:switch:north,network-primary,eth1
 north,north-backup,North backup,urn:switch:north,network-secondary,eth2
 ```
 
-- Use 1–128 targets, up to 64 KiB in total, with one existing site code per line. All sites belong to the selected company. The header does not count toward the row total. LF and CRLF work. Avoid surrounding spaces and embedded line breaks.
+- Use 1 to 128 targets, up to 64 KiB in total, with one existing site code per line. All sites belong to the selected company. The header does not count toward the row total. LF and CRLF work. Avoid surrounding spaces and embedded line breaks.
 - Use a new, company-unique monitor code. A single file may name a site, resolved resource, collector and interface combination only once. A [parallel comparison](shadow-workspace.md) requires different worker identities.
 - Include only the identities needed for the enrollment. Keep connection addresses, credentials and trust settings in the protected worker deployment.
 - Copying a policy starts new series at revision 1. It copies no observations, assignments, alert acknowledgments, comparison roles or leases. Later changes to the original leave the copies unchanged.

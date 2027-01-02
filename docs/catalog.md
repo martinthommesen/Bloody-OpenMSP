@@ -2,7 +2,7 @@
 
 As the provider owner, [validate and review a structured blueprint release](blueprint-releases.md) or use `ApplyBlueprint` for an unmanaged key. Source ownership covers every major version of that key for the selected owner. The catalog [example](orders.md) uses a local fulfillment step. Choose the delivery workflow and approved connector separately from the order inputs. Publish changes as a new revision. Equivalent defaults and reordered object members leave the stored blueprint revision unchanged.
 
-A key is 3–64 characters, begins with a lowercase ASCII letter and uses lowercase letters, digits, dots, underscores or hyphens. Surrounding whitespace is removed before validation, storage and revision ID construction. A key selects the newest published revision in scope. Orders retain their effective specification and [provider plan](orders.md#connector-changes).
+A key is 3 to 64 characters, begins with a lowercase ASCII letter and uses lowercase letters, digits, dots, underscores or hyphens. Surrounding whitespace is removed before validation, storage and revision ID construction. A key selects the newest published revision in scope. Orders retain their effective specification and [provider plan](orders.md#connector-changes).
 
 ## Choose a catalog view
 
@@ -17,7 +17,7 @@ All three views include shared definitions and those owned by the selected compa
 
 An offer must be a published `CATALOG_SPEC`, enabled after tenant overrides and visible under its role rule. Site reservations exclude it from this list. The [catalog reader](../domains/blueprints/commands.blood) checks eligibility before filters, counts and paging. A customer can use the displayed revision and effective digest directly in the [request form](#submit-a-catalog-form). Fulfillment can still reference an earlier published revision by exact ID under the [order rules](orders.md).
 
-Publishing a [site offer](site-orders.md) reserves every selected key for site orders throughout the company. The generic catalog hides those keys. Use the owner’s `ListSiteOfferings` catalog view to inspect current revisions and digests.
+Publishing a [site offer](site-orders.md) reserves every selected key for site orders throughout the company. The generic catalog hides those keys. Use the owner's `ListSiteOfferings` catalog view to inspect current revisions and digests.
 
 ## Restrict tenant inputs
 
@@ -25,15 +25,15 @@ Use a JSON object schema. Properties can be strings, numbers, integers or boolea
 
 `ApplyTenantBlueprintOverride` selects the latest published revision matching `blueprint_key` and a positive `compatible_major_version`. Supply the canonical key, such as `access.desk`, with no surrounding whitespace or revision ID, even when an order references a specific revision. The service rejects malformed keys, non-positive or non-integer majors, revision IDs, missing targets and unpublished major series before saving the override. A valid selector chooses the newest published edition in that major series and ignores drafts, deprecated editions and other majors. A `schema_subtype_patch_json` can narrow a declared field, require another field, limit an open property or close an open schema. It cannot introduce an undeclared field on a closed schema. Set `enabled` to the JSON boolean `false` to hide the offering from the catalog and stop new orders. Send `true` to restore it. Each write defaults to `true` when the field is absent. A string or `null` fails validation. `expected_override_id` and `expected_override_version` are optional exact controls: when present they must be a non-padded string and unsigned 64-bit integer matching the current override, and malformed values return 400 instead of being ignored. Replace an override using those controls. Inspect `ResolveEffectiveCatalog` before ordering.
 
-Send the patch as JSON text. A `required` array adds to the provider’s requirements. Omitting the keyword preserves those requirements. A scalar, `null`, a mixed array or an unknown name fails the entire write. A failed replacement leaves the prior version, effective digest and orderability in force.
+Send the patch as JSON text. A `required` array adds to the provider's requirements. Omitting the keyword preserves those requirements. A scalar, `null`, a mixed array or an unknown name fails the entire write. A failed replacement leaves the prior version, effective digest and orderability in force.
 
 Send `cel_guard_extensions` as an object of [rule names and expression strings](blueprint-releases.md#write-a-manifest). The extension itself must be a JSON object; `null`, an encoded string or an array fails validation. An empty object supplies no extensions. For example, `{"transition_guard_expr":"to_state != \"HELD\""}` prevents placing an order on hold. A JSON boolean in place of the expression string fails validation. The service checks every branch against the schema after applying the patch, even when `enabled` is false. You can refer to a field the same patch declares. Include that declaration again on replacement if the rule still uses it.
 
-If an edition’s effective schema lacks a field used by a tenant rule, that edition drops out of the catalog. New orders cannot select it until you correct or [remove the override](reference/fulfillment.md#deletetenantblueprintoverride).
+If an edition's effective schema lacks a field used by a tenant rule, that edition drops out of the catalog. New orders cannot select it until you correct or [remove the override](reference/fulfillment.md#deletetenantblueprintoverride).
 
 Accepted orders keep the schema and transition rules in their pinned edition. Requiring a new field or adding a rule for it affects new orders. Automation on earlier orders still checks the current autonomy cap and whether the series is enabled, while the pinned edition's autonomy cap remains an upper bound: a later higher cap clamps to the pinned limit instead of failing the earlier order. Disabling the series blocks new executions and cancels queued actions when a worker tries to claim them. Deprecating the pinned edition also blocks new automation executions and cancels queued actions when a worker tries to claim them; the accepted order, its pinned specification, its receipt and other commercial history remain readable and unchanged.
 
-[Numeric checks](../domains/catalog/numbers.blood) parse the original JSON number with Blood's [decimal package](https://github.com/anomalyco/blood/tree/v0.0.30/pkg/decimal). Comparisons are exact within a 96-bit mantissa and scale 0–28. A comparison that would lose precision fails. A numeric string is a string. Accepted order characteristics retain their original number tokens.
+[Numeric checks](../domains/catalog/numbers.blood) parse the original JSON number with Blood's [decimal package](https://github.com/anomalyco/blood/tree/v0.0.30/pkg/decimal). Comparisons are exact within a 96-bit mantissa and scale 0 to 28. A comparison that would lose precision fails. A numeric string is a string. Accepted order characteristics retain their original number tokens.
 
 A time-boxed role grant accepts exactly 1 through 24 whole hours. `2`, `2.0` and `2e0` yield the same expiry, 7,200 seconds after the worker claims the step. [Intake and dispatch](../domains/orders/intake.blood) enforce this limit even if the offering has a more permissive schema.
 

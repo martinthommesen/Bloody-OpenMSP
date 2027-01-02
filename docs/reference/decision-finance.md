@@ -2,7 +2,7 @@
 
 [Shared request and access rules](decision-core.md) · [Periods](decision-period.md) · [Outcomes](decision-outcome.md) · [Frozen statements](subscriptions.md#getsitebillline)
 
-Use synthetic identifiers. All commands below take the [edit envelope](decision-core.md#submit-a-decision). A single proposal identifies one party and one amount in the signed currency. No command transmits a packet, issues or replaces a bill, initiates a transfer, nets supplier and customer amounts, or confirms settlement by silence. An owner records each explicit financial decision.
+Use synthetic identifiers. All commands below take the [edit envelope](decision-core.md). A single proposal identifies one party and one amount in the signed currency. No command transmits a packet, issues or replaces a bill, initiates a transfer, nets supplier and customer amounts, or confirms settlement by silence. An owner records each explicit financial decision.
 
 The `finance` list separates `OUTCOME_FEE`, `CUSTOMER_CREDIT`, `SUPPLIER_CLAIM`, `FEE_REDUCTION` and `CREDIT_REDUCTION`. Read the exact proposal ID, status, amount, currency and revision before acting. A correction has a `parent_id`. A changed original service can no longer authorize a new fee, credit or claim. An already authorized export can still receive a response, and a reduction on an acknowledged amount can proceed under current customer and finance authority.
 

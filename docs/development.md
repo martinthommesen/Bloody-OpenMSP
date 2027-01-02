@@ -9,12 +9,12 @@ Put Git on `PATH` so the contributor tests can create temporary checkouts. Check
 | Host | Prerequisites | Install Blood 0.0.30 |
 | --- | --- | --- |
 | Linux x86-64 | x86-64-v3 CPU, glibc 2.27+, Clang 16+, OpenSSL development headers and libpq 17 or 18 development files | [Private Linux setup](toolchain.md) |
-| [macOS 15+](https://github.com/anomalyco/blood/blob/v0.0.30/docs/targets.md) on Apple Silicon | Xcode Command Line Tools, Apple Clang 17+ or upstream Clang 18+, and Homebrew’s `openssl@3`. Check the selected version with `openssl version`. | [macOS setup](#macos) |
+| [macOS 15+](https://github.com/anomalyco/blood/blob/v0.0.30/docs/targets.md) on Apple Silicon | Xcode Command Line Tools, Apple Clang 17+ or upstream Clang 18+, and Homebrew's `openssl@3`. Check the selected version with `openssl version`. | [macOS setup](#macos) |
 | Windows x64 | Windows 10 or 11, PowerShell 7.4+, LLVM 16+, Visual Studio C++ Build Tools, Windows SDK and the x64 static OpenSSL libraries for the dynamic C runtime (MD) | [Windows setup](#windows) |
 
 On Linux and macOS, the [native archive test](../tests/state/native_archives.blood) requires `shasum` on `PATH`.
 
-[Blood on Windows](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md) is experimental upstream. Use native x64 tools. Windows builds and tests [target x86-64-v3 by default](https://github.com/anomalyco/blood/blob/v0.0.30/docs/blood-defaults.md#cpu). We have no CI result for Intel Macs or native Windows on Arm.
+[Blood on Windows](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md) is experimental upstream. Use native x64 tools. Windows builds and tests [target x86-64-v3 by default](https://github.com/anomalyco/blood/blob/v0.0.30/docs/blood-defaults.md#cpu). No CI result exists for Intel Macs or native Windows on Arm.
 
 Quote paths you pass to a shell. On macOS and Windows, CI builds from a checkout named `OpenMSP 東京` to exercise spaces and non-ASCII characters. Linux uses the default checkout path.
 
@@ -117,9 +117,9 @@ openssl version
 
 ### macOS OpenSSL in CI
 
-The [macOS job](../.github/workflows/blood.yml) builds [OpenSSL 3.5.10](https://github.com/openssl/openssl/releases/tag/openssl-3.5.10) from a pinned release archive with Apple’s system tools. Only main-branch runs save the exact-key cache; a hit is reused only after validation, while a miss or rejected prefix rebuilds. The [macOS OpenSSL fixture](../tests/state/macos_openssl.blood) and [setup verification](verification/setup.md) are the current guard references. If transport tests fail locally, compare `command -v openssl` and `openssl version` with the installation selected by `LIBRARY_PATH`; `otool -L ./openmsp` shows linked libraries.
+The [macOS job](../.github/workflows/blood.yml) builds [OpenSSL 3.5.10](https://github.com/openssl/openssl/releases/tag/openssl-3.5.10) from a pinned release archive with Apple's system tools. Only main-branch runs save the exact-key cache; a hit is reused only after validation, while a miss or rejected prefix rebuilds. The [macOS OpenSSL fixture](../tests/state/macos_openssl.blood) and [setup verification](verification/setup.md) are the current guard references. If transport tests fail locally, compare `command -v openssl` and `openssl version` with the installation selected by `LIBRARY_PATH`; `otool -L ./openmsp` shows linked libraries.
 
-For a new pin, verify the signature on the [named release tarball](https://openssl-library.org/source/) with a trusted OpenSSL signing key. Compare `shasum -a 256` with both the published checksum and the GitHub release asset digest. The automatically generated source snapshots have different digests. The fixture’s [simulated cases](verification/setup.md) cannot establish which libraries a real runner loads.
+For a new pin, verify the signature on the [named release tarball](https://openssl-library.org/source/) with a trusted OpenSSL signing key. Compare `shasum -a 256` with both the published checksum and the GitHub release asset digest. The automatically generated source snapshots have different digests. The fixture's [simulated cases](verification/setup.md) cannot establish which libraries a real runner loads.
 
 ## Windows
 
@@ -225,7 +225,7 @@ The [diagnostic](../.agents/skills/guide-setup/doctor.blood) checks the required
 | Symptom | What to do |
 | --- | --- |
 | The script cannot start | Check `blood --version` and `clang --version`. Run the setup for this shell first. |
-| macOS reports the wrong OpenSSL | Put Homebrew’s `openssl@3` bin directory first on `PATH`. Keep its library directory on `LIBRARY_PATH`. |
+| macOS reports the wrong OpenSSL | Put Homebrew's `openssl@3` bin directory first on `PATH`. Keep its library directory on `LIBRARY_PATH`. |
 | Windows reports missing libraries | Use the x64 developer shell. Add the OpenSSL directory containing the two static MD libraries to `LIB`. |
 | A version check timed out | Run the named command in the same shell. The diagnostic allows 30 seconds for `clang --version` on Linux and 10 seconds for each other probe. A timeout fails even if a version was printed. |
 | A tool failed to print its version | Run its version command directly in the same shell. Use `openssl version` for OpenSSL and `--version` for the others. |
@@ -254,7 +254,7 @@ The default runs `app` then `skills`; `host` is the shorter installation check a
 
 The [PostgreSQL client tests](verification/postgres.md) use local fixtures. On Linux you can also [check a private PostgreSQL session](verification/postgres-preflight.md) with a separate executable and [test a real peer](verification/postgres-preflight.md#exercise-a-real-peer) in a disposable cluster. The demo, CLI, listener and workers still use the local encrypted store.
 
-To check the [record adapter](adr/0006-record-storage.md), also build the [private PostgreSQL runner](verification/postgres-runner.md#exercise-the-private-database) from `.agents/skills` and run it on Linux with sealed source-built PostgreSQL prefixes and a clean environment. Use one private `BLOOD_PKG_CACHE` outside the checkout for `blood pkg fetch` in both the checkout root and `.agents/skills`, for the skills build, and for every clean `env -i` runner invocation; verify both `package.lock` files are unchanged after each fetch. Pass a custom `BLOOD_CACHE_DIR` explicitly in the build and clean-env commands if you use one. The compiled runner accepts its two or three positional arguments directly, without `--`. CI runs it separately. The default suite exercises the client protocol and builds the local fixture without starting the database server.
+To check the [record adapter](adr/0006-record-storage.md), also build the [private PostgreSQL runner](verification/postgres-runner.md#exercise-the-private-database) from `.agents/skills` and run it on Linux with sealed source-built PostgreSQL prefixes and a clean environment. Use one private `BLOOD_PKG_CACHE` outside the checkout. Use it for `blood pkg fetch` in both the checkout root and `.agents/skills`, for the skills build, and for every clean `env -i` runner invocation. Verify both `package.lock` files are unchanged after each fetch. Pass a custom `BLOOD_CACHE_DIR` explicitly in the build and clean-env commands if you use one. The compiled runner accepts its two or three positional arguments directly, without `--`. CI runs it separately. The default suite exercises the client protocol and builds the local fixture without starting the database server.
 
 On Linux and macOS, run `./openmsp demo 3000`. On Windows, run `.\openmsp.exe demo 3000`. Visit [the local demo](http://127.0.0.1:3000/) and stop it with Ctrl+C. Replace `demo 3000` with `methods --json` to inspect the command inventory. The second binary is `.agents/skills/bin/workflows` or `.agents\skills\bin\workflows.exe`.
 
@@ -362,7 +362,7 @@ This verifies layout and bytes only. Before claiming installation support, verif
 
 ## What CI verifies
 
-The [classifier](../.agents/skills/ci.blood) and [selection script](../.github/scripts/ci-selection.sh), with [classifier tests](../.agents/skills/tests/ci.blood) and [selection tests](../.github/scripts/test-ci-selection.sh), define selection. The summary identifies the tested tree and selected checks. On pull requests, the plan resolves the tested base from the first parent of the checked-out merge commit, so advancing `main` after the event does not make the event base SHA stale for prior evidence, scope selection or the title, subject and Unreleased checks.
+The [classifier](../.agents/skills/ci.blood) and [selection script](../.github/scripts/ci-selection.sh), with [classifier tests](../.agents/skills/tests/ci.blood) and [selection tests](../.github/scripts/test-ci-selection.sh), define selection. The summary identifies the tested tree and selected checks. On pull requests, the plan resolves the tested base from the first parent of the checked-out merge commit. Advancing `main` after the event therefore does not make the event base SHA stale for prior evidence, scope selection or the title, subject and Unreleased checks.
 
 - `full` runs application and contributor checks, builds and native exercises on all three hosts, plus the Linux PostgreSQL peer, [source build](toolchain.md#ci-postgresql-source-build) and [both recovery comparisons](verification/record-linux.md).
 - `guides` runs Linux contributor checks, including installer pin and link checks, for eligible Markdown. Deletions, unknown files and deployment inputs used by release or application checks require `full`.
@@ -408,7 +408,7 @@ To preview a smaller cache, finish other Blood builds and tests, then run this c
 blood cache prune --max-gb 1 --dry-run
 ```
 
-The preview removes nothing. The size is an example, in GiB. Omitting `--dry-run` can evict objects shared by other worktrees as well as files from this package’s store. Running a prune during a build can interrupt it. If that happens, wait for the prune to finish, fetch the locked packages again and restart the check.
+The preview removes nothing. The size is an example, in GiB. Omitting `--dry-run` can evict objects shared by other worktrees as well as files from this package's store. Running a prune during a build can interrupt it. If that happens, wait for the prune to finish, fetch the locked packages again and restart the check.
 
 ## Diagnose setup
 

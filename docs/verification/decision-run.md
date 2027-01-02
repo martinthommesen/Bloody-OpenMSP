@@ -66,7 +66,7 @@ After each series the matching build passed `verify-store --expect` against its 
 
 ## Recorded walkthrough
 
-A local fixture supplied an approved synthetic service and a resolved November incident. The executable served separate users over loopback. Chromium 156 exercised desktop and phone layouts at 1440 × 960 and 390 × 844. From the sign-in page, the owner chose **Organizations → Open queue**. The customer started in **Overview**. Each followed **Site services → Service decisions**, opened the office and checked all 64 revisions across 13 pages of history. Only the owner saw the second site. Both followed the delivery link and returned to its filtered queue. The worker ran twice in timer-only mode. It assigned one overdue period, never decided it and submitted no external work.
+A local fixture supplied an approved synthetic service and a resolved November incident. The executable served separate users over loopback. Chromium 156 exercised desktop and phone layouts at 1440 × 960 and 390 × 844. From the sign-in page, the owner chose **Organizations**, then **Open queue**. The customer started in **Overview**. Each followed **Site services**, then **Service decisions**, opened the office and checked all 64 revisions across 13 pages of history. Only the owner saw the second site. Both followed the delivery link and returned to its filtered queue. The worker ran twice in timer-only mode. It assigned one overdue period, never decided it and submitted no external work.
 
 | Path | What the operator and customer observed | Negative check |
 | --- | --- | --- |
@@ -80,9 +80,9 @@ Reopening the encrypted store preserved eight decisions, 145 rows, 230 journal e
 
 On a separate copy, the next routine change refused an obsolete alias with HTTP 409 and kept the store unchanged. A support exercise and customer signature on the latest alias kept the delivery ID. The buyer could read the old decisions and download the replacement record. Both earlier download links returned HTTP 403.
 
-[Provider queue](images/service-decisions.png) · [Customer’s two calculations](images/period-review.png) · [Read-only replay](images/terms-replay.png) · [Customer outcome on a phone](images/outcome-review.png)
+[Provider queue](images/service-decisions.png) · [Customer's two calculations](images/period-review.png) · [Read-only replay](images/terms-replay.png) · [Customer outcome on a phone](images/outcome-review.png)
 
-At `21d0731b` a five-column result table split “Finding” and “Verified” across several lines at 390 pixels. The follow-up uses a labeled list for each result, attempt and observation. The [report check](../../tests/decisions/outcome/workspace.blood) and [outcome model](../../tests/state/decisions/outcome/unit.blood) failed on the old layout and passed on the new one. In Chromium, both readers could inspect the results at nine widths from 320 to 1440 pixels without horizontal page overflow. All seven provider links reached the matching sources.
+At `21d0731b` a five-column result table split "Finding" and "Verified" across several lines at 390 pixels. The follow-up uses a labeled list for each result, attempt and observation. The [report check](../../tests/decisions/outcome/workspace.blood) and [outcome model](../../tests/state/decisions/outcome/unit.blood) failed on the old layout and passed on the new one. In Chromium, both readers could inspect the results at nine widths from 320 to 1440 pixels without horizontal page overflow. All seven provider links reached the matching sources.
 
 ## Priority and review header checks
 
@@ -92,13 +92,13 @@ The [outcome checks](../../tests/decisions/outcome/freshness.blood) follow one u
 
 ### Automated browser check
 
-For #630, the workspace rendered four synthetic period views with its normal document and styles. Helium opened those static pages over loopback. At 320, 390, 768 and 1280 CSS pixels, each page's scroll width matched the viewport. At 390 × 844 the review header ended 479–623 pixels from the top. The customer and reviewer views included an overdue deadline of 2 May 2027 at 00:00 UTC. The accessibility tree exposed the service and review headings, role, date and reason.
+For #630, the workspace rendered four synthetic period views with its normal document and styles. Helium opened those static pages over loopback. At 320, 390, 768 and 1280 CSS pixels, each page's scroll width matched the viewport. At 390 × 844 the review header ended 479 to 623 pixels from the top. The customer and reviewer views included an overdue deadline of 2 May 2027 at 00:00 UTC. The accessibility tree exposed the service and review headings, role, date and reason.
 
 Using Tab and Enter, **Next actions** focused the action section, followed by the form summary and its first select. Focused controls had a visible 3-pixel outline. The customer reached **Review this period**, the independent reviewer **Resolve the evidence**, and the finance owner **Review export · GBP 100.00**. The first finance check had led to an optional report correction; the repeat reached the proposal first. In the read-only customer view, **Identifiers and agreement** and **Review history** followed **All decisions**. These checks cover rendered navigation. Native tests cover posting the forms and rechecking authority.
 
 ### Independent walkthrough still required
 
-Give a new operator and a customer reviewer the dispute separately, without coaching. Ask: “Who must act next, by when, and what changes if the 20 minutes are excluded?” Record each person's role, device and assistive technology, time to identify the action and deadline, errors and whether they recognized the separate financial approval. Score against 60 of 43,200 minutes (99.8611%, £100 proposed) and 40 of 43,180 (99.9074%, no credit). Use the [walkthrough protocol](decision-walkthrough.md) and the empty [observation sheet](../../evidence/decision-walkthrough/observations.json) to record each attempt, and validate a completed copy with `tests/decisions/period/walkthrough.blood`. The checked-in sheet contains no participants. The [later keyboard and Orca checks](enterprise-journeys.md#separate-machine-observations-from-participant-results) are automated. Participant timings, comprehension and observed screen-reader use remain unmeasured.
+Give a new operator and a customer reviewer the dispute separately, without coaching. Ask: "Who must act next, by when, and what changes if the 20 minutes are excluded?" Record each person's role, device and assistive technology, time to identify the action and deadline, errors and whether they recognized the separate financial approval. Score against 60 of 43,200 minutes (99.8611%, £100 proposed) and 40 of 43,180 (99.9074%, no credit). Use the [walkthrough protocol](decision-walkthrough.md) and the empty [observation sheet](../../evidence/decision-walkthrough/observations.json) to record each attempt, and validate a completed copy with `tests/decisions/period/walkthrough.blood`. The checked-in sheet contains no participants. The [later keyboard and Orca checks](enterprise-journeys.md#separate-machine-observations-from-participant-results) are automated. Participant timings, comprehension and observed screen-reader use remain unmeasured.
 
 ## Remaining gates
 

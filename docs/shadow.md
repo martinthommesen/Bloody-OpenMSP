@@ -11,7 +11,7 @@ Use [Parallel runs](shadow-workspace.md) for the browser workflow. The examples 
 ## Choose the measurement
 
 1. Choose one active [company site](sites.md). Enroll a [native monitor](monitoring.md) with a threshold, a stable resource URI, a collector actor, a known polling interval and a policy revision.
-2. Identify an independent reference feed reporting the same condition. Give it a distinct authenticated worker identity and a stable feed ID and revision. The software checks the actor and ID. The enrolling administrator must verify that the two producers actually use independent observations and equivalent service definitions. A differently named copy of one stream provides no independent evidence.
+2. Identify an independent reference feed reporting the same condition. Give it a distinct authenticated worker identity and a stable feed ID and revision. The software checks the actor and ID. The enrolling administrator must verify that the two producers use independent observations and equivalent service definitions. A differently named copy of one stream provides no independent evidence.
 3. Choose an interval equal to the candidate monitor cadence. Schedule complete intervals for every entity. Allow enough time for the monitor's consecutive firing and recovery rules. Include quiet operation, impairment and recovery. The comparison measures the evaluated alarm condition after those rules.
 4. Choose timing budgets before observing results. Keep both producers outside the opening, sealing and review roles. Use a separate reviewer who can inspect the raw intervals.
 
@@ -19,7 +19,7 @@ Use [Parallel runs](shadow-workspace.md) for the browser workflow. The examples 
 
 | `reference_mode` | Source and evidence | What an agreement can establish |
 | --- | --- | --- |
-| `REPORTED` (default) | An authenticated worker reports a separate evaluator’s alarm states, transitions and observation times. Use an external feed ID that cannot be mistaken for a monitor in this company. | The reported states and transitions match the native monitor across the observed exercise. The platform cannot establish how the separate producer collected or evaluated those readings. |
+| `REPORTED` (default) | An authenticated worker reports a separate evaluator's alarm states, transitions and observation times. Use an external feed ID that cannot be mistaken for a monitor in this company. | The reported states and transitions match the native monitor across the observed exercise. The platform cannot establish how the separate producer collected or evaluated those readings. |
 | `ENROLLED` | A second enrolled monitor supplies the reference through its own worker. Both monitors use the Blood evaluator. Direct reference reports are forbidden. | Different collectors or adapters can agree while sharing the same runtime. Common defects can affect both. This mode cannot validate the evaluator against an independent implementation. |
 
 Each enrolled monitor must be enabled at the chosen site and match its exact revision, source actor, resource URI, metric key and cadence. Both measured conditions must use the same impact, kind, unit, explicit maximum, trigger direction, trigger and clear value. Two native adapters must identify the same interface metric. Their local keys can differ. Two declared measures must use the same key. The software rejects a declared value paired with a native interface metric. Check the physical measurement, interface mapping and collection independence separately.
@@ -57,15 +57,15 @@ Send [StartShadowComparison](reference/shadow.md#startshadowcomparison) as the c
 }
 ```
 
-The plan is frozen. The returned `comparison.id` identifies the run. Its `version` protects cancellation, sealing and review. Evidence arrivals do not change that version. Each enrolled series on either side can have one live reservation through `close_at`. A later site epoch or monitor revision uses a fresh binding. To correct a policy, collect a new run. Before `ends_at`, an administrator outside both streams can [cancel a mistimed run](reference/shadow.md#cancelshadowcomparison). Cancellation retains all prior observations, their counts, the actor, time and reason. It releases only this run’s reservations and never issues a verdict.
+The plan is frozen. The returned `comparison.id` identifies the run. Its `version` protects cancellation, sealing and review. Evidence arrivals do not change that version. Each enrolled series on either side can have one live reservation through `close_at`. A later site epoch or monitor revision uses a fresh binding. To correct a policy, collect a new run. Before `ends_at`, an administrator outside both streams can [cancel a mistimed run](reference/shadow.md#cancelshadowcomparison). Cancellation retains all prior observations, their counts, the actor, time and reason. It releases only this run's reservations and never issues a verdict.
 
 | Setting | Limit |
 | --- | --- |
 | Window | Half-open `[starts_at,ends_at)`, up to 365 days, at least three complete intervals, and at least the positive `minimum_duration_secs` |
-| Scope | 1–32 entities and up to 4,096 scheduled entity intervals per lane. A single entity sampled every five minutes fits 14 full days. |
-| Cadence | 1–86,400 seconds. End time must be aligned relative to start time. The last allowed close instant is Unix second 9,223,372,036. |
+| Scope | 1 to 32 entities and up to 4,096 scheduled entity intervals per lane. A single entity sampled every five minutes fits 14 full days. |
+| Cadence | 1 to 86,400 seconds. End time must be aligned relative to start time. The last allowed close instant is Unix second 9,223,372,036. |
 | Skew | Maximum absolute difference between paired observation times, strictly below the cadence. Default 0 seconds. |
-| Receipt, detection and recovery budgets | Each allows 0–86,400 seconds and defaults to 30. Equality is timely. |
+| Receipt, detection and recovery budgets | Each allows 0 to 86,400 seconds and defaults to 30. Equality is timely. |
 | Identities | Exact, unpadded single lines. Up to 128 bytes for a site or feed ID, 256 for an actor, 64 for entity and metric keys, and 512 for a resource URI. Revisions must be positive. |
 
 No actor or feed may appear in both lanes, even on different entities. An enrolled feed can report distinct metrics under one revision and actor. A resource and metric cannot be counted twice in a lane.
@@ -91,7 +91,7 @@ For `REPORTED` only, the reference worker sends [RecordShadowEvidence](reference
 }
 ```
 
-`HEALTHY` and `IMPAIRED` represent a known alarm state. `UNKNOWN`, `STALE`, `BASELINE` and `DISCONTINUITY` break continuity. Report the notice actually issued. A healthy-to-impaired transition needs `RAISED` and a recovery needs `CLEARED`. Use `QUIET` (the default) for a stable condition, including a sustained impairment. A repeated alarm and a repeated observation are different findings.
+`HEALTHY` and `IMPAIRED` represent a known alarm state. `UNKNOWN`, `STALE`, `BASELINE` and `DISCONTINUITY` break continuity. Report the notice issued. A healthy-to-impaired transition needs `RAISED` and a recovery needs `CLEARED`. Use `QUIET` (the default) for a stable condition, including a sustained impairment. A repeated alarm and a repeated observation are different findings.
 
 The first observation owns its slot. A fresh submission with identical content marks a duplicate slot. Different evidence marks a conflict. Neither changes the original reading or receipt time. Each flag can be added once. A further redundant reference command with a new key fails. At most two cells per scheduled entity interval are stored and each cell changes at most twice after creation. Timestamps outside the run, future observations and receipts at or after `close_at` are rejected for the reference stream. Native observations outside the window continue normal monitoring without contributing evidence.
 
@@ -99,7 +99,7 @@ The first observation owns its slot. A fresh submission with identical content m
 
 Use [RecordShadowFrame](reference/shadow.md#recordshadowframe) when an independent observer can send every reported condition it owns in one command. Use [RecordShadowEvidence](reference/shadow.md#recordshadowevidence) for individual observations that arrive separately. The native worker still collects its own evidence.
 
-Send one comparison and site, a new idempotency key and 1–32 samples. Include each `REPORTED` entity assigned to this worker exactly once. Omit entities assigned to other workers and all `ENROLLED` references. Echo each resource and binding from the plan. Use the actual observation times. All must belong to the same scheduled interval. For an observer assigned both inputs, the request looks like this.
+Send one comparison and site, a new idempotency key and 1 to 32 samples. Include each `REPORTED` entity assigned to this worker exactly once. Omit entities assigned to other workers and all `ENROLLED` references. Echo each resource and binding from the plan. Use the actual observation times. All must belong to the same scheduled interval. For an observer assigned both inputs, the request looks like this.
 
 ```json
 {
@@ -127,7 +127,7 @@ Send one comparison and site, a new idempotency key and 1–32 samples. Include 
 }
 ```
 
-The reply lists the zero-based `interval_index` and each entity’s duplicate and conflict flags in submission order. The server records a single receipt time. An invalid or unassigned reading, a changed source, an exhausted duplicate or a missing member rejects the entire frame. Nothing from it survives a rejection. Retry a lost reply with the exact original body, key and order. A new key can add flags to previously recorded evidence but never replaces a reading. Inspect each returned flag before continuing.
+The reply lists the zero-based `interval_index` and each entity's duplicate and conflict flags in submission order. The server records a single receipt time. An invalid or unassigned reading, a changed source, an exhausted duplicate or a missing member rejects the entire frame. Nothing from it survives a rejection. Retry a lost reply with the exact original body, key and order. A new key can add flags to previously recorded evidence but never replaces a reading. Inspect each returned flag before continuing.
 
 ### Measure the cost of submission
 
@@ -173,7 +173,7 @@ Use a third person to investigate the first report and confirm the second. Resta
 ### Compare two enrolled adapters
 
 1. Enroll two synthetic monitors for `urn:synthetic:asset:uplink` at one site. Use different worker identities. Select `IETF` on the candidate and `OPEN_CONFIG` on the reference, both for interface `uplink`, metric `OPER_UP`, key `ready` and impact `AVAILABILITY`. Use the three-second cadence and a Boolean gauge. Trigger low at zero and clear at one, after one reading each.
-2. Use one entity with `reference_mode` set to `ENROLLED`. Put the actual monitor ID in each binding’s `feed_id`, with the enrolled source actor, revision and metric key. Use a window and minimum duration of nine seconds. Choose a receipt budget long enough for local worker scheduling. A `REPORTED` plan with an enrolled monitor ID is rejected.
+2. Use one entity with `reference_mode` set to `ENROLLED`. Put the actual monitor ID in each binding's `feed_id`, with the enrolled source actor, revision and metric key. Use a window and minimum duration of nine seconds. Choose a receipt budget long enough for local worker scheduling. A `REPORTED` plan with an enrolled monitor ID is rejected.
 3. As each worker, submit the format-specific [snapshot](reference/performance.md#recordmonitorsnapshot) for up, down, up in the three respective intervals. Check that the comparison holds three observations on each side. No worker calls `RecordShadowEvidence`.
 4. Seal after the receipt deadline. With aligned timestamps and no prior impairment, expect one detected failure, one recovery, 100% coverage and `PASSED`. Have a separate reviewer confirm. Restart and compare the same sealed report. In a new run, omit one source sample and verify the missing interval forces `INSUFFICIENT` and prevents confirmation.
 
@@ -189,7 +189,7 @@ The run covers five aligned intervals from synthetic IETF and OpenConfig sources
 
 Run `blood test tests/shadow/gateways/rehearsal.blood tests/state/shadow/grouped.blood --engine native`. The [collector rehearsal](../tests/shadow/gateways/rehearsal.blood) uses one authenticated loopback listener with distinct IETF and OpenConfig paths and credentials. Each device serves ports named east and west. Four leases share two [RESTCONF reads](restconf.md#share-one-device-reading) per round over six rounds, five simulated seconds apart.
 
-The devices lose the two ports in opposite orders while an independent reference worker reports a fixed timetable. With two consecutive observations required to change state, the IETF east and OpenConfig west alarms start at 10 seconds and clear at 20 seconds. The other two start at 15 seconds and clear at 25 seconds. A separate reviewer can confirm the 30-second exercise, but the default hour of evidence is still missing. The timetable checks the collector against known outcomes; it does not measure a second vendor’s evaluator or real device latency. The [grouped outcomes model](../tests/state/shadow/grouped.blood) covers missing and missed readings across four ports.
+The devices lose the two ports in opposite orders while an independent reference worker reports a fixed timetable. With two consecutive observations required to change state, the IETF east and OpenConfig west alarms start at 10 seconds and clear at 20 seconds. The other two start at 15 seconds and clear at 25 seconds. A separate reviewer can confirm the 30-second exercise, but the default hour of evidence is still missing. The timetable checks the collector against known outcomes; it does not measure a second vendor's evaluator or real device latency. The [grouped outcomes model](../tests/state/shadow/grouped.blood) covers missing and missed readings across four ports.
 
 ### Repeat at higher port counts
 

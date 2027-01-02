@@ -12,7 +12,7 @@ Follow [Publish subscription plans and site offers](publication.md) to register 
 
 First publication reserves each catalog key for site orders across the company. This includes previous editions, future editions and withdrawn offers. The general catalog stops listing that key. Staff can continue to maintain and retire existing standalone targets, but new additions must use a site offer. Use a separate key if you also need a standalone service. Withdrawing an offer leaves approved and completed purchases unchanged.
 
-Give every component an explicit, unique `item_code`. Use the [order code rules](orders.md) for both item names and dependencies. A malformed reference rejects the offer before it reserves any catalog keys. A monitor that needs a connection first can declare `"relies_on_item_codes":["connection"]` when the same offer includes the `connection` item. The first submitted item selects the order’s routing rules. Prerequisites run first and reverse last. Quantity is a count of subscription units for the entire bundle. Each line represents one operation with that quantity, so confirm that the chosen provider supports it.
+Give every component an explicit, unique `item_code`. Use the [order code rules](orders.md) for both item names and dependencies. A malformed reference rejects the offer before it reserves any catalog keys. A monitor that needs a connection first can declare `"relies_on_item_codes":["connection"]` when the same offer includes the `connection` item. The first submitted item selects the order's routing rules. Prerequisites run first and reverse last. Quantity is a count of subscription units for the entire bundle. Each line represents one operation with that quantity, so confirm that the chosen provider supports it.
 
 ## Place and review a purchase
 
@@ -20,8 +20,8 @@ Use the [Service orders workspace](workspace.md#buy-a-service-at-a-site) to buy,
 
 Use [authenticated requests](transport.md#call-from-a-client) to select distinct identities. Local `call` always uses one owner named `local`. Grant the buyer `VIEW` and `ORDER` at the [site](sites.md). Grant a different reviewer `VIEW`, `APPROVE` and `SUBSCRIPTIONS` there. Use a separate credential for the worker.
 
-1. As the buyer, request `ListSiteOfferings` with `{"site_id":"SITE"}`. Copy the selected `id` and `version`. Read the item’s `json_schema` and fill its [typed catalog controls](catalog.md). Buyers without `SUBSCRIPTIONS` can see the offer and forms without the price.
-2. Send the following `PlaceSiteOrder` request with the buyer’s credentials. The acknowledgement returns the new `order.id`.
+1. As the buyer, request `ListSiteOfferings` with `{"site_id":"SITE"}`. Copy the selected `id` and `version`. Read the item's `json_schema` and fill its [typed catalog controls](catalog.md). Buyers without `SUBSCRIPTIONS` can see the offer and forms without the price.
+2. Send the following `PlaceSiteOrder` request with the buyer's credentials. The acknowledgement returns the new `order.id`.
 
 ```json
 {
@@ -70,7 +70,7 @@ Suppose one buyer completed an order for edition 1 and another buyer still await
 
 A completed order may have no activation. To check, send its `site_id` and its `id` as `site_order_id` to [ListServiceActivations](reference/service-activation.md#listserviceactivations). A pending assignment in `proposal.items` can exist on its own or alongside a signed assignment. Releasing a signed assignment removes `accepted`.
 
-If the activation includes `accepted`, match each purchased `item_code` to its entry in `accepted.items`. Send the activation’s `site_id` and that entry’s `service_id` to [GetServiceDelivery](reference/service-map.md#getservicedelivery). Compare the signed `service_version` with the current `delivery.version`.
+If the activation includes `accepted`, match each purchased `item_code` to its entry in `accepted.items`. Send the activation's `site_id` and that entry's `service_id` to [GetServiceDelivery](reference/service-map.md#getservicedelivery). Compare the signed `service_version` with the current `delivery.version`.
 
 ## When an offer changes before approval
 
@@ -80,7 +80,7 @@ The original quote stays on the pending order. The reviewer can reject it and th
 - `UNAVAILABLE` means the buyer can wait or cancel. The provider may need to [publish a revised offer](publication.md).
 - `REVIEW_AVAILABLE` means a newer edition of this offer is available. Inspect it with `ListSiteOfferings` using the original `site_id` and `offering_id`. Check every form and prerequisite before submitting new values.
 
-Suppose the clinic’s order is still pending when the provider publishes offer revision 2. The buyer now needs three rooms. Send [PreviewSiteOrderReplacement](reference/site-orders.md#previewsiteorderreplacement) with the original order version and the new offer version.
+Suppose the clinic's order is still pending when the provider publishes offer revision 2. The buyer now needs three rooms. Send [PreviewSiteOrderReplacement](reference/site-orders.md#previewsiteorderreplacement) with the original order version and the new offer version.
 
 ```json
 {
@@ -100,7 +100,7 @@ To proceed, send [ReplaceSiteOrder](reference/site-orders.md#replacesiteorder) w
 
 ## Fulfill, reconcile or cancel
 
-An approval creates one internal `SERVICE_ORDER`. Site staff can read its `work_item_id` through `GetSiteOrder`. Use the [order worker](orders.md#process-one-step) or send `ClaimOrderStep` as the worker with `{"order_work_item_id":"WORK"}`. For this one local item expect `progress`, then `idle`. The reviewer’s `GetSiteOrder` should return `COMPLETED` and a `subscription_id`. Check [GetSubscription](reference/subscriptions.md#getsubscription) for the purchased quantity, price and `site_order_id`.
+An approval creates one internal `SERVICE_ORDER`. Site staff can read its `work_item_id` through `GetSiteOrder`. Use the [order worker](orders.md#process-one-step) or send `ClaimOrderStep` as the worker with `{"order_work_item_id":"WORK"}`. For this one local item expect `progress`, then `idle`. The reviewer's `GetSiteOrder` should return `COMPLETED` and a `subscription_id`. Check [GetSubscription](reference/subscriptions.md#getsubscription) for the purchased quantity, price and `site_order_id`.
 
 Approval checks whether service could start now within the [site billing limits](subscriptions.md#keep-a-month-billable). A worker checks again before each forward step and once more when starting the subscription. Earlier checks reserve no money or space on a bill. If another purchase changes the balance, review the open month before retrying. Always record outstanding provider results. Cancellation and reversal remain available if the purchase can no longer proceed.
 

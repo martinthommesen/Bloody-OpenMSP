@@ -26,7 +26,7 @@ Choose priorities from 1 to 5. At least one action must be enabled. Both optiona
 
 Check the proposed actions against the delivery, accepted dependencies and current permissions. Call [SetServiceActionPolicy](reference/assurance.md#setserviceactionpolicy) with the same proposal, the returned `review_token` and a fresh idempotency key. Use this sequence for disabling too. Review again on a conflict.
 
-In the workspace, open **Services → Response settings** on a delivery as owner. Choose the duty, actions, priorities and subscription rule. Select **Review policy**. The preview shows direct permissions separately from actions predicted for an actual interruption. A missing permission can prevent one action while allowing the other. Confirm the settings before saving.
+In the workspace, open **Services**, then **Response settings** on a delivery as owner. Choose the duty, actions, priorities and subscription rule. Select **Review policy**. The preview shows direct permissions separately from actions predicted for an actual interruption. A missing permission can prevent one action while allowing the other. Confirm the settings before saving.
 
 Call `AssessServiceImpacts` after changing the policy to evaluate the latest evidence. The worker repeats this check on each tick. To pause new actions, disable the policy. Existing cases, clocks and notices remain in place.
 
@@ -57,7 +57,7 @@ If an impairment becomes an outage, staff see the outage on the same ticket. Rev
 
 Only the monitoring case follows the verified recovery. A [private report](support.md) about the same service stays open for a separate answer.
 
-A permitted notice appears once in the [site inbox](reference/assurance.md#listservicenotices). Acknowledging it changes only the reader’s receipt. To deliver new notices to an external customer system, configure a [service notice route](notice-delivery.md). Inbox access and receiver approval are independent. OpenMSP sends no email, text messages or supplier instructions from the inbox.
+A permitted notice appears once in the [site inbox](reference/assurance.md#listservicenotices). Acknowledging it changes only the reader's receipt. To deliver new notices to an external customer system, configure a [service notice route](notice-delivery.md). Inbox access and receiver approval are independent. OpenMSP sends no email, text messages or supplier instructions from the inbox.
 
 If `closure_pending` is set, a work transition failed after recovery. Check the private incident, correct the blocking condition and use `TransitionWorkItem` to resolve that incident at its current version. Recheck the action for `SETTLED_BY_STAFF`. This preserves the actual time and identity of the staff decision.
 

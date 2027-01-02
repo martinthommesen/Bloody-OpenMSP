@@ -24,7 +24,7 @@ The first owner prepares a JSON handoff. The second records the synthetic accoun
 
 ## Check the transferred records
 
-Run the [private database exercise](record-linux.md#exercise-the-private-database) on a fresh target. Before the main seed, the [transfer](../../adapters/database/postgres/transfer.blood) reads the pinned source and stages both the provider directory and Acme. The [readback](../../adapters/database/postgres/readback.blood) must preserve row order, lookups, journal entries and all saved replies in the source’s receipt order. Acme has nine rows, eleven changes and nine receipts.
+Run the [private database exercise](record-linux.md#exercise-the-private-database) on a fresh target. Before the main seed, the [transfer](../../adapters/database/postgres/transfer.blood) reads the pinned source and stages both the provider directory and Acme. The [readback](../../adapters/database/postgres/readback.blood) must preserve row order, lookups, journal entries and all saved replies in the source's receipt order. Acme has nine rows, eleven changes and nine receipts.
 
 Run the same financial checks on each decrypted copy. In memory, `ReconcileSiteBill` must agree with the four lines and total. Replaying the exact confirmation must return its original reply. Changing the reference under the same key, retrying as the other owner or replaying the superseded preparation must return a conflict. Both partitions must stay unchanged.
 
@@ -32,7 +32,7 @@ The PostgreSQL session rolls back the staged import and header on close. This ex
 
 ## What the model proves
 
-Require `Proved` for [nine states and 25 edges](../../tests/state/record_finance.blood). From the intact source, recheck it or change one of eight facts on a copy. Change the charge’s tenant, subscription, subscription version or unit price, substitute the proposer as reviewer, change the posting reference, duplicate a delivery revision or remove the confirmation’s saved audit seal. A damaged state allows another check or a reload from the original source.
+Require `Proved` for [nine states and 25 edges](../../tests/state/record_finance.blood). From the intact source, recheck it or change one of eight facts on a copy. Change the charge's tenant, subscription, subscription version or unit price, substitute the proposer as reviewer, change the posting reference, duplicate a delivery revision or remove the confirmation's saved audit seal. A damaged state allows another check or a reload from the original source.
 
 Only the intact copy can match the financial checks, ordered partition comparison and production transfer digest. The production row audit must detect all seven row changes. A reply-only edit still passes that audit because receipts live outside the journal. The checks must preserve the compared content.
 

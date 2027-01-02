@@ -1,6 +1,6 @@
 # Review an accepted service
 
-A service delivery lead and a customer can disagree about a missing measure, who should answer the next call or when a fee was earned. Start with the same delivery and keep each party’s evidence and decisions separate. The [design decision](adr/0005-service-decisions.md) explains what the application pins and why.
+A service delivery lead and a customer can disagree about a missing measure, who should answer the next call or when a fee was earned. Start with the same delivery and keep each party's evidence and decisions separate. The [design decision](adr/0005-service-decisions.md) explains what the application pins and why.
 
 ## Run the review
 
@@ -13,9 +13,9 @@ blood test tests/decisions/carrier --engine native
 
 For an interactive review, use a **fresh v25** [private local store](workspace.md#use-a-private-local-store). Preserve earlier databases separately. Keep provider, customer and finance identities in separate browser profiles. Use a different key per person and dummy references throughout. The sample fields below assume an active delivery for 100 seats at £20 per seat per month.
 
-1. Complete a [site order](site-orders.md), obtain the designated lead’s approval and independent customer [support handover](readiness.md), then have the customer approve the [delivery assignment](service-activation.md). Publish a [customer agreement](agreements.md) with an eligible duty for this service. Add a separate supplier clause for the upstream examples.
-2. If you start in **Organizations**, choose **Open queue** for the company. Open **Site services → Services** and select the delivery. Follow **Service decisions**, or open **Site services → Service decisions** and select the site. Provider staff can choose **Start a review**. If no line appears, check the activation, signed handover, subscription dates and agreement duty.
-3. Choose the review and purchased item. Confirm the delivery, duty and clause revision. Complete the form, select **Review details**, check the summary and choose **Confirm and save**. Return as the named customer or reviewer for their step. **Review history** preserves each earlier version under the reader’s current permissions.
+1. Complete a [site order](site-orders.md), obtain the designated lead's approval and independent customer [support handover](readiness.md), then have the customer approve the [delivery assignment](service-activation.md). Publish a [customer agreement](agreements.md) with an eligible duty for this service. Add a separate supplier clause for the upstream examples.
+2. If you start in **Organizations**, choose **Open queue** for the company. Open **Site services**, then **Services** and select the delivery. Follow **Service decisions**, or open **Site services**, then **Service decisions** and select the site. Provider staff can choose **Start a review**. If no line appears, check the activation, signed handover, subscription dates and agreement duty.
+3. Choose the review and purchased item. Confirm the delivery, duty and clause revision. Complete the form, select **Review details**, check the summary and choose **Confirm and save**. Return as the named customer or reviewer for their step. **Review history** preserves each earlier version under the reader's current permissions.
 
 The [command reference](reference/decision-core.md) lists rights and request fields for each role. To check the selection from a local owner shell, replace the sample selectors with your company and site. Use an [authenticated client](transport.md#call-from-a-client) for the other identities. Keep tokens out of shared logs.
 
@@ -58,7 +58,7 @@ Use synthetic parties and a fresh local store. These are acceptance criteria for
 
 ## Shared carrier example
 
-Check the warehouse’s backup, a confirmed interruption at the store and missing evidence at the clinic separately. For the store, 60 unavailable minutes in 43,200 gives 99.8611% availability. An illustrative 99.9% rule with a 5% remedy on £2,000 yields a **£100 proposal**. If an authorized reviewer substantiates 20 exempt minutes, the same facts give 40 unavailable minutes in 43,180, or 99.9074%. The new computation has no credit. Preserve the dispute and both versions. A supplier claim needs its own clause, standing, time limit and unique event. The [walkthrough protocol](verification/decision-walkthrough.md) records uncoached operator and customer answers against these values.
+Check the warehouse's backup, a confirmed interruption at the store and missing evidence at the clinic separately. For the store, 60 unavailable minutes in 43,200 gives 99.8611% availability. An illustrative 99.9% rule with a 5% remedy on £2,000 yields a **£100 proposal**. If an authorized reviewer substantiates 20 exempt minutes, the same facts give 40 unavailable minutes in 43,180, or 99.9074%. The new computation has no credit. Preserve the dispute and both versions. A supplier claim needs its own clause, standing, time limit and unique event. The [walkthrough protocol](verification/decision-walkthrough.md) records uncoached operator and customer answers against these values.
 
 ## Verification gates
 

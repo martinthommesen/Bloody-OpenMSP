@@ -48,6 +48,6 @@ To end all present and scheduled terms, use **Withdraw agreement** on the latest
 
 ## Limits and verification
 
-The browser accepts forms up to 256 KiB, including the encoded review data. The editor also limits a form to 16,384 posted fields and 131,072 directory options. This prevents a long exclusion list from multiplying a large portfolio into an unbounded page. For very large portfolios and agreements, use the [command reference](reference/agreements.md) and its paged lists. The workspace keeps an unsaved draft in the form. Navigating away or changing preferences can discard it. Keep approved instruments in the authorized records system.
+The browser accepts forms up to 256 KiB, including the encoded review data. The editor also limits a form to 16,384 posted fields and 131,072 directory options. This prevents a long exclusion list from multiplying a large portfolio into an unbounded page. For large portfolios and agreements, use the [command reference](reference/agreements.md) and its paged lists. The workspace keeps an unsaved draft in the form. Navigating away or changing preferences can discard it. Keep approved instruments in the authorized records system.
 
 The [workspace tests](../tests/workspace/agreements/) use disposable databases, synthetic users and the real HTTP router. The [state models](../tests/state/workspace_agreements/) exercise role boundaries, form validation and signed review. Their finite cases cover the declared inputs. They cannot establish that a real provider obtained a customer's approval.

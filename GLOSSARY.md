@@ -13,7 +13,7 @@ Use the same names in the workspace, command line, protocols and worker logs. Th
 | **Principal** | An authenticated actor, role and tenant binding. Only the provider owner can hold a wildcard binding. |
 | **Requester** | The person asking for service. A principal with the requester role can read their own requester-visible work. |
 | **Audience** | The readers allowed to see an item or update. A wider audience on an update cannot widen access to its **work item**. |
-| **JIT elevation** | Temporary access to a **principal**’s ordinary company-wide permissions, justified by an active ticket. The approval depends on the current policy, role and any operator assignment. |
+| **JIT elevation** | Temporary access to a **principal**'s ordinary company-wide permissions, justified by an active ticket. The approval depends on the current policy, role and any operator assignment. |
 
 ## Service design
 
@@ -87,7 +87,7 @@ These terms describe the [service platform plan](docs/service-platform.md). The 
 | **Approval** | A time-limited decision on a proposed **agent action** or **JIT elevation**. A vote on an action applies to the reviewed payload. |
 | **Lease** | A worker's temporary authority to process a task. Losing a mutation lease leaves the effect uncertain until **reconciliation**. |
 | **Provider receipt** | Evidence from the external provider about an operation. It may confirm success or refusal, or leave the effect unknown. |
-| **Reconciliation** | An independent decision about what actually happened after an uncertain operation. |
+| **Reconciliation** | An independent decision about what happened after an uncertain operation. |
 | **Retry receipt** | A saved command result bound to a **principal**, method, request and idempotency key. It makes retrying the same command safe within the command's replay policy. |
 | **Audit seal** | A journal position and entry hash returned with a committed change. An **audit anchor** authenticates a batch of journal entries. |
 | **Usage statement** | An authenticated revision of a tenant's monthly activity measurements. Pricing and invoicing are separate concerns. |

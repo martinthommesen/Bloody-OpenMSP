@@ -70,7 +70,7 @@ Supply an active `site_id` with view rights. Optionally filter by `service_id` o
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Supply `site_id` and `notice_id`. Requires current site view access, including on replay. The first acknowledgement for this actor and role fixes `acknowledged_at`. No other reader’s inbox changes.
+Supply `site_id` and `notice_id`. Requires current site view access, including on replay. The first acknowledgement for this actor and role fixes `acknowledged_at`. No other reader's inbox changes.
 
 ## RequestServiceSupport
 
@@ -122,7 +122,7 @@ Send the [proposed settings](#setserviceactionpolicy) without a review token. In
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-As provider owner, propose delivery of future site notices for one `site_id`, `service_id` and `service_version`. Send `worker_actor`, `callback_url`, `ends_at` (UTC seconds or RFC 3339), `max_age_seconds` and `reason`. Optional `hmac_secret_ref_uri` and `delivery_policy` follow the [worker contract](../worker.md#event-contract). A requested 31-second lease becomes 32 seconds before review. Both remaining consent and maximum age must exceed the effective lease. The `reason` is visible to both companies: before saving, each token delimited by ASCII controls (bytes 0–32) or Unicode White_Space and containing `@` or a case-insensitive marker from `[subject:`, `{{subject:`, `[pii:` or `{{pii:` is replaced with `[redacted]`, independent of the directory; the original delimiter bytes and ordinary punctuation or multibyte text outside those tokens are preserved. Returns a proposed `route`. See [site notice delivery](../notice-delivery.md) for the consent and destination rules.
+As provider owner, propose delivery of future site notices for one `site_id`, `service_id` and `service_version`. Send `worker_actor`, `callback_url`, `ends_at` (UTC seconds or RFC 3339), `max_age_seconds` and `reason`. Optional `hmac_secret_ref_uri` and `delivery_policy` follow the [worker contract](../worker.md#event-contract). A requested 31-second lease becomes 32 seconds before review. Both remaining consent and maximum age must exceed the effective lease. The `reason` is visible to both companies: before saving, each token delimited by ASCII controls (bytes 0 to 32) or Unicode White_Space and containing `@` or a case-insensitive marker from `[subject:`, `{{subject:`, `[pii:` or `{{pii:` is replaced with `[redacted]`, independent of the directory; the original delimiter bytes and ordinary punctuation or multibyte text outside those tokens are preserved. Returns a proposed `route`. See [site notice delivery](../notice-delivery.md) for the consent and destination rules.
 
 ## ListServiceNoticeRoutes
 
@@ -152,4 +152,4 @@ Send `site_id`, `service_id`, `route_id`, `expected_version` and `reason` to end
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-For a single dead letter, send `site_id`, `service_id`, `route_id`, `delivery_id`, the delivery’s `expected_version` and `reason`. Rechecks permission and freshness. The retry `reason` uses the same customer-facing redaction, including in stored deliveries and saved replies. Returns the requeued `delivery` with the same event and delivery IDs. The worker must check eligibility again before sending.
+For a single dead letter, send `site_id`, `service_id`, `route_id`, `delivery_id`, the delivery's `expected_version` and `reason`. Rechecks permission and freshness. The retry `reason` uses the same customer-facing redaction, including in stored deliveries and saved replies. Returns the requeued `delivery` with the same event and delivery IDs. The worker must check eligibility again before sending.

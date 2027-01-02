@@ -180,6 +180,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Changed
 
+- **Documentation and prose.** Guides, references and verification pages now use straight quotes, plain wording and explicit ranges, split dense procedures and fix heading levels, while documented links, commands, bounds and diagnostics match the current checkout.
 - **Contributor skills and agent docs.** Contributor Blood tools now pass with zero lint or dead findings, require typed preflight targets, group receiving checks, verify worker and workspace dependency cycles, and reject non-Blood tracked files; architecture and rule-ownership guidance drops stale inventories and restating prose while preserving contributor guardrails.
 - **Domain boundaries.** Domain dispatchers, shared helpers and coupled submodules are colocated into leaf or domain folders, reconciliation faults use one typed helper, high-complexity domain functions are decomposed, and public domain symbols are narrowed while preserving command behavior and documented guides.
 - **Core and adapter boundaries.** The worker, kernel, application, transport, gateway, observability and adapter layers now keep internal helpers private, remove shallow wrappers, and decompose high-complexity routing, transaction and observation code while preserving exhaustive routes and layer boundaries.

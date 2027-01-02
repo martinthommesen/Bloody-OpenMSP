@@ -23,7 +23,7 @@ The projected and complete transactions must agree on success or on the exact er
 
 ## Check the private database
 
-The [offline test](../../tests/postgres/zones.blood) creates a v25 store on a simulated disk, saves an acknowledgement reply and adds a calendar in `Europe/Oslo`. It checks that the original request still returns the saved reply, then removes the simulated zone file. On Windows it removes the simulated copy of the bundled archive. The host’s zone files stay untouched.
+The [offline test](../../tests/postgres/zones.blood) creates a v25 store on a simulated disk, saves an acknowledgement reply and adds a calendar in `Europe/Oslo`. It checks that the original request still returns the saved reply, then removes the simulated zone file. On Windows it removes the simulated copy of the bundled archive. The host's zone files stay untouched.
 
 The [private database exercise](record-linux.md#exercise-the-private-database) checks the real PostgreSQL socket on the host and stages the same synthetic source in a disposable transaction. Both stores must report the same zone error for a fresh acknowledgement, the saved retry, alarm detail, alarm list, delivery claim and delivery completion. An unauthorized requester must receive a permission error first. Check that the stored evidence is unchanged, then close the PostgreSQL transaction without committing.
 

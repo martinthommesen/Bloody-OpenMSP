@@ -1,6 +1,6 @@
 # Measure service reliability
 
-Track how often a customer’s delivered service meets its objective, including the intervals when a sensor or collector went quiet. Choose a delivery such as redundant internet access, vaccine storage or order processing. A failed component can leave the service available. The [service map](service-map.md) and active response policy determine what a given assessment means for that delivery.
+Track how often a customer's delivered service meets its objective, including the intervals when a sensor or collector went quiet. Choose a delivery such as redundant internet access, vaccine storage or order processing. A failed component can leave the service available. The [service map](service-map.md) and active response policy determine what a given assessment means for that delivery.
 
 A reliability objective counts **sampled intervals**. It does not estimate exact minutes of downtime, exclude maintenance, assess financial credits or change the [response and resolution clocks](agreements.md) for individual incidents. Only one period can run on a delivery at a time. Keep separate evidence for agreements that use other measures.
 

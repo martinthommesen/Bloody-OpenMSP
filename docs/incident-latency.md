@@ -1,6 +1,6 @@
 # Size a local incident workspace
 
-**For this host and two small incidents, budget a five-second burst at 60 foreground requests/s plus 40 neighboring replies/s.** That's 20 queue opens, 20 detail views and 20 replies per second for A while B submits pairs of updates. This was the highest tested busy rate where every operation met the proposed 200 ms p95 in all three sweeps. All 1,500 busy offers at that setting finished within 200 ms. This is a starting point for a local trial, not a sustained service guarantee or a minimum hardware specification.
+**For this host and two small incidents, budget a five-second burst at 60 foreground requests/s plus 40 neighboring replies/s.** That is 20 queue opens, 20 detail views and 20 replies per second for A while B submits pairs of updates. This was the highest tested busy rate where every operation met the proposed 200 ms p95 in all three sweeps. All 1,500 busy offers at that setting finished within 200 ms. This is a starting point for a local trial, not a sustained service guarantee or a minimum hardware specification.
 
 ## What the other company changes
 
@@ -30,22 +30,22 @@ Each p95 cell lists **the slowest of A's three operation p95s** in sweeps 1 / 2 
 | 40 | 75 + 50 | 13 / 11 / 10 | 52 / 88 / 262 | 124 / 121 / 115 | 5 / 12 / 31 |
 | 35 | 85.7 + 57.1 | 11 / 11 / 14 | 195 / 202 / 473 | 133 / 132 / 123 | 27 / 28 / 53 |
 | 30 | 100 + 66.7 | 10 / 11 / 14 | 567 / 829 / 590 | 136 / 126 / 136 | 68 / 92 / 74 |
-| 10 | 300 + 200 | 240 / 224 / 391 | 1,866 / — / — | 163 / 127 / 125 | 267 / 299 / 305 |
+| 10 | 300 + 200 | 240 / 224 / 391 | 1,866 / n/a / n/a | 163 / 127 / 125 | 267 / 299 / 305 |
 
-**The first limit was time on the single listener.** At 125 scheduled requests/s the third busy run missed the target for queue (251 ms), detail (251 ms) and reply (262 ms); their command p95s were only 1.85, 5.90 and 14.74 ms. All 500 calls had started by the four-second cutoff. Dispatch p95 stayed below 0.5 ms, but A waited 244–250 ms at p95 from client call to handler entry. In the [matched trace](../evidence/incident-latency/crossover.tsv), handler intervals never overlap. They occupy 96.6% of the last two scheduled seconds. Replies consumed 82% of all handler time. Storage sync alone took 24% of the run; this does not establish independent disk or host CPU exhaustion.
+**The first limit was time on the single listener.** At 125 scheduled requests/s the third busy run missed the target for queue (251 ms), detail (251 ms) and reply (262 ms); their command p95s were only 1.85, 5.90 and 14.74 ms. All 500 calls had started by the four-second cutoff. Dispatch p95 stayed below 0.5 ms, but A waited 244 to 250 ms at p95 from client call to handler entry. In the [matched trace](../evidence/incident-latency/crossover.tsv), handler intervals never overlap. They occupy 96.6% of the last two scheduled seconds. Replies consumed 82% of all handler time. Storage sync alone took 24% of the run; this does not establish independent disk or host CPU exhaustion.
 
-At 143/s B missed in all three runs, and A missed in two. By 167/s the listener was saturated in every busy run: handlers occupied 90–91% of the full interval including drain, only 126–136 requests/s completed and 68–92 remained pending after three seconds. At 500/s all 80 clients were in flight together and dispatch p95 itself exceeded a second. That point measures **client and server overload**, not a server-only ceiling. Quiet runs met the target at 100/s but not at 300/s. Rates between tested points, longer bursts, larger histories and other mixes are unqualified. Replay on the intended host before increasing the budget or changing the mix.
+At 143/s B missed in all three runs, and A missed in two. By 167/s the listener was saturated in every busy run: handlers occupied 90 to 91% of the full interval including drain, only 126 to 136 requests/s completed and 68 to 92 remained pending after three seconds. At 500/s all 80 clients were in flight together and dispatch p95 itself exceeded a second. That point measures **client and server overload**, not a server-only ceiling. Quiet runs met the target at 100/s but not at 300/s. Rates between tested points, longer bursts, larger histories and other mixes are unqualified. Replay on the intended host before increasing the budget or changing the mix.
 
 ### Did the replies arrive?
 
-Across 42 runs, **16,666 of 16,800 offers completed within two seconds**. None failed or remained unresolved after drain. All 134 timeouts occurred in the three 500/s busy runs. Here are their counts and end-to-end p95s in sweep order. A dash means there were too few completions for the rank, not zero latency.
+Across 42 runs, **16,666 of 16,800 offers completed within two seconds**. None failed or remained unresolved after drain. All 134 timeouts occurred in the three 500/s busy runs. Here are their counts and end-to-end p95s in sweep order. `n/a` means there were too few completions for the rank, not zero latency.
 
 | Operation | Offered each | Completed | Timed out | Failed / unresolved each | p95 ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Queue | 100 | 100 / 88 / 87 | 0 / 12 / 13 | 0 / 0 | 1,857 / — / — |
-| Detail | 100 | 99 / 88 / 87 | 1 / 12 / 13 | 0 / 0 | 1,858 / — / — |
-| Reply | 100 | 98 / 87 / 86 | 2 / 13 / 14 | 0 / 0 | 1,866 / — / — |
-| B reply | 200 | 198 / 175 / 173 | 2 / 25 / 27 | 0 / 0 | 1,852 / — / — |
+| Queue | 100 | 100 / 88 / 87 | 0 / 12 / 13 | 0 / 0 | 1,857 / n/a / n/a |
+| Detail | 100 | 99 / 88 / 87 | 1 / 12 / 13 | 0 / 0 | 1,858 / n/a / n/a |
+| Reply | 100 | 98 / 87 / 86 | 2 / 13 / 14 | 0 / 0 | 1,866 / n/a / n/a |
+| B reply | 200 | 198 / 175 / 173 | 2 / 25 / 27 | 0 / 0 | 1,852 / n/a / n/a |
 
 All 8,400 measured reply redirects matched distinct saved entries within their runs and the right requester's history, including **83 timed-out writes**. The other 51 timeouts were reads. The 210 warm-up writes also reconciled and are excluded from these counts. A late response is not evidence that a write failed; check the original receipt before deciding whether to retry.
 
@@ -60,7 +60,7 @@ Use a disposable Linux checkout of [the measured revision](https://github.com/ma
 | Build | Blood 0.0.23 (`304e45c1`, store vintage `ce5d0f30`), native release, Clang 18.1.3, OpenSSL 3.5.10 |
 | Load | One synchronous HTTP listener; at most 48 A and 32 B client tasks in the same process. `BLOOD_THREADS` sizes the task pool, not the machine or a pool of application servers. |
 
-From the repository root in Bash, run the controls first. The timing test does **no measurement** without an explicit period. Use 5–500 integer milliseconds; a shorter period offers more work. For one pair, use just `100` in the inner loop and `1` in the outer loop.
+From the repository root in Bash, run the controls first. The timing test does **no measurement** without an explicit period. Use 5 to 500 integer milliseconds; a shorter period offers more work. For one pair, use just `100` in the inner loop and `1` in the outer loop.
 
 ```bash
 set -eu
@@ -84,7 +84,7 @@ done
 
 Require one executed test, two `INCIDENT_RUN=` summaries (quiet, then busy) and respectively 300 and 500 `INCIDENT_SAMPLE=` records per log. The [run summaries](../evidence/incident-latency/runs.jsonl) retain the JSON after `INCIDENT_RUN=` in loop order, one run per line. Compare `period_ns`, `foreground_plan` and `operations` within each pair. `verified` checks evidence, **not** the latency target. Keep failed runs and any partial output for diagnosis; never treat a missing run as a pass.
 
-The crossover trace is the third sweep at 40 ms (summary lines 35–36), sorted by due time within each mode. Subtract the first due time of each run from all timestamps. `started_ns` and `finished_ns` bound handler work; `entry_id` is the reconciled synthetic reply ID or `-` for reads. For the final two seconds, clip each handler interval to [2 s, 4 s], sum its nonnegative duration and divide by 2 s.
+The crossover trace is the third sweep at 40 ms (summary lines 35 to 36), sorted by due time within each mode. Subtract the first due time of each run from all timestamps. `started_ns` and `finished_ns` bound handler work; `entry_id` is the reconciled synthetic reply ID or `-` for reads. For the final two seconds, clip each handler interval to [2 s, 4 s], sum its nonnegative duration and divide by 2 s.
 
 ### What stays the same
 

@@ -30,7 +30,7 @@ Recorded on 1 January 2027 from local Linux runs on one isolated host. This is a
 
 1. Start with a disposable Linux x86-64-v3 host and a private, unprivileged account. On 1 January 2027 the host ran Ubuntu 24.04.5 LTS, kernel `6.1.158+`, AMD EPYC under KVM (2 cores × 2 threads), 16,401,964 KiB RAM, no swap and a 64 GiB ext4 root disk shared by the lab and `/tmp`. Only loopback was available during the drills. Keep the demo, workers, other jobs, gateway, forwarding and integrations off. Never select an existing store.
 2. Prepare the [build tools and locked packages](../development.md) at each selected revision. Record each full 40- or 64-digit Git commit ID from its trusted build record; never shorten it. This host used Blood 0.0.23 (`304e45c1`), Clang 18.1.3, threaded OpenSSL 3.5.10 and libpq 18.7. Use the system linker with the pinned library directories and no embedded search path. Here the development wrapper's `RUNPATH` failed staging. Rebuild cleanly; do not strip or repin a refused binary. Check the loader even with an empty environment. This lab exposed the pinned libraries at system paths in a private Linux mount namespace, without changing the host installation.
-3. Run the [installed Linux checks](verify-release.md#reproduce-the-linux-checks) in each clean checkout. Keep the source revision, executable SHA-256 and **stager's** SHA-256 of `SHA256SUMS` separately. Perform [receiving checks](native.md#verify-without-blood) before executing a received copy. Require `verify-release --expect` to match the running binary and **all seven** files, including the Blood Web notice. `verify-runtime` alone cannot identify a build. These lab digests aren't publisher approval.
+3. Run the [installed Linux checks](verify-release.md#reproduce-the-linux-checks) in each clean checkout. Keep the source revision, executable SHA-256 and **stager's** SHA-256 of `SHA256SUMS` separately. Perform [receiving checks](native.md#verify-without-blood) before executing a received copy. Require `verify-release --expect` to match the running binary and **all seven** files, including the Blood Web notice. `verify-runtime` alone cannot identify a build. These lab digests are not publisher approval.
 4. Follow the [single-server guide](single-server.md) with those two stages, procfs, system tzdata including Oslo, local SQLite locking, a separate memory-backed key directory, Bash, coreutils, jq and Python 3.11+ (here 3.12.3). Reserve `127.0.0.1:3000`, check the volume and allow at least 64 MiB free for this tiny drill in addition to preparation space. Use the candidate checkout's driver. Time preparation and hands-on work separately.
 5. Stop the installed service. On that same host, run the [matched queue comparison](../incident-latency.md#reproduce-the-comparison) **on the candidate checkout below**, not the earlier report's commit. Use all three sweeps in order. The optimized native test runs the real Web application and loopback clients in one instrumented process on fresh encrypted v25 SQLite files. It is not a load test of the installed executable or of the recovery copy.
 
@@ -97,21 +97,21 @@ The table shows the highest p95 across **all** operations in each run, in sweep 
 | 30 | 100 + 66.7 | 11 / 15 / 13 | 457 / 374 / 368 | 143 / 147 / 147 | 61 / 56 / 51 |
 | 10 | 300 + 200 | 20 / 19 / 85 | 1,936 / 1,764 / 1,718 | 159 / 172 / 178 | 289 / 270 / 271 |
 
-Filter the [per-operation measurements](../../evidence/single-server/queue.tsv) by revision, sweep, period and mode. Process and run fields repeat on each operation row; don't sum them. A blank percentile means too few completions for that rank. Compare each end-to-end p95 **from scheduled time** to 200 ms. Use rank `ceil(0.95 × offered)` among completions. Count responses over two seconds as timeouts even if committed later. Throughput is completions divided by the longer of the scheduled window and time to drain. The [accounting checks](../incident-latency.md#what-counts) counted **3 / 1 / 3** store windows for queue / detail / reply with the [ticket snapshot](../adr/0009-ticket-read-snapshot.md).
+Filter the [per-operation measurements](../../evidence/single-server/queue.tsv) by revision, sweep, period and mode. Process and run fields repeat on each operation row; do not sum them. A blank percentile means too few completions for that rank. Compare each end-to-end p95 **from scheduled time** to 200 ms. Use rank `ceil(0.95 × offered)` among completions. Count responses over two seconds as timeouts even if committed later. Throughput is completions divided by the longer of the scheduled window and time to drain. The [accounting checks](../incident-latency.md#what-counts) counted **3 / 1 / 3** store windows for queue / detail / reply with the [ticket snapshot](../adr/0009-ticket-read-snapshot.md).
 
-**At 50 ms per round**, all 1,500 busy offers finished within 200 ms. In sweep one A's queue / detail / reply p95 rose from 4.63 / 4.45 / 15.59 ms alone to 66.72 / 68.15 / 72.05 ms with B. B's reply p95 was 81.78 ms. Of A's 300 calls, 216 overlapped B. Listener CPU rose from 27.0% to 57.7% of one logical CPU. Process high-water RSS including clients was 36.8 then 39.8 MiB. From 40 KiB, the main files reached 328 and 900 KiB respectively. These lengths aren't disk writes.
+**At 50 ms per round**, all 1,500 busy offers finished within 200 ms. In sweep one A's queue / detail / reply p95 rose from 4.63 / 4.45 / 15.59 ms alone to 66.72 / 68.15 / 72.05 ms with B. B's reply p95 was 81.78 ms. Of A's 300 calls, 216 overlapped B. Listener CPU rose from 27.0% to 57.7% of one logical CPU. Process high-water RSS including clients was 36.8 then 39.8 MiB. From 40 KiB, the main files reached 328 and 900 KiB respectively. These lengths are not disk writes.
 
 **At 40 ms**, 1,455 of 1,500 busy offers finished within 200 ms, but in sweep three A's queue p95 reached 206.43 ms. Dispatch took 0.15 ms at p95, the client call to handler entry 204.43 ms and store commands 2.26 ms. These percentiles are not additive. Work backed up before the single listener's handler. The [earlier latency study](../incident-latency.md#where-the-target-broke) also first missed at this rate.
 
-At 167 offers/s, non-overlapping handlers occupied 88–89% of the busy intervals and 51–61 calls were still pending at cutoff. At 500/s all 80 clients were in flight together and queue dispatch p95 alone exceeded a second in all three busy runs. That also measures client overload.
+At 167 offers/s, non-overlapping handlers occupied 88 to 89% of the busy intervals and 51 to 61 calls were still pending at cutoff. At 500/s all 80 clients were in flight together and queue dispatch p95 alone exceeded a second in all three busy runs. That also measures client overload.
 
-**Across 42 runs:** 16,800 offered, 16,788 completed within two seconds, 12 timed out, zero failed or unresolved after drain. All 12 timeouts were at 500/s. The native test reconciled all 8,400 measured replies to distinct saved IDs within each run and the right requester's history, including **8 timed-out writes**. These counts exclude 210 warm-up writes. Don't resubmit after a timeout without checking the original receipt.
+**Across 42 runs:** 16,800 offered, 16,788 completed within two seconds, 12 timed out, zero failed or unresolved after drain. All 12 timeouts were at 500/s. The native test reconciled all 8,400 measured replies to distinct saved IDs within each run and the right requester's history, including **8 timed-out writes**. These counts exclude 210 warm-up writes. Do not resubmit after a timeout without checking the original receipt.
 
 ### Why start lower?
 
 This host also ran the workload [before ticket snapshots, at b6c04e8d](https://github.com/martinthommesen/Bloody-OpenMSP/commit/b6c04e8d1dead161d92517438eb70b567b915d5d), with 3 / 7 / 3 store windows. To repeat, run one 50 ms pair separately (marked `spot`), then repeat step 5 with a fresh output directory. In the spot check all 800 calls completed, including 400 reconciled writes, but 38 busy responses took over 200 ms. A's queue p95 rose from 4.61 to 215.36 ms, B's reply reached 236.31 ms and nine calls were pending at cutoff.
 
-In the three subsequent sweeps, busy p95 at 100/s passed (92 / 62 / 52 ms) but at 125/s varied from 74 to 678 ms. Of 16,800 offers, 16,725 completed within two seconds and 75 timed out. None failed or remained unresolved. All 8,400 measured writes reconciled, including 47 late writes. Keep the spot check separate: discarding it would hide a target miss. The run-to-run variation means these measurements don't isolate the effect of the snapshot change.
+In the three subsequent sweeps, busy p95 at 100/s passed (92 / 62 / 52 ms) but at 125/s varied from 74 to 678 ms. Of 16,800 offers, 16,725 completed within two seconds and 75 timed out. None failed or remained unresolved. All 8,400 measured writes reconciled, including 47 late writes. Keep the spot check separate: discarding it would hide a target miss. The run-to-run variation means these measurements do not isolate the effect of the snapshot change.
 
 Across both revisions and all 86 runs, 34,400 offers produced 34,313 completions within two seconds and 87 timeouts, with zero failed or unresolved after drain; all 17,200 measured writes reconciled, including 55 late. These totals exclude 430 warm-up writes.
 
@@ -178,26 +178,26 @@ The budget assumes seven rolling daily verified full backups, at most 1 GiB each
 
 ## Reproduction sheet
 
-Two people should independently repeat steps 1–5 on clean hosts, with new synthetic stores and keys. Use `--attended`. Record observations before comparing notes. Start an active-work clock for preparation, checks, decisions, typing, troubleshooting and follow-up; pause it for unattended waits. Keep the driver's elapsed times unchanged. Don't copy the agent run into either column.
+Two people should independently repeat steps 1 to 5 on clean hosts, with new synthetic stores and keys. Use `--attended`. Record observations before comparing notes. Start an active-work clock for preparation, checks, decisions, typing, troubleshooting and follow-up; pause it for unattended waits. Keep the driver's elapsed times unchanged. Do not copy the agent run into either column.
 
 For each operator, calculate `one-time setup = setup hours × hourly rate`, `recurring = compute + storage + backups + (monthly staff hours × hourly rate)` and `first full month = one-time setup + recurring`.
 
 | Record per person | Operator 1 | Independent operator 2 |
 | --- | --- | --- |
-| Date, operator, host size (vCPU, RAM, disk), OS, kernel, CPU and runtime libraries | — | — |
-| Original/return and candidate full commits, executable and stager `SHA256SUMS` SHA-256, compiler and installed checks | — | — |
-| Synthetic workload: seed/fixture, periods, A+B offered/s, clients, threads, warm-up and fresh stores | — | — |
-| Quiet and busy p95 by operation (and highest p95), completed/s, pending, timeouts, failures, unresolved and resource use (CPU, RSS, store growth) | — | — |
-| Offers, completions, timeouts, failures, unresolved, late saved IDs and requester checks | — | — |
-| Data recovery point: incident UUID, revision, pre-copy checkpoint; verified return, later writes or loss | — | — |
-| Install, upgrade, restore and total seconds; upgrade and recovery downtimes; last original to first restored; target result against 900 s and 1,800 s | — | — |
-| Active hands-on minutes: setup, workload, upgrade, restore, follow-up and total | — | — |
-| Currency, dated rates, compute/storage/backups monthly and hourly rate | — | — |
-| One-time setup cost = setup hours × hourly rate | — | — |
-| Recurring cost = compute + storage + backups + (monthly staff hours × hourly rate) | — | — |
-| First full month = one-time setup + recurring cost | — | — |
-| Differences from the other operator (host, build, workload, p95, downtime, restore time, hands-on minutes, cost) and explanation or "unexplained" | — | — |
-| Refusals, omitted steps, target misses, unsupported configurations, single points of failure and evidence location | — | — |
+| Date, operator, host size (vCPU, RAM, disk), OS, kernel, CPU and runtime libraries | Pending | Pending |
+| Original/return and candidate full commits, executable and stager `SHA256SUMS` SHA-256, compiler and installed checks | Pending | Pending |
+| Synthetic workload: seed/fixture, periods, A+B offered/s, clients, threads, warm-up and fresh stores | Pending | Pending |
+| Quiet and busy p95 by operation (and highest p95), completed/s, pending, timeouts, failures, unresolved and resource use (CPU, RSS, store growth) | Pending | Pending |
+| Offers, completions, timeouts, failures, unresolved, late saved IDs and requester checks | Pending | Pending |
+| Data recovery point: incident UUID, revision, pre-copy checkpoint; verified return, later writes or loss | Pending | Pending |
+| Install, upgrade, restore and total seconds; upgrade and recovery downtimes; last original to first restored; target result against 900 s and 1,800 s | Pending | Pending |
+| Active hands-on minutes: setup, workload, upgrade, restore, follow-up and total | Pending | Pending |
+| Currency, dated rates, compute/storage/backups monthly and hourly rate | Pending | Pending |
+| One-time setup cost = setup hours × hourly rate | Pending | Pending |
+| Recurring cost = compute + storage + backups + (monthly staff hours × hourly rate) | Pending | Pending |
+| First full month = one-time setup + recurring cost | Pending | Pending |
+| Differences from the other operator (host, build, workload, p95, downtime, restore time, hands-on minutes, cost) and explanation or "unexplained" | Pending | Pending |
+| Refusals, omitted steps, target misses, unsupported configurations, single points of failure and evidence location | Pending | Pending |
 
 **Comparison pending.** Both columns are blank. No independent operator or human hands-on timing has been recorded; the agent and unattended runs above are not labor and must not be copied into either column. The timings above are local lab observations on the recorded host; independent operator reproductions, human hands-on timings and production-host results remain external.
 

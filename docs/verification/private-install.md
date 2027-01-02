@@ -4,47 +4,27 @@ The [operator guide](../deployment/single-server.md) and [driver](../../evidence
 
 ## Measure the optional process exercise
 
-The [process exercise](../deployment/single-server.md#optional-process-exercise)
-starts after the four closed copies agree and the refusal checks pass. Its
-`process_exercise.seconds` is separate from `seconds.total`. Record the two
-build selections and the original and post-edit checkpoints. Keep the raw
-report private.
+The [process exercise](../deployment/single-server.md#optional-process-exercise) starts after the four closed copies agree and the refusal checks pass. Its `process_exercise.seconds` is separate from `seconds.total`. Record the two build selections and the original and post-edit checkpoints. Keep the raw report private.
 
 | Clock, in seconds | Start and end |
 | --- | --- |
-| `application.accepted_to_matching_replay_seconds` | From Ada’s accepted reply through process loss to the identical retry response on the surviving listener. The subsequent read and restore are checked separately. |
+| `application.accepted_to_matching_replay_seconds` | From Ada's accepted reply through process loss to the identical retry response on the surviving listener. The subsequent read and restore are checked separately. |
 | `store_path.outage_exercise_seconds` | From the last ready observation through the unavailable-path checks and first successful readiness probe after return. |
 | `store_path.restore_to_ready_seconds` | From the start of the directory restore through that successful probe. |
-| `workers.first_progress_to_all_verified_seconds` | From the first worker’s progress report through process loss, independent restarts and reads of all three completed orders. |
+| `workers.first_progress_to_all_verified_seconds` | From the first worker's progress report through process loss, independent restarts and reads of all three completed orders. |
 
-Record the observed revisions, worker per order, restart changes and readiness
-sequence alongside the times. The application edit adds one retry receipt.
-The three local order steps have separate applied receipts in `GetOrderJournal`.
-The worker claim has no command retry receipt. A duplicate local step or
-changed idle checkpoint fails the exercise. An interrupted or refused run has
-no passing report. None of these intervals measures staff time, continuous
-traffic interruption, external delivery or recovery of a shared database.
+Record the observed revisions, worker per order, restart changes and readiness sequence alongside the times. The application edit adds one retry receipt. The three local order steps have separate applied receipts in `GetOrderJournal`. The worker claim has no command retry receipt. A duplicate local step or changed idle checkpoint fails the exercise. An interrupted or refused run has no passing report. None of these intervals measures staff time, continuous traffic interruption, external delivery or recovery of a shared database.
 
 ## Three installed runs with process loss
 
-On 1 January 2027, the [reviewed driver](https://github.com/martinthommesen/Bloody-OpenMSP/blob/16513c8d6a445b1340c2a18baf934b88894f434d/evidence/private-install/rehearse.py)
-ran three times on fresh synthetic stores. Follow [step 2](../deployment/single-server.md#2-run-the-timed-exercise)
-with `--processes` and omit `--attended` to repeat this measurement.
-Both optimized Linux x86-64 builds passed `verify-release --expect`. The
-builder used Blood 0.0.23 and Clang 19.1.7. See the [candidate installation
-record](../deployment/installed-trial.md) for the libraries and release checks.
+On 1 January 2027, the [reviewed driver](https://github.com/martinthommesen/Bloody-OpenMSP/blob/16513c8d6a445b1340c2a18baf934b88894f434d/evidence/private-install/rehearse.py) ran three times on fresh synthetic stores. Follow [step 2](../deployment/single-server.md#2-run-the-timed-exercise) with `--processes` and omit `--attended` to repeat this measurement. Both optimized Linux x86-64 builds passed `verify-release --expect`. The builder used Blood 0.0.23 and Clang 19.1.7. See the [candidate installation record](../deployment/installed-trial.md) for the libraries and release checks.
 
 | Selection | Source | Executable SHA-256 | `SHA256SUMS` SHA-256 |
 | --- | --- | --- | --- |
 | Original and return | `506cb62f1d0ca6454a436d7684983f2f2dee9d06` | `000a2dcee36e63faab3ea0f065833d466dfd6ab7d6fe46773185794a52afe91a` | `7f8b3efe2399fcd18bcc38193d3da170c12a2e9bbe20e0439053065bb641a597` |
 | Candidate | `0a0f04ec17e9c38dc6c845b3b16157765577e5d4` | `3204bd94e20e0c5befde458fc896a8ab14fa993cec0d4b26d0ecf6f6108af95d` | `9439d3574b7fcd36ef2ed8632bdc03dfef8277ed70e0b09e52a06535f4e63c80` |
 
-One unprivileged Debian 13 container used a private local tmpfs, loopback
-only and read-only staged releases. The shared build environment allowed
-four CPUs and 16 GiB. Other builds ran concurrently. The monotonic times
-below exclude host setup, builds, staging and operator effort. The
-preparation cost matters. The candidate's optimized build alone took
-5,920.58 seconds on this host.
+One unprivileged Debian 13 container used a private local tmpfs, loopback only and read-only staged releases. The shared build environment allowed four CPUs and 16 GiB. Other builds ran concurrently. The monotonic times below exclude host setup, builds, staging and operator effort. The preparation cost matters. The candidate's optimized build alone took 5,920.58 seconds on this host.
 
 | Interval in seconds | Run 1 | Run 2 | Run 3 |
 | --- | ---: | ---: | ---: |
@@ -61,37 +41,15 @@ preparation cost matters. The candidate's optimized build alone took
 | First worker progress through three verified orders | 11.357 | 10.803 | 14.400 |
 | Separate process exercise | 38.011 | 45.390 | 43.908 |
 
-In each run, River read the same `INC-1` UUID and revision 2 after
-restart, upgrade and recovery. The four closed copies kept the same
-bytes and checkpoint. For example, run 1 retained
-`b9cd92d3-b44b-8d32-a5b1-136f81cc9fb7` at checkpoint
-`551c1007c20023417b50a80253e1ed6f9b32ccec6a36cc55045238870e3c5357`.
+In each run, River read the same `INC-1` UUID and revision 2 after restart, upgrade and recovery. The four closed copies kept the same bytes and checkpoint. For example, run 1 retained `b9cd92d3-b44b-8d32-a5b1-136f81cc9fb7` at checkpoint `551c1007c20023417b50a80253e1ed6f9b32ccec6a36cc55045238870e3c5357`.
 
-* **Application.** The candidate accepted revision 3 on a separate copy.
-  After loss of that process, replay on the survivor and a fresh restore
-  returned the complete accepted reply. Each trial added one receipt and
-  lost zero accepted edits. Run 1's post-edit checkpoint was
-  `40d1294c39c96993e331fa14005c2753a77e3c4243df08be3deced98984614c3`.
-* **Store.** Removing the idle copy's directory from its configured path
-  changed readiness from 200 to 503. Liveness returned 200 during the outage. `status`
-  reported `store_missing`. Returning the directory restored readiness
-  to 200 with the original bytes and checkpoint.
-* **Workers.** `worker-one` completed `ORD-2` before termination. Two new
-  workers finished `ORD-3` and `ORD-4`, one each. All three reached
-  revision 2 with distinct operations and three applied local receipts.
-  Restarting the first worker made zero changes. Assignments may vary.
+* **Application.** The candidate accepted revision 3 on a separate copy. After loss of that process, replay on the survivor and a fresh restore returned the complete accepted reply. Each trial added one receipt and lost zero accepted edits. Run 1's post-edit checkpoint was `40d1294c39c96993e331fa14005c2753a77e3c4243df08be3deced98984614c3`.
+* **Store.** Removing the idle copy's directory from its configured path changed readiness from 200 to 503. Liveness returned 200 during the outage. `status` reported `store_missing`. Returning the directory restored readiness to 200 with the original bytes and checkpoint.
+* **Workers.** `worker-one` completed `ORD-2` before termination. Two new workers finished `ORD-3` and `ORD-4`, one each. All three reached revision 2 with distinct operations and three applied local receipts. Restarting the first worker made zero changes. Assignments may vary.
 
-Separate scripted approval checks held before installation, upgrade and
-return. An occupied standby port or a wrong manifest left the lab empty.
-Withholding `LICENSE` from a disposable stage while each prompt was open
-also stopped that phase before copying. The two later stops preserved
-revision 2 and permitted a verified fresh copy with the original build
-and key. No human timing was collected.
+Separate scripted approval checks held before installation, upgrade and return. An occupied standby port or a wrong manifest left the lab empty. Withholding `LICENSE` from a disposable stage while each prompt was open also stopped that phase before copying. The two later stops preserved revision 2 and permitted a verified fresh copy with the original build and key. No human timing was collected.
 
-All copies shared one host. No region, host or durable disk failed. The
-store test moved a closed path without concurrent writers. The worker
-test stopped between committed local cycles. Keep database failover,
-ambiguous external effects and each Kubernetes service profile unqualified.
+All copies shared one host. No region, host or durable disk failed. The store test moved a closed path without concurrent writers. The worker test stopped between committed local cycles. Keep database failover, ambiguous external effects and each Kubernetes service profile unqualified.
 
 ## Which builds can exchange a closed copy?
 
@@ -138,10 +96,10 @@ Seconds by monotonic clock, rounded to milliseconds. The first run used three ex
 | --- | ---: | ---: |
 | Install: start of preflight through matching read after original restart (target 900 s) | 5.669 | 0.375 |
 | Upgrade: from that read through candidate verification, stop, backup, checked copy and matching service read (target 1,800 s) | 10.982 | 0.254 |
-| Upgrade downtime: last original read → first matching candidate read | 0.181 | 0.192 |
+| Upgrade downtime: last original read to first matching candidate read | 0.181 | 0.192 |
 | Recovery: first candidate read through reselecting the original, checking and serving a separate restored copy | 4.088 | 0.205 |
-| Recovery downtime: last candidate read → first matching recovered read | 0.164 | 0.148 |
-| **Last original read → first matching recovered read** (includes time in service on candidate) | **4.268** | **0.396** |
+| Recovery downtime: last candidate read to first matching recovered read | 0.164 | 0.148 |
+| **Last original read to first matching recovered read** (includes time in service on candidate) | **4.268** | **0.396** |
 | Total: preflight through final shutdown, negative controls and byte checks | 20.870 | 0.947 |
 
 **Effort:** one invocation, then 5.300 s checking isolation, 10.751 s recording the incident and checking for other processes, 3.872 s comparing copies and the selected return manifest. Total 19.923 s at prompts, included in elapsed times and outside the two downtime windows. This includes agent response latency and one corrected process-list command. Unattended: one invocation, no decisions after launch. No human hands-on duration was measured. Excluded from both clocks: OS and library provisioning, compilation, staging, transfer, independent receipt review, acquisition of private storage, long-term key custody, sandbox launch, and follow-up use. No workload, power failure, post-backup write reconciliation or sustained availability test. Downtime is the read-to-read gap, not a continuous outage probe.

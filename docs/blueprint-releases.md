@@ -97,7 +97,7 @@ Rules use the [bounded catalog expression language](catalog.md#decide-priority-a
 | Rule | Context and result |
 | --- | --- |
 | `ui_visibility_expr` | Boolean using `role` and `tenant_id`. Both provider and tenant rules must allow the listing. A false result hides the offering in the catalog, its form and recommendation lookup. |
-| `priority_calc_expr` | Priority 1–5. Use whole-number literals, `priority` or conditionals whose alternatives are valid priorities. |
+| `priority_calc_expr` | Priority 1 to 5. Use whole-number literals, `priority` or conditionals whose alternatives are valid priorities. |
 | `team_routing_expr` | Team slug as text. An empty string leaves routing unchanged. |
 | `transition_guard_expr` | Boolean tested when work changes state. |
 

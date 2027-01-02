@@ -28,7 +28,7 @@ Existing signed records stay available. Symmetric authentication requires the or
 
 ## Export verified usage
 
-Open **Audit → Monthly usage** as an auditor, administrator or owner. Filter by UTC month. Choose **Verify** and **Download revision CSV** for the exact statement you reviewed. Choose **Download month CSV** to compare all revisions, including ones on later pages. Each row is a full snapshot. **Never sum revisions.** A statement generated before `period_end` covers an open month.
+Open **Audit**, then **Monthly usage** as an auditor, administrator or owner. Filter by UTC month. Choose **Verify** and **Download revision CSV** for the exact statement you reviewed. Choose **Download month CSV** to compare all revisions, including ones on later pages. Each row is a full snapshot. **Never sum revisions.** A statement generated before `period_end` covers an open month.
 
 For the January example above, [ExportTenantUsageStatements](reference/evidence.md#exporttenantusagestatements) returns two data rows. Compare the last two hashes below. The first covers the delivered CSV bytes and the second is computed locally. Use `jq -j` to preserve the file's final line ending.
 

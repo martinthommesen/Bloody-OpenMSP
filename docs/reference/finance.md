@@ -28,7 +28,7 @@ Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
 Import one **replacement snapshot**, not a delta, for the active company's `service_id` (a delivery), `billing_period` (`YYYY-MM` UTC) and uppercase `currency`. The month must have ended and the site statement must reconcile. Use `source_version: 1` initially. For a correction, include the entire revised `facts` list, the next integer `source_version`, `supersedes` set to the last `import.id`, and a new retry key. The response contains `import` with its ID, source version, creation time, basis digest and any predecessor. A stale replacement or duplicate version conflicts. An exact same-key retry rechecks site access, statement and original basis without posting again.
 
-Every fact needs `kind`, the report `currency` and a stable `source_reference` identifying the **individual ledger line**, including its system and period where necessary. Use 1–160 ASCII letters, digits, `.`, `-`, `_` or `/`, starting with a letter or digit. Source and collection references are unique ignoring ASCII case across the company's active snapshots, even for different sites, currencies or months. Superseded snapshots are not active. Do not alias a line under different references: the importer cannot establish that two external identifiers describe the same event.
+Every fact needs `kind`, the report `currency` and a stable `source_reference` identifying the **individual ledger line**, including its system and period where necessary. Use 1 to 160 ASCII letters, digits, `.`, `-`, `_` or `/`, starting with a letter or digit. Source and collection references are unique ignoring ASCII case across the company's active snapshots, even for different sites, currencies or months. Superseded snapshots are not active. Do not alias a line under different references: the importer cannot establish that two external identifiers describe the same event.
 
 | Kind | Other fields |
 | --- | --- |
@@ -112,11 +112,11 @@ Start a [private software renewal review](../finance.md#review-a-software-renewa
 
 | Field | Required evidence |
 | --- | --- |
-| `statement` | `vendor`, `product`, `statement_ref`, three uppercase letters in `currency`, `issued_at` no later than now, future `renewal_at`, integer `purchased_seats` (1–100), positive `seat_price_minor` and their exact product `seat_total_minor`. |
-| `cloud` | `charge_ref`, the same `currency`, nonnegative `amount_minor`, a `driver` such as `core-hours` and `deliveries`: two distinct `{service_id, units}` entries. Use an existing company delivery and 0–1,000,000,000 whole units for each. |
+| `statement` | `vendor`, `product`, `statement_ref`, three uppercase letters in `currency`, `issued_at` no later than now, future `renewal_at`, integer `purchased_seats` (1 to 100), positive `seat_price_minor` and their exact product `seat_total_minor`. |
+| `cloud` | `charge_ref`, the same `currency`, nonnegative `amount_minor`, a `driver` such as `core-hours` and `deliveries`: two distinct `{service_id, units}` entries. Use an existing company delivery and 0 to 1,000,000,000 whole units for each. |
 | `seats` | One entry per purchased seat: unique `seat_id`, one of those `service_id` values, Boolean `exempt`, and `usage`. For `VACANT` omit `subject_pseudonym_id`; otherwise supply an existing, non-erased company subject. `LAST_USED` requires `last_used_at` at or before issue. `NEVER`, `UNKNOWN` and `VACANT` forbid that field. |
 
-Use whole-second RFC 3339 times, whole minor units within the signed 64-bit range and lowercase slugs (letters, digits and internal hyphens, 1–64 bytes) for vendor, product, references, driver and seat IDs. Statement references, cloud charge references and the vendor/product/renewal instant are each unique within company reviews. The import checks these against retained reviews. It does not post charges or allocate costs into another ledger.
+Use whole-second RFC 3339 times, whole minor units within the signed 64-bit range and lowercase slugs (letters, digits and internal hyphens, 1 to 64 bytes) for vendor, product, references, driver and seat IDs. Statement references, cloud charge references and the vendor/product/renewal instant are each unique within company reviews. The import checks these against retained reviews. It does not post charges or allocate costs into another ledger.
 
 Every renewal write returns `review_id` and `version`. Exact retries return the original receipt after current owner and delivery access checks. Read the latest review before making another decision. All later writes require `review_id`, a current integer `expected_version` and a fresh key; stale versions conflict without changing the review.
 
@@ -124,7 +124,7 @@ Every renewal write returns `review_id` and `version`. Exact retries return the 
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-Supply `review_id` to read `review` including `statement`, `service_owner`, `assigned_seats`, `vacant_seats`, `seats`, `cloud` and separate `estimated_savings_minor` and `confirmed_savings_minor`. The original seat classification prioritizes `EXEMPT`, `UNKNOWN`, `DUPLICATE` (a subject has more than one seat), `UNUSED` and `ACTIVE`, in that order. The independent `duplicate` and `unused` flags preserve overlaps. Vacant, never used and last used at least 30 days before issue count as unused. Later evidence is in `observation`; check the decision `status`, not just the initial flags.
+Supply `review_id` to read `review` including `statement`, `service_owner`, `assigned_seats`, `vacant_seats`, `seats`, `cloud` and separate `estimated_savings_minor` and `confirmed_savings_minor`. The original seat classification prioritizes `EXEMPT`, `UNKNOWN`, `DUPLICATE` (a subject has more than one seat), `UNUSED` and `ACTIVE`, in that order. The independent `duplicate` and `unused` flags preserve overlaps. Vacant, never used and last used at least 30 days before issue count as unused. Later evidence is in `observation`; check the decision `status` rather than only the initial flags.
 
 Each cloud share includes `floor_minor`, `remainder_numerator` over `total_units`, `rounding_minor` and `allocated_minor`. The larger fractional remainder gets the spare minor unit; the smaller service ID wins ties. For positive activity `unit_cost` is `whole_minor` plus `remainder_minor` divided by `units`. With zero total units the whole charge is `unallocated_minor`, not a zero price.
 

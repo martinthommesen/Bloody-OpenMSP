@@ -1,15 +1,15 @@
 # Hand over a shared incident
 
-An incident lead can coordinate a disruption without merging customers’ cases. The board is private to provider owners with current access to **every** participating company. Use separate credentials with exact actor IDs. Naming someone as a lead does not give them access.
+An incident lead can coordinate a disruption without merging customers' cases. The board is private to provider owners with current access to **every** participating company. Use separate credentials with exact actor IDs. Naming someone as a lead does not give them access.
 
 ## Open the board
 
-1. Start with an open coordinating incident, not a customer case. [Link](work.md#coordinate-a-major-incident) one to sixteen monitored service incidents using `AttachToMajorIncidentSwarm`. Use each case’s `work_item_id` in its own company. Set `propagate_sanitized_updates` only where allowed. A service can have one active update schedule.
-2. In **Work queue**, open the coordinating ticket and select **Incident command**. The person starting coordination takes command. Enter the technical lead, communications lead and first internal decision. Set each service’s first UTC deadline and minutes between updates. A recorded duty comes from the service case, not the broadcast text.
+1. Start with an open coordinating incident, not a customer case. [Link](work.md#coordinate-a-major-incident) one to sixteen monitored service incidents using `AttachToMajorIncidentSwarm`. Use each case's `work_item_id` in its own company. Set `propagate_sanitized_updates` only where allowed. A service can have one active update schedule.
+2. In **Work queue**, open the coordinating ticket and select **Incident command**. The person starting coordination takes command. Enter the technical lead, communications lead and first internal decision. Set each service's first UTC deadline and minutes between updates. A recorded duty comes from the service case, not the broadcast text.
 3. Run the [timer worker](worker.md) in each affected company. Use **Refresh** for the current snapshot. A deadline is due at the displayed second, overdue strictly afterwards. The first poll after a miss creates a private escalation assigned to the incident lead. It does not page a real person. A restart cannot create a second assignment for that round.
 4. Use **Log a decision** to record the next action. **Request handover** names another owner. Until that person signs in, opens this incident and selects **Accept command**, the original lead retains command and may withdraw the request. Acceptance settles overdue rounds before changing ownership, even if a timer worker was offline. A transfer at the exact due second is on time.
 
-The company that owns each case holds its own timer alongside the delivery receipt. This lets a tenant-bound worker settle its update without access to other companies. The existing swarm transaction changes ownership across participants together. During coordination, membership changes and the master’s free-text broadcast are unavailable.
+The company that owns each case holds its own timer alongside the delivery receipt. This lets a tenant-bound worker settle its update without access to other companies. The existing swarm transaction changes ownership across participants together. During coordination, membership changes and the master's free-text broadcast are unavailable.
 
 ## Send an update
 
@@ -21,9 +21,9 @@ A pending or failed attempt does not meet the deadline. Follow **Review notice d
 
 ## Close coordination
 
-After the handover and pending sends are settled, check every service’s recovery. The command checks each original monitoring episode, its recorded recovery observations and the current map; clearing an alarm or closing a ticket is insufficient. Supply a remaining-work summary, a prevention action and its owner. The [command API](reference/incidents.md#updateincidentcommand) accepts up to sixteen actions.
+After the handover and pending sends are settled, check every service's recovery. The command checks each original monitoring episode, its recorded recovery observations and the current map; clearing an alarm or closing a ticket is insufficient. Supply a remaining-work summary, a prevention action and its owner. The [command API](reference/incidents.md#updateincidentcommand) accepts up to sixteen actions.
 
-Closure freezes case states, outstanding supplier duties, update results and proof references. It retires the coordination timers and ends further retries of outstanding failed updates. It does not settle cases, supplier obligations or credits. The company’s normal monitoring and notice automation continue.
+Closure freezes case states, outstanding supplier duties, update results and proof references. It retires the coordination timers and ends further retries of outstanding failed updates. It does not settle cases, supplier obligations or credits. The company's normal monitoring and notice automation continue.
 
 ## Verify offline
 

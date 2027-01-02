@@ -2,7 +2,7 @@
 
 Open **Handover** and choose a site. The same page opens from the site overview. Each link stays in the selected company. The server checks the signed-in account and its current site rights on every read, decision and retry.
 
-For the [first site](first-site.md), open **Sites → Setup** to check the installation, the selected delivery’s repair duty and who should act next.
+For the [first site](first-site.md), open **Sites**, then **Setup** to check the installation, the selected delivery's repair duty and who should act next.
 
 ## Who can act
 
@@ -18,7 +18,7 @@ Owners retain authority to withdraw or revoke. A provider cannot accept on the c
 
 ## Prepare support
 
-As an owner or administrator, open **Sites → Access** for the site and [designate an onboarding lead](sites.md#designate-an-onboarding-lead). An owner has no automatic lead authority.
+As an owner or administrator, open **Sites**, then **Access** for the site and [designate an onboarding lead](sites.md#designate-an-onboarding-lead). An owner has no automatic lead authority.
 
 1. Choose **Prepare**. Select the responding team and a company-local internal runbook. Set the minimum number of available responders and write the short contact instructions the customer will see. The roster establishes capacity. Use [On call](on-call.md) to organize shifts.
 2. Select critical monitors and shared resources for this site. Each category allows up to 128 selections. Only the receiving company's local connection appears for a shared service. The check always includes the site's deployed equipment and enabled inventory sources. A purely shared service can qualify without any local equipment.

@@ -12,4 +12,4 @@ The [storage adapter](../../adapters/database/transactions.blood) owns the datab
 2. A matching [receipt](../../application/receipts.blood) goes through current access checks. A new [command](../../application/dispatch.blood) enters a domain once.
 3. The kernel provides transactions, role and scope rules, receipt identity, history and storage primitives. Domains own record visibility and state transitions. The [store audit](../../application/store_audit.blood) combines history with domain checks for profiles, observations and comparison evidence.
 
-Both paths work in the same Blood package. Exhaustive matches expose missing decisions at compile time. A plugin registry would move those failures to runtime without adding a provider we need. The [layer check](../../.agents/skills/review-architecture/layers.blood) enforces call direction.
+Both paths work in the same Blood package. Exhaustive matches expose missing decisions at compile time. A plugin registry would move those failures to runtime without adding a provider dependency we need. The [layer check](../../.agents/skills/review-architecture/layers.blood) enforces call direction.
