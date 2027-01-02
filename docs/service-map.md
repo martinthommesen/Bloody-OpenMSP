@@ -4,7 +4,7 @@ Start with a delivery that matters to a customer. A cold store needs a room belo
 
 For a purchased service, [assign the delivered service to the order](service-activation.md) after verifying the supporting resources and obtaining site acceptance.
 
-Use the [service commands](reference/service-map.md) through the [local or authenticated remote client](runtime.md). Owners, administrators and operators manage a single company’s service inventory. Resources and deliveries belong to one site. A dependency can cross sites in that company. Keep provider-owned equipment in the provider’s inventory. Use a [shared signal](sharing.md) to connect it to another company by consent. A link cannot grant site access.
+Use the [service commands](reference/service-map.md) through the [local or authenticated remote client](runtime.md). Owners, administrators and operators manage a single company's service inventory. Resources and deliveries belong to one site. A dependency can cross sites in that company. Keep provider-owned equipment in the provider's inventory. Use a [shared signal](sharing.md) to connect it to another company by consent. A link cannot grant site access.
 
 For a complete installation, [import a reviewed layout](service-map-import.md) with site, asset and monitor bindings.
 
@@ -18,7 +18,7 @@ Open **Signals and history** for a direct monitor, or **View unit** for linked e
 
 ## Compare an incident with the live map
 
-Open **Services → site → delivery → Map history**. Enter the incident time in UTC and choose **Compare**. Staff can start at a resource too. [ReconstructServiceMap](reference/service-map.md#reconstructservicemap) reads one delivery or resource and its dependencies from a single company snapshot. It does not write a snapshot, start a case or send a notice.
+Open **Services**, then **site**, then **delivery**, then **Map history**. Enter the incident time in UTC and choose **Compare**. Staff can start at a resource too. [ReconstructServiceMap](reference/service-map.md#reconstructservicemap) reads one delivery or resource and its dependencies from a single company snapshot. It does not write a snapshot, start a case or send a notice.
 
 | View | Which map and readings count? |
 | --- | --- |
@@ -28,7 +28,7 @@ Open **Services → site → delivery → Map history**. Enter the incident time
 
 For example, a reading observed at 09:59 but received at 10:05 is absent from **Known then** at 10:00. In the second view it is 60 seconds old. Replacing the unit at 10:10 changes only the live map. Age is relative to the view, not the receipt. At the expiry second a reading no longer establishes health. A failure may still be conclusive if another reading is missing, and a working backup can keep a service available with reduced redundancy.
 
-**Try the demo:** Sign in as Alex Kim and select **Bergen terminal → Resilient internet** in **Services**. Open **Map history**. Find North Coast fibre's observation time under **Live now** and enter that time as the incident time. The failure arrived 30 seconds later. **Known then** shows healthy service. With the late reading, Metro Wireless keeps the branch online with less backup. A requester with site access sees only the delivery summaries, never the resources, collector or other companies.
+**Try the demo:** Sign in as Alex Kim and select **Bergen terminal**, then **Resilient internet** in **Services**. Open **Map history**. Find North Coast fibre's observation time under **Live now** and enter that time as the incident time. The failure arrived 30 seconds later. **Known then** shows healthy service. With the late reading, Metro Wireless keeps the branch online with less backup. A requester with site access sees only the delivery summaries, never the resources, collector or other companies.
 
 **Limits.** One comparison covers one root and at most 255 distinct upstream inputs. Whole seconds include the last committed revision in that second visible to the read. The two historical views use retained service and monitor revisions, alias destinations and equipment movements. A missing definition, missing alias history or a site changed since the incident without a prior snapshot leaves a gap. The assessment checks suppression intervals and requires a new sample after maintenance, rebinding or an equipment change. Live grants and supplier consent are rechecked on each read, not rewound to the incident.
 
@@ -36,9 +36,9 @@ Each metric retains its configured number of readings (up to 256). A shared sour
 
 ## Follow an outage
 
-In **Map history**, enter the UTC time of the failure, choose **Compare**, then **Outage timeline**. Provider staff can start at the carrier resource to see which deliveries depended on it then. Use each delivery’s map link to check the paths and readings. Exposure is not the same as service lost. A working second path can preserve service; a missing standby reading can leave the result unknown.
+In **Map history**, enter the UTC time of the failure, choose **Compare**, then **Outage timeline**. Provider staff can start at the carrier resource to see which deliveries depended on it then. Use each delivery's map link to check the paths and readings. Exposure is not the same as service lost. A working second path can preserve service; a missing standby reading can leave the result unknown.
 
-Under **Recorded updates**, follow the dated assessments, case and notice permissions, and actual inbox notices separately. The assessment numbers distinguish changes in the same second and link each investigation to the finding that prompted it. Open the case to read updates and expand each duty to check its clock. A recovered monitoring case does not resolve a customer’s private report, a supplier deadline or an outstanding investigation. If monitoring was not enrolled or no assessment covers that time, the map alone cannot tell you what response took place.
+Under **Recorded updates**, follow the dated assessments, case and notice permissions, and actual inbox notices separately. The assessment numbers distinguish changes in the same second and link each investigation to the finding that prompted it. Open the case to read updates and expand each duty to check its clock. A recovered monitoring case does not resolve a customer's private report, a supplier deadline or an outstanding investigation. If monitoring was not enrolled or no assessment covers that time, the map alone cannot tell you what response took place.
 
 Open **Period review** for the evidence, buyer response, resolution and revisions. A provider owner can follow a credit to the frozen statement line, see later reductions separately and check the supplier event against its own filing deadline. The amounts are never netted. An accepted accounting entry is not a settlement. [Follow the three-site exercise](verification/decision-carrier.md#follow-the-money) for a worked example.
 
@@ -168,7 +168,7 @@ A delivery summarizes an operating service. It does not create an entitlement, o
 
 ## Interpret the evidence
 
-Use `EvaluateServiceMap` with a node ID for one result. The evaluation includes all dependencies, even at other sites. Staff see results for active sites only. The [dependency evaluator](topology.md) explains capacity, failed requirements, shared paths, candidate causes and reverse impact. Check the returned service’s own `status` before declaring an outage. A failed link can leave the service functioning with `REDUNDANCY_LOST`.
+Use `EvaluateServiceMap` with a node ID for one result. The evaluation includes all dependencies, even at other sites. Staff see results for active sites only. The [dependency evaluator](topology.md) explains capacity, failed requirements, shared paths, candidate causes and reverse impact. Check the returned service's own `status` before declaring an outage. A failed link can leave the service functioning with `REDUNDANCY_LOST`.
 
 | `basis` | What to check |
 | --- | --- |
@@ -182,7 +182,7 @@ Use `EvaluateServiceMap` with a node ID for one result. The evaluation includes 
 | `BEFORE_ASSET_CHANGE` | Collect after the latest equipment change, including a return to service. |
 | `SUPPRESSED`, `BEFORE_MAINTENANCE_END` | Wait for the repair window to close. Collect a new reading strictly after the closing time. |
 
-The server matches targeted `SUPPRESS_ALARMS` windows to the monitor’s canonical resource URI. Use the same `sid:` target on both. A change freeze alone does not suppress readings.
+The server matches targeted `SUPPRESS_ALARMS` windows to the monitor's canonical resource URI. Use the same `sid:` target on both. A change freeze alone does not suppress readings.
 
 A `gap/` observation names the node, version and time when assessment found missing evidence. It can only report `UNKNOWN`. A `monitor/` observation identifies an actual snapshot. One current availability failure is decisive even if another metric expired. A current performance fault still establishes impairment when another performance metric expires. If an availability signal has expired, the service might instead be unavailable. In that case the status stays `UNKNOWN` until more evidence arrives. A healthy verdict requires every relevant metric to be current.
 

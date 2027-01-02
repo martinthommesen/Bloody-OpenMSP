@@ -27,7 +27,7 @@ The v25 Acme partition stayed at 35,513 bytes. At 300 peers, fields outside the 
 
 Within each group the reader executed two warm-up pairs followed by twelve measured pairs. Six measured pairs started with v25 and six with PostgreSQL. The complete PostgreSQL call took longer in **191 of 192** measured pairs with the full list and **192 of 192** with the fixed identity. At 300 peers PostgreSQL took longer in all 48 measured pairs per layout.
 
-Group medians for complete PostgreSQL calls ranged from 21.401–41.488 ms with the list and 21.405–36.760 ms with the identity. The corresponding v25 ranges were 0.582–1.977 ms and 0.673–1.620 ms. The builds ran in separate blocks on a shared host. These measurements do not isolate a speed improvement from scheduling and cache effects.
+Group medians for complete PostgreSQL calls ranged from 21.401 to 41.488 ms with the list and 21.405 to 36.760 ms with the identity. The corresponding v25 ranges were 0.582 to 1.977 ms and 0.673 to 1.620 ms. The builds ran in separate blocks on a shared host. These measurements do not isolate a speed improvement from scheduling and cache effects.
 
 All times below are milliseconds. Each cell gives **full list / fixed identity**. The complete call includes opening and closing the store for v25 or the connection for PostgreSQL. The command time starts after beginning the read-only transaction and ends before committing. Open, command and total are separate medians. With just twelve samples, nearest-rank p95 and p99 both select the maximum.
 

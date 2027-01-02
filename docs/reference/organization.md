@@ -20,7 +20,7 @@ Send `display_name` and the exact `expected_version`, including zero for the fir
 
 Write · Access `owner` · Scope `directory` · Retry `replay`
 
-Supply a unique `slug` and `display_name`. A slug has 1–64 lowercase ASCII letters, digits or hyphens and cannot start or end with a hyphen. It becomes the permanent tenant ID. A new `tenant` defaults to `ACTIVE` with autonomy disabled. The owner can assign a `company_group_id` for reporting.
+Supply a unique `slug` and `display_name`. A slug has 1 to 64 lowercase ASCII letters, digits or hyphens and cannot start or end with a hyphen. It becomes the permanent tenant ID. A new `tenant` defaults to `ACTIVE` with autonomy disabled. The owner can assign a `company_group_id` for reporting.
 
 ## ListAuthorizedTenants
 
@@ -100,7 +100,7 @@ Pass `external_idp_subject` and a unique `email`. Optional fields include `displ
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Send up to 128 `subject_pseudonym_ids`, a primary email in `lookup_by_email` or both. Each ID must occupy one line of 1–512 UTF-8 bytes without surrounding whitespace or control characters. Duplicate IDs count toward the limit. The lookup trims surrounding ASCII whitespace and compares primary addresses in lowercase. A supplied email must be nonempty after trimming. An empty request returns no matches.
+Send up to 128 `subject_pseudonym_ids`, a primary email in `lookup_by_email` or both. Each ID must occupy one line of 1 to 512 UTF-8 bytes without surrounding whitespace or control characters. Duplicate IDs count toward the limit. The lookup trims surrounding ASCII whitespace and compares primary addresses in lowercase. A supplied email must be nonempty after trimming. An empty request returns no matches.
 
 [Subject resolution](../verification/subject-resolution.md) returns each matching profile once in directory order in `subjects`. Use [standard pagination](../reference.md#common-fields) with a default and maximum page size of 100. Treat profile versions and contact details as personal data.
 
@@ -232,13 +232,13 @@ Read current service health, open cases, replies, unread notices and pending rev
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-Select one active company by `tenant_id`. Supply optional `window_seconds` from 1 to 604800 for upcoming customer and supplier deadlines. Defaults to 3600. The [service operations report](../provider-operations.md) returns `operations` with totals and an `as_of` time. Access requires the current company’s elevation if configured. The `operations.fulfillment` counts `eligible`, `needs_peer`, `expired` and `retained` match [ListOrderReviews](fulfillment.md#listorderreviews) for the same actor and snapshot. Sum the first three for the unresolved total. `operations.backlog` reports ready, delayed, leased, expired and dead-letter events, oldest due age, unresolved pages and recorded journal boundaries. See [gauge definitions](../operations-metrics.md#interpret-the-gauges).
+Select one active company by `tenant_id`. Supply optional `window_seconds` from 1 to 604800 for upcoming customer and supplier deadlines. Defaults to 3600. The [service operations report](../provider-operations.md) returns `operations` with totals and an `as_of` time. Access requires the current company's elevation if configured. The `operations.fulfillment` counts `eligible`, `needs_peer`, `expired` and `retained` match [ListOrderReviews](fulfillment.md#listorderreviews) for the same actor and snapshot. Sum the first three for the unresolved total. `operations.backlog` reports ready, delayed, leased, expired and dead-letter events, oldest due age, unresolved pages and recorded journal boundaries. See [gauge definitions](../operations-metrics.md#interpret-the-gauges).
 
 ## GetCompanyOperationsSummary
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-As the provider owner or a provider operator with a current assignment, supply one active `tenant_id` and optional `window_seconds` (1–604800, default 3600). Returns the [service operations](../provider-operations.md) counts for that caller and `operations.as_of` in Unix seconds. Unlike [GetCompanyOperations](#getcompanyoperations), this read omits `operations.backlog`. A company-bound administrator or operator cannot read the summary. Suspension, an expired or revoked assignment and missing required ticket access also return 403. The counts confer no access to the underlying records.
+As the provider owner or a provider operator with a current assignment, supply one active `tenant_id` and optional `window_seconds` (1 to 604800, default 3600). Returns the [service operations](../provider-operations.md) counts for that caller and `operations.as_of` in Unix seconds. Unlike [GetCompanyOperations](#getcompanyoperations), this read omits `operations.backlog`. A company-bound administrator or operator cannot read the summary. Suspension, an expired or revoked assignment and missing required ticket access also return 403. The counts confer no access to the underlying records.
 
 ## ListProviderStructure
 
@@ -256,7 +256,7 @@ Browse departments, teams and sites in one company. Use a department as `anchor_
 
 Write · Access `admin` · Scope `directory` · Retry `require_key`
 
-Send `tenant_id`, `expected_version` (zero for the first grant), `issuer`, `subject`, `operator_actor`, `required_mfa` (`MFA` or `SECURITY_KEY`), `review_days` (1–365) and an `idempotency_key`. The [offline provider](../company-sign-in.md) uses exact slug IDs, not email. The company has one enrolled operator. Choose an actor distinct from the administrator or owner making the grant. `local` is reserved for owner recovery. The server chooses role `operator` and audience `openmsp:<tenant_id>`. The operator's static key cannot substitute for provider sign-in, even after revocation. Revoke before replacing a grant; the enrolled operator ID stays fixed. Returns `policy`.
+Send `tenant_id`, `expected_version` (zero for the first grant), `issuer`, `subject`, `operator_actor`, `required_mfa` (`MFA` or `SECURITY_KEY`), `review_days` (1 to 365) and an `idempotency_key`. The [offline provider](../company-sign-in.md) uses exact slug IDs, not email. The company has one enrolled operator. Choose an actor distinct from the administrator or owner making the grant. `local` is reserved for owner recovery. The server chooses role `operator` and audience `openmsp:<tenant_id>`. The operator's static key cannot substitute for provider sign-in, even after revocation. Revoke before replacing a grant; the enrolled operator ID stays fixed. Returns `policy`.
 
 ## GetCompanySignIn
 

@@ -6,7 +6,7 @@ A provider will replace the controller in a cold room. The new unit is in stock 
 
 1. Open **Assets**, choose the site and select the installed unit. Choose **Replace unit**, then select a local spare. The workspace checks stock, the installation position and the signed evidence. A site can have one open plan.
 2. Review the serial numbers and position. Enter the UTC window, a notice the customer can read, your reason and the internal evidence reference. Select **Request approval**.
-3. The signatory opens **Assets → Replacements** at the same site. Check the customer notice, window and unit references against the work order. Approve or reject with a reason and reference. Only a different person with approval and sign-off rights can decide. Opening the notice gives a link to just this record.
+3. The signatory opens **Assets**, then **Replacements** at the same site. Check the customer notice, window and unit references against the work order. Approve or reject with a reason and reference. Only a different person with approval and sign-off rights can decide. Opening the notice gives a link to just this record.
 4. Follow that link to check the outcome. An approved plan waits for a matching observation. Staff or a site approver can cancel an open plan with a reason. Cancellation cannot reverse an applied replacement.
 
 ## Plan the work

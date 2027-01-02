@@ -4,7 +4,7 @@ For **new writes** use [matched durable acknowledgements](alarm-updates.md). The
 
 Use the staged runner's fresh measurement path described in [Collect paired timings](record-linux.md#collect-paired-timings) on Linux with `OPENMSP_TEST_MEASURE=1`. Only the fresh import runs the [comparison](../../tests/postgres/measure.blood). The ordinary exercise and the restart pass skip the workload, and unsupported measurement combinations stay closed.
 
-The [fixture](../../tests/postgres/live.blood) imports Acme’s three alarms and two work items from the v25 store. The table numbers the alarms in ingestion order. The first alarm still has version one. An earlier request to leave it unacknowledged saved a reply. The operator runs the first four cases. A worker runs the last two against an approved alarm subscription with no pending deliveries.
+The [fixture](../../tests/postgres/live.blood) imports Acme's three alarms and two work items from the v25 store. The table numbers the alarms in ingestion order. The first alarm still has version one. An earlier request to leave it unacknowledged saved a reply. The operator runs the first four cases. A worker runs the last two against an approved alarm subscription with no pending deliveries.
 
 | Workload | Required outcome |
 | --- | --- |

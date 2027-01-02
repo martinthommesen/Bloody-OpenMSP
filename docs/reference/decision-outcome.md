@@ -30,7 +30,7 @@ Example `input` for a fictional GBP 45 departure. Replace the key and initial re
 }
 ```
 
-Choose one to eight distinct effects. Unit, effect and source codes use 1–64 lowercase letters, digits or hyphens with no leading or trailing hyphen. Set a positive fee in the purchase currency. Amounts and total attempt costs must fit a signed 64-bit integer. Use whole seconds with `0 < finality_secs < freshness_secs <= 7776000`.
+Choose one to eight distinct effects. Unit, effect and source codes use 1 to 64 lowercase letters, digits or hyphens with no leading or trailing hyphen. Set a positive fee in the purchase currency. Amounts and total attempt costs must fit a signed 64-bit integer. Use whole seconds with `0 < finality_secs < freshness_secs <= 7776000`.
 
 ## DecideOutcomeScope
 
@@ -52,7 +52,7 @@ Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
 A second operator supplies `effect`, `result`, `source_id`, `source_version`, `observed_at` and `work_version`. The witness cannot have proposed the unit, performed an attempt or resolved the incident. Use independent sources for each effect. The observation must fall between the candidate record and submission, inclusive, at a whole RFC 3339 second. The work revision must still match, even after same-second reopening and resolution.
 
-A `VERIFIED` observation counts while its age is strictly below `freshness_secs`. `UNKNOWN`, missing and expired observations hold the outcome for review. Supply a later observation with a new source or a higher revision of the same source for the same effect. `CONTRADICTED` requires another completion attempt. The rework window starts again when fresh evidence is recorded. A provider operator’s witness assignment must remain current. Request a fresh observation if the assignment ends.
+A `VERIFIED` observation counts while its age is strictly below `freshness_secs`. `UNKNOWN`, missing and expired observations hold the outcome for review. Supply a later observation with a new source or a higher revision of the same source for the same effect. `CONTRADICTED` requires another completion attempt. The rework window starts again when fresh evidence is recorded. A provider operator's witness assignment must remain current. Request a fresh observation if the assignment ends.
 
 ## DecideServiceOutcome
 

@@ -14,7 +14,7 @@ review=$(./openmsp call PreviewSubscriptionPlan "$plan")
 printf '%s\n' "$review" | jq -e '.review'
 ```
 
-Check the proposed terms and affected purchases. When they match the [intended plan](publication.md), publish with this owner’s token.
+Check the proposed terms and affected purchases. When they match the [intended plan](publication.md), publish with this owner's token.
 
 ```sh
 request=$(jq -cn --argjson plan "$plan" --argjson review "$review" '$plan + {review_token:$review.review_token,idempotency_key:"managed-plan"}')
@@ -23,9 +23,9 @@ request=$(jq -cn --argjson plan "$plan" --argjson review "$review" '$plan + {rev
 
 Publish the plan in a [site offer](site-orders.md) and buy two switches. For an existing installation, [record the sale directly](subscriptions.md#record-the-sale). Keep the resulting subscription ID.
 
-- A fixed term runs for the agreed number of 24-hour days. It starts on fulfillment or the direct sale’s start date. An omitted or zero `initial_term_days` leaves a site purchase open-ended. Use `ends_at` on a direct sale for a separate fixed end when the plan leaves the duration open.
+- A fixed term runs for the agreed number of 24-hour days. It starts on fulfillment or the direct sale's start date. An omitted or zero `initial_term_days` leaves a site purchase open-ended. Use `ends_at` on a direct sale for a separate fixed end when the plan leaves the duration open.
 - The buyer sees the duration before ordering. The independent reviewer also sees the prices and included units. Approval requires current terms. A plan edit after approval leaves this purchase unchanged, even when fulfillment is pending.
-- A change of plan preserves the subscription’s current end date. A renewal can extend that end. Adding 31 days early starts the extension at the old end. Adding 31 days after expiry starts the extension when the renewal takes effect, leaving the gap intact.
+- A change of plan preserves the subscription's current end date. A renewal can extend that end. Adding 31 days early starts the extension at the old end. Adding 31 days after expiry starts the extension when the renewal takes effect, leaving the gap intact.
 
 ## Check availability
 
@@ -60,14 +60,14 @@ Use [GetSubscriptionEntitlements](reference/subscriptions.md#getsubscriptionenti
 
 Expect four ports available. An exact retry returns the same event. To release the four ports, get a fresh balance and choose **Open allocations** or send `RELEASE` with `allocation_id` from `event.id` in place of the code and units. Use a new reference and key. `REVOKE` also requires a [visible reason](actions.md#reasons-and-independent-evidence) of up to 750 UTF-8 bytes. The same limit applies to change requests, withdrawals, decisions and schedule revocations. Each closes one whole allocation, even when the contract is suspended or expired. An event with the same external reference under another key fails.
 
-To record two visits, choose `CONSUME`, `visits` and two units with another reference, key and a fresh balance. Copy the `visits` balance’s `reset_at` to `expected_reset_at`. If the UTC month changes before submission, review the new allowance first. Only provider owners can record use or see the source, operator and revocation reason. A provider can separately [record a billable item](reference/subscriptions.md#recordsubscriptioncharge) after checking the contract and the source. A subscription entitlement never grants a support duty under an [agreement](agreement-workspace.md).
+To record two visits, choose `CONSUME`, `visits` and two units with another reference, key and a fresh balance. Copy the `visits` balance's `reset_at` to `expected_reset_at`. If the UTC month changes before submission, review the new allowance first. Only provider owners can record use or see the source, operator and revocation reason. A provider can separately [record a billable item](reference/subscriptions.md#recordsubscriptioncharge) after checking the contract and the source. A subscription entitlement never grants a support duty under an [agreement](agreement-workspace.md).
 
 ## Follow a request
 
 1. As a client, requester or company administrator with `VIEW`, `ORDER` and `SUBSCRIPTIONS`, open **Request a change** on the subscription. Choose **Change quantity** and enter 3. Enter a future UTC instant and a reason. The optional decision deadline can be earlier. Select **Review change**.
 2. Compare the quantity, dates, included units and activation effect. With this plan the full active monthly amount changes from NOK 19.98 to NOK 29.97. The activation charge applies once. Review the [site bill](subscriptions.md#check-the-amount) for proration and separate charges. Choose **Submit request**. Through the API, review [PreviewSubscriptionChange](reference/subscriptions.md#previewsubscriptionchange), then send the identical proposal with its `request_token` and a fresh key.
-3. As a different provider owner, open **Changes** and the pending request. Compare the same facts. Add a reason and approve or reject before the deadline. [GetSubscriptionChange](reference/subscriptions.md#getsubscriptionchange) supplies the reviewer's token. Reusing another person’s token fails.
-4. Check the subscription at the effective instant. A scheduled quantity change needs a fresh [activation](service-activation.md) for the new quantity. A suspension pauses this purchase’s commercial link. Resume can restore the link if the signed scope still matches. Switching to a different plan or unit requires resolving the purchase mismatch. Review other subscriptions and agreements separately.
+3. As a different provider owner, open **Changes** and the pending request. Compare the same facts. Add a reason and approve or reject before the deadline. [GetSubscriptionChange](reference/subscriptions.md#getsubscriptionchange) supplies the reviewer's token. Reusing another person's token fails.
+4. Check the subscription at the effective instant. A scheduled quantity change needs a fresh [activation](service-activation.md) for the new quantity. A suspension pauses this purchase's commercial link. Resume can restore the link if the signed scope still matches. Switching to a different plan or unit requires resolving the purchase mismatch. Review other subscriptions and agreements separately.
 
 | Result | What to do |
 | --- | --- |
@@ -78,10 +78,10 @@ To record two visits, choose `CONSUME`, `visits` and two units with another refe
 | `REVOKED` | The previous terms continue under a new version. |
 | `EFFECTIVE` | The date has arrived. Follow the current effective terms for another change. Cancellation is terminal. |
 
-The decision and effective deadlines exclude the instant itself. A customer request needs an effective subscription with no future term already scheduled. An expired fixed term can still be renewed. Revocation after an accepted decision requires the owner’s separate action. Revoking site access removes visibility and blocks retries without rewriting an approved contract.
+The decision and effective deadlines exclude the instant itself. A customer request needs an effective subscription with no future term already scheduled. An expired fixed term can still be renewed. Revocation after an accepted decision requires the owner's separate action. Revoking site access removes visibility and blocks retries without rewriting an approved contract.
 
 ## Verify the boundaries
 
 Run `blood test tests/subscriptions/entitlements tests/state/subscriptions tests/workspace/service_orders/entitlements.blood --engine native`. The [journey](../tests/subscriptions/entitlements/journey.blood) covers a delegated site order and signed service activation. [Usage scenarios](../tests/subscriptions/entitlements/usage.blood) cover UTC month boundaries and reservations. The [verification index](verification.md) records the finite model scope.
 
-The current implementation rebuilds a subscription’s balance from the company’s local usage journal. Costs grow with retained history. This is a synthetic deployment with whole units, explicit provider entries and a UTC calendar. It has no external meter ingestion or automatic overage billing.
+The current implementation rebuilds a subscription's balance from the company's local usage journal. Costs grow with retained history. This is a synthetic deployment with whole units, explicit provider entries and a UTC calendar. It has no external meter ingestion or automatic overage billing.

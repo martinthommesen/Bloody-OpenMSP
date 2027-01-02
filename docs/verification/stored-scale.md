@@ -26,7 +26,7 @@ The [sizing worksheet](../../evidence/stored-load/sizing.py) reads the two publi
 
 | Tier | Live GiB | Index GiB | Logs GiB | Replica GiB | Backup GiB | Temporary GiB | Reserve GiB | Working TiB | Prior modeled TiB | v25 company envelope |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Medium | 1.450 | 0.725 | 2.900 | 1.450 | 1.450 | 2.900 | 2.175 | 0.013 | — | 49.55 MiB |
+| Medium | 1.450 | 0.725 | 2.900 | 1.450 | 1.450 | 2.900 | 2.175 | 0.013 | n/a | 49.55 MiB |
 | Reference | 43.506 | 21.753 | 87.012 | 43.506 | 43.506 | 87.012 | 65.259 | 0.382 | 1.23 | 148.55 MiB |
 | Stress | 307.617 | 153.809 | 615.234 | 307.617 | 307.617 | 615.234 | 461.425 | 2.704 | 11.45 | 315.05 MiB |
 
@@ -56,7 +56,7 @@ Before requesting capacity, freeze these inputs and publish them with the result
 - explicit targets set before the first run: 200 ms p95 from scheduled time for interactive operations and per active tenant, no incorrect answer, duplicate, hidden write, unresolved outcome or loss, and an explicitly named deadline for every operation;
 - isolation schedule: equal offered load distributed across tenants and concentrated on a few, with quiet tenants and provider workflows active; compare 1, 8, 8 and 1 simultaneous workers separately within supported limits;
 - mixed demand: interactive reads and writes, approvals, finances, inventory search, relationship traversal, service impact, imports/exports, telemetry, history, integrations and concurrent jobs;
-- failure and recovery cases: cross-tenant refusal, queue pressure, backpressure, connection limits, fair scheduling, process loss, independent restore and replay. Record what was actually exercised.
+- failure and recovery cases: cross-tenant refusal, queue pressure, backpressure, connection limits, fair scheduling, process loss, independent restore and replay. Record what was exercised.
 
 Report offered, accepted, refused and unknown admission; completed by cutoff, completed later, failed, unresolved and timed out; p50/p95/p99 from scheduled time using the offered denominator; retries separately as cost; CPU, memory, disk bytes, network, query counts, contention waits, amplification, backlog, per-tenant progress, recovery time and loss. Reconcile every accepted outcome by operation ID, including late results, and do not credit retries as extra successes. Include infrastructure, backup, administration and other run costs in one currency; divide by distinct successful outcomes and report `undefined: zero successes` when the denominator is zero.
 

@@ -6,7 +6,7 @@ Use this workflow when the installer gives you a list of resources and the servi
 
 In one company, create sites with codes `shop` and `plant`. Register an enabled monitor named by code `grid` at `plant`. It needs an availability or performance measure. In this example a cold room at the shop depends on cooling at the plant. The cooling system in turn needs power.
 
-Upload this JSON unchanged in the workspace, without `tenant_id`. When you run [`openmsp call`](runtime.md#choose-a-process) locally, include the same company’s `tenant_id` at the top level of both requests. `PreviewServiceMapImport` checks the layout without saving it. `ImportServiceMap` saves the reviewed layout.
+Upload this JSON unchanged in the workspace, without `tenant_id`. When you run [`openmsp call`](runtime.md#choose-a-process) locally, include the same company's `tenant_id` at the top level of both requests. `PreviewServiceMapImport` checks the layout without saving it. `ImportServiceMap` saves the reviewed layout.
 
 ```json
 {
@@ -41,18 +41,18 @@ Members refer to exact company codes. They can point to earlier or later rows, o
 
 A physical resource can also include `asset_id`. Choose an installed, in-service or maintenance unit at that site. Each monitor and asset can have one direct owner. For redundancy, put multiple distinct member codes in a requirement and choose how many must work. See [how requirements affect health](service-map.md#interpret-the-evidence).
 
-Send 1–128 new rows, at most 2,048 member references and at most 256 KiB of normalized JSON per import. The combined company must stay within the [topology limits](topology.md#bounds-and-verification). For larger installations, import independent sources first. Give each batch its own source reference.
+Send 1 to 128 new rows, at most 2,048 member references and at most 256 KiB of normalized JSON per import. The combined company must stay within the [topology limits](topology.md#bounds-and-verification). For larger installations, import independent sources first. Give each batch its own source reference.
 
 ## Import from the workspace
 
 1. Open **Services** in the right company and choose **Import map**. The import can include several sites in that company.
-2. Select a UTF-8 JSON file of at most 256 KiB. Enter the total number of new records from the installer’s work order. Choose **Review map**. The file’s declared count, actual number of rows and your count must agree.
+2. Select a UTF-8 JSON file of at most 256 KiB. Enter the total number of new records from the installer's work order. Choose **Review map**. The file's declared count, actual number of rows and your count must agree.
 3. Check the sites, equipment, monitors and requirements for every row. Review any existing dependencies and their revisions. Choose **Cancel** to leave without saving.
-4. Confirm the review and choose **Import service map** within 15 minutes. If a site or dependency changed, start a new review. The receipt links each new record to its current details. **All imports** opens the company’s previous receipts.
+4. Confirm the review and choose **Import service map** within 15 minutes. If a site or dependency changed, start a new review. The receipt links each new record to its current details. **All imports** opens the company's previous receipts.
 
 ## Check and commit with the client
 
-1. Compare the planned names, codes, requirements and counts in `review.nodes` with the installer’s list. Check the resolved site, monitor revision, resource identity and serial number in `review.bindings`. Review each existing dependency once in `review.external`.
+1. Compare the planned names, codes, requirements and counts in `review.nodes` with the installer's list. Check the resolved site, monitor revision, resource identity and serial number in `review.bindings`. Review each existing dependency once in `review.external`.
 2. With the same identity, role and company, send the original input to `ImportServiceMap` within 15 minutes. Include the returned `review_token` and `reviewed_at` and a new `idempotency_key`. Keep optional fields exactly as submitted. Do not substitute the normalized review for the input.
 3. Save `import.id` and the code-to-ID mapping in `import.entries`. Confirm health from fresh readings. Importing a map cannot sign off a site, activate a contract or establish that a device is healthy.
 

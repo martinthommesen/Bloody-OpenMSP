@@ -14,7 +14,7 @@ An owner, company operator or currently assigned provider operator selects the s
 | `EXIT` | `SIGN_OFF` | `PlanServiceExit` |
 | `OUTCOME` | `SIGN_OFF` and `BILLING` | `ProposeServiceOutcome` |
 
-Every actor must remain available. A suspended account cannot read, write or recover a saved reply. A provider operator’s evidence remains tied to the reviewed assignment. A customer needs additional rights for particular decisions. Authority can expire or be withdrawn, including through a parent grant. A replacement grant leaves the earlier approval tied to its original authority.
+Every actor must remain available. A suspended account cannot read, write or recover a saved reply. A provider operator's evidence remains tied to the reviewed assignment. A customer needs additional rights for particular decisions. Authority can expire or be withdrawn, including through a parent grant. A replacement grant leaves the earlier approval tied to its original authority.
 
 ### Submit a decision
 

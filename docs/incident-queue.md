@@ -1,6 +1,6 @@
 # Rehearse one incident queue
 
-Can you account for every incident before switching tools? Try the [synthetic export](../tests/incidents/queue.json) for company `north` and queue `desk`. It maps group `front` to Acme’s Help desk team. The first run should preview two incidents. The second deliberately drops a row.
+Can you account for every incident before switching tools? Try the [synthetic export](../tests/incidents/queue.json) for company `north` and queue `desk`. It maps group `front` to Acme's Help desk team. The first run should preview two incidents. The second deliberately drops a row.
 
 The preview is read-only. Use generated identifiers only. Keep real exports, personal details, messages, file contents and credentials out of the request. OpenMSP contacts no source system. A clean preview cannot activate a queue, import work or upgrade a store. To transfer synthetic content, use the [separate import commands](#transfer-a-synthetic-queue).
 
@@ -50,7 +50,7 @@ Keep the [fixture](../tests/incidents/queue.json) as the template. The [command]
 
 | Input | What to supply |
 | --- | --- |
-| `manifest` | Use format `synthetic-incident-queue-v1`. Name one source, company and queue. Set `expected_count` from a separate inventory of 1–128 incidents. List each `source_id` once in `records`. Supply `history_ids` and `attachment_ids` for each, even when empty (`[]`). Each list can contain up to 32 IDs. Each ID must be unique within its evidence type across the inventory. |
+| `manifest` | Use format `synthetic-incident-queue-v1`. Name one source, company and queue. Set `expected_count` from a separate inventory of 1 to 128 incidents. List each `source_id` once in `records`. Supply `history_ids` and `attachment_ids` for each, even when empty (`[]`). Each list can contain up to 32 IDs. Each ID must be unique within its evidence type across the inventory. |
 | `mapping` | Repeat that company and queue and set `tenant_id` to the selected organization. Map each `group_id` to one current `team_slug` there, at most 128 mappings. The command checks them again on every run. |
 | `control_totals` | Provide independent numeric counts for `incidents`, `history` and `attachments`. Use a separate tally prepared before making the CSV. Counting lines in the delivered file would hide a partial export. |
 | `csv` | Supply UTF-8 text with the exact header below and up to 128 data rows. The maximum is 64 KiB, 1,024 bytes per field and 256 KiB for the normalized request. A header alone reports the whole inventory missing. |
@@ -61,7 +61,7 @@ north,desk,r1,INC0001,waiting,2021-06-01T09:00:00+02:00,2021-06-01T08:30:00Z,1,f
 north,desk,r2,INC0002,closed,2020-12-31T23:00:00Z,2021-01-01T00:00:00Z,3,front,,
 ```
 
-Use 1–64 lowercase ASCII letters, digits or internal hyphens for codes and IDs. Incident numbers also allow uppercase ASCII letters. The preview preserves their spelling and treats `INC0001` and `inc0001` as duplicates. Use `open`, `waiting`, `resolved` or `closed`, priority 1–5 and whole-second RFC 3339 timestamps from 1970 onward. The update cannot precede opening. Separate evidence IDs with `|` and leave a cell empty for none. Only IDs are compared. The report cannot verify the original messages, file bytes or the accuracy of the source inventory.
+Use 1 to 64 lowercase ASCII letters, digits or internal hyphens for codes and IDs. Incident numbers also allow uppercase ASCII letters. The preview preserves their spelling and treats `INC0001` and `inc0001` as duplicates. Use `open`, `waiting`, `resolved` or `closed`, priority 1 to 5 and whole-second RFC 3339 timestamps from 1970 onward. The update cannot precede opening. Separate evidence IDs with `|` and leave a cell empty for none. Only IDs are compared. The report cannot verify the original messages, file bytes or the accuracy of the source inventory.
 
 In a copy of the fixture, change the priority of `r2` from `3` to `9`. Preview it and look for `source_id` `r2` and `reason` `priority` in `preview.held`. Move that record immediately below the header and repeat. Its row changes from 2 to 1. Its ID and remedy stay the same.
 
@@ -75,7 +75,7 @@ Use a new disposable v25 store with no workers or outbound integrations. The [Se
 
 Supply the preview fields and `content` (up to 256 KiB total after JSON normalization). Each incident needs one `source_id`, a positive integer `revision` from the source and two arrays, even if empty:
 
-- `history`: each `id`, whole-second `occurred_at` within the incident dates, synthetic `body` (1–4,096 UTF-8 bytes, no private references) and original `sha256_digest`. Keep entries in source order.
+- `history`: each `id`, whole-second `occurred_at` within the incident dates, synthetic `body` (1 to 4,096 UTF-8 bytes, no private references) and original `sha256_digest`. Keep entries in source order.
 - `files`: each `id`, `filename`, `content_type`, `byte_size`, original `sha256_digest` and standard base64 `data`. Match the original incident's inventory. Use [supported file types](attachments.md) and lowercase hexadecimal SHA-256 values from the original content, not a tally recomputed from the delivered copy.
 
 Review `accepted`, `held`, `excluded`, `reconciliation.missing_source_ids`, `unmatched_content` and `unresolved_groups`. A missing file body, unsupported format, changed digest or missing history holds the incident. Resolve all discrepancies, including control totals, before staging. `archived` counts accepted closed incidents, not additional rows. `waiting` maps to `PENDING` without guessing who owes a reply. Open, resolved and closed map to their corresponding ticket states. Original dates remain in the source record; they never backdate a local clock.

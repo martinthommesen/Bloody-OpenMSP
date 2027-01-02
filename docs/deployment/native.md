@@ -63,7 +63,7 @@ env -i ./openmsp verify-release --expect "$MANIFEST_SHA256"
 env -i ./openmsp methods --json | jq -e 'any(.[]; .name == "CreateTenant" and .write)'
 ```
 
-A missing library or a filesystem mounted without execution permission can prevent startup even when every checksum matches. The stager checks the build host's Oslo time zone header. The calendar exercise below checks that the receiving host can actually load it.
+A missing library or a filesystem mounted without execution permission can prevent startup even when every checksum matches. The stager checks the build host's Oslo time zone header. The calendar exercise below checks that the receiving host can load it.
 
 ## Rehearse a closed-store restore
 

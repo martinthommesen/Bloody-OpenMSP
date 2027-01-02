@@ -1,6 +1,6 @@
 # Manage integrations
 
-Open **Manage → Integrations** as a tenant administrator. A provider owner first selects a tenant. Every list and command stays within that tenant. The three tabs separate worker configuration, event subscriptions and delivery outcomes. Changing tabs drops the current filter and any unsaved edits.
+Open **Manage**, then **Integrations** as a tenant administrator. A provider owner first selects a tenant. Every list and command stays within that tenant. The three tabs separate worker configuration, event subscriptions and delivery outcomes. Changing tabs drops the current filter and any unsaved edits.
 
 Use at most 2,048 UTF-8 bytes for a complete worker or callback URL. Count `https://`, the exact hostname, any nondefault port and the path. Each path segment may use up to 128 unreserved ASCII characters. The same limit applies to team paging and [service notices](notice-delivery.md). A rejected edit leaves the previous route in place.
 
@@ -30,7 +30,7 @@ A compatible connector starts with no tool access. Select the intended tools und
 
 ## Subscribe to events
 
-Choose **Subscriptions → Register subscription**. Select the event API and optionally a matching event type and text fragment. Enter the callback URL, optional signing reference and [delivery policy](worker.md#event-contract). The form supplies the root path `/` when the URL has no path. Check the callback and policy on the detail page, then approve the event destination in the deployment.
+Choose **Subscriptions**, then **Register subscription**. Select the event API and optionally a matching event type and text fragment. Enter the callback URL, optional signing reference and [delivery policy](worker.md#event-contract). The form supplies the root path `/` when the URL has no path. Check the callback and policy on the detail page, then approve the event destination in the deployment.
 
 The active list can be filtered by API. **View deliveries** filters by subscription ID. The **Deliveries** tab also shows paging outcomes and lets administrators filter by status. Each row shows the attempt count, the last response when available, and retry or lease timing for open attempts. The workspace omits event bodies and lease credentials.
 

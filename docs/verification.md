@@ -10,7 +10,7 @@ The runner checks [module boundaries](architecture.md#module-boundaries) and [pr
 
 To replay a failure:
 
-- For a test with a seed parameter, run `blood test --replay TOKEN` with the runner’s token before renaming the test.
+- For a test with a seed parameter, run `blood test --replay TOKEN` with the runner's token before renaming the test.
 - For `verify.property`, add `replay: "TOKEN"` to the property options. Keep the property name unchanged and rerun its test. Remove `replay` afterward to restore the full set of trials.
 - For a model counterexample, keep the model name, inputs and failing invariant. Reduce the counterexample to a focused regression at the same public entry.
 
@@ -115,7 +115,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 
 The [revision model](../tests/state/revisions.blood) and [database tests](../tests/database.blood) cover command-boundary replay and persistent SQLite commits; their sources define the exact cases and exclusions.
 
-The contributor package’s [changelog model](../.agents/skills/tests/guides/changelog.blood) exercises the [PR check](../.agents/skills/changelog.blood) against a fixed base. It checks new or revised Unreleased bullets and excludes Git checkout behavior, general Markdown rendering and whether the entry accurately describes the change.
+The contributor package's [changelog model](../.agents/skills/tests/guides/changelog.blood) exercises the [PR check](../.agents/skills/changelog.blood) against a fixed base. It checks new or revised Unreleased bullets and excludes Git checkout behavior, general Markdown rendering and whether the entry accurately describes the change.
 
 ## Adding a state check
 

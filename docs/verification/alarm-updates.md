@@ -13,7 +13,7 @@ Each profile ran six warm-up pairs then 36 measured pairs. All 42 new acknowledg
 | Zero-fill | 21.296 / 29.718 / 32.604 | 22.710 / 28.699 / 106.048 | +1.562 / 16.089 | +3.021 ms, 13/18 | −0.526 ms, 8/18 |
 | Sparse | 20.674 / 31.294 / 36.966 | 18.957 / 29.434 / 29.499 | −0.821 / 5.126 | −2.119 ms, 7/18 | +0.168 ms, 9/18 |
 
-v25 had the lower median and maximum in the first run. PostgreSQL had the lower p95 in both runs and the lower median and maximum in the repeat. At pair 23 its latency fell from 106.048 to 25.039 ms. This is consistent with the measured drop in segment creation time, but the I/O counters cover the whole batch, not individual calls. We ran the profiles once each, zero-fill first; an order effect or host drift cannot be ruled out.
+v25 had the lower median and maximum in the first run. PostgreSQL had the lower p95 in both runs and the lower median and maximum in the repeat. At pair 23 its latency fell from 106.048 to 25.039 ms. This is consistent with the measured drop in segment creation time, but the I/O counters cover the whole batch, not individual calls. Each profile ran once with zero-fill first; an order effect or host drift cannot be ruled out.
 
 | Cost for 36 measured pairs unless noted | Zero-fill | Sparse |
 | --- | ---: | ---: |
@@ -22,7 +22,7 @@ v25 had the lower median and maximum in the first run. PostgreSQL had the lower 
 | Of that, WAL initialization (bytes / write + sync time) | 16,777,216 / 78.052 ms | 1 / 0.682 ms |
 | Relation reads / writes (bytes) | 0 / 0 | 0 / 0 |
 | SQL execution / caller CPU / caller run-queue wait (ms) | 149.049 / 879.325 / 1.106 | 123.045 / 906.371 / 1.358 |
-| Host load1 before → after / CPU busy | 1.24 → 1.24 / 27.2% | 1.11 → 1.11 / 28.0% |
+| Host load1 before and after / CPU busy | 1.24 and 1.24 / 27.2% | 1.11 and 1.11 / 28.0% |
 | Host input / output (KiB) | 0 / 38,372 | 0 / 22,408 |
 | Process write bytes / peak RSS (KiB) | 16,371,712 / 39,152 | 16,371,712 / 39,228 |
 | Fixture setup / whole runner (seconds) | 3.304 / 315.05 | 3.380 / 298.20 |
@@ -31,7 +31,7 @@ Both profiles recorded 36 sessions, 108 commits, 792 SQL calls, one poll at each
 
 ## Reproduce locally
 
-Use the [sealed builds](../toolchain.md#validate-a-sealed-postgresql-toolchain) and [private runner](postgres-runner.md#exercise-the-private-database). While building 18.7, after `make install` and **before** sealing its prefix, run `make -C contrib/pg_stat_statements install` in the same pinned source tree. Use only a trusted prefix: the disposable server loads that module. Run the ordinary 17.12→18.7 and 18.7→18.7 recovery checks first. Leave all database selectors unset.
+Use the [sealed builds](../toolchain.md#validate-a-sealed-postgresql-toolchain) and [private runner](postgres-runner.md#exercise-the-private-database). While building 18.7, after `make install` and **before** sealing its prefix, run `make -C contrib/pg_stat_statements install` in the same pinned source tree. Use only a trusted prefix. The disposable server loads that module. Run the ordinary 17.12 to 18.7 and 18.7 to 18.7 recovery checks first. Leave all database selectors unset.
 
 From the checkout root, set `PG18` to the absolute 18.7 prefix and use the same private package cache used to build `pgcheck`. Run the profiles **serially** on an otherwise quiet host:
 
@@ -58,7 +58,7 @@ The [native fixture](../../tests/postgres/update_live.blood) uses 42 companies w
 
 All commands run serially; no competing workload, cache flush or connection reuse. Both paths open, authorize, commit and close inside the host monotonic interval. The [v25 writer](../../adapters/database/open.blood) uses `BEGIN IMMEDIATE` and the default rollback journal. PostgreSQL uses a private Unix socket, peer authentication, a restricted role, serializable transactions, checksums, `fsync`, full-page writes and synchronous commit. Neither path relaxes its commit guarantees to reduce latency.
 
-Index `i` in the receipt is the pair ID: seed `64500+i`, v25 first on even IDs, record first on odd IDs. Discard IDs 0–5 from latency statistics, not from validation. IDs 6–41 are warm-cache trials, 18 of each order. `delta_us = record_us − v25_us`; **positive means PostgreSQL was slower**. Compare only within a pair. The other companies' individual updates accumulate in the same order on both stores.
+Index `i` in the receipt is the pair ID: seed `64500+i`, v25 first on even IDs, record first on odd IDs. Discard IDs 0 to 5 from latency statistics, not from validation. IDs 6 to 41 are warm-cache trials, 18 of each order. `delta_us = record_us − v25_us`; **positive means PostgreSQL was slower**. Compare only within a pair. The other companies' individual updates accumulate in the same order on both stores.
 
 Reconciliation checks the entire reply and durable partition, including ordered rows, journal chain, active jobs and receipt contents, **before** retrying keys. Every retry must return the original answer, with one pending delivery and no second transition. Reusing a key with changed input and crossing company scope must fail without changing state. Recovery reconstructs the local reference, checks it against the reopened and restored stores and independently compares the administrator's inventory and sealed source digest. The two-delivery idle-timeout control runs in ordinary recovery, not on this 42-delivery fixture.
 
@@ -70,7 +70,7 @@ The runner can recover counts only when the fresh child returns one complete cou
 
 ## Admission and collector checks
 
-The two [archived comparisons](https://github.com/martinthommesen/Bloody-OpenMSP/blob/00f429d62b1fdeff2c5505416893321729586a62/handoff/sources.tsv) are siblings, not cumulative patches. Compare `63106e8f` → `03731d74` for session work, the statistics barrier and PostgreSQL 18 I/O; `63106e8f` → `9daf9079` for bounded post-build load admission. This local port uses the existing `SessionWork` boundary and sealed runner. It does not run the archived workflow. Builds and checkout are separate from local admission. The runner allows up to 450 seconds of settling (480 less 30 reserved), requires load1 ≤ 2.00, ≥ 1 GiB memory available and ≥ 1 GiB free on both filesystems, and rechecks before publication. The measured loop also requires nondecreasing CPU counters, positive idle time and ≤ 50% busy CPU.
+The two [archived comparisons](https://github.com/martinthommesen/Bloody-OpenMSP/blob/00f429d62b1fdeff2c5505416893321729586a62/handoff/sources.tsv) are siblings, not cumulative patches. Compare `63106e8f` to `03731d74` for session work, the statistics barrier and PostgreSQL 18 I/O; `63106e8f` to `9daf9079` for bounded post-build load admission. This local port uses the existing `SessionWork` boundary and sealed runner. It does not run the archived workflow. Builds and checkout are separate from local admission. The runner allows up to 450 seconds of settling (480 less 30 reserved), requires load1 ≤ 2.00, ≥ 1 GiB memory available and ≥ 1 GiB free on both filesystems, and rechecks before publication. The measured loop also requires nondecreasing CPU counters, positive idle time and ≤ 50% busy CPU.
 
 The [collector](../../tests/postgres/update_counters.blood) uses one read-only observer. Before each sample it clears cached statistics, waits for all other sessions in the database to exit (100 polls at most, 10 ms between polls) and clears again. The three samples check actual protocol work including three barrier queries per successful poll. One identity-only connection outside the timed loop must advance `pg_stat_database` by **one session and two commits**. The client sends one identity query; PostgreSQL also commits the [startup transaction](https://github.com/postgres/postgres/blob/REL_18_7/src/backend/utils/init/postinit.c#L1236). With the explicit update, 36 new sessions must advance commits by **108**, not 72. No rollback, deadlock, database conflict or temporary file may appear in the measured interval. Do not copy the old read-only workload's expected totals.
 
@@ -102,7 +102,7 @@ The executable sources are at [150fcdb9](https://github.com/martinthommesen/Bloo
 | libpq 18.7 | `ddc7dd295ae56205d3ff16ca1a15f51b24ad94299e13709608cc6bbe4ac0d475` |
 | pg_stat_statements 1.12 | `355cad27eb9a1320e7b6351977cb78da3e64ce6a9215cb9c900231dcd9063efd` |
 
-Before timing the integrated build, the [corrected recovery path](https://github.com/martinthommesen/Bloody-OpenMSP/issues/643) passed serially on 17.12→18.7 (206.74 s) and 18.7→18.7 (162.15 s). Each had one uncached native pass per phase, zero failures, skips or refusals, and the entry and rollback controls. The separate 18.7 `incident-64` drill also passed (63.86 s): unread commit response, two exact observations, two replays, state unchanged. No private cluster directories remained after these three controls or the two measured runs.
+Before timing the integrated build, the [corrected recovery path](https://github.com/martinthommesen/Bloody-OpenMSP/issues/643) passed serially on 17.12 to 18.7 (206.74 s) and 18.7 to 18.7 (162.15 s). Each had one uncached native pass per phase, zero failures, skips or refusals, and the entry and rollback controls. The separate 18.7 `incident-64` drill also passed (63.86 s): unread commit response, two exact observations, two replays, state unchanged. No private cluster directories remained after these three controls or the two measured runs.
 
 Excluded during development: five successful trials on earlier trees (two pilots, two pre-integration profiles and one sign-in regression check) and five rejected fresh runs (one unclassified live fault, two incorrect 72-commit expectations, two compiler-profile experiments; the diagnostic rerun showed a `release` header where the runner required `native`). No failed run contributed timings. With the final runner all six dedicated selectors refused `OPENMSP_TEST_MEASURE=1` and 17.12 separately refused `updates`, with no timing emitted.
 

@@ -32,7 +32,7 @@ Pass `expected_version` and an `idempotency_key`. Disable the current binding an
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Pass `expected_version`, `target`, an `idempotency_key` and `update` containing `request_id`, `case_id` and `note`. Both IDs are lowercase slugs of 1–64 bytes. Use one line of 1–256 UTF-8 bytes without padding for the note. Only one update can be pending. A `not_applied` retry must match the original update exactly.
+Pass `expected_version`, `target`, an `idempotency_key` and `update` containing `request_id`, `case_id` and `note`. Both IDs are lowercase slugs of 1 to 64 bytes. Use one line of 1 to 256 UTF-8 bytes without padding for the note. Only one update can be pending. A `not_applied` retry must match the original update exactly.
 
 ## DispatchSandboxUpdate
 

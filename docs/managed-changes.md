@@ -79,7 +79,7 @@ A pending, dispatchable, leased or unresolved request holds the target across ti
 
 The lease deadline stops dispatch authority. A supplier might already have applied the change. If its answer reaches the worker after expiry, the worker submits the answer separately to the control gateway. It uses fresh authentication and the original dispatch identifiers. It never renews an expired lease, follows a new connector address or repeats the supplier write. If no definitive reply arrives by expiry, the action stays under review without an invented receipt. Only the original worker or edge role and actor may add evidence. Matching an owner's actor name does not confer that authority.
 
-1. Check **Automation → Unconfirmed supplier changes**. A delayed reply still holds the resource. Open **Verify outcome** and compare the original connector revision, action ID, transition, supplier reference and receipt time. Check for other activity at the supplier since that response.
+1. Check **Automation**, then **Unconfirmed supplier changes**. A delayed reply still holds the resource. Open **Verify outcome** and compare the original connector revision, action ID, transition, supplier reference and receipt time. Check for other activity at the supplier since that response.
 2. Obtain an independent log or current read-back. Use a separate evidence reference. If the current profile differs or the history is unclear, investigate and leave the request open. Reconciliation concerns the original effect. It cannot prove the current state or authorize another change.
 3. Submit a reason of at most 1,000 UTF-8 bytes after trimming and the independently verified result. A new report changes the action version. Reload the journal and review it again if an earlier form conflicts.
 
@@ -100,7 +100,7 @@ Use a **new private change** if the customer wants to return to a previously con
 
 ### Command contract
 
-[Read the options](reference/automation.md#listsupplieroptions) for the new work. Copy only the action ID and version from the matching option’s `compensation` object. Add the separate evidence reference. Include the following object alongside the ordinary transition fields on [preview](reference/automation.md#previewsupplierchange) and [submission](reference/automation.md#requestsupplierchange).
+[Read the options](reference/automation.md#listsupplieroptions) for the new work. Copy only the action ID and version from the matching option's `compensation` object. Add the separate evidence reference. Include the following object alongside the ordinary transition fields on [preview](reference/automation.md#previewsupplierchange) and [submission](reference/automation.md#requestsupplierchange).
 
 ```json
 {

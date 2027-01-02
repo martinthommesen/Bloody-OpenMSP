@@ -75,9 +75,9 @@ serve_acme
 
 Open the printed [loopback address](http://127.0.0.1:3000/) on `acme-lab`. Find the private directory named in `$HOME/openmsp-lab/key-directory`. Open only the `river` and `ada` sign-in files privately. Paste the appropriate value into **Access key** and choose **Sign in**. Never enter the database key in the browser. Use **Sign out** in the account menu between people.
 
-1. Sign in with `river`. Open **My requests → New request**, enter `Lost access` as the title and choose **Submit**. Expect `INC-1`.
-2. Sign in with `ada`. Open **Work queue → INC-1 → Write an update**. Enter `We are checking your connection.` and choose **Reply to requester**.
-3. Sign in with `river` again. Open **My requests → INC-1** and check the title and reply. Sign out.
+1. Sign in with `river`. Open **My requests**, then **New request**, enter `Lost access` as the title and choose **Submit**. Expect `INC-1`.
+2. Sign in with `ada`. Open **Work queue**, then **INC-1**, then **Write an update**. Enter `We are checking your connection.` and choose **Reply to requester**.
+3. Sign in with `river` again. Open **My requests**, then **INC-1** and check the title and reply. Sign out.
 4. Stop the server with Ctrl+C. Repeat [Start from a fresh shell](#start-from-a-fresh-shell), then repeat step 3 without submitting another ticket. Restarting ends existing [browser sessions](workspace.md#use-a-private-local-store).
 
 ## Restore a separate copy
@@ -110,6 +110,6 @@ Save the original 64-character `snapshot_id` independently with the backup time 
 )
 ```
 
-The subshell starts the server on the restored copy. Expect a different location fingerprint and the same snapshot ID. Repeat River’s read in step 3, then stop with Ctrl+C. The original stays in `live`.
+The subshell starts the server on the restored copy. Expect a different location fingerprint and the same snapshot ID. Repeat River's read in step 3, then stop with Ctrl+C. The original stays in `live`.
 
 On any mismatch or [unsupported format](store-formats.md), stop and preserve the files. Use the matching build and original key. If work continued after backup, [compare the histories](store-recovery.md#preserve-work-since-the-backup) and [reconcile external effects](store-recovery.md#before-resuming-work) before resuming. Never replay a write to check whether it happened.

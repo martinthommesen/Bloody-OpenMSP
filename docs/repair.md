@@ -12,7 +12,7 @@ trial="$dir/branch.repair"
 ./openmsp rehearse-repair "$trial" simulate
 ```
 
-Check `enabled: false`, zero calls, the trigger, `policy.scope.deliveries`, the expected outcome and stop conditions. The failed primary `sid:device:a-primary` serves `branch-a` with a healthy radio backup. The only permitted change is `standard` → `reserve` on `rev-19`, binding 3, once. Policy 1 expires at second 130, inside the supplier window `[100,160)`. The worker lease expires earlier at 110. The failure sample from second 99 must be less than 15 seconds old.
+Check `enabled: false`, zero calls, the trigger, `policy.scope.deliveries`, the expected outcome and stop conditions. The failed primary `sid:device:a-primary` serves `branch-a` with a healthy radio backup. The only permitted change is `standard` to `reserve` on `rev-19`, binding 3, once. Policy 1 expires at second 130, inside the supplier window `[100,160)`. The worker lease expires earlier at 110. The failure sample from second 99 must be less than 15 seconds old.
 
 An independent reviewer approves that single policy. The owner acts as the simulated worker. Check the returned `dispatch` against the current synthetic facts. In this example nothing changed, so use the exact snapshot. Changing the target, profile, revision, observation, binding, policy, approval, remaining budget or lease refuses dispatch. To stop instead, submit `{"actor":"OWNER","at":101,"action":"STOP"}`. There is no resume, budget reset or replacement approval in the same exercise.
 

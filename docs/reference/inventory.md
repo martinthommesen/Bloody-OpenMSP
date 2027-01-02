@@ -8,7 +8,7 @@ Use the [inventory workflow](../inventory.md) to map a physical installation to 
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Set `site_id`, unique `code`, `name`, exact worker account `source_actor`, `stale_after_secs` (1–2,592,000) and `profile` with [format](../discovery-formats.md) and optional `skip_unserialized_logical`. Returns the enabled `source`. The site and code stay fixed. Set `poll_interval_secs` from 1 through one less than `stale_after_secs` for [scheduled inventory](../inventory-worker.md). Omission or 0 selects direct submission.
+Set `site_id`, unique `code`, `name`, exact worker account `source_actor`, `stale_after_secs` (1 to 2,592,000) and `profile` with [format](../discovery-formats.md) and optional `skip_unserialized_logical`. Returns the enabled `source`. The site and code stay fixed. Set `poll_interval_secs` from 1 through one less than `stale_after_secs` for [scheduled inventory](../inventory-worker.md). Omission or 0 selects direct submission.
 
 ## UpdateInventorySource
 
@@ -44,7 +44,7 @@ Supply `source_id`, the source's `expected_version`, `expected_manifest_version`
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Supply the active `site_id`, installed `asset_id`, asset `expected_version`, `expected_policy_version` (0 initially), `reason` and the full `sources` array. Each of 1–16 distinct enabled sources needs `source_id`, `source_version`, exact `source_key` and integer `manufacturer_rank`, `model_rank` and `serial_rank` from 1 through 100. The position must not belong to another installed unit. If the source has a manifest it must map the position to this asset. Returns `policy`, sorted by source ID. This grants no manifest or replacement authority.
+Supply the active `site_id`, installed `asset_id`, asset `expected_version`, `expected_policy_version` (0 initially), `reason` and the full `sources` array. Each of 1 to 16 distinct enabled sources needs `source_id`, `source_version`, exact `source_key` and integer `manufacturer_rank`, `model_rank` and `serial_rank` from 1 through 100. The position must not belong to another installed unit. If the source has a manifest it must map the position to this asset. Returns `policy`, sorted by source ID. This grants no manifest or replacement authority.
 
 ## GetInventoryFieldReconciliation
 
@@ -74,7 +74,7 @@ For a direct submission source only, the bound worker sends `source_id`, `expect
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Supply `sources` with 1–128 unique `{id,version}` entries matching the local deployment. Omit an idempotency key. Only the bound worker actor may claim an enabled, scheduled source at an active site. Returns `unavailable` and `idle`. A due claim also returns `tenant_id`, `source_actor`, `source_id`, `site_id`, `format`, `expected_version`, a single-use `lease` and `expires_at` in Unix seconds. Keep the lease local.
+Supply `sources` with 1 to 128 unique `{id,version}` entries matching the local deployment. Omit an idempotency key. Only the bound worker actor may claim an enabled, scheduled source at an active site. Returns `unavailable` and `idle`. A due claim also returns `tenant_id`, `source_actor`, `source_id`, `site_id`, `format`, `expected_version`, a single-use `lease` and `expires_at` in Unix seconds. Keep the lease local.
 
 ## ReportInventoryPoll
 

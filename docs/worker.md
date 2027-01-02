@@ -18,7 +18,7 @@ Start with a fresh `acme` tenant. Stop after `CreateTenant` in the [setup guide]
 
 The first cycle reports one `order_changes`. The second reports zero. The order is complete. Without peers the worker makes no network requests. Remove `--once` to repeat. Stop the process and restart to reload configuration or keys.
 
-The defaults enable `timers`, `orders` and `actions`. Set individual flags to false to dedicate a worker. Each cycle ticks once, then polls eligible order steps, event deliveries, agent actions, due monitors, inventory and connection sources, up to `max_per_cycle` of each (1–128, default 8). The worker waits `interval_ms` after each cycle (100–60000, default 5000). Give time-sensitive work its own timers-only worker if provider latency matters. A tick advances page schedules and updates SLA milestones. For each signed [measurement period](reference/decision-period.md) still awaiting a customer response at its deadline, the first tick creates a private escalation. Check `decision_escalations` on `Tick`, `timer_changes` on the worker and the assigned reviewer on the service decision. An escalation cannot approve a finding or release money. An idle tick leaves form revisions unchanged. Item detail, the queue and usage statements include active time through the instant of the read. The next tick can still claim any unrecorded milestone.
+The defaults enable `timers`, `orders` and `actions`. Set individual flags to false to dedicate a worker. Each cycle ticks once, then polls eligible order steps, event deliveries, agent actions, due monitors, inventory and connection sources, up to `max_per_cycle` of each (1 to 128, default 8). The worker waits `interval_ms` after each cycle (100 to 60000, default 5000). Give time-sensitive work its own timers-only worker if provider latency matters. A tick advances page schedules and updates SLA milestones. For each signed [measurement period](reference/decision-period.md) still awaiting a customer response at its deadline, the first tick creates a private escalation. Check `decision_escalations` on `Tick`, `timer_changes` on the worker and the assigned reviewer on the service decision. An escalation cannot approve a finding or release money. An idle tick leaves form revisions unchanged. Item detail, the queue and usage statements include active time through the instant of the read. The next tick can still claim any unrecorded milestone.
 
 Use [direct RESTCONF collection](restconf.md) for enrolled IETF or OpenConfig resources. Other sources follow the feed envelope in their collection guide.
 
@@ -34,7 +34,7 @@ Start with the [single-source profile](monitoring.md#schedule-collection). Add t
 
 For continuous monitoring, run `./openmsp worker worker.json` without `--once`. A cycle stops at its limit or when no eligible monitor is due. It never waits for a later deadline inside the cycle. Each monitor keeps its own [polling schedule](monitoring.md#choose-the-polling-schedule). Set `interval_ms` short enough to check again before your freshness and comparison deadlines. Include time spent waiting for responses and recording them.
 
-Reserve 1–16 monitors per round. The default of 1 uses individual claims. A larger value enables [poll sweeps](monitoring.md#settle-a-poll-sweep). It leaves inventory and connection reads, tool calls, event delivery and order dispatch serial. Actual overlap also depends on Blood's task pool and host capacity. For several interfaces on the same device, [share one RESTCONF reading](restconf.md#share-one-device-reading) within the round.
+Reserve 1 to 16 monitors per round. The default of 1 uses individual claims. A larger value enables [poll sweeps](monitoring.md#settle-a-poll-sweep). It leaves inventory and connection reads, tool calls, event delivery and order dispatch serial. Actual overlap also depends on Blood's task pool and host capacity. For several interfaces on the same device, [share one RESTCONF reading](restconf.md#share-one-device-reading) within the round.
 
 The [worker](../worker/feeds/parallel.blood) resolves credentials locally, closes the transaction before starting any requests and waits for the group before reporting. Each task receives just its own peer, request and source binding. Check that the slowest reply and the write fit within the 45-second leases. A worker refuses to start a request whose configured timeout reaches the deadline. A delayed report may still miss it. Reduce concurrency or separate slow sources if failures rise.
 
@@ -70,7 +70,7 @@ A tenant administrator registers a subscription or connector. A deployment opera
 }
 ```
 
-This entry matches a `RegisterHubSubscription` record with `callback_url` equal to `https://notify.example.test:3443/events` and `hmac_secret_ref_uri` equal to the profile reference. For event, order and tool peers, the complete HTTPS URL must fit in 2,048 UTF-8 bytes. Count the scheme, hostname, optional port and path. Omit port 443. Paths must be absolute and contain only unreserved segments. Queries, fragments, redirects, wildcard peers and DNS lookups are unsupported. The numeric address, port, DNS identity, trust root, path and timeout (100–30000 ms) all come from the deployment. Use at most 128 entries. Profiles are strict JSON, read from regular files up to 64 KiB.
+This entry matches a `RegisterHubSubscription` record with `callback_url` equal to `https://notify.example.test:3443/events` and `hmac_secret_ref_uri` equal to the profile reference. For event, order and tool peers, the complete HTTPS URL must fit in 2,048 UTF-8 bytes. Count the scheme, hostname, optional port and path. Omit port 443. Paths must be absolute and contain only unreserved segments. Queries, fragments, redirects, wildcard peers and DNS lookups are unsupported. The numeric address, port, DNS identity, trust root, path and timeout (100 to 30000 ms) all come from the deployment. Use at most 128 entries. Profiles are strict JSON, read from regular files up to 64 KiB.
 
 For a provider, use `kind` equal to `order`, the enabled control-plane binding's ID and version, its exact `secret_ref_uri` and a URL matching the binding's `config_payload_json.endpoint_url`. The claim verifies these fields in the storage transaction. The sender checks the returned task again before opening a connection. A database change cannot redirect this worker. An existing reservation can finish after disabling a destination. Stop the worker and revoke the peer for an immediate shutdown.
 
@@ -78,14 +78,14 @@ Supply credentials through a trusted launcher. The OpenBao URI identifies a secr
 
 ## Provider contract
 
-- Require mutual TLS and an opaque bearer (24–1024 characters). Accept JSON via POST for add, PATCH for modify and DELETE for removal. Every request includes the stable operation ID in the body and `X-OpenMSP-Idempotency-Key`. Record that ID durably before applying a change. Only the order payload leaves the host. Leases stay local.
+- Require mutual TLS and an opaque bearer (24 to 1024 characters). Accept JSON via POST for add, PATCH for modify and DELETE for removal. Every request includes the stable operation ID in the body and `X-OpenMSP-Idempotency-Key`. Record that ID durably before applying a change. Only the order payload leaves the host. Leases stay local.
 - Return a [typed receipt](../domains/orders/journal.blood) of at most 16 KiB with the exact operation ID. A 2xx response must carry `applied` or `partial` with a nonempty reference. An explicit 4xx `rejected` confirms no change. Example success body follows.
 
 ```json
 {"operation_id":"replace-with-operation-id","outcome":"applied","reference":"request-487"}
 ```
 
-The worker checks the order payload against its dispatch digest before sending. A definitive reply that crosses the reservation deadline goes through [delayed evidence review](orders.md#preserve-a-delayed-reply) with the original worker identity and both current revisions. If a competing claim freezes the step between the progress read and the evidence write, the worker checks the original dispatch again. It retries the evidence write once with fresh revisions only while the operation is still unresolved. A prior report, a reviewer’s decision or a second conflict stops the retry. Inspect the journal before taking further action. No provider write is retried.
+The worker checks the order payload against its dispatch digest before sending. A definitive reply that crosses the reservation deadline goes through [delayed evidence review](orders.md#preserve-a-delayed-reply) with the original worker identity and both current revisions. If a competing claim freezes the step between the progress read and the evidence write, the worker checks the original dispatch again. It retries the evidence write once with fresh revisions only while the operation is still unresolved. A prior report, a reviewer's decision or a second conflict stops the retry. Inspect the journal before taking further action. No provider write is retried.
 
 Missing, ambiguous or inconsistent responses freeze fulfillment for [independent reconciliation](orders.md#cancel-and-reconcile). An expired worker reservation has the same effect. Network calls happen outside database transactions. The provider must enforce its own idempotency and keep evidence for recovery.
 
@@ -93,7 +93,7 @@ Missing, ambiguous or inconsistent responses freeze fulfillment for [independent
 
 Register an event callback through `RegisterHubSubscription` with `tmf_api_code` and `callback_url`. The matching TMF hub accepts `callback`. Both paths validate the [destination](#approve-a-destination) and save a bare host with the root path `/`. Other explicit paths stay unchanged. Listings and retries return the saved address. Worker approval and dispatch require an exact match with it. Hostless addresses, URL credentials, explicit port 443, numeric hosts, HTTP and unsafe paths return 400. Registration does not contact the receiver.
 
-Use `query_filter` on the command or `query` on the TMF hub. Omit the filter or send an empty string for every event on the chosen API. Otherwise supply a URL-encoded query string with at most one `eventType` and one `contains`. Both tests must match when combined. `eventType` matches the exact wire name, including case. An unknown name receives no events. `contains` compares the serialized event case-insensitively. For instance, `eventType=io.openmsp.v1.work_item.upserted&contains=Print%20%26%20Scan` matches a ticket event containing “Print & Scan”. Objects, arrays, numbers, booleans, null, duplicate names and strings containing only separators return 400. Use the field name for the selected interface. A failed registration creates no subscription or queued delivery.
+Use `query_filter` on the command or `query` on the TMF hub. Omit the filter or send an empty string for every event on the chosen API. Otherwise supply a URL-encoded query string with at most one `eventType` and one `contains`. Both tests must match when combined. `eventType` matches the exact wire name, including case. An unknown name receives no events. `contains` compares the serialized event case-insensitively. For instance, `eventType=io.openmsp.v1.work_item.upserted&contains=Print%20%26%20Scan` matches a ticket event containing "Print & Scan". Objects, arrays, numbers, booleans, null, duplicate names and strings containing only separators return 400. Use the field name for the selected interface. A failed registration creates no subscription or queued delivery.
 
 Keep the filter within 1,024 UTF-8 bytes as submitted, including escapes and separators. After decoding, the names and values together may use 384 bytes, excluding `=` and `&`. Each value must be nonempty. Allow up to 128 bytes for `eventType` and 256 for `contains`. Encode a literal plus as `%2B`; `+` represents a space. The hub checks these limits before saving. Correct a rejected filter and resubmit it with the original key.
 
@@ -107,10 +107,10 @@ Only 2xx acknowledges delivery. Other responses and timeouts retry on an active 
 
 | Field | Default | Allowed |
 | --- | ---: | --- |
-| `max_attempts` | 5 | 1–25 |
-| `lease_seconds` | 60 | 31–300, with 31 rounded up to 32 |
+| `max_attempts` | 5 | 1 to 25 |
+| `lease_seconds` | 60 | 31 to 300, with 31 rounded up to 32 |
 | `retry_base_seconds` | 5 | 1 through the limit |
-| `retry_limit_seconds` | 3600 | 1–86400 |
+| `retry_limit_seconds` | 3600 | 1 to 86400 |
 
 Claims record whole seconds. A fresh 32-second lease leaves room to cross one second boundary and still use the maximum 30,000 ms timeout. Immediately before dispatch, including after signing, the worker requires strictly more time than the timeout rounded up to whole seconds. After that check, the [endpoint deadline](transport.md) includes loading TLS credentials and encoding the HTTP request.
 

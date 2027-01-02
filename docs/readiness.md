@@ -8,7 +8,7 @@ Use the [handover workspace](handover-workspace.md) to complete these steps in t
 
 ## Prepare the handover
 
-1. Create a [team](reference/organization.md#upsertteam) and add the people who will respond. Set `config.minimum_responders` to 1–256 available members or omit it for a minimum of 1. A member whose directory account is disabled, removed or shredded does not count. This check verifies roster capacity. Use [on-call scheduling](on-call.md) for shift coverage.
+1. Create a [team](reference/organization.md#upsertteam) and add the people who will respond. Set `config.minimum_responders` to 1 to 256 available members or omit it for a minimum of 1. A member whose directory account is disabled, removed or shredded does not count. This check verifies roster capacity. Use [on-call scheduling](on-call.md) for shift coverage.
 2. Publish a company-local [runbook](knowledge.md) with `MSP_INTERNAL` visibility. Keep internal recovery steps in the runbook. Write a short customer-facing summary with contact instructions.
 3. Reconcile the equipment at the site. Every installed unit must be in service and mapped. Check each enabled source against fresh observations. Resolve discrepancies or obtain [explicit approval for an eligible temporary exception](exceptions.md). Changing the submitted list cannot exclude equipment at the site.
 4. Select critical [monitors](monitoring.md) and accepted [shared resources](sharing.md) at this site. You can choose up to 128 of each. A site with no installed assets needs at least one of these signals. Each one needs a fresh, healthy observation at submission and sign-off. A chart-only reading cannot establish that service works.
@@ -36,7 +36,7 @@ Check the returned `blockers`. A preview writes nothing. Resolve each blocker, t
 ## Obtain lead approval
 
 1. As an owner or company administrator, [designate an operator](sites.md#designate-an-onboarding-lead) for this site. Staff can prepare evidence before the appointment.
-2. As staff, send the checked input to [PrepareSiteOnboarding](reference/readiness.md#preparesiteonboarding). Add the preview’s `onboarding_version` and a new `idempotency_key`. The private draft includes all installed units and enabled sources at this site. A new draft supersedes an earlier decision, even if only the customer summary changes.
+2. As staff, send the checked input to [PrepareSiteOnboarding](reference/readiness.md#preparesiteonboarding). Add the preview's `onboarding_version` and a new `idempotency_key`. The private draft includes all installed units and enabled sources at this site. A new draft supersedes an earlier decision, even if only the customer summary changes.
 3. As the designated lead, read [GetSiteOnboarding](reference/readiness.md#getsiteonboarding). Check the equipment, source and manifest revisions, observations, team, runbook, selected signals, exceptions and customer instructions. Send [DecideSiteOnboarding](reference/readiness.md#decidesiteonboarding) with your own token and the draft version. Reopen the review if another report arrives. Reject incorrect terms and ask staff to prepare a corrected scope.
 
 ```json
@@ -54,7 +54,7 @@ Check the returned `blockers`. A preview writes nothing. Resolve each blocker, t
 
 Approval verifies fresh matches. An accepted [temporary exception](exceptions.md) still shows the underlying discrepancy. Neither action starts support.
 
-As staff, send [SubmitSiteReadiness](reference/readiness.md#submitsitereadiness). Copy the approved draft’s `onboarding.version` into `onboarding_version` and `onboarding.handover_version` into `expected_version`. In this first submission the draft has reached revision 2 but the customer has no prior handover, so the two numbers differ. The server takes the exact terms from the lead-approved revision. It rechecks the evidence and the lead’s authority.
+As staff, send [SubmitSiteReadiness](reference/readiness.md#submitsitereadiness). Copy the approved draft's `onboarding.version` into `onboarding_version` and `onboarding.handover_version` into `expected_version`. In this first submission the draft has reached revision 2 but the customer has no prior handover, so the two numbers differ. The server takes the exact terms from the lead-approved revision. It rechecks the evidence and the lead's authority.
 
 ```json
 {

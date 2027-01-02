@@ -4,8 +4,8 @@ Start with an empty synthetic company in a [private local store](workspace.md#us
 
 ## Choose a template and resume
 
-1. **Provider owner or company administrator:** open **Sites → Managed network**. Enter the site name, permanent code and time zone. In **Access**, [designate the onboarding lead](sites.md#designate-an-onboarding-lead). Give a separate customer signatory `VIEW` and `SIGN_OFF` and a requester `VIEW` and `SUPPORT`. Use different synthetic accounts for the three people.
-2. **Lead:** open the location under **Sites → Setup** and select **Managed network**. Bookmark the page. After any interruption, sign back into the same company and reopen the bookmark. Without it, find the site by code and choose the template again. Check **Assets** by serial and purchase reference before repeating any work.
+1. **Provider owner or company administrator:** open **Sites**, then **Managed network**. Enter the site name, permanent code and time zone. In **Access**, [designate the onboarding lead](sites.md#designate-an-onboarding-lead). Give a separate customer signatory `VIEW` and `SIGN_OFF` and a requester `VIEW` and `SUPPORT`. Use different synthetic accounts for the three people.
+2. **Lead:** open the location under **Sites**, then **Setup** and select **Managed network**. Bookmark the page. After any interruption, sign back into the same company and reopen the bookmark. Without it, find the site by code and choose the template again. Check **Assets** by serial and purchase reference before repeating any work.
 3. Return to **Setup** after each change. **Next** names the responsible person or role. If it shows only a role, confirm the person with the administrator. Only site administrators and the appointed lead see suggested customer contacts. A suggestion does not confer access.
 
 The bookmark selects a template and optionally a delivery. The guide reads the current records and suggests contact instructions for a blank proposal. Switching templates does not create records, replace the saved scope, publish terms or carry an approval forward.

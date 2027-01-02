@@ -6,10 +6,10 @@ Follow [private reporting](SECURITY.md#reporting) for sensitive issues. Otherwis
 
 ## Propose a change without repository access
 
-Rechecked on 2 January 2027: [GitHub repository metadata](https://api.github.com/repos/martinthommesen/Bloody-OpenMSP) reported `pull_request_creation_policy: collaborators_only` and `has_issues: true`. A fork lets you develop a change, not open a pull request here. This route does not grant repository access or change repository settings.
+Rechecked on 2 January 2027: [GitHub repository metadata](https://api.github.com/repos/martinthommesen/Bloody-OpenMSP) reported `pull_request_creation_policy: collaborators_only` and `has_issues: true`. A fork lets you develop a change but does not let you open a pull request here. This route does not grant repository access or change repository settings.
 
-1. **Choose the channel.** Use [private reporting](SECURITY.md#reporting) for sensitive behavior, even if a similar public issue exists. Otherwise [search open and closed issues](https://github.com/martinthommesen/Bloody-OpenMSP/issues?q=is%3Aissue). Use synthetic data only; keep customer data, keys and private contacts out of reports. If you can't participate or posting is restricted, keep your draft and follow public updates. Don't create alternate accounts, ask someone else to post for you or work around a restriction.
-2. **Ask for maintainer review** on the relevant issue, or open one if none matches. Give the revision, platform, synthetic inputs, steps, expected outcome and observed result. Include a small redacted diff or a link to a specific commit if helpful. Ask a maintainer to assess the proposal and record the scope they are willing to take forward.
+1. **Choose the channel.** Use [private reporting](SECURITY.md#reporting) for sensitive behavior, even if a similar public issue exists. Otherwise [search open and closed issues](https://github.com/martinthommesen/Bloody-OpenMSP/issues?q=is%3Aissue). Use synthetic data only; keep customer data, keys and private contacts out of reports. If you can't participate or posting is restricted, keep your draft and follow public updates. Do not create alternate accounts, ask someone else to post for you or work around a restriction.
+2. **Ask for maintainer review** on the relevant issue, or open one if none matches. Give the revision, platform, synthetic inputs, steps, expected outcome and observed result. Include a small redacted diff or a link to a specific commit if helpful. Ask a maintainer to assess the proposal and record the scope they will take forward.
 3. **Follow the decision.** Subscribe to the issue. A maintainer assesses scope, asks for missing evidence and can sponsor a change on a repository branch, linking the proposal, crediting the author and explaining any adaptations. The sponsor carries the change through review and checks on that branch; the author does not need repository access. Follow the linked PR for revisions, checks and the decision, including the merge commit if accepted. If the proposal is declined, a maintainer records the reason on the issue; keep the reproducer and follow updates. Repeated accepted collaboration may lead to a separate collaborator invitation at the owner's discretion. Sponsorship doesn't require one, and a proposal never grants access automatically.
 
 For the [controlled synthetic exercise](docs/verification/contributor-route.md#controlled-synthetic-exercise), start at the [README](README.md) and **stop before posting**. Suppose a cancelled synthetic order still shows a pending task. Draft the expected and observed outcomes, identify who could carry the change and find where to follow the decision. Never post a test issue, PR or comment to the public tracker. A collaborator can instead [start a change](#start-a-change) and link the issue from the PR.
@@ -28,7 +28,7 @@ Run reviewed checks only in a fresh, disposable sandbox with a separate unprivil
 
 When isolation is unavailable, use static review only. Report **checks not run** and **examples unverified** with the reason, base and head. Without approval, leave documentation commands unexecuted and record **examples unverified** even with isolation. For executed checks, report the exact selection, sandbox, result and omissions.
 
-**Regression exercise:** in a disposable synthetic proposal, put a harmless marker write in setup, a test and a guide fence. Reading the diff and inspecting links must leave all markers absent. Repeat the baseline and rerun without isolation: expect “checks not run”. With isolation and no guide approval, only the setup and test markers may appear inside the sandbox. With approval, verify the example marker there too. Confirm the host stayed unchanged after each run and discard the sandbox.
+**Regression exercise:** in a disposable synthetic proposal, put a harmless marker write in setup, a test and a guide fence. Reading the diff and inspecting links must leave all markers absent. Repeat the baseline and rerun without isolation: expect "checks not run". With isolation and no guide approval, only the setup and test markers may appear inside the sandbox. With approval, verify the example marker there too. Confirm the host stayed unchanged after each run and discard the sandbox.
 
 ## Start a change
 
@@ -60,11 +60,11 @@ The second command should run and pass one test. If it fails, save the command a
 | A form or screen | [Workspace components](workspace/components/README.md) | Which controls appear and what the server permits on submit |
 | A guide or contributor tool | [Guide checks](docs/development.md#verify-a-guide) and [the contributor package](.agents/skills/package.blood) | For external content, [obtain approval and isolate execution](#review-external-changes-safely) before testing the example from the specified directory |
 
-The [proof index](docs/verification.md#what-the-proofs-cover) lists each model’s scope and what remains untested.
+The [proof index](docs/verification.md#what-the-proofs-cover) lists each model's scope and what remains untested.
 
 ## Update the changelog
 
-Every pull request to `main` needs a new or revised entry in [CHANGELOG.md](CHANGELOG.md), including changes to guides, tests and CI. Add one `- ` bullet per outcome on a single line under the matching heading in `## [Unreleased]`: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` or `Security`. Name who is affected and what changes. For example: “Cancelling an order now stops queued work before the next supplier call.” Explain any action needed for a breaking change, link a public issue or PR when available, keep the `## [Unreleased]` heading undated and keep sensitive details private.
+Every pull request to `main` needs a new or revised entry in [CHANGELOG.md](CHANGELOG.md), including changes to guides, tests and CI. Add one `- ` bullet per outcome on a single line under the matching heading in `## [Unreleased]`: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` or `Security`. Name who is affected and what changes. For example: "Cancelling an order now stops queued work before the next supplier call." Explain any action needed for a breaking change and link a public issue or PR when available. Keep the `## [Unreleased]` heading undated and keep sensitive details private.
 
 CI runs [the changelog check](.agents/skills/changelog.blood) against the PR base resolved from the checked-out merge commit; reviewers still check accuracy and preservation of earlier entries. Verify your entry locally from the repository root in Bash or Zsh against a freshly fetched `origin/main` (or replace `origin/main` with the PR base commit):
 
@@ -74,7 +74,7 @@ CI runs [the changelog check](.agents/skills/changelog.blood) against the PR bas
 
 ## Prepare a pull request
 
-Only collaborators can open a PR here. If you don't have that access, [ask for sponsorship on an issue](#propose-a-change-without-repository-access) instead. Sponsorship does not replace [safe review](#review-external-changes-safely) or independent approval.
+Only collaborators can open a PR here. If you do not have that access, [ask for sponsorship on an issue](#propose-a-change-without-repository-access) instead. Sponsorship does not replace [safe review](#review-external-changes-safely) or independent approval.
 
 Run the [full checks](docs/development.md#build-and-test) from the new worktree. This command checks both packages and exercises a temporary database. The [editor tasks](docs/editors.md) use the same runner.
 

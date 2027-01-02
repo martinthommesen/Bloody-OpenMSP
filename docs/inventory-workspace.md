@@ -1,6 +1,6 @@
 # Check installed equipment in the workspace
 
-Choose **Operations → Inventory checks** in a company workspace. Start on a [site](sites.md), follow the link from [Monitoring](monitoring-workspace.md) or use the site selector above the source list. Change company to inspect another tenant. The screen and its direct links require an owner with a selected company, a company administrator or an operator. Client staff and requesters cannot access collector settings, technical observations or discrepancy reviews.
+Choose **Operations**, then **Inventory checks** in a company workspace. Start on a [site](sites.md), follow the link from [Monitoring](monitoring-workspace.md) or use the site selector above the source list. Change company to inspect another tenant. The screen and its direct links require an owner with a selected company, a company administrator or an operator. Client staff and requesters cannot access collector settings, technical observations or discrepancy reviews.
 
 See [collector progress](monitoring-workspace.md#check-collector-progress) for the shared deadline, retry and failure labels. A completed collection still needs review against the saved installation.
 
@@ -28,7 +28,7 @@ Open **History** and inspect an accepted report for exact source keys. History r
 
 **Find units** applies any edited filters and returns to the first page. Paging through units moves focus to the new range. If the unit or page changed, use **Find units** and confirm its current placement before selecting again. A unit transferred away cannot be added here. The draft stays on the original site. If the installation changed, reopen it to review the latest plan.
 
-The installation must contain 1–1,024 distinct positions and deployed units. Parents must exist and form an acyclic hierarchy. Another enabled source cannot own the same unit. The server checks all these conditions and every asset revision in the save transaction. A preview never reserves equipment or changes custody.
+The installation must contain 1 to 1,024 distinct positions and deployed units. Parents must exist and form an acyclic hierarchy. Another enabled source cannot own the same unit. The server checks all these conditions and every asset revision in the save transaction. A preview never reserves equipment or changes custody.
 
 ## Resolve discrepancies
 

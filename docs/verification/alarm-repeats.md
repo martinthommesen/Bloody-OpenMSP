@@ -1,12 +1,12 @@
 # Repeating the alarm acknowledgement comparison
 
-**Keep v25 as the application store.** PostgreSQL took longer in 129 of 144 measured pairs on this host. All four paired medians favored v25 by 4.6600–7.0255 ms, including when the sparse profile ran first.
+**Keep v25 as the application store.** PostgreSQL took longer in 129 of 144 measured pairs on this host. All four paired medians favored v25 by 4.6600 to 7.0255 ms, including when the sparse profile ran first.
 
 [All 168 paired observations](../../evidence/alarm-updates/fresh-repeats.jsonl) include the warm-ups, caller order, exact differences and accepted collector results. One JSON line covers one fresh profile. The outer `elapsed_ms` times the entire private runner. The inner `result` is its `OPENMSP_UPDATES` object. These are local runs on [49326cb9](https://github.com/martinthommesen/Bloody-OpenMSP/commit/49326cb98a2f81075226e6e34470cbf988237fac), separate from the [earlier measurements on 150fcdb9](alarm-updates.md#results-on-1-january-2027).
 
 ## What changed with order
 
-Each session used a new isolated Linux workspace. The first ran `updates` (standard WAL zero-fill) then `updates-sparse`. The second reversed the profiles. Each invocation created its own disposable data and database. Follow the [same workload and pairing rules](alarm-updates.md#what-is-paired) in both orders. Use seeds 64500–64541, with v25 first on even seeds. Exclude the first six pairs from latency statistics. Require all 42 to match, including journal, receipt and delivery readback before and after restart and restore.
+Each session used a new isolated Linux workspace. The first ran `updates` (standard WAL zero-fill) then `updates-sparse`. The second reversed the profiles. Each invocation created its own disposable data and database. Follow the [same workload and pairing rules](alarm-updates.md#what-is-paired) in both orders. Use seeds 64500 to 64541, with v25 first on even seeds. Exclude the first six pairs from latency statistics. Require all 42 to match, including journal, receipt and delivery readback before and after restart and restore.
 
 All times below are milliseconds. For 36 measured pairs the median averages the middle two sorted values. The nearest-rank p95 is the 35th and p99 is the maximum. Differences are PostgreSQL minus v25 **within** each pair. Parentheses count pairs where PostgreSQL took longer. SD is the sample standard deviation of those 36 differences.
 
@@ -44,7 +44,7 @@ The CPU, scheduler wait, process high-water memory and Linux I/O figures cover t
 - An initial cold invocation failed at the fresh controls stage after 123.261 s. No pair timing was accepted. The 120 s control deadline stayed unchanged. Both successful sessions first built the native control and update tests without selectors, with the verdict cache disabled. Data and database caches were left alone. Prebuild time is outside the runner column.
 - Between sessions a disposable negative control removed one Acme receipt from the in-memory readback after all 42 pairs. The fresh live stage exited 1, retained `Attempted pairs=42 refusals=0 timeouts=0 failures=0 rejected_runs=1` and withheld all timings. No database record was removed. This probe was excluded from the measured build.
 - The outer collection session for the negative control and the second comparison returned status 1. Both individual runner commands recorded status 0, including the check for the expected negative exit. The tables use the individual command results and full terminal receipts. The collection status is unexplained.
-- Before the second session the separate [recovery qualification](postgres-runner.md) passed fresh, reopened and restored on 17.12 → 18.7 and 18.7 → 18.7. Both timing sessions used 18.7 only.
+- Before the second session the separate [recovery qualification](postgres-runner.md) passed fresh, reopened and restored on 17.12 to 18.7 and 18.7 to 18.7. Both timing sessions used 18.7 only.
 - Applying the archived collector and admission changes in either order to the [shared comparison base](https://github.com/martinthommesen/Bloody-OpenMSP/tree/00f429d62b1fdeff2c5505416893321729586a62/handoff/patches) reproduced Git tree `9d7075bcb6fd42b8f728d04fd50ecb655e022a66`. That check established source identity only.
 
 ## Build and limits

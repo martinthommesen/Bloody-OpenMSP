@@ -1,6 +1,6 @@
 # Operate site monitors
 
-Open **Operations → Monitoring** in a selected company. The [command guide](reference/performance.md) covers the same records. A provider owner, company administrator or operator can inspect technical measurements. An owner must select a company first. Only owners and administrators can change collection. A customer with site access sees the equipment summary on **Sites**.
+Open **Operations**, then **Monitoring** in a selected company. The [command guide](reference/performance.md) covers the same records. A provider owner, company administrator or operator can inspect technical measurements. An owner must select a company first. Only owners and administrators can change collection. A customer with site access sees the equipment summary on **Sites**.
 
 Open **Parallel runs** to [compare two monitoring streams](shadow-workspace.md) across a scheduled exercise. Operators can inspect the evidence, seal a report and take part in an independent review. Collection and alert handling continue throughout the exercise.
 
@@ -17,7 +17,7 @@ The list and detail views use current server time on load. Refresh to see new sa
 
 ## Check collector progress
 
-A poll label on the monitor list describes the enrolled worker's latest attempt. The separate health badge describes measured conditions. A completed poll can contain data that has since gone stale. When pickup is overdue, **Scheduled for** keeps the original due time visible. Changing the source revision starts a separate collection cycle. Open **Signals → Collection** to compare the poll interval, lease deadline, next due time, last completion and last sample. [Inventory checks](inventory-workspace.md) and [neighbour reports](observed-links.md) use the same timing and failure categories.
+A poll label on the monitor list describes the enrolled worker's latest attempt. The separate health badge describes measured conditions. A completed poll can contain data that has since gone stale. When pickup is overdue, **Scheduled for** keeps the original due time visible. Changing the source revision starts a separate collection cycle. Open **Signals**, then **Collection** to compare the poll interval, lease deadline, next due time, last completion and last sample. [Inventory checks](inventory-workspace.md) and [neighbour reports](observed-links.md) use the same timing and failure categories.
 
 | Collector state | What to check |
 | --- | --- |
@@ -45,8 +45,8 @@ As an administrator, choose **Add monitor** and select an active site. Register 
 
 For example, start a five-second availability check with the declared gauge `ready` in `boolean` units. Choose **At or below**, trigger at 0 and clear at 1. Require two readings for each decision, stale after 20 seconds, and retain 120 samples. A pair of zeroes opens the alert. It takes two fresh ones to clear it. For an inbound traffic graph use **In octets** as an informational counter. The graph shows octets per second.
 
-- A profile contains 1–16 measurements. Use **Add measurement** and **Remove measurement** to edit the draft. Only saving the complete profile changes collection.
-- The interval is 1–86,400 seconds. Set freshness above the interval. Retain 1–256 samples per key. See the [metric engine](telemetry.md) for exact counter, unit, threshold, history and continuity rules.
+- A profile contains 1 to 16 measurements. Use **Add measurement** and **Remove measurement** to edit the draft. Only saving the complete profile changes collection.
+- The interval is 1 to 86,400 seconds. Set freshness above the interval. Retain 1 to 256 samples per key. See the [metric engine](telemetry.md) for exact counter, unit, threshold, history and continuity rules.
 - An informational measurement contributes no alarm or equipment health. Availability affects availability status, and a performance alert indicates degradation.
 - **Poll timing** defaults to a fixed schedule. Select **Wait after each poll** if a device requires a full interval of rest. Leave the field at the default for push. Review the [examples](monitoring.md#choose-the-polling-schedule) before changing a live profile.
 - **Push** requires the bound worker to send observations. **Poll** requires a separately enrolled worker. Registration does not start a connection.

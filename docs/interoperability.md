@@ -60,9 +60,9 @@ python3 evidence/interoperability/check.py
 
 The script starts a new loopback listener with a private temporary store, random keys, isolated browser contexts and synthetic identities for each run. It removes those stores on exit. It never calls the three proposed products. A build without the desk catalog exercises only the first three connections and exits nonzero with **Blocked**. That happened on [c8eb6d90](https://github.com/martinthommesen/Bloody-OpenMSP/commit/c8eb6d9040c9f8fca24e301f476aa01944304535); do not substitute a different destination. The full local run needs the commands in O.
 
-1. Check the **Acme → Oslo → branch-network** delivery. The synthetic onboarding lead and site reviewer accept the handover. The repair terms permit an automatic case and deny notices. No real customer, notification route or production account participates.
+1. Open **Acme**, then **Oslo**, then **branch-network**, and check the delivery. The synthetic onboarding lead and site reviewer accept the handover. The repair terms permit an automatic case and deny notices. No real customer, notification route or production account participates.
 2. Sign in as `responder`. Change the carrier's `ready` value from 1 to 0. Check the saved observation time, one outage case and its separate private incident. Open **View customer case** and record **Investigating** on the impact. An Acme session must not open the West scope.
-3. The separate `coordinator` account checks the decision and queues only **Service interruption under investigation.** against that case ID and reference `carrier-1`. This explicit administrator action simulates approval. The harness joins the case and receipt, not an automatic forwarding rule. It sends neither the private review nor the ticket.
+3. The separate `coordinator` account checks the decision and queues only **Service interruption under investigation.** against that case ID and reference `carrier-1`. This explicit administrator action simulates approval. The script joins the case and receipt, not an automatic forwarding rule. It sends neither the private review nor the ticket.
 4. In a second, fresh store repeat with `lost_ack`. Expect `uncertain`. Replay the identical dispatch command and key to recover the same reply, **not** a new dispatch. Reconcile the original request and target to `applied`. In both runs a new queue of that update must return 409.
 5. Revoke the grant with the review form still open. Submit a different decision, refresh the case in the other session and try a fresh sign-in. Expect 403, 403 and 401 respectively. Check unchanged review and desk binding, no customer notices, and an intact audit with exactly one `desk_receipt` write. Revocation does not erase a previously rendered page.
 
@@ -70,8 +70,8 @@ The script starts a new loopback listener with a private temporary store, random
 
 Each line below is one independent run on O. Both receipts were `carrier-1`, sequence 49 in their own Acme journal. The elapsed times cover **both sequential browser checks** from the administrator's successful revoke RPC reply, not a logout guarantee. Compare identities within a single run; database-local IDs alone do not identify an installation.
 
-- **09:36:58, normal:** monitor `1183db27-8989-8f09-aa21-6d11799380ce` → impact `f6cce242-354b-82f2-ac0e-f73688fa3680` → case `84aa8054-a924-8430-a761-a782d76d2921` → applied once. Both refusals in 141.6 ms.
-- **09:37:00, lost acknowledgement:** monitor `b0e7db6c-ca5b-8d20-ad35-db6e2b6611a6` → impact `af229a67-f65d-8d43-a9c6-18c6c6ac4982` → case `c74af9e5-11f5-8e64-a452-f158a78fee1f` → uncertain, then applied once. Both refusals in 141.5 ms.
+- **09:36:58, normal:** monitor `1183db27-8989-8f09-aa21-6d11799380ce` led to impact `f6cce242-354b-82f2-ac0e-f73688fa3680` and case `84aa8054-a924-8430-a761-a782d76d2921`, then applied once. Both refusals in 141.6 ms.
+- **09:37:00, lost acknowledgement:** monitor `b0e7db6c-ca5b-8d20-ad35-db6e2b6611a6` led to impact `af229a67-f65d-8d43-a9c6-18c6c6ac4982` and case `c74af9e5-11f5-8e64-a452-f158a78fee1f`, then the result was uncertain, then applied once. Both refusals in 141.5 ms.
 
 For the native exercise and supporting models, [bypass the verdict cache](verification.md#rerun-unchanged-tests) and run:
 

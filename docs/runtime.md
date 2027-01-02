@@ -50,29 +50,19 @@ For an [offline blueprint preview](blueprint-releases.md), local `call ValidateB
 
 ## Select the store key
 
-Every local database process reads exactly one source at startup. Supply
-`OPENMSP_SECRET` as 64 lowercase hexadecimal digits, or on Linux set
-`OPENMSP_SECRET_FILE` to a private file. Unset the unused variable. An
-empty value still selects that source. If both are set, startup stops
-before reading the key file or opening the store.
+Every local database process reads exactly one source at startup. Supply `OPENMSP_SECRET` as 64 lowercase hexadecimal digits. On Linux, you can instead set `OPENMSP_SECRET_FILE` to a private file. Unset the unused variable; an empty value still selects that source. If both are set, startup stops before reading the key file or opening the store.
 
-On a trusted Linux host, provision the file for the unprivileged service
-account outside the data and release directories. A local custodian may
-materialize the file from its own protected storage. It must check ownership
-and control the parent directories. Use a canonical absolute UTF-8 path,
-a dedicated directory with mode `0700` and a regular file with one link
-and mode `0400` or `0600`. Ancestors must disallow group and other writes
-apart from sticky `/tmp` for a private rehearsal. Links, including projected
-secret symlinks, are unsupported. Supply exactly 64 lowercase hex digits,
-optionally followed by one LF as printed by `generate-key`. The process reads
-at most 66 bytes and checks the file and directory again before proceeding.
-It never asks another provider for a missing key.
+On a trusted Linux host, provision the file for the unprivileged service account outside the data and release directories. A local custodian may materialize the file from its own protected storage. Check ownership and control of the parent directories.
 
-For a first installation, keep a separate recoverable copy of the new key.
-For an existing installation, use the original key. To change how it is
-delivered, stop writers, record a [trusted checkpoint](store-recovery.md#record-a-checkpoint)
-and provision the matching key at a fresh private path. In a clean shell
-select that path and the existing store before reopening traffic.
+- Use a canonical absolute UTF-8 path.
+- Use a dedicated directory with mode `0700`.
+- Use a regular file with one link and mode `0400` or `0600`.
+- Keep ancestors free of group and other writes, apart from sticky `/tmp` for a private rehearsal.
+- Do not use links, including projected secret symlinks.
+
+Supply exactly 64 lowercase hex digits, optionally followed by one LF as printed by `generate-key`. The process reads at most 66 bytes and checks the file and directory again before proceeding. It never asks another provider for a missing key.
+
+For a first installation, keep a separate recoverable copy of the new key. For an existing installation, use the original key. To change how the key is delivered, stop writers, record a [trusted checkpoint](store-recovery.md#record-a-checkpoint) and provision the matching key at a fresh private path. In a clean shell, select that path and the existing store before reopening traffic.
 
 ```sh
 unset OPENMSP_SECRET
@@ -81,27 +71,24 @@ export OPENMSP_SECRET_FILE=/run/openmsp-private/database
 ./openmsp verify-store --expect "$TRUSTED_ID"
 ```
 
-Check the location fingerprint and snapshot. Restart each service and worker
-with the same key. A running process retains its startup key. On any refusal
-preserve the store, restore the prior key source, and repeat both checks.
-Replacing a file does not rotate the store key or revoke live processes.
-The adapter receives plaintext key material in process memory. It provides
-no remote KMS session, non-exportable key operations or backup service.
+Check the location fingerprint and snapshot. Restart each service and worker with the same key. A running process retains its startup key. On any refusal, preserve the store, restore the prior key source and repeat both checks.
+
+Replacing a file does not rotate the store key or revoke live processes. The adapter receives plaintext key material in process memory. It provides no remote KMS session, non-exportable key operations or backup service.
 
 ## Settings
 
 | Setting | Used by | Contract |
 | --- | --- | --- |
-| Port argument | `demo`, `serve` | 1–65,535. Defaults to 3000 on `127.0.0.1`. Open the printed origin for browser forms. Both commands print `http://127.0.0.1` on port 80. Every other port stays explicit, including `:3000`. A different hostname, scheme or port fails the origin check. |
+| Port argument | `demo`, `serve` | 1 to 65,535. Defaults to 3000 on `127.0.0.1`. Open the printed origin for browser forms. Both commands print `http://127.0.0.1` on port 80. Every other port stays explicit, including `:3000`. A different hostname, scheme or port fails the origin check. |
 | `OPENMSP_DB` | `init-store`, `status`, `call`, `verify-store`, `serve`, `gateway`, `worker`, `metrics`, `metrics-gateway` | [Absolute SQLite filename](#select-a-database) required for persistent use. No default. |
 | `OPENMSP_SECRET` | Local database processes | Inline key from `generate-key`. Omit when using the Linux file option. |
 | `OPENMSP_SECRET_FILE` | Local database processes on Linux | Absolute path to a [private file](#select-the-store-key) containing the same key. Omit when using the inline option. |
 | `OPENMSP_RUNTIME_PROFILE`, `OPENMSP_RUNTIME_TOKEN` | `serve`, `gateway` | Optional [HTTP process metrics](runtime-metrics.md). Configure both to turn on a separate, authenticated metrics listener. |
 | `OPENMSP_KEYS` | `serve`, `gateway` | Required nonempty JSON object mapping each access key to one principal. Restart to change bindings. |
 | `OPENMSP_FIXTURE_IDP` | `serve` only | Optional [offline identity evidence](company-sign-in.md). Use a disposable loopback installation and fresh synthetic codes for every start. `gateway` rejects this setting; `demo` ignores it. |
-| `OPENMSP_SESSION_SECONDS` | `serve`, `gateway` | Fixed browser lifetime of 60–86,400 seconds. Defaults to 28,800. |
-| `OPENMSP_LOGIN_POLICY` | `serve`, `gateway` | Optional JSON object. Set `failures` (1–50, default 5), `wait_seconds` (1–3,600, default 30), `idle_seconds` (1–86,400, default 300) and `capacity` (1–100,000 tracked browsers, default 4,096). See [retry behavior](workspace.md#retry-a-private-sign-in). |
-| `OPENMSP_MAX_SESSIONS` | `serve`, `gateway` | 1–100,000 live sessions per process. Defaults to 512. |
+| `OPENMSP_SESSION_SECONDS` | `serve`, `gateway` | Fixed browser lifetime of 60 to 86,400 seconds. Defaults to 28,800. |
+| `OPENMSP_LOGIN_POLICY` | `serve`, `gateway` | Optional JSON object. Set `failures` (1 to 50, default 5), `wait_seconds` (1 to 3,600, default 30), `idle_seconds` (1 to 86,400, default 300) and `capacity` (1 to 100,000 tracked browsers, default 4,096). See [retry behavior](workspace.md#retry-a-private-sign-in). |
+| `OPENMSP_MAX_SESSIONS` | `serve`, `gateway` | 1 to 100,000 live sessions per process. Defaults to 512. |
 | `OPENMSP_SESSIONS_PER_PRINCIPAL` | `serve`, `gateway` | Live sessions for one tenant, actor and role across devices. Defaults to half the global ceiling rounded down, at least 1 and at most 8. Set 1 through the ceiling minus 1. A one-slot process accepts only 1. See [workspace sign-in](workspace.md#use-a-private-local-store). |
 | `OPENMSP_METRICS_TOKEN` | `metrics-gateway` | Separate collector bearer from `generate-key`. Use a dedicated peer, port and credential for each company. |
 | `OPENMSP_TOKEN` | `request` | Required bearer credential provisioned on the gateway. |
@@ -137,32 +124,15 @@ The probe creates no files or directories. After initialization or recovery the 
 
 ## Stop a private Linux listener
 
-For a configured Linux `serve` process with no `OPENMSP_RUNTIME_PROFILE`,
-stop routing new traffic before sending `SIGTERM` or pressing Ctrl+C.
-The listener uses the HTTP package’s signal-aware polling loop. When
-it observes the signal it stops accepting connections and releases idle
-keep-alives. It allows up to five seconds for pending network activity,
-including a first request on a connection it already accepted. A client
-can still connect to the listening socket’s backlog until shutdown.
+For a configured Linux `serve` process with no `OPENMSP_RUNTIME_PROFILE`, stop routing new traffic before sending `SIGTERM` or pressing Ctrl+C. The listener uses the HTTP package's signal-aware polling loop. When it observes the signal, it stops accepting connections and releases idle keep-alives. It allows up to five seconds for pending network activity, including a first request on a connection it already accepted. A client can still connect to the listening socket's backlog until shutdown.
 
-Give the process enough time to finish any synchronous handler and close
-the store. The five seconds cover the network drain and cannot interrupt
-a running database call. A clean exit does not prove that every client
-received a reply. Reconcile any uncertain command using [its retry
-policy](commands.md#retry-a-command). Check the original key and
-[checkpoint](store-recovery.md#record-a-checkpoint) before restarting.
-This procedure excludes `demo`, paired runtime metrics, `gateway`,
-workers and other operating systems.
+Give the process enough time to finish any synchronous handler and close the store. The five seconds cover the network drain and cannot interrupt a running database call. A clean exit does not prove that every client received a reply.
+
+Reconcile any uncertain command using [its retry policy](commands.md#retry-a-command). Check the original key and [checkpoint](store-recovery.md#record-a-checkpoint) before restarting. This procedure excludes `demo`, paired runtime metrics, `gateway`, workers and other operating systems.
 
 ### Verify shutdown on a disposable installation
 
-Use a new isolated [Linux lab](deployment/single-server.md#1-receive-two-selected-builds)
-with one separately [staged build](deployment/native.md#stage-on-the-build-host),
-a private memory-backed `/dev/shm`, an unused loopback port 3000 and no
-inherited OpenMSP settings. Set `volume` to a canonical absolute directory
-with at least 64 MiB free. Use the independently recorded build selection.
-Keep the [exercise](../evidence/private-install/drain.py) beside its
-[installation helper](../evidence/private-install/rehearse.py).
+Use a new isolated [Linux lab](deployment/single-server.md#1-receive-two-selected-builds) with one separately [staged build](deployment/native.md#stage-on-the-build-host), a private memory-backed `/dev/shm`, an unused loopback port 3000 and no inherited OpenMSP settings. Set `volume` to a canonical absolute directory with at least 64 MiB free. Use the independently recorded build selection. Keep the [exercise](../evidence/private-install/drain.py) beside its [installation helper](../evidence/private-install/rehearse.py).
 
 ```bash
 set -euo pipefail
@@ -173,22 +143,14 @@ python3 -I -B evidence/private-install/drain.py "$lab" \
   --stage "${STAGE:?}" "${REVISION:?}" "${EXE_SHA:?}" "${MANIFEST_SHA:?}"
 ```
 
-The exercise signals only its own child. It starts a readiness request
-and waits for a response on another connection before each signal. Require
-the idle connection to close and the pending request to return 200 and
-close for both signals. The final trial times the unfinished connection
-from signal to end of stream. It allows 4.9 to 5.5 seconds for the
-five-second drain, including local scheduling delay. After each connection
-closes, the exercise waits up to ten more seconds for exit zero. Require
-three matching checkpoints and unchanged database bytes. On failure
-retain the lab and keys privately and investigate before returning to service.
+The exercise signals only its own child. It starts a readiness request and waits for a response on another connection before each signal. Require the idle connection to close and the pending request to return 200 and close for both signals. The final trial times the unfinished connection from signal to end of stream. It allows 4.9 to 5.5 seconds for the five-second drain, including local scheduling delay. After each connection closes, the exercise waits up to ten more seconds for exit zero. Require three matching checkpoints and unchanged database bytes. On failure, retain the lab and keys privately and investigate before returning to service.
 
 ## Read the result
 
-- `call` and `request` print a JSON object on success. A command fault normally exits with status 1 and writes a JSON error to standard error. Inspect `code` and `message`. A version conflict needs a fresh read before editing. A [gateway error](transport.md#recover-from-capacity-limits) with `unexpected gateway response` can leave a write’s outcome uncertain.
+- `call` and `request` print a JSON object on success. A command fault normally exits with status 1 and writes a JSON error to standard error. Inspect `code` and `message`. A version conflict needs a fresh read before editing. A [gateway error](transport.md#recover-from-capacity-limits) with `unexpected gateway response` can leave a write's outcome uncertain.
 - `rehearse-supplier` exits 1 for a refused step but prints `refused_step`, `reason` and `unchanged` on **standard output**. Inspect the last accepted state before revising the list. A malformed document can fail before replay, with a fault on standard error instead.
 - `rehearse-repair` prints its JSON report on standard output. A refused step, invalid file or failed write exits 1 with a fault on standard error. A `503 repair_held` or `503 commit_unknown` fault leaves the file outcome uncertain; read status with the filename before any other step. Do not resend.
-- After a lost or ambiguous reply, or a `503 commit_unknown` fault, check the command’s [retry policy](commands.md#retry-a-command). For a replayable write sent with an `idempotency_key`, use the same principal, tenant, command, body and key only after confirming the outcome. For an unkeyed write (including `replay`/`omit_secret` sent without an `idempotency_key`) or a `no_receipt` command, check the record, action or lease before acting again. Never automatically retry an uncertain write and never generate or change a key to resolve an uncertain outcome; do not resend a committed command with a fresh key. For `init-store`, a `503 commit_unknown` means the creation outcome is unknown: stop writers, preserve the selected file and check read-only `status` with the original key; do not delete the file or automatically repeat initialization.
+- After a lost or ambiguous reply, or a `503 commit_unknown` fault, check the command's [retry policy](commands.md#retry-a-command). For a replayable write sent with an `idempotency_key`, use the same principal, tenant, command, body and key only after confirming the outcome. For an unkeyed write (including `replay`/`omit_secret` sent without an `idempotency_key`) or a `no_receipt` command, check the record, action or lease before acting again. Never automatically retry an uncertain write and never generate or change a key to resolve an uncertain outcome; do not resend a committed command with a fresh key. For `init-store`, a `503 commit_unknown` means the creation outcome is unknown: stop writers, preserve the selected file and check read-only `status` with the original key; do not delete the file or automatically repeat initialization.
 - `worker` and `edge` repeat until stopped unless `--once` is present. With `--once`, status 2 means the cycle returned a summary with conditions requiring attention. See [worker counters](worker.md) and [edge results](edge.md). A zero exit can still leave pending work. Inspect the counters and the affected record.
 - A session table at capacity refuses new logins with HTTP 503. Expired sessions free space. Restarting the process ends all browser sessions. Restart also reloads static credentials and profile settings.
 

@@ -2,7 +2,7 @@
 
 [Build OpenMSP](../README.md#build) on a trusted development computer. From the checkout root, run `./openmsp demo 3000` in Bash or Zsh, or `.\openmsp.exe demo 3000` in PowerShell on Windows. Open [127.0.0.1:3000](http://127.0.0.1:3000/). Use this exact origin. An alias such as `localhost` fails the origin check.
 
-The demo uses Blood’s simulated filesystem, a new random key and synthetic identities. It ignores database, authentication and session environment settings. Everyone using the same process shares the changes. Press Ctrl+C to discard them.
+The demo uses Blood's simulated filesystem, a new random key and synthetic identities. It ignores database, authentication and session environment settings. Everyone using the same process shares the changes. Press Ctrl+C to discard them.
 
 If you return to the role list after choosing a role, open **Back here after choosing a role?** Check the address and port printed at startup. If the list returns again, try Firefox or Chromium. The browser must accept secure cookies on `127.0.0.1`.
 
@@ -14,11 +14,11 @@ Requesters and client staff start in [Overview](overview.md). Use **My requests*
 
 When company policy requires a support ticket, select **Check ticket access**. Local operators opening a protected queue arrive at the same [ticket access screen](actions.md#temporary-support-access). Have the active ticket reference ready. Access can cover your usual role throughout this company. Choose **End access** as soon as the work is done.
 
-Provider owners can [set up or find a company](administration.md#choose-the-organization) in **Organizations**. Choose **Service operations** under **Provider** to [triage active companies](provider-operations.md). Filter by company group, open a company’s deadlines and check unresolved impacts before assigning work.
+Provider owners can [set up or find a company](administration.md#choose-the-organization) in **Organizations**. Choose **Service operations** under **Provider** to [triage active companies](provider-operations.md). Filter by company group, open a company's deadlines and check unresolved impacts before assigning work.
 
 Use **Respond** for work, help and alerts. **Site services** groups the sites, services and equipment you can see. **Purchasing** covers orders and bills. Your role determines which links appear. On a phone, open the menu to change sections. Choose **Close menu**, press Escape or tap the shaded area beside the menu when present. Check the company and work reference above the title before making changes.
 
-In a [private local store](#use-a-private-local-store), open **Site services → Service decisions**. Select a site to find outstanding reviews. A provider can select **Start a review** and choose an accepted service line. Customer reviewers can compare the evidence and respond under their own site permissions. See the [five workflows](service-decisions.md) and [request contracts](reference/decision-core.md).
+In a [private local store](#use-a-private-local-store), open **Site services**, then **Service decisions**. Select a site to find outstanding reviews. A provider can select **Start a review** and choose an accepted service line. Customer reviewers can compare the evidence and respond under their own site permissions. See the [five workflows](service-decisions.md) and [request contracts](reference/decision-core.md).
 
 ## Compare two companies
 
@@ -26,8 +26,8 @@ Sign in as one person at a time. Choose **Sign out** from the account menu to sw
 
 ### Morgan Lee can see both companies
 
-1. In **Organizations**, select **Open queue** for Northstar. Go to **Sites → Bergen terminal**. Under **Site details**, check that **Company** is Northstar.
-2. Open **Settings**. Both Customer support and Dispatch use the site. A department link gives no access by itself. Open **Access** to see Casey Liu’s separate site grant.
+1. In **Organizations**, select **Open queue** for Northstar. Go to **Sites**, then **Bergen terminal**. Under **Site details**, check that **Company** is Northstar.
+2. Open **Settings**. Both Customer support and Dispatch use the site. A department link gives no access by itself. Open **Access** to see Casey Liu's separate site grant.
 3. Return to **Organizations**. Select **Open queue** for Frostline Logistics, then **Sites**. Morgan can see both Harbour cold store and Hill depot. Both companies belong to Harbour Group.
 
 ### Casey Liu and Alex Kim see different levels of detail
@@ -74,7 +74,7 @@ Start with a fresh demo. For a live incident, staff can [investigate the evidenc
 1. Sign in as **Alex Kim**. Check the queue counts. **Open** shows eight items, **Mine** three and **Unassigned** two. Open **INC-1**, titled **VPN unavailable in Oslo**. Under **Details**, select **Assign to me**. Alex Kim becomes the assignee and the incident stays **Open**. To acknowledge it, select **Acknowledged** under **State** and choose **Save changes**.
 2. Select **In progress**. For **Reason for state change**, enter `Checking the backup path`. The requester will see this reason. Choose **Save changes**.
 3. Choose **Write an update**. Enter `Coordinate with the carrier` and choose **Provider staff only**. Write a second update, `We are checking your connection`, and choose **Reply to requester**. For an update intended for staff in the company, use **Internal note · organization staff**. Sign out.
-4. Sign in as **Casey Liu**. In **My requests**, open **INC-1**. Check that the reason and the reply appear and the provider note stays private. Under **Service catalog**, choose **New starter setup → Submit request**. Find the new service request in **My requests**. Sign out.
+4. Sign in as **Casey Liu**. In **My requests**, open **INC-1**. Check that the reason and the reply appear and the provider note stays private. Under **Service catalog**, choose **New starter setup**, then **Submit request**. Find the new service request in **My requests**. Sign out.
 5. Return as **Alex**. Open **Audit** and choose **Seal entries**. Under **Sealed batches**, choose the **Verify** link for the last entry in the batch. Look for **Proof verified**. See [Review audit history and monthly usage](evidence.md) to check the journal, issue a statement or compare signed revisions.
 
 On a ticket, **Updated** is the time used for the status, deadlines, visible activity and files on that page. If someone saves a change while it loads, refresh to see the change. Each activity or file page takes a new reading. A download checks your access again, even if you still have the link.
@@ -143,7 +143,7 @@ For cross-company dependencies, use [Shared supply](sharing-workspace.md) under 
 
 ## Investigate an interruption
 
-Open **Service impacts** to check customers affected by one input, record an assessment or claim an investigation. The [impact guide](impacts.md#use-the-review-queue) explains recovery evidence and the difference between permission to act and a case or notice that was actually created.
+Open **Service impacts** to check customers affected by one input, record an assessment or claim an investigation. The [impact guide](impacts.md#use-the-review-queue) explains recovery evidence and the difference between permission to act and a case or notice that was created.
 
 ## Check site charges and bills
 
@@ -151,9 +151,9 @@ Open **Billing** to [preview a period, compare a statement or request a correcti
 
 ## Check equipment at a site
 
-Open **Assets** or use **Sites → View assets**. Look up an exact serial number or filter by status. Staff can organize equipment under [site spaces](spaces.md). They can [receive purchases and manage custody](assets.md#in-the-workspace). Customers see only deployed equipment at sites they can view.
+Open **Assets** or use **Sites**, then **View assets**. Look up an exact serial number or filter by status. Staff can organize equipment under [site spaces](spaces.md). They can [receive purchases and manage custody](assets.md#in-the-workspace). Customers see only deployed equipment at sites they can view.
 
-For a technical comparison, open **Operations → Inventory checks**. [Compare a report with the installation](inventory-workspace.md) and resolve differences after a fresh matching observation. Follow the [monitoring guide](monitoring-workspace.md) to review current health and alerts.
+For a technical comparison, open **Operations**, then **Inventory checks**. [Compare a report with the installation](inventory-workspace.md) and resolve differences after a fresh matching observation. Follow the [monitoring guide](monitoring-workspace.md) to review current health and alerts.
 
 ## Review support at a site
 
@@ -173,7 +173,7 @@ Use **Service orders** in the workspace or open a site and follow **Service orde
 6. Under **Subscriptions**, a reader with `SUBSCRIPTIONS` can inspect purchased terms. The provider owner can change quantities or plans, extend a fixed term, suspend, resume or cancel. A quantity change requires a new activation review. A pause keeps the signed assignment on file. Switching to a different plan or unit breaks the link. A new activation requires the original plan and unit.
 7. Open **View entitlements** to check what remains. With `VIEW`, `SUBSCRIPTIONS` and `ORDER`, a customer can choose **Request a change**, review its effects and submit it to the provider owner. Use **Changes** to [follow the request](entitlements.md#follow-a-request).
 
-To find work that needs a decision, use **Orders → Pending approval** for purchases and **Changes → Awaiting decision** for subscription requests. Use **All orders** or **All changes** to clear the filter. The overview shows up to three entries per section. Choose **View all** when more entries are available.
+To find work that needs a decision, use **Orders**, then **Pending approval** for purchases and **Changes**, then **Awaiting decision** for subscription requests. Use **All orders** or **All changes** to clear the filter. The overview shows up to three entries per section. Choose **View all** when more entries are available.
 
 If **Orders** shows **Offer changed**, open the original order and choose **Review new offer**. Check the copied answers and complete any changed forms. The editor reuses a single-line answer only when the item code, form revision and prerequisites match. Use the API to preserve multiline values. Give a reason and choose **Compare orders**. **Revise request** keeps your edits. **Keep original order** leaves it pending. **Cancel order** closes it without accepting revised terms, including when the offer is unavailable.
 
@@ -213,7 +213,7 @@ Each login gets a fresh handle, a separate submission token and a fixed expiry. 
 
 A private process admits up to 512 sessions by default, with up to eight for one tenant, actor and role across all devices. The same actor name at another company has a separate allowance. Set [both limits](runtime.md#settings) for your deployment. A process with one slot can serve just one signed-in user at a time.
 
-Sign in again from the same active session to replace it without using another slot. A failed replacement leaves that session usable. Switching users or roles requires a free slot. A successful switch ends this browser’s previous session, so forms from an earlier role stop working. A full process returns 503. If there is space but you have reached your own limit, you get 429. In either case, sign out on another device or wait for an existing session to expire. Closing the tab leaves the session active. See [workspace verification](verification/workspace.md) for session, origin and capacity checks.
+Sign in again from the same active session to replace it without using another slot. A failed replacement leaves that session usable. Switching users or roles requires a free slot. A successful switch ends this browser's previous session, so forms from an earlier role stop working. A full process returns 503. If there is space but you have reached your own limit, you get 429. In either case, sign out on another device or wait for an existing session to expire. Closing the tab leaves the session active. See [workspace verification](verification/workspace.md) for session, origin and capacity checks.
 
 | Identity | Starting page and access |
 | --- | --- |
@@ -236,7 +236,7 @@ If the company directory is unavailable (503), try again later. This does not co
 
 Each private server process counts failed sign-ins across all browsers. By default, five failures pause sign-ins for 30 seconds, even if you change browsers or clear cookies. The server also counts failures for each browser with a recognized retry cookie. Reaching either limit starts the same pause. Everyone using that process can experience the pause.
 
-The random, secure, HTTP-only retry cookie grants no access. The server never indexes failures by the submitted key. Successful authentication clears only the caller’s live retry record and leaves the process count and other browsers’ records intact. Each count expires after five idle minutes by default. The process and the browser that started a pause can count from zero at its deadline. Other browsers keep their own counts until success or idle expiry. See [sign-in retry checks](verification/workspace.md).
+The random, secure, HTTP-only retry cookie grants no access. The server never indexes failures by the submitted key. Successful authentication clears only the caller's live retry record and leaves the process count and other browsers' records intact. Each count expires after five idle minutes by default. The process and the browser that started a pause can count from zero at its deadline. Other browsers keep their own counts until success or idle expiry. See [sign-in retry checks](verification/workspace.md).
 
 Viewing the form alone cannot reserve a slot indefinitely. If every slot has a recent failure, a browser without a recognized cookie gets a 429 before the server checks the key. This adds no failures. Tracked browsers can still sign in unless a pause is active. A successful sign-in or an expired count frees room. Reload the sign-in page when the wait ends.
 
@@ -250,7 +250,7 @@ Open **Directory** to set the portal name and color, change approval rules, orga
 
 **Assign to me** puts the signed-in actor on the current work item. The browser supplies the work reference and the version the operator saw. The application gets the actor from the session.
 
-1. The request must pass the origin, session and submitted-token checks. The screen’s form rules set the field count, byte limit and upload type; navigation checks access to the screen and selected company. See [workspace checks](verification/workspace.md).
+1. The request must pass the origin, session and submitted-token checks. The screen's form rules set the field count, byte limit and upload type; navigation checks access to the screen and selected company. See [workspace checks](verification/workspace.md).
 2. The work form submits `UpdateWorkItem` with the session actor, selected company and submitted action key. Authority is checked before replay, then record visibility and revision. The change commits with its receipt and journal entry or rolls back. See [workspace command checks](../tests/state/workspace_commands.blood), [command retries](../tests/state/retry.blood) and the [execution path](architecture.md#from-caller-to-commit).
 3. A 303 response sends the browser to a fresh read. [The queue](../domains/work/queue.blood) computes counts **after** visibility and search filters, **before** slicing the current page. Select **Mine** to see the newly assigned work.
 

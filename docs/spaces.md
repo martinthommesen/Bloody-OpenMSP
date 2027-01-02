@@ -6,9 +6,9 @@ A company owns each [site](sites.md). A department can leave the site without ta
 | --- | --- | --- |
 | City hospital | North building / Ward 2 / Treatment room | Bedside cabinet 3 |
 | Distribution centre | Cold store / Freezer A | Probe above door 2 |
-| Exchange | East wing / Data hall / Cabinet C | Rack units 30–31 |
+| Exchange | East wing / Data hall / Cabinet C | Rack units 30 to 31 |
 
-Staff can see this layout. A customer's site grant allows the [customer inventory view](reference/assets.md#getasset), which omits rooms, labels and custody history. A space never changes access, service impact, entitlements or billing. Model a relationship such as “two switches share a power supply” in the [service map](service-map.md).
+Staff can see this layout. A customer's site grant allows the [customer inventory view](reference/assets.md#getasset), which omits rooms, labels and custody history. A space never changes access, service impact, entitlements or billing. Model a relationship such as "two switches share a power supply" in the [service map](service-map.md).
 
 ## Set up the layout
 

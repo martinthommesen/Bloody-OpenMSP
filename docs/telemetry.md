@@ -26,9 +26,9 @@ A sample such as `{"observed_at":30,"value":9100}` contributes one high reading.
 | `kind` | `GAUGE` is an unsigned level. `COUNTER` is cumulative and its threshold applies to units per second. |
 | `unit` | Defaults to `count`. Use `[a-z][a-z0-9_]{0,47}` for tenant units such as `microseconds`. The gauge units `boolean` and `basis_points` are capped at 1 and 10,000 respectively. |
 | `max_value` | Optional positive ceiling on raw values and numeric limits, bounded by the unit cap or `u64.MAX`. No floating point or implicit conversion. |
-| `fire_after`, `clear_after` | Each defaults to 1. Range 1–65,535. |
-| `stale_after_secs` | Defaults to 300. Range 1–31,536,000. Counters and streaks longer than one require at least two seconds. Choose a freshness interval longer than the largest expected reporting delay. |
-| `history_limit` | Defaults to 120. Range 1–256 points, including unavailable reports. |
+| `fire_after`, `clear_after` | Each defaults to 1. Range 1 to 65,535. |
+| `stale_after_secs` | Defaults to 300. Range 1 to 31,536,000. Counters and streaks longer than one require at least two seconds. Choose a freshness interval longer than the largest expected reporting delay. |
+| `history_limit` | Defaults to 120. Range 1 to 256 points, including unavailable reports. |
 
 ## Time, retries and counter arithmetic
 
@@ -43,7 +43,7 @@ The service assigns `collection_epoch` from the last site resumption. A change b
 
 ## Declared interface snapshots
 
-[Interface adapters](../domains/telemetry/interfaces/) read filtered YANG JSON from a trusted collector. They perform no network access. Accept at most **65,536 UTF-8 bytes** and 256 interface rows. Select one exact name of 1–255 bytes with no surrounding whitespace or ASCII controls. Duplicate names and duplicate fields in consumed objects are rejected. Unknown extensions are ignored. This checks the consumed fields only.
+[Interface adapters](../domains/telemetry/interfaces/) read filtered YANG JSON from a trusted collector. They perform no network access. Accept at most **65,536 UTF-8 bytes** and 256 interface rows. Select one exact name of 1 to 255 bytes with no surrounding whitespace or ASCII controls. Duplicate names and duplicate fields in consumed objects are rejected. Unknown extensions are ignored. This checks the consumed fields only.
 
 - `Format.Ietf` uses [RFC 8343, section 5](https://www.rfc-editor.org/rfc/rfc8343#section-5). The selected row provides `oper-status` or `statistics`. Statistics require `discontinuity-time`, a nonnegative RFC 3339 instant representable exactly in signed 64-bit nanoseconds. Errors and discards are 32-bit JSON numbers.
 - `Format.OpenConfig` uses [OpenConfig interfaces](https://github.com/openconfig/public/blob/master/release/models/interfaces/openconfig-interfaces.yang) (2026-10-05 revision). The selected `state` provides `oper-status` or `counters`. A repeated `state/name` must match the key. Optional `last-clear` is a Unix nanosecond timestamp.
@@ -107,7 +107,7 @@ python3 -I -B evidence/private-install/traces.py "$lab" \
 
 1. The worker discards the success body after appending 35 Acme observations. The first reader processes 16 steps and three from the second page. The last processed step is **19**. Using the page end (32) or the current head (35) would skip work.
 2. The desk restricts the ticket. Before the first copy, the exercise saves the company, execution ID, step 19 and original snapshot ID together in the private file `$lab/trace-resume.json`. After a verified restore, the same worker retries with a fresh local binding. An identical request must return step 35. A changed request with the same key must fail. The former reader and West client both receive 404 with `execution not found`. The requester receives 403 with `access denied`. West can still read its own step 1 with the same frame ID.
-3. The exercise checks the saved record against the original values. The local owner resumes [StreamAgentTrace](reference/automation.md#streamagenttrace) from step 19. Expect steps 20–35 once, then an empty page and unchanged store bytes. Only the restored desk takes step 36. Check its arrival from step 35.
+3. The exercise checks the saved record against the original values. The local owner resumes [StreamAgentTrace](reference/automation.md#streamagenttrace) from step 19. Expect steps 20 to 35 once, then an empty page and unchanged store bytes. Only the restored desk takes step 36. Check its arrival from step 35.
 4. Compare January 2026 [usage revisions](usage.md#export-verified-usage) with two prompt tokens and one completion token per synthetic Acme step. Expect 70/35 then 72/36, each verified against its own signed statement and CSV row. Never add revisions together.
 
 On any mismatch, stop and preserve the private lab and the separate temporary keys identified by `key-directory` before reboot. Check the original build selection and compare the closed source with `snapshot_id` from `trace-resume.json`. The file records the original Acme execution and step 19 even after the restored copy takes step 36. If it is missing, incomplete or inconsistent, keep the run unverified. Never infer the cursor from a page token or the restored head. Never promote a lab copy or retry in an occupied directory. Dispose of the lab and its temporary keys after review.

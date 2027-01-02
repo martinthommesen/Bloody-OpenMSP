@@ -8,7 +8,7 @@ Compare [observed connections](../observed-links.md) within one company. Each ob
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Send `site_id`, `resource_id`, `resource_version`, `source_actor`, `profile` and `stale_after_secs` in the range 1–2,592,000. Optional `poll_interval_secs` enables [scheduled collection](../observed-links.md#poll-a-known-source) when positive and shorter than freshness. Only the named actor with the worker role in this company can report. A resource and device identity can each have one enrollment. Returns `source`.
+Send `site_id`, `resource_id`, `resource_version`, `source_actor`, `profile` and `stale_after_secs` in the range 1 to 2,592,000. Optional `poll_interval_secs` enables [scheduled collection](../observed-links.md#poll-a-known-source) when positive and shorter than freshness. Only the named actor with the worker role in this company can report. A resource and device identity can each have one enrollment. Returns `source`.
 
 ## UpdateLinkSource
 
@@ -72,7 +72,7 @@ Supply `link_id`, `expected_version`, `reason` and `evidence_reference`. Returns
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Supply `sources` with 1–128 distinct `{id, version}` bindings. Returns `idle`, `unavailable` and, if due, a single source, its current `site_version` and a 45-second `lease`. The worker must match the enrolled actor and approved peer. [Configure polling](../observed-links.md#poll-a-known-source).
+Supply `sources` with 1 to 128 distinct `{id, version}` bindings. Returns `idle`, `unavailable` and, if due, a single source, its current `site_version` and a 45-second `lease`. The worker must match the enrolled actor and approved peer. [Configure polling](../observed-links.md#poll-a-known-source).
 
 ## ReportLinkPoll
 

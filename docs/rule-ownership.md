@@ -25,7 +25,7 @@ This is a **pre-commit refusal**, not a promise that all errors roll back. Once 
 
 ### Recheck the change
 
-On Linux x86-64 with Blood 0.0.23, [the selection test](../tests/notice_delivery/selection.blood) measures `std.perf.heap_bytes()` across one inspection, listing and free-endpoint check on an already loaded synthetic partition with one failed notice. It adds 64 unrelated pairs, each with a 1 KiB proposal reason and a 16 KiB payload. Before: **281,086 → 1,654,390 bytes**; after: **267,494 → 267,494 bytes**. The regression check allows 16 KiB growth. This is cumulative allocation in those three functions, not peak memory, elapsed time or SQLite cost. Traversal still visits every key and builds the matching projections.
+On Linux x86-64 with Blood 0.0.23, [the selection test](../tests/notice_delivery/selection.blood) measures `std.perf.heap_bytes()` across one inspection, listing and free-endpoint check on an already loaded synthetic partition with one failed notice. It adds 64 unrelated pairs, each with a 1 KiB proposal reason and a 16 KiB payload. Before: **281,086**, then **1,654,390 bytes**; after: **267,494**, then **267,494 bytes**. The regression check allows 16 KiB growth. This is cumulative allocation in those three functions, not peak memory, elapsed time or SQLite cost. Traversal still visits every key and builds the matching projections.
 
 ```sh
 blood test tests/notice_delivery tests/oncall/delivery_policy.blood tests/worker/event_body.blood tests/worker/event_network.blood tests/transport/profiles.blood --engine native --show-output

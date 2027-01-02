@@ -30,7 +30,7 @@ Supply `expected_version` and `enabled`. Enabling requires the reviewed `setting
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Send `question` (1–1,024 UTF-8 bytes, not blank). Returns `status: answered` for `local-passage` version `1` or `status: simulated` for `local-quote` versions `1` and `2`, plus `answer`, `citations`, `model_id`, `model_version`, `policy_version`, `usage_id` and `units: 1`. The passage ranker requires at least one filtered question term in the cited text. For this ranker, a title-only match leaves usage unchanged. An exact retry with current access and an active, available model returns only `already_charged` and accounting metadata. A changed body conflicts. A fresh call can fail with 409 `policy_disabled`, `model_unavailable`, `usage_ceiling_reached`, `evidence_limit_exceeded`, `ambiguous_evidence` or `no_permitted_evidence`; none stores a receipt. A disabled policy or unavailable model also blocks receipt lookup results. A revoked assignment denies both new and repeated calls.
+Send `question` (1 to 1,024 UTF-8 bytes, not blank). Returns `status: answered` for `local-passage` version `1` or `status: simulated` for `local-quote` versions `1` and `2`, plus `answer`, `citations`, `model_id`, `model_version`, `policy_version`, `usage_id` and `units: 1`. The passage ranker requires at least one filtered question term in the cited text. For this ranker, a title-only match leaves usage unchanged. An exact retry with current access and an active, available model returns only `already_charged` and accounting metadata. A changed body conflicts. A fresh call can fail with 409 `policy_disabled`, `model_unavailable`, `usage_ceiling_reached`, `evidence_limit_exceeded`, `ambiguous_evidence` or `no_permitted_evidence`; none stores a receipt. A disabled policy or unavailable model also blocks receipt lookup results. A revoked assignment denies both new and repeated calls.
 
 ## DraftIncidentReply
 
@@ -66,7 +66,7 @@ Repeat the reviewed input with `expected_plan_digest` and a new `idempotency_key
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Send one [supported question](../service-reports.md) in `question` with a fresh `idempotency_key`. Give an unambiguous month in the question or `billing_period`. Optional filters are `site_id` and one of `service_name` or `service_id`. Only the provider owner can ask for one delivery's realized margin with the issued bill's `currency`. For “What was its margin?” send that currency and one unmodified `follow_up` instead of the period and filters. Inspect `interpretation`, `report` and `citations` before relying on `answer`. Each successful simulation uses one unit. An exact authorized retry returns accounting only. Clarifications, denied access and unsupported requests consume no unit.
+Send one [supported question](../service-reports.md) in `question` with a fresh `idempotency_key`. Give an unambiguous month in the question or `billing_period`. Optional filters are `site_id` and one of `service_name` or `service_id`. Only the provider owner can ask for one delivery's realized margin with the issued bill's `currency`. For "What was its margin?" send that currency and one unmodified `follow_up` instead of the period and filters. Inspect `interpretation`, `report` and `citations` before relying on `answer`. Each successful simulation uses one unit. An exact authorized retry returns accounting only. Clarifications, denied access and unsupported requests consume no unit.
 
 Named retries require a unique match to the original delivery and site. A follow-up rechecks the selected delivery even if the list covered the whole company. A lost or ambiguous match returns 403 without a new charge.
 
@@ -80,7 +80,7 @@ Supply `site_id`, `service_id` and its active `objective_id`. Requires current s
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Supply `forecast_id` and optionally `days` (1–31, default 1). Returns the original predictions and review state in `forecast`, the selected window’s `score` and both methods’ `comparison` over this delivery and the requested UTC days ending with that window. Checks current evidence permissions and policy. Reading after the shared ceiling is reached costs no units.
+Supply `forecast_id` and optionally `days` (1 to 31, default 1). Returns the original predictions and review state in `forecast`, the selected window's `score` and both methods' `comparison` over this delivery and the requested UTC days ending with that window. Checks current evidence permissions and policy. Reading after the shared ceiling is reached costs no units.
 
 ## ReviewServiceRecurrence
 

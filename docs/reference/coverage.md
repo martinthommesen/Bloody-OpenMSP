@@ -96,7 +96,7 @@ Supply `schedule_id` and `expected_version`. Remove overrides and references fro
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Supply `team_id`, a unique team-local `name` and 1–100 ordered `steps` with `target_kind` and an applicable `target_id`. The first `delay_seconds` must be zero. Later delays range from 1 to 86,400 seconds. Include `policy_id` and `expected_version` on edits. Returns `policy`. Active pages keep their pinned revision.
+Supply `team_id`, a unique team-local `name` and 1 to 100 ordered `steps` with `target_kind` and an applicable `target_id`. The first `delay_seconds` must be zero. Later delays range from 1 to 86,400 seconds. Include `policy_id` and `expected_version` on edits. Returns `policy`. Active pages keep their pinned revision.
 
 ## ListEscalationPolicies
 

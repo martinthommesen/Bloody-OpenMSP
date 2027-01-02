@@ -68,7 +68,7 @@ Check for recurrence separately from incident recovery and change completion. If
 
 ## Compare slow incident paths
 
-Open **Work queue → Incident delays** to [reconcile a company’s incident history](incident-process.md). Compare two periods with the same team or incident filter, expand a path and follow its source events. The view separates time working, waiting and outside service hours. It flags unusual patterns without treating them as policy violations.
+Open **Work queue**, then **Incident delays** to [reconcile a company's incident history](incident-process.md). Compare two periods with the same team or incident filter, expand a path and follow its source events. The view separates time working, waiting and outside service hours. It flags unusual patterns without treating them as policy violations.
 
 ## Read activity
 
@@ -84,7 +84,7 @@ When [editing a linked article](knowledge.md#write-and-edit-an-article), omittin
 
 Use `AttachToMajorIncidentSwarm` with `master_work_item_id` and `child_work_item_id`. Both accept a stable ID or the ticket's display key within its tenant. The provider owner can also name `master_tenant_id` and `child_tenant_id` for a cross-tenant update. A membership belongs to one master and one child, using both tenants and stable ticket IDs. A child can participate in multiple swarms. Each pair has its own membership ID and opt-in setting.
 
-Omit `expected_membership_id` on first attach. To change a membership, pass the current ID and save its replacement. To detach, use `DetachFromMajorIncidentSwarm` with the current `membership_id`. A missing or blank ID fails validation. A stale ID or another master’s ID conflicts. Replay the original idempotency key to confirm a previous detach without disturbing a later attachment. `ListSwarmChildren` returns stable references and current membership IDs.
+Omit `expected_membership_id` on first attach. To change a membership, pass the current ID and save its replacement. To detach, use `DetachFromMajorIncidentSwarm` with the current `membership_id`. A missing or blank ID fails validation. A stale ID or another master's ID conflicts. Replay the original idempotency key to confirm a previous detach without disturbing a later attachment. `ListSwarmChildren` returns stable references and current membership IDs.
 
 Only opt in with `propagate_sanitized_updates` for a shared public update. `BroadcastSwarmUpdate` takes `sanitized_public_message_md` and optional `resolve_all_children`. Check each outcome's status and lifecycle. An opted-out child is skipped. Keep all customer-specific and internal details out of the message. The service rejects email-like content but cannot decide whether a message is appropriate for all tenants.
 

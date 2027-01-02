@@ -47,7 +47,7 @@ A failed local transaction cannot undo a request already sent to a provider. The
 
 ## Read a collection
 
-[Secondary indexes](../kernel/lookups.blood) narrow a search to candidate records, but each read still depends on the caller’s visibility. A [selection](../kernel/selection.blood) belongs to one snapshot; a later request can see different data and order.
+[Secondary indexes](../kernel/lookups.blood) narrow a search to candidate records, but each read still depends on the caller's visibility. A [selection](../kernel/selection.blood) belongs to one snapshot; a later request can see different data and order.
 
 ## Storage protection
 

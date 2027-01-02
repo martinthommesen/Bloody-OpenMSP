@@ -1,20 +1,20 @@
 # One incident on the local v25 store
 
-**The first consistent slowdown was in the worker commit at +95 monitors, +95 resources, +95 services and 2,280 readings.** Worker p95 rose from 5.45–7.10 ms to 18.18–20.59 ms and met the slowdown rule in all nine matched rounds. Reply p95 rose from 3.21–3.78 ms to 10.00–12.23 ms at +95 and met the rule in seven of nine rounds. Queue and detail never met both conditions consistently, and neither did the idle neighbor, private history or attachments. No measured operation exceeded 200 ms. This is in-process timing, not a service-level guarantee.
+**The first consistent slowdown was in the worker commit at +95 monitors, +95 resources, +95 services and 2,280 readings.** Worker p95 rose from the 5.45 to 7.10 ms band to the 18.18 to 20.59 ms band and met the slowdown rule in all nine matched rounds. Reply p95 rose from the 3.21 to 3.78 ms band to the 10.00 to 12.23 ms band at +95 and met the rule in seven of nine rounds. Queue and detail never met both conditions consistently, and neither did the idle neighbor, private history or attachments. No measured operation exceeded 200 ms. This is in-process timing, not a service-level guarantee.
 
-**Recommendation:** start the [host rehearsal](incident-growth.md) at +48 and repeat before planning for +95. Budget for the worker’s two commits and the interactive reply, not ticket lookup alone. At +95, commit work took about 60–63% of each write path’s mean elapsed time. Test changing only the affected records and their evidence before increasing the selected company. Preserve writer validation, authorization, receipts, journal and delivery checks. This experiment does not establish a maximum company size.
+**Recommendation:** start the [host rehearsal](incident-growth.md) at +48 and repeat before planning for +95. Budget for the worker's two commits and the interactive reply, not ticket lookup alone. At +95, commit work took about 60 to 63% of each write path's mean elapsed time. Test changing only the affected records and their evidence before increasing the selected company. Preserve writer validation, authorization, receipts, journal and delivery checks. This experiment does not establish a maximum company size.
 
 ## What got slower
 
 - **Reading the larger company.** The first extra page bytes appeared during load, not reader open. At +24, detail load rose from 84 to 236 KiB while opening still read 4.3 KiB. At +95, load took 1.66 ms of the mean 2.44 ms detail, versus 0.60 ms for in-memory checks, selection and rendering together. The largest detail p95 increase at +95 was 1.77 ms across invocations and 2.74 ms in a single matched round.
 - **Writing to it.** Additional reads already appeared at writer open. At +24, acquisition reads for the reply rose from 88.6 to 1,200.6 KiB. At +95 the worker spent 9.99 ms of 16.53 ms committing and wrote 2,434.4 KiB per cycle. The reply spent 5.91 ms of 9.37 ms committing and wrote 1,289.3 KiB. The successful exclusive step took just 0.04 and 0.02 ms respectively.
 - **Large idle neighbor.** Queue and detail read and allocated exactly the baseline amounts. Reply acquisition reads rose from 88.6 to 3,400.6 KiB despite the unchanged 96 KiB load. The ordinary bsqlite writer validates the database during open. Moving unrelated data out of the selected company did not remove this cost or all the extra commit work. None of the four idle operations met the slowdown rule in any round.
-- **Same neighbor writing.** Compared with idle, queue, detail and reply crossed the slowdown rule in all nine rounds; the worker crossed in eight of nine. Failed opens plus backoff cost 12.29–12.55 ms on average, about 89% of queue time and 93% of detail time. Busy worker p95 ranged from 20.51 to 21.39 ms. This is one deliberately overlapping write per operation, not a contention curve.
+- **Same neighbor writing.** Compared with idle, queue, detail and reply crossed the slowdown rule in all nine rounds; the worker crossed in eight of nine. Failed opens plus backoff cost 12.29 to 12.55 ms on average, about 89% of queue time and 93% of detail time. Busy worker p95 ranged from 20.51 to 21.39 ms. This is one deliberately overlapping write per operation, not a contention curve.
 - **Private history or files.** Both increased page load bytes and rewrite cost without changing the returned pages. Detail load rose to 192 KiB for notes and 228 KiB for files. Neither met the slowdown rule consistently across all rounds; each crossed in at most two of nine rounds for any operation. The attachment case varies small files and metadata together, not large-object transfer.
 
 ## Slowdown check
 
-Number of the nine matched rounds where p95 was at least double the control **and** at least 5 ms slower. Each round has 34 observations per case and operation; the control is the same round’s baseline, except Busy uses Idle. A consistent signal requires nine of nine. At Acme +48, reply added 3.82–4.69 ms and the worker met the rule in five of nine rounds. At Acme +95, the smallest increases were 10.54 ms for the worker and 3.24 ms for a non-crossing reply round.
+Number of the nine matched rounds where p95 was at least double the control **and** at least 5 ms slower. Each round has 34 observations per case and operation; the control is the same round's baseline, except Busy uses Idle. A consistent signal requires nine of nine. At Acme +48, reply added 3.82 to 4.69 ms and the worker met the rule in five of nine rounds. At Acme +95, the smallest increases were 10.54 ms for the worker and 3.24 ms for a non-crossing reply round.
 
 | Case | Queue | Detail | Reply | Worker |
 | --- | --- | --- | --- | --- |
@@ -42,10 +42,10 @@ Each set of percentiles describes 102 samples from one invocation; p99 is the 10
 
 | Case | Operation | A: p50 / p95 / p99 (ms) | B: p50 / p95 / p99 (ms) | C: p50 / p95 / p99 (ms) | p95 ratio A | Ops/s | Opens | Retries | Main FDs |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Baseline | Queue | 1.33 / 1.40 / 1.48 | 1.34 / 1.40 / 1.93 | 1.34 / 1.39 / 1.44 | — | 741.5 | 612 | 0 | 612 |
-| Baseline | Detail | 0.76 / 0.81 / 0.91 | 0.76 / 0.80 / 1.06 | 0.77 / 0.79 / 0.83 | — | 1298.0 | 306 | 0 | 306 |
-| Baseline | Reply | 2.59 / 3.78 / 7.02 | 2.60 / 3.26 / 8.08 | 2.61 / 3.21 / 4.41 | — | 330.1 | 612 | 0 | 918 |
-| Baseline | Worker | 4.29 / 7.10 / 9.11 | 4.32 / 5.87 / 7.40 | 4.35 / 5.45 / 9.39 | — | 196.7 | 612 | 0 | 1224 |
+| Baseline | Queue | 1.33 / 1.40 / 1.48 | 1.34 / 1.40 / 1.93 | 1.34 / 1.39 / 1.44 | n/a | 741.5 | 612 | 0 | 612 |
+| Baseline | Detail | 0.76 / 0.81 / 0.91 | 0.76 / 0.80 / 1.06 | 0.77 / 0.79 / 0.83 | n/a | 1298.0 | 306 | 0 | 306 |
+| Baseline | Reply | 2.59 / 3.78 / 7.02 | 2.60 / 3.26 / 8.08 | 2.61 / 3.21 / 4.41 | n/a | 330.1 | 612 | 0 | 918 |
+| Baseline | Worker | 4.29 / 7.10 / 9.11 | 4.32 / 5.87 / 7.40 | 4.35 / 5.45 / 9.39 | n/a | 196.7 | 612 | 0 | 1224 |
 | Acme +24 | Queue | 1.84 / 1.94 / 2.14 | 1.86 / 1.95 / 2.61 | 1.86 / 1.95 / 2.11 | 1.38× | 534.2 | 612 | 0 | 612 |
 | Acme +24 | Detail | 1.28 / 1.36 / 1.54 | 1.28 / 1.33 / 1.79 | 1.28 / 1.33 / 1.36 | 1.67× | 772.2 | 306 | 0 | 306 |
 | Acme +24 | Reply | 4.72 / 6.04 / 10.73 | 4.69 / 5.96 / 9.20 | 4.65 / 5.14 / 6.18 | 1.60× | 201.7 | 612 | 0 | 918 |
@@ -92,47 +92,47 @@ Time from cycle start to the offline receiver, **within** the Worker times above
 
 ## Where each operation spent time and bytes
 
-Arithmetic means over 306 operations. Times in ms; `—` means no such phase or transfer. [Counter boundaries](incident-growth.md#read-a-row) include instrumentation. Read and write open are successful acquisitions, with the exclusive step separated for writers. Retries here are elapsed time, not counts. For detail, Command includes section selection and rendering after snapshot close. Read KiB gives acquisition, company load and total; the first two are subsets of the third. Writes include journal traffic. Heap is cumulative allocation per operation, not peak memory.
+Arithmetic means over 306 operations. Times in ms; `n/a` means no such phase or transfer. [Counter boundaries](incident-growth.md#read-a-row) include instrumentation. Read and write open are successful acquisitions, with the exclusive step separated for writers. Retries here are elapsed time, not counts. For detail, Command includes section selection and rendering after snapshot close. Read KiB gives acquisition, company load and total; the first two are subsets of the third. Writes include journal traffic. Heap is cumulative allocation per operation, not peak memory.
 
 | Case | Op | Read open | Write open | Exclusive | Retries | Load | Command | Commit | Heap MiB | Read KiB: open / load / all | Write KiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Baseline | Queue | 0.25 | — | — | — | 0.28 | 0.14 | — | 1.67 | 8.6 / 96.0 / 104.6 | — |
-| Baseline | Detail | 0.12 | — | — | — | 0.25 | 0.35 | — | 1.06 | 4.3 / 84.0 / 88.3 | — |
-| Baseline | Reply | 0.12 | 0.18 | 0.02 | — | 0.28 | 0.08 | 2.24 | 2.35 | 88.6 / 96.0 / 208.6 | 212.2 |
-| Baseline | Worker | — | 0.40 | 0.03 | — | 0.49 | 0.10 | 3.98 | 4.07 | 176.6 / 176.0 / 400.7 | 412.3 |
-| Acme +24 | Queue | 0.25 | — | — | — | 0.73 | 0.15 | — | 3.78 | 8.6 / 248.0 / 256.6 | — |
-| Acme +24 | Detail | 0.13 | — | — | — | 0.70 | 0.42 | — | 3.16 | 4.3 / 236.0 / 240.3 | — |
-| Acme +24 | Reply | 0.12 | 0.55 | 0.02 | — | 0.73 | 0.08 | 3.27 | 7.56 | 1200.6 / 248.0 / 1668.6 | 600.6 |
-| Acme +24 | Worker | — | 1.22 | 0.03 | — | 1.40 | 0.11 | 5.49 | 13.47 | 2776.6 / 700.0 / 3708.7 | 1185.3 |
-| Acme +48 | Queue | 0.26 | — | — | — | 1.17 | 0.15 | — | 5.68 | 8.6 / 396.0 / 404.6 | — |
-| Acme +48 | Detail | 0.13 | — | — | — | 1.15 | 0.50 | — | 5.06 | 4.3 / 384.0 / 388.3 | — |
-| Acme +48 | Reply | 0.12 | 0.67 | 0.02 | — | 1.17 | 0.09 | 4.22 | 11.94 | 1908.6 / 396.0 / 2680.6 | 852.8 |
-| Acme +48 | Worker | — | 1.53 | 0.03 | — | 2.26 | 0.11 | 7.47 | 21.27 | 4216.6 / 844.0 / 5228.7 | 1685.7 |
-| Acme +95 | Queue | 0.26 | — | — | — | 1.70 | 0.15 | — | 8.61 | 8.6 / 576.0 / 584.6 | — |
-| Acme +95 | Detail | 0.13 | — | — | — | 1.66 | 0.60 | — | 7.99 | 4.3 / 564.0 / 568.3 | — |
-| Acme +95 | Reply | 0.12 | 1.15 | 0.02 | — | 1.66 | 0.15 | 5.91 | 19.55 | 4132.6 / 576.0 / 5312.6 | 1289.3 |
-| Acme +95 | Worker | — | 2.50 | 0.04 | — | 3.30 | 0.13 | 9.99 | 34.80 | 8756.6 / 1288.0 / 10208.7 | 2434.4 |
-| Idle | Queue | 0.26 | — | — | — | 0.28 | 0.14 | — | 1.67 | 8.6 / 96.0 / 104.6 | — |
-| Idle | Detail | 0.13 | — | — | — | 0.25 | 0.36 | — | 1.06 | 4.3 / 84.0 / 88.3 | — |
-| Idle | Reply | 0.12 | 1.09 | 0.02 | — | 0.29 | 0.08 | 2.93 | 6.57 | 3400.6 / 96.0 / 4660.6 | 308.3 |
-| Idle | Worker | — | 2.26 | 0.03 | — | 0.49 | 0.10 | 4.24 | 10.43 | 6840.6 / 212.0 / 8308.7 | 604.7 |
-| Busy | Queue | 0.30 | — | — | 12.29 | 0.32 | 0.16 | — | 1.67 | 8.6 / 88.0 / 96.6 | — |
-| Busy | Detail | 0.16 | — | — | 12.55 | 0.30 | 0.40 | — | 1.06 | 4.3 / 88.0 / 92.3 | — |
+| Baseline | Queue | 0.25 | n/a | n/a | n/a | 0.28 | 0.14 | n/a | 1.67 | 8.6 / 96.0 / 104.6 | n/a |
+| Baseline | Detail | 0.12 | n/a | n/a | n/a | 0.25 | 0.35 | n/a | 1.06 | 4.3 / 84.0 / 88.3 | n/a |
+| Baseline | Reply | 0.12 | 0.18 | 0.02 | n/a | 0.28 | 0.08 | 2.24 | 2.35 | 88.6 / 96.0 / 208.6 | 212.2 |
+| Baseline | Worker | n/a | 0.40 | 0.03 | n/a | 0.49 | 0.10 | 3.98 | 4.07 | 176.6 / 176.0 / 400.7 | 412.3 |
+| Acme +24 | Queue | 0.25 | n/a | n/a | n/a | 0.73 | 0.15 | n/a | 3.78 | 8.6 / 248.0 / 256.6 | n/a |
+| Acme +24 | Detail | 0.13 | n/a | n/a | n/a | 0.70 | 0.42 | n/a | 3.16 | 4.3 / 236.0 / 240.3 | n/a |
+| Acme +24 | Reply | 0.12 | 0.55 | 0.02 | n/a | 0.73 | 0.08 | 3.27 | 7.56 | 1200.6 / 248.0 / 1668.6 | 600.6 |
+| Acme +24 | Worker | n/a | 1.22 | 0.03 | n/a | 1.40 | 0.11 | 5.49 | 13.47 | 2776.6 / 700.0 / 3708.7 | 1185.3 |
+| Acme +48 | Queue | 0.26 | n/a | n/a | n/a | 1.17 | 0.15 | n/a | 5.68 | 8.6 / 396.0 / 404.6 | n/a |
+| Acme +48 | Detail | 0.13 | n/a | n/a | n/a | 1.15 | 0.50 | n/a | 5.06 | 4.3 / 384.0 / 388.3 | n/a |
+| Acme +48 | Reply | 0.12 | 0.67 | 0.02 | n/a | 1.17 | 0.09 | 4.22 | 11.94 | 1908.6 / 396.0 / 2680.6 | 852.8 |
+| Acme +48 | Worker | n/a | 1.53 | 0.03 | n/a | 2.26 | 0.11 | 7.47 | 21.27 | 4216.6 / 844.0 / 5228.7 | 1685.7 |
+| Acme +95 | Queue | 0.26 | n/a | n/a | n/a | 1.70 | 0.15 | n/a | 8.61 | 8.6 / 576.0 / 584.6 | n/a |
+| Acme +95 | Detail | 0.13 | n/a | n/a | n/a | 1.66 | 0.60 | n/a | 7.99 | 4.3 / 564.0 / 568.3 | n/a |
+| Acme +95 | Reply | 0.12 | 1.15 | 0.02 | n/a | 1.66 | 0.15 | 5.91 | 19.55 | 4132.6 / 576.0 / 5312.6 | 1289.3 |
+| Acme +95 | Worker | n/a | 2.50 | 0.04 | n/a | 3.30 | 0.13 | 9.99 | 34.80 | 8756.6 / 1288.0 / 10208.7 | 2434.4 |
+| Idle | Queue | 0.26 | n/a | n/a | n/a | 0.28 | 0.14 | n/a | 1.67 | 8.6 / 96.0 / 104.6 | n/a |
+| Idle | Detail | 0.13 | n/a | n/a | n/a | 0.25 | 0.36 | n/a | 1.06 | 4.3 / 84.0 / 88.3 | n/a |
+| Idle | Reply | 0.12 | 1.09 | 0.02 | n/a | 0.29 | 0.08 | 2.93 | 6.57 | 3400.6 / 96.0 / 4660.6 | 308.3 |
+| Idle | Worker | n/a | 2.26 | 0.03 | n/a | 0.49 | 0.10 | 4.24 | 10.43 | 6840.6 / 212.0 / 8308.7 | 604.7 |
+| Busy | Queue | 0.30 | n/a | n/a | 12.29 | 0.32 | 0.16 | n/a | 1.67 | 8.6 / 88.0 / 96.6 | n/a |
+| Busy | Detail | 0.16 | n/a | n/a | 12.55 | 0.30 | 0.40 | n/a | 1.06 | 4.3 / 88.0 / 92.3 | n/a |
 | Busy | Reply | 0.16 | 1.21 | 0.02 | 12.34 | 0.32 | 0.09 | 3.12 | 6.58 | 3592.6 / 96.0 / 4860.6 | 380.5 |
-| Busy | Worker | — | 2.42 | 0.04 | 12.36 | 0.51 | 0.11 | 4.47 | 11.73 | 6820.8 / 200.0 / 8292.9 | 632.8 |
-| History | Queue | 0.26 | — | — | — | 0.63 | 0.15 | — | 3.18 | 8.6 / 204.0 / 212.6 | — |
-| History | Detail | 0.13 | — | — | — | 0.60 | 0.50 | — | 2.75 | 4.3 / 192.0 / 196.3 | — |
-| History | Reply | 0.12 | 0.20 | 0.02 | — | 0.63 | 0.09 | 2.72 | 5.67 | 196.6 / 204.0 / 424.6 | 428.4 |
-| History | Worker | — | 0.44 | 0.03 | — | 1.18 | 0.11 | 4.84 | 10.79 | 392.6 / 408.0 / 848.7 | 844.8 |
-| Attachments | Queue | 0.25 | — | — | — | 0.74 | 0.15 | — | 3.90 | 8.6 / 240.0 / 248.6 | — |
-| Attachments | Detail | 0.13 | — | — | — | 0.71 | 0.46 | — | 3.29 | 4.3 / 228.0 / 232.3 | — |
-| Attachments | Reply | 0.12 | 0.32 | 0.02 | — | 0.73 | 0.09 | 3.00 | 7.53 | 432.6 / 240.0 / 768.6 | 572.6 |
-| Attachments | Worker | — | 0.70 | 0.04 | — | 1.40 | 0.11 | 5.69 | 13.70 | 1248.6 / 552.0 / 1992.7 | 1133.2 |
+| Busy | Worker | n/a | 2.42 | 0.04 | 12.36 | 0.51 | 0.11 | 4.47 | 11.73 | 6820.8 / 200.0 / 8292.9 | 632.8 |
+| History | Queue | 0.26 | n/a | n/a | n/a | 0.63 | 0.15 | n/a | 3.18 | 8.6 / 204.0 / 212.6 | n/a |
+| History | Detail | 0.13 | n/a | n/a | n/a | 0.60 | 0.50 | n/a | 2.75 | 4.3 / 192.0 / 196.3 | n/a |
+| History | Reply | 0.12 | 0.20 | 0.02 | n/a | 0.63 | 0.09 | 2.72 | 5.67 | 196.6 / 204.0 / 424.6 | 428.4 |
+| History | Worker | n/a | 0.44 | 0.03 | n/a | 1.18 | 0.11 | 4.84 | 10.79 | 392.6 / 408.0 / 848.7 | 844.8 |
+| Attachments | Queue | 0.25 | n/a | n/a | n/a | 0.74 | 0.15 | n/a | 3.90 | 8.6 / 240.0 / 248.6 | n/a |
+| Attachments | Detail | 0.13 | n/a | n/a | n/a | 0.71 | 0.46 | n/a | 3.29 | 4.3 / 228.0 / 232.3 | n/a |
+| Attachments | Reply | 0.12 | 0.32 | 0.02 | n/a | 0.73 | 0.09 | 3.00 | 7.53 | 432.6 / 240.0 / 768.6 | 572.6 |
+| Attachments | Worker | n/a | 0.70 | 0.04 | n/a | 1.40 | 0.11 | 5.69 | 13.70 | 1248.6 / 552.0 / 1992.7 | 1133.2 |
 
 ## Separate observations and unavailable operations
 
 - **Historical v24.** On the same [candidate in #480](https://github.com/martinthommesen/Bloody-OpenMSP/pull/480), warm one-ticket `GetWorkItem` median/p95 was 0.64908/1.06427 ms small, 0.64748/1.03803 ms with other-company growth and 15.13711/20.24734 ms with selected-company growth. The one-item `ListWorkItems` medians were 0.65802, 0.65396 and 15.13773 ms. That was one loopback client and uninstrumented release binaries. The change from 16.16064 to 15.13711 ms compared **builds** with selected growth; it was not the effect of growth. Do not compare those RPC timings directly to whole workspace pages here.
-- **Earlier v25, before the queue index.** The [1 January measurement](https://github.com/martinthommesen/Bloody-OpenMSP/blob/e1e2f52bca390a98fd04dc81d48dc0a654e99985/docs/verification/incident-growth-results.md) on [5015c60f](https://github.com/martinthommesen/Bloody-OpenMSP/commit/5015c60f282e318a8a503a998a99f88a94a3a36b) and its [evidence](../../evidence/incident-growth/runs-20270101.tsv) found reply and worker crossed the slowdown rule at +48 in all nine rounds, with reply p95 16.78–18.43 ms and worker 34.63–35.99 ms. Queue and detail did not cross even at +95. The current baseline includes the [#735](https://github.com/martinthommesen/Bloody-OpenMSP/issues/629) incident index keys (baseline file 80 KiB versus 76 KiB) and ran on a different CPU, OS and compiler. Do not attribute the lower write times to the queue index alone.
-- **Earlier v25, before the ticket snapshot.** The [three earlier runs](https://github.com/martinthommesen/Bloody-OpenMSP/blob/7f97bebfaf36ed59cc271a153fb1dbf80e05db82/docs/verification/incident-growth-results.md) measured [e91b0547](https://github.com/martinthommesen/Bloody-OpenMSP/commit/e91b05476a7d484795018d5844b6cde6c2e3e31e). The requester’s detail used four read transactions. Detail also crossed the slowdown rule at +48; at +95 its p95 was 14.50–15.25 ms. The current one-read result is 2.49–2.58 ms at +95. Other code and the v25 layout also changed between builds. This is not a controlled estimate of the snapshot patch alone.
+- **Earlier v25, before the queue index.** The [1 January measurement](https://github.com/martinthommesen/Bloody-OpenMSP/blob/e1e2f52bca390a98fd04dc81d48dc0a654e99985/docs/verification/incident-growth-results.md) on [5015c60f](https://github.com/martinthommesen/Bloody-OpenMSP/commit/5015c60f282e318a8a503a998a99f88a94a3a36b) and its [evidence](../../evidence/incident-growth/runs-20270101.tsv) found reply and worker crossed the slowdown rule at +48 in all nine rounds, with reply p95 16.78 to 18.43 ms and worker 34.63 to 35.99 ms. Queue and detail did not cross even at +95. The current baseline includes the [#735](https://github.com/martinthommesen/Bloody-OpenMSP/issues/629) incident index keys (baseline file 80 KiB versus 76 KiB) and ran on a different CPU, OS and compiler. Do not attribute the lower write times to the queue index alone.
+- **Earlier v25, before the ticket snapshot.** The [three earlier runs](https://github.com/martinthommesen/Bloody-OpenMSP/blob/7f97bebfaf36ed59cc271a153fb1dbf80e05db82/docs/verification/incident-growth-results.md) measured [e91b0547](https://github.com/martinthommesen/Bloody-OpenMSP/commit/e91b05476a7d484795018d5844b6cde6c2e3e31e). The requester's detail used four read transactions. Detail also crossed the slowdown rule at +48; at +95 its p95 was 14.50 to 15.25 ms. The current one-read result is 2.49 to 2.58 ms at +95. Other code and the v25 layout also changed between builds. This is not a controlled estimate of the snapshot patch alone.
 - **Other workloads.** The [growth source](https://github.com/martinthommesen/Bloody-OpenMSP/blob/31d47268f2337404c417e00129bc8c33152cbc79/handoff/patches/incident-growth.patch) specified counts. The [observation source](https://github.com/martinthommesen/Bloody-OpenMSP/blob/31d47268f2337404c417e00129bc8c33152cbc79/handoff/patches/incident-observations.patch) exercised accounting. Neither supplied these timings. The [loopback burst test](../incident-latency.md) includes scheduled arrivals and waiting for a single listener with two small incidents. Its 100 requests/s result is not a budget for these larger companies. The stored 9M/50M inventory, worker scaling, recovery and cost per outcome in [#654](https://github.com/martinthommesen/Bloody-OpenMSP/issues/654) cannot be extrapolated from these files or generator timings.
-- **Durable PostgreSQL on this revision:** queue unavailable, ticket detail unavailable, requester reply unavailable, TMF621 worker cycle unavailable. [#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550) closed with a direct operator’s keyed public reply and resolution drill on one ticket, one policy and one TMF621 hub per company; it does not support this requester’s form, the 25-ticket image or the worker cycle. The [offline control](../../tests/incident_growth/smoke.blood) checks that the baseline image fails that profile and that requester plus queue, detail and delivery operations are refused. The [worker](../../worker/local/commands.blood) uses v25. A [client preflight](postgres-preflight.md), a changed-record count or a different actor cannot supply these timings. When supported, import the same verified images and repeat the same requests, clock, overlaps, receiver and reconciliation. No PostgreSQL application timing is claimed here.
+- **Durable PostgreSQL on this revision:** queue unavailable, ticket detail unavailable, requester reply unavailable, TMF621 worker cycle unavailable. [#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550) closed with a direct operator's keyed public reply and resolution drill on one ticket, one policy and one TMF621 hub per company; it does not support this requester's form, the 25-ticket image or the worker cycle. The [offline control](../../tests/incident_growth/smoke.blood) checks that the baseline image fails that profile and that requester plus queue, detail and delivery operations are refused. The [worker](../../worker/local/commands.blood) uses v25. A [client preflight](postgres-preflight.md), a changed-record count or a different actor cannot supply these timings. When supported, import the same verified images and repeat the same requests, clock, overlaps, receiver and reconciliation. No PostgreSQL application timing is claimed here.

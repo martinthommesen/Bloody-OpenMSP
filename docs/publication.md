@@ -1,13 +1,13 @@
 # Publish subscription plans and site offers
 
-A clinic needs two cold rooms monitored. Start by setting the price, duration and included visits in one plan for the company. Then publish a site offer that links the plan to the clinic’s installation form. A plan sets commercial terms. A site offer also selects who will fulfill the order.
+A clinic needs two cold rooms monitored. Start by setting the price, duration and included visits in one plan for the company. Then publish a site offer that links the plan to the clinic's installation form. A plan sets commercial terms. A site offer also selects who will fulfill the order.
 
 For the command walkthrough, use a fresh [private database and key](../README.md#try-a-private-local-database). Stop the setup after creating `acme`. Use synthetic data. This exercise runs the local CLI as the provider owner and uses Bash and [jq](https://jqlang.org/) to copy values from JSON. For a remote client, use the [authenticated transport](transport.md#call-from-a-client) with the **same owner and company** for review and publication.
 
 ## Publish in the workspace
 
-1. As the provider owner, open **Service orders** and choose the active site. Go to **Plans → New plan**. Enter the monthly and activation prices as whole minor units. For NOK 23, enter `2300`. Add metered rates for separate charges and entitlements for included use. Review the company, terms and affected purchases before publishing.
-2. Open **Offers → New offer**. Name it for the buyer and choose the plan. Use the catalog search to find each current, ready edition. Select **Add item** and give the item a distinct code. If a probe requires wiring first, give the wiring item the code `power` and enter `power` in the probe’s **Requires other items** field.
+1. As the provider owner, open **Service orders** and choose the active site. Go to **Plans**, then **New plan**. Enter the monthly and activation prices as whole minor units. For NOK 23, enter `2300`. Add metered rates for separate charges and entitlements for included use. Review the company, terms and affected purchases before publishing.
+2. Open **Offers**, then **New offer**. Name it for the buyer and choose the plan. Use the catalog search to find each current, ready edition. Select **Add item** and give the item a distinct code. If a probe requires wiring first, give the wiring item the code `power` and enter `power` in the probe's **Requires other items** field.
 3. Select **Review offer**. Confirm the site, prices, checks, routing and permanent catalog reservations. To correct a detail, choose **Revise draft** and review the corrected values again. Place a test order with a separate buyer to confirm site visibility. The buyer needs `VIEW` and `ORDER`. Only people with `SUBSCRIPTIONS` can see prices.
 
 To update a plan, review its linked offers first. To bring back an outdated offer, open **Edit offer**, select the new plan revision and replace outdated items with the current editions. An owner can withdraw a stale offer without first repairing it. The workspace supports 128 metered rates, 32 included benefits and 128 items. For larger meter sets or a review too large for the 256 KiB form limit, use the API.

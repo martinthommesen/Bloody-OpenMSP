@@ -8,7 +8,7 @@
 
 | Decision record | Provider A | Provider B |
 | --- | --- | --- |
-| Build, setup differences and network changes | Unknown — slot unfilled | Unknown — slot unfilled |
+| Build, setup differences and network changes | Unknown, slot unfilled | Unknown, slot unfilled |
 | Correct cases, unassisted cases, rates, variation, quality exceptions and first correct update | Unmeasured | Unmeasured |
 | Incumbent and OpenMSP net cost, unrecovered loss and independently settled recoveries | Unknown | Unknown |
 | Proposed credits, proposed supplier claims and estimated errors avoided (not cash) | Unknown | Unknown |

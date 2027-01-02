@@ -8,7 +8,7 @@ Use the [handover guide](../readiness.md) to prepare the team, runbook, inventor
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Preview a proposal with `site_id`, `expected_version` of the current customer handover (0 for the first), `support_summary` and `config`. Provide `team_id`, `runbook_id`, optional `minimum_responders` (1–256, default 1) and optional lists `monitor_ids` and `shared_resource_ids` (up to 128 distinct IDs each). Shared IDs identify accepted local resources at the same site. Returns `readiness` with current evidence, blockers and the current `onboarding_version`. The preview saves nothing.
+Preview a proposal with `site_id`, `expected_version` of the current customer handover (0 for the first), `support_summary` and `config`. Provide `team_id`, `runbook_id`, optional `minimum_responders` (1 to 256, default 1) and optional lists `monitor_ids` and `shared_resource_ids` (up to 128 distinct IDs each). Shared IDs identify accepted local resources at the same site. Returns `readiness` with current evidence, blockers and the current `onboarding_version`. The preview saves nothing.
 
 ## PrepareSiteOnboarding
 
@@ -42,7 +42,7 @@ Otherwise the comparison contains only `state`. `UNAVAILABLE` means no exact eve
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-As the current site lead, send `site_id`, the draft version as `expected_version`, the lead’s `review_token`, `decision` (`APPROVE` or `REJECT`), `reason` and `evidence_reference`. The server checks the actor, role, grant, any provider assignment, exact scope and latest installation observations. Reopen the review after a newer report. Approval requires no blockers. Returns `onboarding` including the recorded `decision`. Only approval can verify matching equipment. The customer still has no proposal to sign.
+As the current site lead, send `site_id`, the draft version as `expected_version`, the lead's `review_token`, `decision` (`APPROVE` or `REJECT`), `reason` and `evidence_reference`. The server checks the actor, role, grant, any provider assignment, exact scope and latest installation observations. Reopen the review after a newer report. Approval requires no blockers. Returns `onboarding` including the recorded `decision`. Only approval can verify matching equipment. The customer still has no proposal to sign.
 
 ## SubmitSiteReadiness
 
@@ -56,13 +56,13 @@ Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Provide `site_id` with active `VIEW` access. Returns current `readiness` including the status, `ready` flag and customer handover version. A submitted proposal also carries `recorded_status` so a blocked site can distinguish an acceptance from an outstanding decision. Check the summary, coverage counts, exceptions and blockers. An independent customer signatory receives a `review_token` on a pending proposal. Staff can also see `onboarding_status`, the linked decision, team, internal runbook, technical evidence and any applied `replacement_id`. Customer accounts cannot read an onboarding draft or private evidence.
 
-For staff, `evidence.bindings.units` records each installed asset ID and its installation version. Starting and completing maintenance advance the asset’s custody history while preserving its installation version. Use the current [asset version](assets.md#getasset) for movement and replacement commands.
+For staff, `evidence.bindings.units` records each installed asset ID and its installation version. Starting and completing maintenance advance the asset's custody history while preserving its installation version. Use the current [asset version](assets.md#getasset) for movement and replacement commands.
 
 ## DecideSiteReadiness
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Send `site_id`, `expected_version`, the customer’s `review_token`, `decision` (`APPROVE` or `REJECT`), `reason` and `evidence_reference`. Only a company administrator or scoped customer with `SIGN_OFF` can decide. The preparer, lead and submitter cannot decide even under a different role. Approval requires current evidence and a matching lead decision. Returns `readiness`.
+Send `site_id`, `expected_version`, the customer's `review_token`, `decision` (`APPROVE` or `REJECT`), `reason` and `evidence_reference`. Only a company administrator or scoped customer with `SIGN_OFF` can decide. The preparer, lead and submitter cannot decide even under a different role. Approval requires current evidence and a matching lead decision. Returns `readiness`.
 
 ## WithdrawSiteReadiness
 

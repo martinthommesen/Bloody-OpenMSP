@@ -60,7 +60,7 @@ Requires `VIEW` and `SUBSCRIPTIONS` at `site_id`. Send `subscription_id` and opt
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-Supply `site_id`, `subscription_id`, `expected_version`, `expected_term_index`, `expected_usage_version`, company-unique `external_usage_ref` and `kind`. To `CONSUME` a monthly allowance or `ALLOCATE` capacity send `entitlement_code` and positive `units`. A scheduled reduction that lasts even one second limits how much capacity you can reserve now. For `CONSUME` also copy the balance’s `reset_at` to `expected_reset_at`. To `RELEASE` or `REVOKE` a whole allocation send `allocation_id`. Revocation also requires `reason`. Returns one `event` at server time. This operation never posts a charge.
+Supply `site_id`, `subscription_id`, `expected_version`, `expected_term_index`, `expected_usage_version`, company-unique `external_usage_ref` and `kind`. To `CONSUME` a monthly allowance or `ALLOCATE` capacity send `entitlement_code` and positive `units`. A scheduled reduction that lasts even one second limits how much capacity you can reserve now. For `CONSUME` also copy the balance's `reset_at` to `expected_reset_at`. To `RELEASE` or `REVOKE` a whole allocation send `allocation_id`. Revocation also requires `reason`. Returns one `event` at server time. This operation never posts a charge.
 
 ## ListEntitlementUsage
 
@@ -84,7 +84,7 @@ Send the [preview request](#previewsubscriptionchange) as the same customer with
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply `site_id` and `change_id`. The requester needs current `VIEW`, `ORDER` and `SUBSCRIPTIONS` at that site to read their own `change`. The provider owner can read all requests there. Customers see decision times and reasons without the provider’s internal actor IDs. A pending request can include `can_withdraw` for its requester. An independent owner receives `review_token` only when a decision or reversal is available.
+Supply `site_id` and `change_id`. The requester needs current `VIEW`, `ORDER` and `SUBSCRIPTIONS` at that site to read their own `change`. The provider owner can read all requests there. Customers see decision times and reasons without the provider's internal actor IDs. A pending request can include `can_withdraw` for its requester. An independent owner receives `review_token` only when a decision or reversal is available.
 
 ## ListSubscriptionChanges
 
@@ -102,13 +102,13 @@ The customer who made the request sends `site_id`, `change_id`, `expected_versio
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-An independent provider owner sends `site_id`, `change_id`, `expected_version` from the change, its `review_token`, a `decision` of `APPROVE` or `REJECT` and `reason`. The server checks the customer’s current authority, the quoted terms, the deadline and the activation again. Approval appends the reviewed term and returns a `SCHEDULED` change with `scheduled_version`. Rejection closes the request.
+An independent provider owner sends `site_id`, `change_id`, `expected_version` from the change, its `review_token`, a `decision` of `APPROVE` or `REJECT` and `reason`. The server checks the customer's current authority, the quoted terms, the deadline and the activation again. Approval appends the reviewed term and returns a `SCHEDULED` change with `scheduled_version`. Rejection closes the request.
 
 ## RevokeSubscriptionChange
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-An independent provider owner sends `site_id`, `change_id`, `expected_version`, `expected_subscription_version` equal to the change’s `scheduled_version`, the current `review_token` and `reason`. The scheduled term must be the latest one and must still be in the future. Returns a `REVOKED` change. The previous terms continue under a new subscription revision.
+An independent provider owner sends `site_id`, `change_id`, `expected_version`, `expected_subscription_version` equal to the change's `scheduled_version`, the current `review_token` and `reason`. The scheduled term must be the latest one and must still be in the future. Returns a `REVOKED` change. The previous terms continue under a new subscription revision.
 
 ## RecordSubscriptionCharge
 
@@ -126,7 +126,7 @@ Requires `BILLING` for `site_id`. Optional `subscription_id` and `billing_period
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Requires `BILLING` at `site_id`. Send `subscription_id`, an open `billing_period` through the current UTC month, `purpose`, `adjustment_ref`, positive `amount_minor` and `reason`. The reference is visible to both parties and on exports. It must be unique per site even after rejection, ignoring case and surrounding spaces. The `reason` is visible to both parties: before saving, each token delimited by ASCII controls (bytes 0–32) or Unicode White_Space and containing `@` or a case-insensitive marker from `[subject:`, `{{subject:`, `[pii:` or `{{pii:` is replaced with `[redacted]`, independent of the directory; the original delimiter bytes and ordinary punctuation or multibyte text outside those tokens are preserved. Use the same request and key to retry. Returns the proposed `adjustment` with its calculated `direction`.
+Requires `BILLING` at `site_id`. Send `subscription_id`, an open `billing_period` through the current UTC month, `purpose`, `adjustment_ref`, positive `amount_minor` and `reason`. The reference is visible to both parties and on exports. It must be unique per site even after rejection, ignoring case and surrounding spaces. The `reason` is visible to both parties: before saving, each token delimited by ASCII controls (bytes 0 to 32) or Unicode White_Space and containing `@` or a case-insensitive marker from `[subject:`, `{{subject:`, `[pii:` or `{{pii:` is replaced with `[redacted]`, independent of the directory; the original delimiter bytes and ordinary punctuation or multibyte text outside those tokens are preserved. Use the same request and key to retry. Returns the proposed `adjustment` with its calculated `direction`.
 
 | Purpose | Additional fields | Effect after approval |
 | --- | --- | --- |

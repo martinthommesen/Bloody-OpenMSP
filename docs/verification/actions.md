@@ -38,7 +38,7 @@ The [reconciliation model](../../tests/state/reconciliation_independence.blood) 
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
-| [Service environments](../../tests/state/service_environment.blood) | Atomic intake with client signoff and explicit denial independently enabled, treating unknown stored labels conservatively. [Review scenarios](../../tests/actions/permissions.blood) cover amendment, reclassification, cancellation before dispatch and a fresh proposal. | Accuracy of a connector’s labels and provider execution |
+| [Service environments](../../tests/state/service_environment.blood) | Atomic intake with client signoff and explicit denial independently enabled, treating unknown stored labels conservatively. [Review scenarios](../../tests/actions/permissions.blood) cover amendment, reclassification, cancellation before dispatch and a fresh proposal. | Accuracy of a connector's labels and provider execution |
 | [Tool policy](../../tests/state/agent_policy.blood) | All 21 tools across five tiers agree with a separate table. Protected targets, request trust, execution caps, exact tool names and the name in each remote request are checked. | Live connector behavior and external accounts |
 | [Change budget](../../tests/state/action_budget.blood) | Reported reasons, outcome and cost are verified across policy choices, trust, reservation ownership and expiry second. | Provider execution and concurrent writers |
 | [Worker action views](../../tests/state/worker_view.blood) | Exact worker and reviewer fields, authorization changes, both execution planes, denial, expiry, completion, replay and reopening. [Filter cases](../../tests/suppliers/desk.blood) check rejection before collection reads and counts after filtering. | External provider effects and credential management |
@@ -60,7 +60,7 @@ The [reconciliation model](../../tests/state/reconciliation_independence.blood) 
 
 ### Reproduce the page measurement
 
-Run from the checkout root with synthetic data. The [page fixture](../../tests/actions/trace_pages.blood) interleaves two executions. It stops after processing steps 17–19 of A's second page, grows B alone and rereads the page. It then appends to A, checks the retried page, resumes after 19 and follows new arrivals through 37. The ordered IDs and details match the input, with 703 prompt tokens for A. A 17-step poll passes `latest_step_index` straight back and receives 16, then one, then zero steps. Separate cases check a second tenant, malformed positions with a stale guard and lost visibility.
+Run from the checkout root with synthetic data. The [page fixture](../../tests/actions/trace_pages.blood) interleaves two executions. It stops after processing steps 17 to 19 of A's second page, grows B alone and rereads the page. It then appends to A, checks the retried page, resumes after 19 and follows new arrivals through 37. The ordered IDs and details match the input, with 703 prompt tokens for A. A 17-step poll passes `latest_step_index` straight back and receives 16, then one, then zero steps. Separate cases check a second tenant, malformed positions with a stale guard and lost visibility.
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood test tests/state/trace_window.blood tests/actions/trace_capacity.blood tests/actions/trace_pages.blood tests/store_audit/trace_records.blood tests/workspace/trace.blood --engine native --show-output
@@ -68,8 +68,8 @@ BLOOD_NO_VERDICT_CACHE=1 blood test tests/state/trace_window.blood tests/actions
 
 | A at read | B frames | Frame bodies loaded | Frame rows visited | Reply bytes |
 | --- | ---: | ---: | ---: | ---: |
-| Steps 17–32 of 35 | 256 | 16 | 16 | 6,028 |
-| Steps 17–32 of 35 | 896 | 16 | 16 | 6,028 |
+| Steps 17 to 32 of 35 | 256 | 16 | 16 | 6,028 |
+| Steps 17 to 32 of 35 | 896 | 16 | 16 | 6,028 |
 
 The fixture checks a SQLite integer-key seek, counts materialized frame rows and projection lookups, and encodes the whole command reply including page and consistency metadata. Adding 640 unrelated frames changed the measured rows and bytes by zero. These are not disk page counts, heap or latency measurements. Each read also opens the active provider and company seals and one execution index. The company seal still contains other live records, trace heads, monthly totals and up to 127 active journal entries. Larger consistency sequence numbers can increase the JSON length.
 

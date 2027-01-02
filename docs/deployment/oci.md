@@ -6,9 +6,7 @@ Use a trusted Linux x86-64-v3 host, a local Docker Engine with BuildKit, Buildx 
 
 ## Check the engine before compiling
 
-From the trusted checkout root, set `DOCKER_SOCKET` to the authorized
-local daemon's absolute Unix socket path. Run this check before preparing
-an optimized release for the image trial.
+From the trusted checkout root, set `DOCKER_SOCKET` to the authorized local daemon's absolute Unix socket path. Run this check before preparing an optimized release for the image trial.
 
 ```bash
 set -euo pipefail
@@ -18,26 +16,11 @@ test -S "$socket"
 blood run .agents/skills/guide-setup/try_container.blood -- --check-engine "$docker_bin" "$socket"
 ```
 
-This runs one local `docker info` query with an empty environment and
-no saved client configuration. It neither loads an image nor starts a
-container. Exit zero means Docker reports cgroup v2, a supported driver
-and CPU quota, CPU period, memory and PID controls. The full check below
-must still read the limits inside the selected image.
+This runs one local `docker info` query with an empty environment and no saved client configuration. It neither loads an image nor starts a container. Exit zero means Docker reports cgroup v2, a supported driver and CPU quota, CPU period, memory and PID controls. The full check below must still read the limits inside the selected image.
 
-Exit 2 means the arguments or host OS need attention. On exit 1, follow
-the diagnostic. If the query failed, check the local socket path and
-daemon availability. If the report failed validation, check the cgroup
-driver and controller delegation. Hold the image trial until the check
-passes. A [native installation](native.md) can be evaluated separately.
+Exit 2 means the arguments or host OS need attention. On exit 1, follow the diagnostic. If the query failed, check the local socket path and daemon availability. If the report failed validation, check the cgroup driver and controller delegation. Hold the image trial until the check passes. A [native installation](native.md) can be evaluated separately.
 
-For Kubernetes, check the export path separately. If a previously
-approved disposable build is available, rehearse the [offline image
-checks](#run-the-checks) and [layout check](kubernetes.md#stage-the-exact-image)
-with its own pins before committing build time. Record an untested path
-as such. In [one local trial](installed-trial.md#identify-the-offline-image),
-Docker returned a configuration ID and exported uncompressed layers.
-Both prevented preload. Keep rejected artifacts intact and repeat the
-checks for each new build.
+For Kubernetes, check the export path separately. If a previously approved disposable build is available, rehearse the [offline image checks](#run-the-checks) and [layout check](kubernetes.md#stage-the-exact-image) with its own pins before committing build time. Record an untested path as such. In [one local trial](installed-trial.md#identify-the-offline-image), Docker returned a configuration ID and exported uncompressed layers. Both prevented preload. Keep rejected artifacts intact and repeat the checks for each new build.
 
 ## Prepare the inputs
 
@@ -100,7 +83,7 @@ The runner uses four fresh containers. Each has a private cgroup namespace, no e
 3. Add an extra argument and require a usage error without a success report.
 4. Run [verify-release](verify-release.md) inside the image. Require the exact receipt for the selected staged files. A healthy image containing a different release must fail this step.
 
-The readback checks the first container’s configuration. Verify actual enforcement and application behavior under load separately on each host.
+The readback checks the first container's configuration. Verify actual enforcement and application behavior under load separately on each host.
 
 For a refusal, check the named step and inspect the daemon locally. Check the runtime libraries and time-zone package first if the default command fails. A warning on a child process's error stream can invalidate the observed result. A 240-second client timeout can leave a container running. Identify it by its exact image ID and start time before stopping it. Remove only the disposable context and image from this exercise once no longer needed. Keep the verified release and evidence.
 

@@ -8,7 +8,7 @@ An execution gathers evidence for one ticket. A worker proposes a tool, a typed 
 
 A tool can resolve its incident only through a [reviewed recovery](recovery.md) that pins the current work and alarms.
 
-Pass a visible incident’s stable ID or display key such as `INC-1` as `work_item_id` when creating an execution or filtering executions, actions and approvals. Omit the filter to list all visible records. To check the link on a detail read or cancellation, supply the reference alongside `agent_execution_id`. A cancellation also requires that execution’s current `expected_version`. Returned records always use the stable work ID.
+Pass a visible incident's stable ID or display key such as `INC-1` as `work_item_id` when creating an execution or filtering executions, actions and approvals. Omit the filter to list all visible records. To check the link on a detail read or cancellation, supply the reference alongside `agent_execution_id`. A cancellation also requires that execution's current `expected_version`. Returned records always use the stable work ID.
 
 Start with [incident analysis](analysis.md) to check the evidence without scheduling a change.
 
@@ -95,7 +95,7 @@ Keep identifiers free of contact details and secrets. Existing privacy filters s
 
 A resumed `APPROVALS` subscription receives a replacement collection even if the journal sequence is unchanged. Replace the prior view, including expired requests. A pending request becomes expired at its deadline without a database write.
 
-Submit 1–128 frames for a running execution. OpenMSP trims surrounding whitespace from `frame_id` and `phase` before validation, storage and comparison. Each must be nonempty. The limits are 160 and 80 UTF-8 bytes respectively. Only system recovery can use the case-sensitive prefixes `openmsp.recovery/` for IDs or `RECOVERY_` for phases. Choose an ordinary name, correct the rejected batch and retry. A failed append consumes no step or request key.
+Submit 1 to 128 frames for a running execution. OpenMSP trims surrounding whitespace from `frame_id` and `phase` before validation, storage and comparison. Each must be nonempty. The limits are 160 and 80 UTF-8 bytes respectively. Only system recovery can use the case-sensitive prefixes `openmsp.recovery/` for IDs or `RECOVERY_` for phases. Choose an ordinary name, correct the rejected batch and retry. A failed append consumes no step or request key.
 
 Trace timestamps submitted in RFC 3339 are stored as UTC instants at nanosecond precision. Reusing a frame ID with a different offset for the same instant is a replay. A different instant is a conflict. Use the original frame ID, phase, summary, redacted detail and step index when retrying. A replay with a saved request key requires the original request body. See [monthly token limits](usage.md#read-the-counters) for delays and adjustments.
 
@@ -107,7 +107,7 @@ Open **Automation**, select the execution and use **Next steps** or **Previous s
 {"tenant_id":"acme","agent_execution_id":"<execution ID>","since_step_index":19}
 ```
 
-You receive steps 20–35. If more have arrived, follow `page.next_page_token`. Otherwise check again from step 35 when ready. A reader who loses access must obtain it again; a saved link or token cannot restore visibility.
+You receive steps 20 to 35. If more have arrived, follow `page.next_page_token`. Otherwise check again from step 35 when ready. A reader who loses access must obtain it again; a saved link or token cannot restore visibility.
 
 ## Worker contract
 
@@ -127,7 +127,7 @@ An expired lease, unknown outcome or cancellation in flight means `REVIEW`. Neve
 
 When a company enables `require_jit_for_msp`, a provider owner or operator needs an active ticket to use company operations. Keep the ticket reference supplied by the dispatcher. The access screen cannot look up work for someone who has yet to receive access.
 
-1. Open **Operations → Ticket access** or [check your current access](reference/organization.md#getsupportaccess). Confirm the company and any shift deadline.
+1. Open **Operations**, then **Ticket access** or [check your current access](reference/organization.md#getsupportaccess). Confirm the company and any shift deadline.
 2. Enter the ticket ID or display key (up to 128 UTF-8 bytes), a reason (up to 1,000 UTF-8 bytes) and the shortest useful duration. Spaces count before trimming. Leave out personal information. If the protected text exceeds the same limit, shorten it and resubmit. A request covers your usual permissions throughout this company. A ticket does not limit access to its own row.
 3. Choose **Request access**. Under the default `CLIENT_CUSTOMER_LOCKBOX` policy, a customer representative must approve. Under `MSP_PEER_DUAL_CONTROL`, another internal reviewer decides. A company administrator can review when no other operator has access. Under `SELF_SERVICE_TICKET_VERIFIED`, a valid active ticket grants immediate access.
 4. Refresh a pending decision. The review expires after 15 minutes or at the end of the shift, whichever comes first. The requested access period starts at approval and cannot extend beyond the shift. The default maximum is one hour, configurable through `max_jit_duration_secs`.

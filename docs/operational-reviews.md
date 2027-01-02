@@ -2,7 +2,7 @@
 
 Explain what you checked and how it supports the decision. Include a reference someone else can use to verify the evidence. Use the scope shown on the form. A public reason may be visible to everyone who can read its record. Keep personal contact details, credentials and private investigation notes out of it.
 
-For example, a signatory could enter “Checked cold-room telemetry against the site manifest” with the identifier `凍結庫/2026-12-26/17`. A second reviewer can find the exact observation in the approved system. The platform never follows an evidence reference as a link.
+For example, a signatory could enter "Checked cold-room telemetry against the site manifest" with the identifier `凍結庫/2026-12-26/17`. A second reviewer can find the exact observation in the approved system. The platform never follows an evidence reference as a link.
 
 ## Choose a field
 

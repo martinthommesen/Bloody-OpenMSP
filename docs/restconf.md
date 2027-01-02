@@ -5,7 +5,7 @@ Use this path when an approved device or controller serves operational JSON over
 ## Select the source
 
 1. Register a [scheduled monitor](monitoring.md#schedule-collection), [inventory source](inventory-worker.md#enroll-both-sides) or [connection observer](observed-links.md#poll-a-known-source). Match the company, site, actor, source revision, resource format and, for a monitor, the exact resource URI. For interfaces also pin the precise interface name in the monitoring profile.
-2. Copy the worker example from that guide. Keep its approved client identity, peer name, credential reference, source ID and revision. Replace the peer’s `path` and add `restconf` as shown below.
+2. Copy the worker example from that guide. Keep its approved client identity, peer name, credential reference, source ID and revision. Replace the peer's `path` and add `restconf` as shown below.
 3. Run `./openmsp worker worker.json --once` on a private synthetic installation. Review `GetMonitor` and its measurement history or `GetInventorySource` and `ListInventoryHistory`. Verify both a fresh reading and rejection after a profile change before scheduling repeated cycles.
 
 | Worker `resource` | Kind | Enrolled `format` | Required container |
@@ -45,7 +45,7 @@ The approved root may be the standard `/restconf` root or a configured deploymen
 
 To read several ports from one switch, enroll each port as its own monitor. Give each monitor its own `resource_uri`, `interface_name` and worker peer. On those peers, set the same `restconf.snapshot_group`, for example `rack-7-switch-a`. Enable [concurrent collection](worker.md#poll-several-monitors-at-once). To read eight ports together, set both `monitor_concurrency` and `max_per_cycle` to at least 8.
 
-- Use one group for a single interface representation. Set a name of 1–64 lowercase letters, digits or interior hyphens. Omit it or leave it empty for independent reads. Hardware and neighbour feeds cannot join.
+- Use one group for a single interface representation. Set a name of 1 to 64 lowercase letters, digits or interior hyphens. Omit it or leave it empty for independent reads. Hardware and neighbour feeds cannot join.
 - The worker rejects a shared name across sites, resources, request paths, clock allowances, client settings or credential mappings. Use the same device credential only within that device and purpose. A group cannot redirect a request or enroll a monitor.
 - Each reservation must still match its own source, version, site, URI and format. Only matching request headers and expiry times within the same sweep share a GET. A later sweep reads again. Different due times, other queued work and the limit of 16 reservations can split a device across sweeps.
 - Each monitor selects its own interface from the response. A missing port fails that monitor. A rejected device response fails all participants in that read. Every monitor keeps its own history, lease, retry delay and alert rules.
@@ -56,7 +56,7 @@ The request sends the bearer, `Accept: application/yang-data+json` and `Cache-Co
 
 Accept an HTTP 200 response with the same media type, exactly one expected container and a valid HTTP `Date`. Redirects, partial content, positive `Age`, a warning, content encoding or duplicate checked headers fail collection. Interface responses have a 65,536-byte limit. Hardware and neighbour responses have a 262,144-byte limit. Keep the original bytes for duplicate checks. The [interface](telemetry.md), [equipment](discovery-formats.md) and [connection](observed-links.md) decoders still enforce their own required fields and bounds.
 
-The representation time must lie between the request start and completion with a clock allowance of 5 seconds on either side by default. Set `max_clock_skew_secs` from 0 to 30. Record the earlier of the request start and the origin’s date. This bounds the age of a response. It cannot prove when every leaf changed or whether a controller is serving current device state. Use a source with explicit acquisition timestamps when that distinction matters.
+The representation time must lie between the request start and completion with a clock allowance of 5 seconds on either side by default. Set `max_clock_skew_secs` from 0 to 30. Record the earlier of the request start and the origin's date. This bounds the age of a response. It cannot prove when every leaf changed or whether a controller is serving current device state. Use a source with explicit acquisition timestamps when that distinction matters.
 
 A successful read contributes an observation only. [Reconcile](inventory.md) equipment, [review support readiness](handover-workspace.md) and [compare monitoring](shadow.md) separately. The adapter supports the listed resources and a strict JSON profile. It does not negotiate YANG modules, follow pagination, subscribe to streams or implement general RESTCONF.
 

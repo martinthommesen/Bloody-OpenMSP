@@ -2,7 +2,7 @@
 
 [Command reference](../reference.md) · [Map a service](../service-map.md) · [Read a dependency assessment](../topology.md)
 
-Owners, administrators and operators manage an active company’s map. The handler narrows the `staff` route to those roles. Clients and requesters can see delivery summaries at a named active site with `VIEW`. No operation grants access to another company. Every write requires an `idempotency_key`. Register and update commands accept `reviewed_at` and `review_token` together to require a current [preview](#previewservicechange).
+Owners, administrators and operators manage an active company's map. The handler narrows the `staff` route to those roles. Clients and requesters can see delivery summaries at a named active site with `VIEW`. No operation grants access to another company. Every write requires an `idempotency_key`. Register and update commands accept `reviewed_at` and `review_token` together to require a current [preview](#previewservicechange).
 
 ## RegisterServiceResource
 
@@ -58,7 +58,7 @@ Read a page of `deliveries` ordered by ID. The site and summary rules for `GetSe
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read `as_of` and a page of `nodes` ordered by ID. Optionally restrict returned nodes by `site_id` or `node_id`. Each node has a [status, witnesses and reverse impact](../topology.md) plus an [evidence basis](../service-map.md#interpret-the-evidence). Add `recovery_after` in unsigned Unix seconds to include the advisory `recovery_ready` flag and effective `recovery_after` cutoff, which advances to the latest edit on this path. Evaluation always includes the company’s full graph.
+Read `as_of` and a page of `nodes` ordered by ID. Optionally restrict returned nodes by `site_id` or `node_id`. Each node has a [status, witnesses and reverse impact](../topology.md) plus an [evidence basis](../service-map.md#interpret-the-evidence). Add `recovery_after` in unsigned Unix seconds to include the advisory `recovery_ready` flag and effective `recovery_after` cutoff, which advances to the latest edit on this path. Evaluation always includes the company's full graph.
 
 ## ReconstructServiceMap
 
@@ -85,7 +85,7 @@ Supply `site_id`, `node_id` and a positive whole Unix second `at` no later than 
 The [outage timeline](../service-map.md#follow-an-outage) contains `timeline.incident` (revised assessment), `resource` and `deliveries`. A resource selects deliveries through the retained requirements at `at`, including standby and nested paths. Each delivery appears once with `site_id`, current `site_name`, `service_id`, `known`, `revised`, `current`, chronological `updates`, `cases` and `periods`. A missing definition yields no inferred links. The current map never supplies missing historical paths.
 
 - **Response.** For a recorded impact spanning `detected_at ≤ at < recovered_at` (or still active), provider staff see assessments, permission decisions and `checks`. A permission is not a case or a notice. Readers can see linked site inbox notices. Cases and customer clocks need `SUPPORT` and case access. Private reports are separate: only authorized staff or the reporter see a report opened during that episode or linked to its monitoring case. No message body is exported.
-- **Period.** Staff and authorized `SIGN_OFF` reviewers see decisions on this delivery for `starts_at ≤ at < ends_at`. When starting at a resource, the decision’s accepted dependencies must include that resource and revision. The `selected` result is for the whole period. `reported_loss` is the reported interval containing `at`, when present. Neither a map finding nor the duration of an impact is an availability calculation.
+- **Period.** Staff and authorized `SIGN_OFF` reviewers see decisions on this delivery for `starts_at ≤ at < ends_at`. When starting at a resource, the decision's accepted dependencies must include that resource and revision. The `selected` result is for the whole period. `reported_loss` is the reported interval containing `at`, when present. Neither a map finding nor the duration of an impact is an availability calculation.
 - **Finance.** Only the provider owner sees supplier duties and progress, filing terms and `remedies`. A supplier event must have `occurred_at` equal to `at`; it appears only on its originating decision. Use the event reference to confirm the relationship: a time match alone cannot prove cause. Customer credits reference the reconciled [frozen line](subscriptions.md#getsitebillline) once authorized. `parent_id` links a separate reduction. Only `settlement_recorded: true` indicates an explicit matching [settlement](decision-finance.md#recorddecisionsettlement), not an actual funds transfer.
 
 The read and workspace JSON download each use a fresh authorized snapshot. Neither produces an accounting packet, issues a notice, acknowledges a message, updates a case or bill, or contacts another system. Map retention limits apply. More than 32 exposed deliveries, 256 updates per delivery or a 1 MiB timeline returns `409`; inspect a single delivery or its source histories instead.

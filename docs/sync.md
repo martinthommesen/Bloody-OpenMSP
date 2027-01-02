@@ -62,7 +62,7 @@ python3 -IB evidence/private-install/cache.py "$lab" \
 Require exit zero and one JSON report. On a refusal, preserve all files and the separate lab keys, discard client state and verify the selected build, backup and current access before retrying in a new directory.
 
 1. River can see two Acme tickets that match `reception`. A staff ticket and West's separate `INC-1` with the same requester name also match. Neither belongs in River's results. Compare the in-memory snapshot with direct reads and both list counts.
-2. Ada edits the first ticket twice, restricts the second between edits and updates the staff ticket. The harness checks a successful poll but discards its result. It stops the service, saves the verified snapshot ID in `checkpoint` under the lab directory and checks a backup and a fresh restore against it.
+2. Ada edits the first ticket twice, restricts the second between edits and updates the staff ticket. The script checks a successful poll but discards its result. It stops the service, saves the verified snapshot ID in `checkpoint` under the lab directory and checks a backup and a fresh restore against it.
 3. Retry the original cursor against the restore. Only the second ticket's removal and first ticket's revision 4 may appear, in that order. Check that the next poll is empty. A new client sends no cursors and must obtain the same single row and position. Compare search, list and direct reads again. The restricted tickets and West's ticket must read like an absent ticket for River. Verify staff and owner reads separately and require the three closed files to match.
 
 River's `annex` search must drop from one match to zero even though the restricted title still contains that word. The `open` search must rise from zero to one. Check both counts and the returned rows before and after the restore.
@@ -71,7 +71,7 @@ River's `annex` search must drop from one match to zero even though the restrict
 
 ## Implementation and limits
 
-[Cursor validation](../domains/sync/cursor.blood) authenticates a cursor with the existing tenant signing primitive, the principal, the store epoch and the journal hash at its watermark. No additional state is written. The client must retain its cursor and rows together. The server cannot remotely erase a client's memory. A valid signature cannot prove that a restored store is the latest one.
+[Cursor validation](../domains/sync/cursor.blood) authenticates a cursor with the existing tenant signing operation, the principal, the store epoch and the journal hash at its watermark. No additional state is written. The client must retain its cursor and rows together. The server cannot remotely erase a client's memory. A valid signature cannot prove that a restored store is the latest one.
 
 [Sync](../domains/sync/commands.blood) evaluates a consistent tenant snapshot. [Journal deltas](../domains/sync/changes.blood) represent durable changes. [Service health](../domains/sync/health.blood) reflects current subscriptions and projections. Poll cost includes a scan of subscribed collections. Restricted work cursor size grows with visible work IDs, timer updates with open timed items and replacement sets with their current row counts. This implementation targets the [local deployment size](architecture.md#trade-offs).
 
