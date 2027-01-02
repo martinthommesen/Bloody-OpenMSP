@@ -1,0 +1,111 @@
+namespace openmsp
+
+priv const HELD_SCHEMA: str = "held-evidence/1"
+
+priv fn released_order_targets(data: Partition) fails { Fault } {
+    if !data.all("order_lock").is_empty() { fail conflict("order targets still reserved") }
+    let targets = Set.new<str>()
+    for row in data.all("order_step") {
+        let step = row.read<OrderStep>("step")?
+        let work = data.get("work_item",step.work_item_id)?
+        let line = matching_line(work,step)?
+        if step.phase != .Published || step.direction != .Apply || step.operation_id != row.text("id") ||
+            !work.has("site_order_id") || work.text("lifecycle_state") != "COMPLETED" ||
+            !(step.receipt is .Some(r) && r.outcome == .Applied && r.operation_id == step.operation_id) ||
+            !targets.insert(line.target_cfs_uri.clone()) {
+            fail conflict("incomplete order evidence")
+        }
+    }
+    let locks = Map.new<str,str>()
+    for entry in data.journal {
+        let c = entry.change
+        if c.collection != "order_lock" {
+            if c.deleted { fail conflict("unsupported deletion in held evidence") }
+            continue
+        }
+        if c.operation != Operation.ClaimOrderStep.wire() || !targets.contains(c.entity_id) {
+            fail conflict("unmatched order reservation")
+        }
+        if c.deleted {
+            let prior = locks.remove(c.entity_id) ?? fail conflict("missing order reservation")
+            if prior != c.payload_hash { fail conflict("order release differs from reservation") }
+            let _ = targets.remove(c.entity_id)
+        } else {
+            if locks.contains(c.entity_id) { fail conflict("repeated order reservation") }
+            locks.insert(c.entity_id.clone(),c.payload_hash.clone())
+        }
+    }
+    if !targets.is_empty() || !locks.is_empty() { fail conflict("unreleased order reservation") }
+}
+
+priv fn held_notice(data: Partition) -> Vec<DeliverySlot> fails { Fault } {
+    let routes = data.all("subscription")
+    let events = data.all("delivery")
+    let work = data.all("work_item")
+    if routes.len() != 1 || events.len() != 1 || work.len() != 1 || data.rows.len() != 3 ||
+        !active_hub(routes[0],event_topic(.Work(.TroubleTicket))) || !routes[0].read<Doc>("filter")?.fields.is_empty() ||
+        work[0].text("kind") != "TROUBLE_TICKET" || work[0].num("version") != 1 {
+        fail conflict("qualify one held TMF621 notification")
+    }
+    let row = events[0]
+    let index = row.read<u64>("jetstream_seq")?
+    if index == 0 || index > data.journal.len() { fail conflict("unmatched notification sequence") }
+    let creation = data.journal[index-1]
+    let payload = parse(row.require("payload")?)?
+    if creation.change.collection != "work_item" || creation.change.operation != Operation.CreateWorkItem.wire() ||
+        payload.text("eventId") != creation.hash || payload.text("eventType") != event_code(event_for(creation.change,work[0])) ||
+        payload.child("event").ordered() != work[0].ordered() ||
+        !matches_recorded_change(row.require("tenant_id")?,creation.change,work[0]) {
+        fail conflict("held notification differs from ticket history")
+    }
+    let path = "delivery/${row.require("id")?}"
+    let ordinal = 0u64
+    for key in data.rows.keys_view() {
+        if key == path { break }
+        ordinal += 1
+    }
+    if ordinal >= data.rows.len() { fail conflict("missing held delivery") }
+    let status = row.read<DeliveryStatus>("status")?
+    if status == .Pending { return [incident_job(data,row,ordinal)?] }
+    if status != .Delivered || row.num("version") != 3 || row.num("attempt_count") != 1 ||
+        row.num("last_http_status") != 204 || active_delivery_slot(data,row,ordinal,.Work(.TroubleTicket))?.is_some() {
+        fail conflict("unsettled or unsupported delivery attempt")
+    }
+    []
+}
+
+priv fn held_jobs(tenant: str,data: Partition) -> Vec<DeliverySlot> fails { Fault } {
+    if data.rows.len() > QUALIFIED_ROW_LIMIT || data.journal.len() > 256 || data.receipts.len() > 64 {
+        fail conflict("held evidence exceeds qualification")
+    }
+    released_order_targets(data)?
+    if tenant == "_provider" {
+        data.scan { family,id,row =>
+            if family == "company_sign_in" {
+                if id != row.text("company") || !data.has("tenant",id) { fail conflict("unbound held policy") }
+            } else if family == "company_access_review" {
+                let policy = data.get("company_sign_in",row.require("company")?)?
+                if row.text("grant_id") != policy.text("grant_id") { fail conflict("unbound access review") }
+            } else if family != "tenant" { fail conflict("unsupported held directory") }
+        }?
+        return []
+    }
+    if data.rows.is_empty() && data.journal.is_empty() && data.receipts.is_empty() { return [] }
+    if !data.all("site_order").is_empty() {
+        data.scan { family,_,_ =>
+            match family {
+                "site" | "site_catalog_key" | "site_offering" | "site_grant" | "site_order" | "subscription_plan" |
+                "commercial_subscription" | "work_item" | "order_step" | "blueprint" | "timeline" => {}
+                _ => fail conflict("unsupported held order dependency: $family")
+            }
+        }?
+        let work = data.all("work_item")
+        if work.len() != 1 || data.all("site_order").len() != 1 || data.all("order_step").len() != 2 ||
+            work[0].read<Vec<OrderLine>>("order_items")?.len() != 2 ||
+            data.get("site_order",work[0].require("site_order_id")?)?.text("work_item_id") != work[0].text("id") {
+            fail conflict("qualify one completed two-line order")
+        }
+        return []
+    }
+    held_notice(data)?
+}

@@ -53,6 +53,8 @@ For each mismatch, `verify-store`, `ListWorkItems`, `CreateWorkItem`, `VerifyAud
 {"status":409,"code":"aborted","message":"unsupported store format, select a new OPENMSP_DB"}
 ```
 
+The trial build used the shorter message shown. Current builds keep `409 aborted` and add recovery steps; follow [When the format check fails](../store-formats.md#when-the-format-check-fails) instead of the historical wording.
+
 After each series the matching build passed `verify-store --expect` against its original snapshot ID and reported an intact audit chain.
 
 ### Preserve a v24 evaluation
