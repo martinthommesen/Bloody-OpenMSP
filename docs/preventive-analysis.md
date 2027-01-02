@@ -63,10 +63,13 @@ To dismiss a suggestion, send `ReviewServiceRecurrence` with `forecast_id`,
 the latest `expected_version`, `decision` set to `DISMISS`, a visible `reason`
 and a fresh `idempotency_key`. Existing cases and problems stay unchanged.
 
-To accept a warning before its window starts, choose an open internal
-problem. Record the proposed check on that problem, assign it to the person
-accepting the task and set `planned_end_at` to the follow-up time at or
-after the window end. [Preview and confirm the link](reference/workspace.md#previewproblemlink)
+Before the prediction window starts, `ACCEPT` requires `model_warning` to be `true`.
+A frequency-only warning (`frequency_warning` is `true` and `model_warning`
+is `false`) cannot be accepted; use the ordinary problem workflow for manual
+review. For an eligible warning, choose an open internal problem. Record the
+proposed check on that problem, assign it to the person accepting the task
+and set `planned_end_at` to the follow-up time at or after the window
+end. [Preview and confirm the link](reference/workspace.md#previewproblemlink)
 from the problem to the **first cited ticket** using `suspected_cause_of`
 and both reviewed revisions. Keep other explanations in separate links.
 Supply its returned link ID and both versions when accepting. A stale review
@@ -85,8 +88,10 @@ The accepted record retains the owner, due date, task, link and reviewed
 versions. Reopen the forecast after the window and inspect coverage and
 any repeat before deciding what to do. The same assigned owner and role
 can record one follow-up with `KEEP`, `REVISE` or `STOP`, the current problem
-version and a reference to independent evidence. These decisions change only
-the forecast record. Use normal change approval for any intervention.
+version and a reference to independent evidence. The follow-up records the
+window's coverage and `reported_recurrences`. A lower count does not show
+that the check or another action caused it. These decisions change only the
+forecast record. Use normal change approval for any intervention.
 Disabling this scope blocks forecast reads, reviews and retries. Continue
 tracking the problem in the service desk.
 

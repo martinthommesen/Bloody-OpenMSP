@@ -1,0 +1,148 @@
+namespace openmsp
+
+// Keep every key and sort field fixed. Only the nested payload grows.
+priv fn work_cost_fixture(size: u64,role: Role) -> Tx {
+    let t = trial_tx()
+    let details: Vec<Doc> = []
+    for i in 0..size { details.push(field("note","Synthetic equipment reading number $i")) }
+    let row = field("lifecycle_state","OPEN")
+    row.set("requester_pseudonym_id","ada")
+    row.set("visibility","PUBLIC_REQUESTER")
+    row.number("priority",1)
+    let _ = t.save("work_item","a",row)
+    row.set("visibility","MSP_INTERNAL")
+    row.put("details",details)
+    let _ = t.save("work_item","b",row)
+    t.who.role = role
+    t
+}
+
+priv fn work_list_cost(t: Tx,q: Doc,total: u64) -> u64 fails { Fault } {
+    let start = std.perf.heap_allocs()
+    let result = list_work(t,q)?
+    let used = std.perf.heap_allocs()-start
+    let expected = if q.has("page") { 0u64 } else { 1u64 }
+    if result.child("page").read<u64>("total_count")? != total || result.read<Vec<Doc>>("work_items")?.len() != expected {
+        fail conflict("Unexpected work page during allocation check.")
+    }
+    used
+}
+
+test "listing visible work does not copy a hidden payload" {
+    let small = work_cost_fixture(0,.Requester)
+    let large = work_cost_fixture(64,.Requester)
+    assert work_list_cost(large,Doc {},1)? == work_list_cost(small,Doc {},1)?
+}
+
+priv fn sync_work_cost(t: Tx) -> u64 fails { Fault } {
+    let start = std.perf.heap_allocs()
+    let rows = sync_work(t)?
+    let used = std.perf.heap_allocs()-start
+    if rows.len() != 1 || rows[0].text("id") != "a" { fail conflict("Unexpected work during sync.") }
+    used
+}
+
+test "synchronizing visible work does not copy a hidden payload" {
+    assert sync_work_cost(work_cost_fixture(64,.Requester))? == sync_work_cost(work_cost_fixture(0,.Requester))?
+}
+
+test "ranking adds no payload copies to the live work projection" {
+    let small = work_cost_fixture(0,.Admin)
+    let large = work_cost_fixture(64,.Admin)
+    // Both visible rows enter the ranking, but no row is encoded in either reply.
+    let q = field("page",field("offset",2u64))
+    let plain = work_list_cost(large,q,2)? - work_list_cost(small,q,2)?
+    q.set("queue","open")
+    let ranked = work_list_cost(large,q,2)? - work_list_cost(small,q,2)?
+    assert plain > 0
+    assert ranked == plain
+}
+
+priv fn ranking_row(id: str,priority: u64,created: u64,updated: u64,timers: Vec<ServiceTimer>) -> Doc {
+    let row = field("id",id)
+    row.set("lifecycle_state","OPEN")
+    row.number("priority",priority)
+    row.set("created_at",stamp(1800000000+created))
+    row.set("updated_at",stamp(1800000000+updated))
+    row.put("sla_timers",timers)
+    row
+}
+
+priv fn running_target(due: u64,metric: ServiceMetric = .Resolution) -> ServiceTimer {
+    ServiceTimer { metric_kind:metric,target_duration_secs:due,clock_running:true,projected_breach_at:stamp(1800000000+due) }
+}
+
+priv fn work_ranking(mut draws: std.Tape) -> bool fails { Fault } {
+    let paused = ServiceTimer { metric_kind:.Resolution,target_duration_secs:5,paused_at:stamp(1800000000) }
+    let late = ServiceTimer { metric_kind:.FirstResponse,target_duration_secs:2,completed_at:stamp(1800000005),breached:true }
+    let rows: Vec<Doc> = [
+        ranking_row("a",2,3,10,[running_target(10)]),
+        ranking_row("b",1,5,6,[running_target(40)]),
+        ranking_row("c",1,5,9,[paused]),
+        ranking_row("d",1,4,10,[running_target(80,.FirstResponse),running_target(20)]),
+        ranking_row("e",1,2,7,[late,running_target(20)])
+    ]
+    let target = queue_target(rows[4])?
+    if target.progress != .Breached || target.due != 1800000020 { return false }
+    for i in 0..rows.len() {
+        let j = draws.pick(rows.len())
+        rows.swap(i,j)
+    }
+    for sort in [QueueSort.Priority,.Deadline,.Newest,.Updated] {
+        let expected: Vec<str> = match sort {
+            .Priority => ["d","e","b","c","a"]
+            .Deadline => ["a","d","e","b","c"]
+            .Newest => ["b","c","d","a","e"]
+            .Updated => ["a","d","c","e","b"]
+        }
+        let q = field("queue","open")
+        q.put("sort",sort)
+        let sorted = work_queue(rows.clone(),q,"ada")?.read<Vec<Doc>>("work_items")?
+        let ids = sorted.map { row => row.text("id") }
+        if ids != expected { return false }
+    }
+    true
+}
+
+test "each queue sort preserves ID ties across input orders and uses the next running deadline" {
+    verify.property(.{ name:"WorkRanking",seed:7201,trials:32 }) { mut draws => work_ranking(mut draws) ?? false }
+}
+
+test "ranking skips an invalid deadline outside the selected tab and rejects it inside" {
+    let broken = running_target(10)
+    broken.projected_breach_at = "not a timestamp"
+    let row = ranking_row("bad",1,1,2,[broken])
+    let mine = work_queue([row.clone()],field("queue","mine"),"ada")?
+    assert mine.read<Vec<Doc>>("work_items")?.is_empty() && mine.child("totals").num("open") == 1
+    let attempt = try work_queue([row],field("queue","open"),"ada")
+    assert attempt is .Err(e) && e.status == 400 && e.code == "invalid_argument"
+}
+
+test "an unreadable timer affects only work selected for projection" {
+    let t = trial_tx()
+    let item = sync_incident(mut t,0,5)?
+    let broken = field("lifecycle_state","OPEN")
+    broken.set("visibility","MSP_INTERNAL")
+    broken.set("sla_policy_id","missing")
+    broken.put<Vec<ServiceTimer>>("sla_timers",[running_target(10)])
+    let _ = t.save("work_item","broken",broken)
+    t.now += 5
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let sync = field<Vec<str>>("subscribed_collections",["WORK_ITEMS"])
+    t.who.role = .Requester
+    let detail = commit_test(mut t,.GetWorkItem,field("id_or_display_key",item.require("id")?))?.read<Doc>("work_item")?
+    assert detail.flag("sla_breached")
+    let list = commit_test(mut t,.ListWorkItems,field("only_sla_breached",true))?
+    let snapshot = commit_test(mut t,.BootstrapSyncSnapshot,sync)?
+    for view in [list,snapshot] {
+        let rows = view.read<Vec<Doc>>("work_items")?
+        assert rows.len() == 1 && rows[0].ordered() == detail.ordered()
+    }
+    t.who.role = .Admin
+    assert refused_command(mut t,.ListWorkItems,Doc {},404)
+    assert refused_command(mut t,.BootstrapSyncSnapshot,sync,404)
+    let retry = commit_test(mut t,.ListWorkItems,field("search_query","SIGN IN"))?.read<Vec<Doc>>("work_items")?
+    assert retry.len() == 1 && retry[0].ordered() == detail.ordered()
+    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
+}

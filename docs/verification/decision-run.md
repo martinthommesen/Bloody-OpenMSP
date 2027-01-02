@@ -53,6 +53,8 @@ For each mismatch, `verify-store`, `ListWorkItems`, `CreateWorkItem`, `VerifyAud
 {"status":409,"code":"aborted","message":"unsupported store format, select a new OPENMSP_DB"}
 ```
 
+The trial build used the shorter message shown. Current builds keep `409 aborted` and add recovery steps; follow [When the format check fails](../store-formats.md#when-the-format-check-fails) instead of the historical wording.
+
 After each series the matching build passed `verify-store --expect` against its original snapshot ID and reported an intact audit chain.
 
 ### Preserve a v24 evaluation
@@ -96,7 +98,7 @@ Using Tab and Enter, **Next actions** focused the action section, followed by th
 
 ### Independent walkthrough still required
 
-Give a new operator and a customer reviewer the dispute separately, without coaching. Ask: “Who must act next, by when, and what changes if the 20 minutes are excluded?” Record each person's role, device and assistive technology, time to identify the action and deadline, errors and whether they recognized the separate financial approval. Score against 60 of 43,200 minutes (99.8611%, £100 proposed) and 40 of 43,180 (99.9074%, no credit). The [later keyboard and Orca checks](enterprise-journeys.md#separate-machine-observations-from-participant-results) are automated. Participant timings, comprehension and observed screen-reader use remain unmeasured.
+Give a new operator and a customer reviewer the dispute separately, without coaching. Ask: “Who must act next, by when, and what changes if the 20 minutes are excluded?” Record each person's role, device and assistive technology, time to identify the action and deadline, errors and whether they recognized the separate financial approval. Score against 60 of 43,200 minutes (99.8611%, £100 proposed) and 40 of 43,180 (99.9074%, no credit). Use the [walkthrough protocol](decision-walkthrough.md) and the empty [observation sheet](../../evidence/decision-walkthrough/observations.json) to record each attempt, and validate a completed copy with `tests/decisions/period/walkthrough.blood`. The checked-in sheet contains no participants. The [later keyboard and Orca checks](enterprise-journeys.md#separate-machine-observations-from-participant-results) are automated. Participant timings, comprehension and observed screen-reader use remain unmeasured.
 
 ## Remaining gates
 

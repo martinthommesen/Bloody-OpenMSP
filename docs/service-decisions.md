@@ -58,7 +58,7 @@ Use synthetic parties and a fresh local store. These are acceptance criteria for
 
 ## Shared carrier example
 
-Check the warehouse’s backup, a confirmed interruption at the store and missing evidence at the clinic separately. For the store, 60 unavailable minutes in 43,200 gives 99.8611% availability. An illustrative 99.9% rule with a 5% remedy on £2,000 yields a **£100 proposal**. If an authorized reviewer substantiates 20 exempt minutes, the same facts give 40 unavailable minutes in 43,180, or 99.9074%. The new computation has no credit. Preserve the dispute and both versions. A supplier claim needs its own clause, standing, time limit and unique event.
+Check the warehouse’s backup, a confirmed interruption at the store and missing evidence at the clinic separately. For the store, 60 unavailable minutes in 43,200 gives 99.8611% availability. An illustrative 99.9% rule with a 5% remedy on £2,000 yields a **£100 proposal**. If an authorized reviewer substantiates 20 exempt minutes, the same facts give 40 unavailable minutes in 43,180, or 99.9074%. The new computation has no credit. Preserve the dispute and both versions. A supplier claim needs its own clause, standing, time limit and unique event. The [walkthrough protocol](verification/decision-walkthrough.md) records uncoached operator and customer answers against these values.
 
 ## Verification gates
 
