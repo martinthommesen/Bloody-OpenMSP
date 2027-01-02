@@ -44,3 +44,21 @@ A separate supplier agreement permits a proposed £35 claim for the carrier inte
 Each buyer reads only their own list, detail and revision history. The test checks all six ordered site pairs, including attempts to request another site's decision under the buyer's own site ID. Supplier identities, standing and private proof stay out of customer responses.
 
 The [shared-path model](../../tests/state/topology/shared.blood) checks how shared inputs, uncertain readings and redundancy requirements affect the service assessment. The scenario tests application decisions and persistence separately. It exercises no external carrier, billing or payment system.
+
+## Follow the money
+
+The [timeline exercise](../../tests/decisions/carrier/timeline.blood) extends the three-site case with enrolled response policies, a frozen statement and offline accounting evidence. The [access checks](../../tests/decisions/carrier/timeline_access.blood) cover the workspace and JSON file. Run from the checkout root:
+
+```sh
+blood test tests/decisions/carrier tests/state/service_map/timeline.blood tests/decisions/period/credit.blood tests/decisions/reconciliation.blood --engine native
+```
+
+1. Select the shared carrier in [Map history](../service-map.md#follow-an-outage) at 14 April 2027 10:00 UTC. The reconstructed delivery findings differ: warehouse on backup, store unavailable, clinic unknown. Only the store opens a monitoring case; its notice is not permitted. A second scenario permits both an interruption and a recovery notice in a disposable inbox. No external route is configured.
+2. Review the 11:00 samples and a second fresh set one second later. A transient incomplete path during collection can restart verification. Recovery alone supplies no period finding. The separate private report and supplier duty stay open even when the monitoring case resolves. A supplier update changes only the owner’s timeline, not the reporter’s.
+3. Apply the pinned operator and witness reports, then review each delivery. The warehouse shows 100.0000%; its separate supplier event has one £35 claim, including after retry. The clinic remains unresolved. For the store, count all 60 minutes out of 43,200. The £100 proposal has no approved line until a separate owner reviews April line 1 on the £2,000 frozen statement.
+4. A simulated accounting acknowledgement leaves the £100 reserved, not settled. A separate £10 reduction has buyer approval but still needs finance review. It does not release that reservation. Reopen the same SQLite partition twice and compare the complete partition and timeline each time. Neither amount has settlement evidence. This read does not import margin, count a proposed recovery as cash, or alter a bill.
+5. Download the warehouse timeline as its buyer. Compare `known`, `revised` and `current` with that buyer’s own map. Check the site, supplier, private and financial exclusions; revoke the grant and retry the bookmarked page and download.
+
+On a separate copy only, authorize the £35 export, record an acknowledgement and reject settlement for £34.99. The matching simulated settlement changes just the supplier item. Select a different incident second and that event is absent. Another scenario reroutes a nested delivery, checks the old and new dependencies separately, then removes the old resource revision to check that no current path substitutes for it.
+
+The [OutageTimeline model](../../tests/state/service_map/timeline.blood) requires a nonempty exhaustive `Proved` result over 84 states and 1,176 generated edges. It combines four readers (provider operator, customer, revoked, foreign), three standby readings (working, failed, missing) and seven receipt histories (none, uncertain, refused, acknowledged, settled, premature settlement, wrong amount). It checks the public map read, unchanged company state and the receipt projection. The three-site joins, case clocks, sign-off, line reconciliation, browser responses and persistence are separate scenarios, not exhaustive proofs. No physical outage, independent witness, real supplier filing or settlement is asserted.

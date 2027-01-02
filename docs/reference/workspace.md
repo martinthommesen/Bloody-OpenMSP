@@ -108,6 +108,12 @@ Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Pass `id_or_display_key` to read one visible `work_item`. Running timers reflect the read time. This call does not record deadline events.
 
+## GetIncidentProcessView
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Pass `window_from` and `window_to` for a half-open period of up to 365 days. Supply both `compare_from` and `compare_to` for a second period. Optional `assigned_team_id` (current team) and `work_item_id` (ID or display key) apply to both. Returns `window`, `filters`, `summary`, up to ten ranked `incidents`, `paths_truncated` and optional `comparison`. Only visible incidents and authorized evidence contribute. Narrow a selection over 256 incidents. See [Incident delays](../incident-process.md) for wall-time buckets, local service clocks, incomplete histories and evidence limits.
+
 ## ListWorkItems
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
@@ -124,6 +130,10 @@ Write · Access `staff` · Scope `tenant` · Retry `replay`
 
 Pass `work_item_id`, `expected_version` and the fields to edit, such as `title`, `description_md`, `priority` or `assigned_team_id`. Set `update_impacted_cfs_uris` to Boolean `true` and provide `replace_impacted_cfs_uris` as a string array to replace the service list. The replacement list is validated whenever supplied, even when the flag is omitted or `false`; it is applied only with a `true` flag, which also requires the list. Returns the revised `work_item`. Accepted order inputs are immutable.
 
+Set `require_available_assignee` to Boolean `true` with `assignee_pseudonym_id` to require a current choice from [ListTeams](organization.md#listteams) in the writer transaction. An unavailable responder returns 409 without changing the ticket. This guard applies to new assignments, not authorized replay of an existing receipt. Omit it for ordinary edits.
+
+Changing an incident's team, assignee or SLA policy here or in `TransitionWorkItem` records a single `work_handoff` timeline entry in the same commit. It is for staff and remains provider-only if either work revision is provider-only. Unchanged assignments, rejected edits and exact retries do not create another handoff.
+
 Each supplied work field uses the same typed rules as creation and is validated before permissions, version conflicts and storage; malformed `update_impacted_cfs_uris`, missing or wrong-typed replacement lists, malformed `description_md`, mixed valid/invalid edits, and requester-restricted values return 400/403 before any field, revision, journal, notification or delivery changes. Type errors return 400 before requester restrictions or stale-version conflicts. Requester field restrictions apply on edit as well as creation; authorized operator changes and valid requester edits remain allowed. A rejected keyed edit does not consume its key: the corrected request can reuse it once and exact replay returns the saved reply.
 
 ## TransitionWorkItem
@@ -136,13 +146,13 @@ Supply `work_item_id`, `expected_version` and `target_lifecycle_state`. Include 
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-Pass `work_item_id`, `body_md` and `visibility`. The service assigns the author, tokenizes the body and returns `entry`. Optional `email_message_id`, `email_in_reply_to` and `external_chat_thread_id` preserve thread references.
+Pass `work_item_id`, `body_md` and `visibility`. The service assigns the author, tokenizes the body and returns `entry`. For incident comments it records the ticket's current `work_version` at posting, independent of any version in the text or request. Optional `email_message_id`, `email_in_reply_to` and `external_chat_thread_id` preserve thread references.
 
 ## ListTimelineEntries
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Pass `work_item_id` for a page of visible `entries`, newest first. The service filters notes by audience before pagination and preserves reverse posting order for equal timestamps.
+Pass `work_item_id` for a page of visible `entries`, newest first. The service filters notes by audience before pagination and preserves reverse posting order for equal timestamps. Supply the optional exact `entry_id` to select a particular source without relying on its page. A nonexistent entry, a different parent or a hidden entry returns 404.
 
 ## LinkWorkItems
 
