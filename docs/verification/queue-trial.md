@@ -1,6 +1,6 @@
 # Compare one queue and a shared carrier outage
 
-Use this proposed brief to decide what a second provider must be able to repeat. [#544](https://github.com/martinthommesen/Bloody-OpenMSP/issues/544) needs agreement before the two independent runs in [#624](https://github.com/martinthommesen/Bloody-OpenMSP/issues/624). The [decision map](https://github.com/martinthommesen/Bloody-OpenMSP/issues/543) remains open.
+Use this proposed brief to decide what a second provider must be able to repeat. [#544](https://github.com/martinthommesen/Bloody-OpenMSP/issues/544) needs agreement before the two independent runs in [#624](https://github.com/martinthommesen/Bloody-OpenMSP/issues/624). The [decision map](https://github.com/martinthommesen/Bloody-OpenMSP/issues/543) remains open; the [qualification map](../msp-qualification.md) records current evidence and pending steps.
 
 **No provider has agreed to this brief here.** All examples are invented. Keep the incumbent authoritative. Use isolated, disposable stores, synthetic records and offline peers. No outreach, live connections, customer notices or transfers of money are part of this exercise.
 

@@ -41,6 +41,8 @@ blood test tests/scim/provisioning_order.blood tests/state/scim/provisioning_ord
 
 ## Serve external APIs
 
+Use the [service standards evidence](service-standards.md) for the pinned comparison schemas, the ticket customer model and the limits of the OpenMSP projections. The [customer model](../../tests/state/tmf_customer.blood) checks 56 states and 896 edges; refusal preserves both company partitions and store inspection counts.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [TM Forum API discovery](../../tests/state/discovery.blood) | Cover 11 resources: the [collection read](../../application/details.blood) binds the published command and result key; detail lookup returns 403 for empty ID/wrong command and 404 for a missing record with the right command. Work kinds, collection parameters, conditional reads, event filters and outbound resource selection exclude site orders and service cases. The [HTTP test](../../tests/transport.blood) compares live discovery with the [integration guide](../protocols.md#integrate-a-service-client). | Conformance to a full external schema |
