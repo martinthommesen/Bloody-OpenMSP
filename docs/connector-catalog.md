@@ -55,7 +55,7 @@ The [command scenarios](../tests/integrations/connector_catalog.blood) include t
 
 ## Compatibility record
 
-Service desk leg for [the multi-peer exercise](https://github.com/martinthommesen/Bloody-OpenMSP/issues/623). Owner: OpenMSP integration fixtures. Evidence: the native command scenarios and model above, with each company's own `qualification` in its catalog. The two targets below are local identifiers, not network addresses.
+Service desk leg for [the multi-peer exercise](https://github.com/martinthommesen/Bloody-OpenMSP/issues/623) and the [four-connection compatibility record](interoperability.md#compatibility-record). Owner: OpenMSP integration fixtures. Evidence: the native command scenarios and model above, with each company's own `qualification` in its catalog. The two targets below are local identifiers, not network addresses.
 
 | OpenMSP package / connector | Desk peer and destination | Authority and transport | Mode and result |
 | --- | --- | --- | --- |

@@ -1,0 +1,125 @@
+namespace openmsp
+
+/// Count only service cases the caller can open. Site access also applies to
+/// company-wide questions, including after an assignment or grant ends.
+priv fn deadline_report_sites(t: Tx,q: Doc) -> Set<str> fails { Fault } {
+    let sites = Set.new<str>()
+    if q.has("site_id") {
+        let _ = sites.insert(assurance_site(t,q,true)?)
+    } else {
+        t.data.visit("site") { site =>
+            if site.text("tenant_id") != t.tenant || site.read<SiteStatus>("status")? != .Active { return }
+            let rights = site_rights(t,site)?
+            if rights.contains(.View) && rights.contains(.Support) { let _ = sites.insert(site.require("id")?) }
+        }?
+        if sites.is_empty() && !site_staff(t) { fail denied() }
+    }
+    if q.has("service_id") {
+        let service = t.get("service_delivery",service_id_field(q,"service_id")?) ?? fail denied()
+        if service.text("tenant_id") != t.tenant || !sites.contains(service.text("site_id")) { fail denied() }
+    }
+    sites
+}
+
+priv struct DeadlineReportBook {
+    priv cases: u64 = 0
+    priv untimed: u64 = 0
+    priv completed: u64 = 0
+    priv missed: Map<str,u64> = Map.new()
+    priv evidence: Vec<Doc> = []
+}
+
+priv fn deadline_report_limit() -> Fault {
+    Fault { status:409,code:"evidence_limit_exceeded",message:"Narrow the report to one site or delivery." }
+}
+
+priv fn deadline_in_month(timer: Doc,month: UsageMonth) -> bool fails { Fault } {
+    !timer.text("completed_at").is_empty() && includes_time(month,timer.time("completed_at")?)
+}
+
+priv fn deadline_case_in_month(work: Doc,clocks: Vec<Doc>,month: UsageMonth) -> bool fails { Fault } {
+    if !work.read<WorkStatus>("lifecycle_state")?.terminal() { return true }
+    // Administrative closure never restarts the case's completed clocks.
+    let finished = if work.has("resolved_at") { work.time("resolved_at")? } else { work.time("closed_at")? }
+    if finished == 0 || finished >= month.start { return true }
+    // A backward wall-clock correction can date resolution before a timer's durable cursor.
+    for timer in clocks {
+        if deadline_in_month(timer,month)? { return true }
+    }
+    false
+}
+
+/// Match the MISSED bucket. An outstanding breach has no completion month.
+/// The case projection applies the same calendar and omits supplier clocks.
+priv fn count_case_deadlines(t: Tx,row: Doc,month: UsageMonth,mut book: DeadlineReportBook) fails { Fault } {
+    let work = linked_case_work(t,row)?
+    let head = t.get("work_agreement",work.require("id")?)?
+    let clocks = customer_deadline_view(t,head,row.require("site_id")?)?.read<Vec<Doc>>("deadlines")?
+    if !deadline_case_in_month(work,clocks,month)? { return }
+    book.cases += 1
+    if book.cases > 256 { fail deadline_report_limit() }
+    if clocks.is_empty() { book.untimed += 1 }
+    for timer in clocks {
+        if !deadline_in_month(timer,month)? { continue }
+        book.completed += 1
+        if !timer.read<bool>("breached")? { continue }
+        if book.evidence.len() >= 512 { fail deadline_report_limit() }
+        let service = row.require("service_id")?
+        if t.get("service_delivery",service)?.text("site_id") != row.text("site_id") { fail denied() }
+        let count = book.missed.get(service) ?? 0
+        book.missed.insert(service,count+1)
+        let proof = timer.only("metric_kind completed_at target_duration_secs accumulated_active_secs")
+        proof.merge(row,"site_id service_id")
+        proof.set("case_id",row.require("id")?)
+        proof.number("case_version",row.read<u64>("version")?)
+        book.evidence.push(proof)
+    }
+}
+
+priv fn service_deadline_report(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id service_id billing_period")?
+    let month = commercial_month(q)?
+    if month.end > t.now { fail conflict("Choose a closed UTC month.") }
+    let sites = deadline_report_sites(t,q)?
+    let book = DeadlineReportBook {}
+    t.data.visit("service_case") { row =>
+        if row.text("tenant_id") != t.tenant || !sites.contains(row.text("site_id")) ||
+            !matches(row,q,"service_id") || !case_reader(t,row) || row.time("created_at")? >= month.end { return }
+        count_case_deadlines(t,row,month,mut book)?
+    }?
+    let deliveries: Vec<Doc> = []
+    for id in book.missed.keys_view() {
+        let service = t.get("service_delivery",id)?
+        if service.text("id") != id || service.text("tenant_id") != t.tenant || !sites.contains(service.text("site_id")) {
+            fail denied()
+        }
+        let delivery = service.only("site_id")
+        delivery.set("service_id",id)
+        delivery.set("service_name",service.require("name")?)
+        delivery.number("missed_count",book.missed.get(id) ?? fail missing("missed count"))
+        deliveries.push(delivery)
+    }
+    deliveries.sort_by { a,b => a.text("service_id").cmp(b.text("service_id")) }
+    book.evidence.sort_by { a,b =>
+        if a.text("case_id") != b.text("case_id") { a.text("case_id").cmp(b.text("case_id")) }
+        else { a.ordered().cmp(b.ordered()) }
+    }
+    let report = q.only("site_id service_id billing_period")
+    report.set("tenant_id",t.tenant)
+    report.set("period_start",stamp(month.start))
+    report.set("period_end",stamp(month.end))
+    report.set("scope","visible_service_cases")
+    report.set("promise","CUSTOMER")
+    report.set("bucket","MISSED")
+    report.set("date_field","completed_at")
+    report.set("evidence_method","GetServiceCase")
+    report.number("case_count",book.cases)
+    report.number("untimed_case_count",book.untimed)
+    report.number("completed_count",book.completed)
+    report.number("missed_count",book.evidence.len())
+    report.number("delivery_count",deliveries.len())
+    report.toggle("complete",book.cases > 0 && book.untimed == 0)
+    report.put("deliveries",deliveries)
+    report.put("evidence",book.evidence)
+    report
+}

@@ -1,0 +1,125 @@
+namespace openmsp
+
+priv struct HeldCase {
+    priv session: CompanySession
+    priv ticket: Doc
+    priv subscription: str
+    priv work: str
+}
+
+priv fn held_order(path: str) -> (Server,str)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error } {
+    let server = transport_fixture(path)?
+    let t = finance_tx()
+    let shop = storefront(mut t)?
+    let offer = storefront_publish(mut t,shop)?
+    t.who = site_principal("buyer")
+    let purchase = scoped_call(mut t,"PlaceSiteOrder",storefront_request(offer)?)?.child("order")
+    t.who = site_principal("manager")
+    let vote = storefront_decision(storefront_view(mut t,purchase)?,true)?
+    let _ = scoped_call(mut t,"DecideSiteOrder",vote)?
+    let work = t.all("work_item")[0].require("id")?
+    flush_segment_fixture(path,t.data)?
+    let _ = claim_saved(server,work)?
+    let active = incident_storage_partition(path,STORE_TEST_KEY,"acme")?
+    assert active.all("order_lock").len() == 2 && active.all("order_step").len() == 1
+    (server,work)
+}
+
+priv fn held_source(server: Server,work: str) -> HeldCase
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let path = server.path
+    let _ = claim_saved(server,work)?
+    let closed = incident_storage_partition(path,STORE_TEST_KEY,"acme")?
+    assert closed.all("order_lock").is_empty() && closed.all("commercial_subscription").len() == 1
+    assert closed.all("order_step").len() == 2 && closed.all("site_order")[0].text("status") == "COMPLETED"
+    assert (try business_selection(closed)) is .Err(e) && e.message == "deleted records outside business qualification"
+    let _ = held_jobs("acme",closed)?
+    let owner = business_owner()
+    for company in ["north","west"] {
+        let q = field("slug",company)
+        q.set("display_name",company)
+        let _ = run_command(path,STORE_TEST_KEY,owner,.CreateTenant,q)?
+    }
+    let hub = run_command(path,STORE_TEST_KEY,owner,.RegisterHubSubscription,incident_storage_hub_request("west"))?.child("subscription")
+    let policy = identity_policy(0,"SECURITY_KEY")
+    policy.set("tenant_id","west")
+    let grant = run_command(path,STORE_TEST_KEY,owner,.ConfigureCompanySignIn,policy)?.child("policy")
+    let evidence = identity_facts(wall_seconds())
+    evidence.tenant_id = "west"
+    evidence.audience = company_audience("west")
+    let directory = incident_storage_partition(path,STORE_TEST_KEY,"_provider")?
+    let session = company_identity(directory,"west",evidence,wall_seconds())?
+    assert session.grant_id == grant.text("grant_id")
+    let q = repeated_ticket("held-ticket")
+    let response = run_command(path,STORE_TEST_KEY,session.who,.CreateWorkItem,q,StoreBudget {},.None,.Some(session.clone()))?
+    let before = inspect_store(path,STORE_TEST_KEY,"")?
+    assert (try run_command(path,STORE_TEST_KEY,session.who,.CreateWorkItem,q)) is .Err(e) && e.status == 403
+    assert before == inspect_store(path,STORE_TEST_KEY,"")?
+    HeldCase { session,ticket:response,subscription:hub.require("id")?,work:work.clone() }
+}
+
+priv fn held_worker() -> Principal {
+    Principal { actor:"shift-worker",tenant:"west",role:.Worker }
+}
+
+priv fn held_claim(c: HeldCase) -> Doc { field<Vec<str>>("subscription_ids",[c.subscription.clone()]) }
+
+priv fn held_complete(path: str,c: HeldCase,delivery: Doc)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let review = identity_review(1,"REVOKE")
+    review.set("tenant_id","west")
+    let result = run_command(path,STORE_TEST_KEY,business_owner(),.ReviewCompanyAccess,review)?
+    assert result.child("policy").has("revoked_at")
+    let report = delivery_report(delivery,204)
+    let worker = held_worker()
+    let rival = worker.clone()
+    rival.actor = "other-worker"
+    let before = inspect_store(path,STORE_TEST_KEY,"")?
+    let attempt = try run_command(path,STORE_TEST_KEY,c.session.who,.CreateWorkItem,repeated_ticket("held-ticket"),
+        StoreBudget {},.None,.Some(c.session.clone()))
+    assert attempt is .Err(e) && e.status == 403
+    assert (try run_command(path,STORE_TEST_KEY,rival,.CompleteDelivery,report)) is .Err(e) && e.status == 403
+    assert inspect_store(path,STORE_TEST_KEY,"")? == before
+    let done = run_command(path,STORE_TEST_KEY,worker,.CompleteDelivery,report)?
+    assert done.read<DeliveryStatus>("status")? == .Delivered
+    assert run_command(path,STORE_TEST_KEY,worker,.ClaimDelivery,held_claim(c))?.flag("idle")
+}
+
+test "held evidence pairs released order targets and never treats an uncertain notification as pending" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/held.db"
+        let (server,work) = held_order(path)?
+        let active = incident_storage_partition(path,STORE_TEST_KEY,"acme")?
+        assert (try held_jobs("acme",active)) is .Err(e) && e.message == "order targets still reserved"
+        let c = held_source(server,work)?
+        let completed = incident_storage_partition(path,STORE_TEST_KEY,"acme")?
+        let unsupported = completed.clone()
+        for entry in mut unsupported.journal {
+            if entry.change.deleted { entry.change.collection = "user"; break }
+        }
+        assert (try released_order_targets(unsupported)) is .Err(e) && e.message == "unsupported deletion in held evidence"
+        for entry in mut completed.journal {
+            if entry.change.deleted { entry.change.payload_hash = digest("other lock"); break }
+        }
+        assert (try released_order_targets(completed)) is .Err(e) && e.message == "order release differs from reservation"
+        let initial = incident_storage_partition(path,STORE_TEST_KEY,"west")?
+        let jobs = held_jobs("west",initial)?
+        assert jobs.len() == 1 && jobs[0].subscription == c.subscription
+        let broken = initial.clone()
+        let row = broken.get("delivery",jobs[0].id)?
+        row.number("jetstream_seq",0)
+        put_row(mut broken,"delivery",jobs[0].id,row)
+        assert (try held_jobs("west",broken)) is .Err(e) && e.message == "unmatched notification sequence"
+        let grant = run_command(path,STORE_TEST_KEY,held_worker(),.ClaimDelivery,held_claim(c))?.child("delivery")
+        assert grant.text("id") == jobs[0].id
+        let leased = incident_storage_partition(path,STORE_TEST_KEY,"west")?
+        assert (try held_jobs("west",leased)) is .Err(e) && e.message == "unsettled or unsupported delivery attempt"
+        held_complete(path,c,grant)?
+        let after = incident_storage_partition(path,STORE_TEST_KEY,"west")?
+        assert held_jobs("west",after)?.is_empty() && after.all("delivery").len() == 1
+        let policy = incident_storage_partition(path,STORE_TEST_KEY,"_provider")?
+        assert held_jobs("_provider",policy)?.is_empty() && policy.all("company_access_review").len() == 1
+    }
+}

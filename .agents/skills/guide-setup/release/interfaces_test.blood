@@ -1,0 +1,146 @@
+namespace release_evidence
+
+priv fn restate(lab: Lab,name: str,body: str) -> Build needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let dir = "${lab.paths.bundle}/release"
+    let path = "$dir/$name"
+    let old = std.sys.Fs.read_text(path)?
+    let sums = std.sys.Fs.read_text("$dir/SHA256SUMS")?.replace("${digest(old)}  $name","${digest(body)}  $name")
+    std.sys.write_text(path,body)?
+    std.sys.write_text("$dir/SHA256SUMS",sums)?
+    let build = lab.build.clone()
+    build.manifest_sha256 = digest(sums)
+    std.sys.write_text("${lab.paths.trust}/build.json","${std.json.encode(build)}\n")?
+    build
+}
+
+test "restaging cannot omit a direct application or test dependency even with a fresh receipt" {
+    if std.os.target() == .Linux && std.os.host_arch_raw() == .Some(.X86_64) {
+        provide { std.sys.Host } {
+            let temp = std.r#test.TempDir.with_prefix("release-roots")?
+            defer temp.close_quiet()
+            let lab = fixture(std.sys.Fs.resolve(temp.path())?)?
+            let stage = "${lab.paths.bundle}/release"
+            let lock = std.sys.Fs.read_text("$stage/package.lock")?
+            let now = utc(lab.review.assessed_at)?
+            for name in ["csv","verify"] {
+                let row = std.text.split_once(lock,"    LockedDep {\n      name: \"$name\"\n") ?? fail Stop.Lock
+                let end = std.text.split_once(row.after,"\n    }\n") ?? fail Stop.Lock
+                let partial = "${row.before}${end.after}"
+                let build = restate(lab,"package.lock",partial)?
+                assert inventory(partial)?.len() == 15
+                assert (try emit(stage,lab.paths.trust,now)) is .Err(.Lock)
+                assert (try capture(stage,build)) is .Err(.Lock)
+            }
+            let _ = restate(lab,"package.lock",lock)?
+            assert emit(stage,lab.paths.trust,now)?.sbom == lab.issued.sbom
+            let package = std.sys.Fs.read_text("$stage/package.blood")?
+            for changed in [
+                package.replace("name: \"verify\"","name: \"csv\""),
+                package.replace("name: \"csv\"","name: \"verify\""),
+                package.replace("name: \"time\", source: .Blood, caps: [.Fs]","name: \"time\", source: .Blood"),
+                package.replace("pkg/web","pkg/other")
+            ] {
+                let _ = restate(lab,"package.blood",changed)?
+                assert (try emit(stage,lab.paths.trust,now)) is .Err(.Lock)
+            }
+            assert capture(lab.installed,lab.build)? == lab.issued.sbom
+        }
+    } else {
+        provide { std.sys.Host } { assert (try execute(["emit","stage","trust"])) is .Err(.Platform) }
+    }
+}
+
+test "missing release and extra entries fail the bundle without discarding an authenticated review" {
+    if std.os.target() == .Linux && std.os.host_arch_raw() == .Some(.X86_64) {
+        provide { std.sys.Host } {
+            let temp = std.r#test.TempDir.with_prefix("release-layout")?
+            defer temp.close_quiet()
+            let lab = fixture(std.sys.Fs.resolve(temp.path())?)?
+            let root = lab.paths.bundle
+            let expires = utc(lab.review.expires_at)?
+            for expired in [false,true] {
+                let now = std.time.Timestamp { ns:if expired { expires } else { expires-1 } }
+                for extra in [false,true] {
+                    if extra { put("$root/unlisted","unexpected")? }
+                    else { std.sys.Fs.rename("$root/release","${lab.directory}/aside")? }
+                    let report = inspect(lab.paths,lab.provider,now)?
+                    assert report.assessment_status == (if expired { "expired" } else { "current" })
+                    assert std.json.encode(report.assessment ?? fail Stop.Review) == std.json.encode(lab.review)
+                    assert !report.bundle_verified && report.installation == "matched" && outcome(report) == 1
+                    assert !report.admitted_for_evaluation
+                    if extra { std.sys.Fs.remove("$root/unlisted")? }
+                    else { std.sys.Fs.rename("${lab.directory}/aside","$root/release")? }
+                }
+            }
+            std.sys.Fs.remove("$root/REVIEW.json")?
+            let half = inspect(lab.paths,lab.provider,std.time.Timestamp { ns:expires-1 })?
+            assert half.assessment_status == "invalid" && half.assessment.is_none() && outcome(half) == 1
+            assert capture(lab.installed,lab.build)? == lab.issued.sbom
+        }
+    } else {
+        provide { std.sys.Host } { assert (try execute(["inspect","bundle","trust"])) is .Err(.Platform) }
+    }
+}
+
+test "full Git SHA-256 sources match only the same revision and do not relax dependency pins" {
+    if std.os.target() == .Linux && std.os.host_arch_raw() == .Some(.X86_64) {
+        provide { std.sys.Host } {
+            let temp = std.r#test.TempDir.with_prefix("release-revision")?
+            defer temp.close_quiet()
+            let lab = fixture(std.sys.Fs.resolve(temp.path())?,64)?
+            let now = std.time.Timestamp { ns:utc(lab.review.assessed_at)? }
+            assert inspect(lab.paths,lab.provider,now)?.admitted_for_evaluation
+            let root = lab.paths.bundle
+            let raw = std.sys.Fs.read_text("$root/release/RELEASE.json")?
+            let wrong = raw.replace(lab.build.source_commit,std.text.repeat("b",64))
+            let _ = restate(lab,"RELEASE.json",wrong)?
+            assert (try emit("$root/release",lab.paths.trust,now.ns)) is .Err(.Stage)
+            for invalid in [std.text.repeat("0",64),std.text.repeat("A",64),std.text.repeat("c",63),std.text.repeat("c",41)] {
+                let build = lab.build.clone()
+                build.source_commit = invalid.clone()
+                std.sys.write_text("${lab.paths.trust}/build.json","${std.json.encode(build)}\n")?
+                assert (try selection(lab.paths.trust,now.ns)) is .Err(.Selection)
+            }
+        }
+    } else {
+        provide { std.sys.Host } { assert (try execute(["admit","bundle","trust","installed"])) is .Err(.Platform) }
+    }
+}
+
+test "an issued SBOM fits the verifier limit including its terminal LF" {
+    if std.os.target() == .Linux && std.os.host_arch_raw() == .Some(.X86_64) {
+        provide { std.sys.Host } {
+            let temp = std.r#test.TempDir.with_prefix("release-size")?
+            defer temp.close_quiet()
+            let lab = fixture(std.sys.Fs.resolve(temp.path())?)?
+            let root = lab.paths.bundle
+            let now = utc(lab.review.assessed_at)?
+            let raw = std.sys.Fs.read_text("$root/release/RELEASE.json")?
+            let info = std.json.decode<Release>(raw) ?? fail Stop.Stage
+            let digits = "${raw.len()}"
+            let target = DOCUMENT_LIMIT-lab.issued.sbom.len()+raw.len()-(7-digits.len())
+            info.libraries.clear()
+            let size = std.json.encode(info).len()
+            while size+256 < target {
+                let id = "${info.libraries.len()}"
+                let lib = "$id${std.text.repeat("x",250-id.len())}"
+                size += if info.libraries.is_empty() { 252u64 } else { 253u64 }
+                info.libraries.push(lib)
+            }
+            let fill = target-size-3
+            assert fill > 0 && fill < 256
+            info.libraries.push(std.text.repeat("z",fill))
+            let large = std.json.encode(info)
+            assert large.len() == target
+            let _ = restate(lab,"RELEASE.json",large)?
+            let issued = emit("$root/release",lab.paths.trust,now)?
+            assert issued.sbom.len() == DOCUMENT_LIMIT && issued.sbom.ends_with("\n")
+            std.sys.write_text("$root/SBOM.json",issued.sbom)?
+            assert document("$root/SBOM.json",.Evidence)? == issued.sbom
+            let _ = restate(lab,"RELEASE.json",large.replace("z\"]}","zz\"]}"))?
+            assert (try emit("$root/release",lab.paths.trust,now)) is .Err(.Evidence)
+        }
+    } else {
+        provide { std.sys.Host } { assert (try execute(["emit","stage","trust"])) is .Err(.Platform) }
+    }
+}

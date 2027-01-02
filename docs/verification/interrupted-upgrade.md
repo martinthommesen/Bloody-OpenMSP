@@ -6,7 +6,7 @@ A backup that passes its own checkpoint can still be too old. This exercise comp
 
 ## Repeat with two installed builds
 
-Complete [the receiving checks](../deployment/single-server.md#1-receive-two-selected-builds) for two different staged builds with the same indexed v25 layout. Keep both complete stages under exclusive control. Keep the operator's independent build records separate from the stages. Use the same private account, local storage, memory-backed key directory, clean shell, isolated loopback port 3000 and variable names as the single-server exercise. Allow 128 MiB free for this small lab. Keep remote access, gateways, extra clients, delivery and workers off.
+Complete [the receiving checks](../deployment/single-server.md#1-receive-two-selected-builds) for two different staged builds with the same indexed v25 layout. Keep both complete stages under exclusive control. Keep the operator's independent build records separate from the stages. Use the same private account, local storage, memory-backed key directory, clean shell, isolated loopback port 3000 and variable names as the single-server exercise. Set `OLD_REV` and `NEW_REV` to the complete lowercase commit IDs from the independent build records: 40 hex digits for SHA-1 or 64 for SHA-256. Never shorten them. Allow 128 MiB free for this small lab. Keep remote access, gateways, extra clients, delivery and workers off.
 
 Keep the reviewed [interruption driver](../../evidence/private-install/interrupt.py) beside the matching [installation helper](../../evidence/private-install/rehearse.py). Run from the checkout root with Python 3.11 or later. The driver uses the staged executables and exits after the two decisions.
 
