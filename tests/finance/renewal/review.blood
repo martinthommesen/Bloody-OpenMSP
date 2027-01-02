@@ -1,0 +1,122 @@
+namespace openmsp
+
+test "the private renewal matches purchases and assignments and divides a charge without losing a minor unit" {
+    let m = renewal_example()?
+    let receipt = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+    let stored = std.json.encode(m.t.data)
+    let report = read_review(mut m.t,receipt)?
+    assert report.text("service_owner") == "ada" && report.child("statement").time("renewal_at")? == CLOSE_MAY
+    assert report.child("statement").num("seat_total_minor") == 2800
+    assert report.num("assigned_seats") == 6 && report.num("vacant_seats") == 1
+    let seats = report.items("seats")
+    let expected = ["UNUSED","DUPLICATE","DUPLICATE","EXEMPT","UNKNOWN","UNUSED","ACTIVE"]
+    assert seats.len() == expected.len()
+    for i in 0..expected.len() { assert seats[i].text("classification") == expected[i] }
+    assert seats[0].text("service_id") == m.service && seats[0].time("last_used_at")? == CLOSE_APR-30*86400
+    assert !seats[1].flag("unused") && seats[2].flag("unused") && !seats[4].flag("unused")
+    let cloud = report.child("cloud")
+    assert cloud.text("driver") == "core-hours" && cloud.num("total_units") == 3
+    assert cloud.num("amount_minor") == 1001 && cloud.num("allocated_minor") == 1001
+    assert cloud.read<u64>("unallocated_minor")? == 0 && cloud.num("rounding_minor") == 1
+    let shares = cloud.items("deliveries")
+    assert shares[0].num("units") == 1 && shares[0].num("floor_minor") == 333
+    assert shares[0].num("remainder_numerator") == 2 && shares[0].num("rounding_minor") == 1
+    assert shares[0].num("allocated_minor") == 334 && shares[0].child("unit_cost").num("whole_minor") == 334
+    assert shares[1].text("service_id") == m.service && shares[1].num("floor_minor") == 667
+    assert shares[1].num("remainder_numerator") == 1 && shares[1].num("rounding_minor") == 0
+    let cost = shares[1].child("unit_cost")
+    assert cost.num("whole_minor") == 333 && cost.num("remainder_minor") == 1 && cost.num("units") == 2
+    assert scoped_call(mut m.t,"ImportRenewalReview",m.input)?.ordered() == receipt.ordered()
+    assert stored == std.json.encode(m.t.data)
+}
+
+test "zero activity leaves the full charge unallocated with no unit cost" {
+    let m = renewal_example(0,0)?
+    let receipt = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+    let cloud = read_review(mut m.t,receipt)?.child("cloud")
+    assert cloud.read<u64>("unallocated_minor")? == 1001 && cloud.read<u64>("allocated_minor")? == 0
+    assert cloud.read<u64>("rounding_minor")? == 0 && cloud.items("deliveries").len() == 2
+    for share in cloud.items("deliveries") {
+        assert share.read<u64>("allocated_minor")? == 0 && !share.has("unit_cost")
+    }
+}
+
+test "use after a proposal blocks approval and a later reduction cannot turn that seat into savings" {
+    let m = renewal_example()?
+    let start = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+    let proposed = scoped_call(mut m.t,"DecideRenewalSeat",seat_decision(start,"PROPOSE"))?
+    let report = read_review(mut m.t,proposed)?
+    assert report.num("estimated_savings_minor") == 400 && report.read<u64>("confirmed_savings_minor")? == 0
+    let approve = seat_decision(proposed,"APPROVE")
+    assert commerce_rejection(mut m.t,"DecideRenewalSeat",approve,409)
+    m.t.now += 40
+    let blocked = scoped_call(mut m.t,"RecordRenewalUsage",recheck_input(proposed,m.t.now,m.t.now-1))?
+    assert commerce_rejection(mut m.t,"DecideRenewalSeat",approve,409)
+    assert commerce_rejection(mut m.t,"DecideRenewalSeat",seat_decision(blocked,"APPROVE"),409)
+    let current = read_review(mut m.t,blocked)?
+    assert current.items("seats")[0].text("status") == "BLOCKED" && current.num("estimated_savings_minor") == 0
+    assert current.items("seats")[0].child("observation").time("last_used_at")? == m.t.now-1
+    m.t.now = CLOSE_MAY
+    let end = scoped_call(mut m.t,"ReconcileRenewalStatement",next_software_bill(m.input,blocked))?
+    let final = read_review(mut m.t,end)?
+    assert final.read<u64>("confirmed_savings_minor")? == 0 && final.child("comparison").num("unattributed_reduction_minor") == 400
+    assert final.child("cloud").ordered() == report.child("cloud").ordered()
+}
+
+test "the statement, not approval, confirms just the approved seat no longer billed" {
+    let m = renewal_example()?
+    let start = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+    let kept = scoped_call(mut m.t,"DecideRenewalSeat",seat_decision(start,"RETAIN","extra"))?
+    let proposed = scoped_call(mut m.t,"DecideRenewalSeat",seat_decision(kept,"PROPOSE"))?
+    m.t.now += 60
+    let observed = scoped_call(mut m.t,"RecordRenewalUsage",recheck_input(proposed,m.t.now))?
+    m.t.who = commerce_reviewer()
+    let approved = scoped_call(mut m.t,"DecideRenewalSeat",seat_decision(observed,"APPROVE"))?
+    let report = read_review(mut m.t,approved)?
+    assert report.items("seats")[2].text("status") == "RETAINED"
+    let idle = report.items("seats")[0]
+    assert idle.child("proposal").text("by") == "ada" && idle.child("approval").text("by") == "reviewer"
+    assert idle.child("approval").child("basis").time("observed_at")? == m.t.now
+    assert report.num("estimated_savings_minor") == 400 && report.read<u64>("confirmed_savings_minor")? == 0
+    let later = next_software_bill(m.input,approved,"idle extra")
+    later.set("idempotency_key","confirm-may")
+    assert commerce_rejection(mut m.t,"ReconcileRenewalStatement",later,400)
+    m.t.now = CLOSE_MAY
+    let result = scoped_call(mut m.t,"ReconcileRenewalStatement",later)?
+    m.t.data = std.json.decode<Partition>(std.json.encode(m.t.data))?
+    let state = std.json.encode(m.t.data)
+    let finished = read_review(mut m.t,result)?
+    assert finished.num("confirmed_savings_minor") == 400 && finished.read<u64>("estimated_savings_minor")? == 0
+    assert finished.child("comparison").num("unattributed_reduction_minor") == 400
+    assert finished.items("seats")[0].num("confirmed_savings_minor") == 400
+    assert finished.items("seats")[2].num("confirmed_savings_minor") == 0
+    assert scoped_call(mut m.t,"ReconcileRenewalStatement",later)?.ordered() == result.ordered()
+    assert state == std.json.encode(m.t.data)
+    assert commerce_rejection(mut m.t,"ReconcileRenewalStatement",next_software_bill(m.input,result),409)
+}
+
+test "a pool seat must still be vacant and a later zero-seat statement can confirm the final reduction" {
+    for vacant in [true,false] {
+        let m = renewal_example()?
+        let statement = m.input.child("statement")
+        statement.number("purchased_seats",1)
+        statement.number("seat_total_minor",400)
+        m.input.put("statement",statement)
+        m.input.put<Vec<Doc>>("seats",[m.input.items("seats")[5].clone()])
+        let start = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+        let proposed = scoped_call(mut m.t,"DecideRenewalSeat",seat_decision(start,"PROPOSE","pool"))?
+        m.t.now += 1
+        let check = renewal_edit(proposed,"pool")
+        check.set("observed_at",stamp(m.t.now))
+        check.set("usage",if vacant { "VACANT" } else { "NEVER" })
+        let checked = scoped_call(mut m.t,"RecordRenewalUsage",check)?
+        let approval = seat_decision(checked,"APPROVE","pool")
+        if vacant { checked = scoped_call(mut m.t,"DecideRenewalSeat",approval)? }
+        else { assert commerce_rejection(mut m.t,"DecideRenewalSeat",approval,409) }
+        m.t.now = CLOSE_MAY
+        let end = scoped_call(mut m.t,"ReconcileRenewalStatement",next_software_bill(m.input,checked,"pool"))?
+        let review = read_review(mut m.t,end)?
+        assert review.num("confirmed_savings_minor") == (if vacant { 400u64 } else { 0u64 })
+        assert review.child("comparison").read<u64>("seat_total_minor")? == 0
+    }
+}
