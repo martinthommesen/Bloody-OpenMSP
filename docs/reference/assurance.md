@@ -46,7 +46,9 @@ Supply an active `site_id` with view and support rights. Use `service_id`, `stat
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply `site_id` and a visible `case_id` from `ListServiceCases`. Requires site view and support. Returns `case`, customer `deadlines` and `messages` newest first. Continue with `page`. Provider staff also see `work_item_id`, `work_version`, eligible `work_states` for staff transitions and any resolution evidence. Resource paths and supplier clocks stay private.
+Supply `site_id` and a visible `case_id` from `ListServiceCases`. Requires site view and support. Returns `case`, customer `deadlines` and `messages` newest first. Continue with `page`. A private message has a case `position`, `channel` (`DIRECT` for the workspace or ordinary API, `OFFLINE_EMAIL` or `OFFLINE_CHAT`), `mine` and `from_staff`. Provider staff also see `work_item_id`, `work_version`, eligible `work_states` for staff transitions, any resolution evidence and per-message `deliveries`. Resource paths and supplier clocks stay private.
+
+To follow a simulated peer's link, pass its complete `channel_link` object (`peer`, `token`) alongside the site and case. Only the original reporter in the same role can open it, with the same live grant and consent. A normal direct read by that reporter also lists configured `channels` with `peer`, `version`, `enabled` and effective `active` status. No channel consent is needed for an ordinary portal read.
 
 In both case reads, monitoring cases include `initial_impact`, `current_impact` and `impact_assessed_at`. The current value is the last recorded assessment of that episode: `IMPAIRED`, `OUTAGE`, `REDUNDANCY_LOST`, `UNCERTAIN`, `VERIFYING` or `RECOVERED`. `impact_observed_at` is the oldest contributing reading for that assessment and is omitted for `UNCERTAIN`. Both times use Unix seconds. Repeated readings that leave the assessment unchanged retain its evidence time.
 
@@ -75,6 +77,28 @@ Client or requester with `VIEW` and `SUPPORT` at the delivery site. Supply `site
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
 An authorized reporter or provider team member supplies `site_id`, `case_id`, `expected_version` and `message`. The first provider reply starts work. A reporter reply resumes a wait for customer information. Returns the updated case reference. Use a related request for a closed case or a monitoring incident.
+
+For an [offline reply](../support.md#try-email-and-chat-offline), the authenticated reporter adds `offline_reply` with the `peer` and `token` from the current channel link, `delivery_id` (a lowercase slug up to 64 bytes), `sender` (the exact authenticated actor) and `audience: "REPORTER_AND_STAFF"`. No subject, caller assertion of verification, attachments or extra fields are accepted. A missing or mismatched sender or audience, or missing token, returns `HELD` for staff review without posting. A verified reply returns `ACCEPTED`. Both return `status`, `channel_version` and a `case` reference. A wrong token cannot authorize a post.
+
+Use the same delivery ID for the same envelope and message even if the command retry key changes. The peer ID space is per company, peer, authenticated actor and role, not per case. Redelivery returns the first decision without advancing the conversation, even with a stale case version. Changing the body or moving the delivery to another case conflicts. Recheck authority before retrying after a consent change.
+
+## SetCaseChannelConsent
+
+Write · Access `any` · Scope `tenant` · Retry `require_key`
+
+Only the reporting requester or client may opt in. Supply `site_id`, `case_id`, `peer` (`OFFLINE_EMAIL` or `OFFLINE_CHAT`), boolean `enabled` and the channel's `expected_version` (zero for first use). Returns `channel` with `case_id`, `peer`, `version` and `enabled`. Enabling pins a live support grant and returns `channel_link`; enabling again rotates it. Disabling invalidates earlier links and queued sends. Consent is independent of the case revision and does not activate an external connector.
+
+## ListCaseChannelActivity
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Provider staff supply `site_id`, `case_id` and optional `page`. Returns `activity` newest first. `HELD` rows include a redacted `held_message` and the uncertain `reason` (`SENDER`, `AUDIENCE` or `LINK`). Review separately; have the reporter resubmit with verified evidence and a new delivery ID. Outbound rows include `id`, `version`, `peer`, `message_id`, `position`, `status` and `attempts`. No token, attachment or internal work note is returned.
+
+## SimulateCaseDelivery
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Provider staff supply `site_id`, `case_id`, the queued `delivery_id`, its `expected_version` and simulated `outcome` (`UNAVAILABLE` or `ACCEPTED`). Returns `delivery`. Try `PENDING` or `RETRY` rows in message order for that peer and consent. Unavailability records another failed attempt with `RETRY`; use the returned version and a new key to try again. An accepted link records `DELIVERED` exactly once in the local exercise. Lost authority records `CANCELLED` without a peer attempt. A suspended site refuses the command. Neither outcome sends traffic.
 
 ## ResolveReportedCase
 

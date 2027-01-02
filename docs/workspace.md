@@ -33,7 +33,7 @@ Sign in as one person at a time. Choose **Sign out** from the account menu to sw
 ### Casey Liu and Alex Kim see different levels of detail
 
 1. Sign in as Casey, a Northstar requester. **Overview** shows reduced backup at Bergen terminal. Select **Services**, choose **View services** for Bergen terminal and open **Resilient internet**. Internet access still works. Casey sees **Reduced backup** and a description of what it means.
-2. Sign in as Alex, the Northstar administrator. From **Work queue**, follow the same path through **Services**. Under **Requirements**, one of the two circuits must work. North Coast fibre is **Unavailable**. The Metro Wireless backup radio is **Healthy**. The [monitoring guide](monitoring.md) explains how readings from different devices contribute to one service assessment.
+2. Sign in as Alex, the Northstar administrator. From **Work queue**, follow the same path through **Services**. Under **Requirements**, one of the two circuits must work. **North Coast fibre** is **Unavailable**. **Metro Wireless backup** is **Healthy**. The [monitoring guide](monitoring.md) explains how readings from different devices contribute to one service assessment.
 3. Choose [Map history](service-map.md#compare-an-incident-with-the-live-map) and compare the fibre observation time with the current delivery. The late reading changes the assessment without changing what was known then.
 
 ### Noor Park sees one Frostline site and its outage
@@ -84,6 +84,10 @@ Try the same work in two tabs. Assign an unassigned item in one and submit an ed
 Choose a suggested assignee or confirm the exact ID if it falls outside the list. If you enter a reason, also choose a new state. Check who can read the reason before saving. A retry of the identical successful form returns its original result. Changing inputs while reusing that form's action key produces a conflict.
 
 ## Ask for help before submitting
+
+In **New request**, choose **Affected service** if you know which service failed. **Next services** and **Previous services** keep your title, description and priority without saving or sending the ticket. Choose the service on the page you submit. If a service is withdrawn, you can browse for a replacement or submit without one. Leaving the form discards the draft.
+
+When reopening an incident, give a visible reason. The form identifies who can read it. A rejected edit retains your draft, but you must confirm any new assignee outside the suggestions again. If someone changed the ticket while your edit was being checked, compare their changes with your draft before correcting the reason and saving.
 
 You can still open **New request**, **Service catalog** or **Knowledge** directly. To look for guidance first, select **Get help**. With the demo running, sign in as Casey Liu and try both paths.
 
@@ -255,6 +259,8 @@ The [help workflow](../workspace/help/protocol.blood) submits questions by POST.
 
 ## Operating limits
 
-Questions accept up to 1,024 UTF-8 bytes. Ordinary forms accept 128 controls. Guided and catalog forms allow the full 128-field schema, up to 128 undeclared extension fields and seven metadata fields. Service orders allow up to 128 items with 128 fields each, one marker per item and eight fields for the request. A replacement adds the updated offer version and the reason. For larger encoded forms use the [site order commands](reference/site-orders.md). Scheduling uses its own [row limits](../workspace/scheduling/values.blood). The 256 KiB encoded body limit still applies to URL-encoded forms. Use **Choose…** to leave a selection unset. **Empty string** is an explicit value when offered.
+Questions accept up to 1,024 UTF-8 bytes. Ordinary forms accept 128 controls. Guided and catalog forms allow the full 128-field schema, up to 128 undeclared extension fields and seven metadata fields. Service orders allow up to 128 items with 128 fields each, one marker per item and eight fields for the request. A replacement adds the updated offer version and the reason. For larger encoded forms use the [site order commands](reference/site-orders.md). Scheduling uses its own [row limits](../workspace/scheduling/values.blood). Use **Choose…** to leave a selection unset. **Empty string** is an explicit value when offered.
+
+The [URL-encoded body limit](../workspace/http/forms.blood) is 256 KiB by default, 1 MiB on **Inventory** and **Assets**, and 512 KiB on **Services**. The larger envelopes allow for encoding and review fields. They do not increase the 256 KiB limits for a [purchase CSV](assets.md#purchase-format) or a [service map](service-map-import.md#prepare-the-layout).
 
 The server renders complete pages with [native Blood components](../workspace/components/README.md). Private pages use `no-store`. Only the public stylesheet with the current content digest can be cached for a year. Outside live triage, refresh for new activity. Titles, comments and article bodies appear as text. Search uses the stored tokenized fields. Catalog controls cover the supported scalar schema types. An [order page](../workspace/components/orders/progress.blood) shows the request and pinned plan's progress. The [journal](../workspace/components/orders/journal.blood) and [decision form](../workspace/components/orders/decision.blood) use the same [commands](../workspace/orders/submit.blood) as the API. Actual fulfillment depends on the configured provider and worker. Configuration and automation commands are also accessible through the [local API](protocols.md). A synthetic page or decision never contacts a real responder or provider in demo mode.
