@@ -6,7 +6,7 @@ OpenMSP is a service management workspace for providers and enterprise teams. Re
 - **Explore the product.** Start with the [company overview](docs/overview.md), [service scenarios](docs/service-platform.md) and [glossary](GLOSSARY.md). [Review an accepted service](docs/service-decisions.md) with a customer, compare a change or renewal, rehearse an exit and check an outcome fee.
 - **Run a workspace.** [Choose a process](docs/runtime.md), [identify what to back up or reconnect](docs/dependencies.md) and [monitor a company](docs/operations-metrics.md). See [which duties stay with the MSP](docs/adr/0007-support-boundary.md) when evaluating advisory support.
 - **Evaluate an MSP partner.** Compare [partner certification options](docs/partner-certification.md) for onboarding, shared outages, failed upgrades and escalation. No partner program or credential exists yet; owner decisions require human authorization.
-- **Plan a private server.** [Compare measured queue latency, upgrade and recovery times with a monthly budget](docs/deployment/single-server-reference.md) and repeat the Linux exercise with a second operator.
+- **Plan a private server.** [Compare measured queue latency, upgrade and recovery times with a dated monthly budget](docs/deployment/single-server-reference.md), check the tested host, topology and synthetic workload, and record two independent operator repetitions.
 - **Make a change.** [Propose work without repository access](CONTRIBUTING.md#propose-a-change-without-repository-access), [follow a transaction](docs/architecture.md) or [start a contributor branch](CONTRIBUTING.md#start-a-change).
 
 ## Build
