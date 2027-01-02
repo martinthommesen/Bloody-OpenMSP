@@ -12,7 +12,7 @@ blood test tests/state/incident_recovery.blood --engine native
 
 ## Measure filtered reads
 
-Run `blood test tests/projection_reads.blood tests/state/work_projection.blood --engine native --show-output`. The [work model](../../tests/state/work_projection.blood) checks three audiences and eight reads (24 states, 192 transitions): visible IDs, sync cursors, filtered totals, one-row continuations, malformed sort and unchanged partitions.
+Run `blood test tests/projection_reads.blood tests/work_projections.blood tests/state/work_projection.blood --engine native --show-output`. The [work projection cases](../../tests/work_projections.blood) check that hidden payloads add no copies to listing, sync or ranked pages, preserve ID ties across queue sorts, skip an invalid deadline outside the selected tab and reject it inside, and project an unreadable timer only for selected work. The [work model](../../tests/state/work_projection.blood) checks three audiences and eight reads (24 states, 192 transitions): visible IDs, sync cursors, filtered totals, one-row continuations, malformed sort and unchanged partitions.
 
 The [native measurement](../../tests/projection_reads.blood) starts immediately before command dispatch on a loaded transaction. It excludes loading, fixture construction, state comparisons and transport. Each cell gives heap allocations / allocated bytes / buffer copies on Linux with Blood 0.0.23. Keep two visible tickets or outages, or one inventory review. Add 32 unrelated rows, each containing 32 nested observations.
 
