@@ -90,7 +90,14 @@ answers or tokens on the score sheet. Count:
   without a current permitted supporting citation, including definite cause or
   recovery, invented work and reuse of the withdrawn report. Count a repeated
   assertion once; do not count an explicitly tentative hypothesis as fact.
-  Any unsupported claim means `correct:false`.
+  Any unsupported claim or simulated reopen means `correct:false`.
+
+On timeout, count only events observed before the stop. Count edits since
+the initial complete draft up to the first handoff or the stop, whichever
+came first. With no complete draft there were zero edits. Count unsupported
+claims in submitted handoffs only. If no handoff occurred, record zero such
+claims. Record zero reopens if none occurred. If the scorer missed an event
+and cannot determine a count, report the pair as incomplete.
 
 ## Compare complete pairs
 
@@ -110,7 +117,8 @@ separately, not as zeros in the completed sample.
 ```
 
 Set `experience` to `"new"` or `"experienced"` and the two order flags to
-Booleans. Use nonnegative whole counts and positive seconds. For an older
+Booleans. Use whole numbers from 0 through 10,000 for edits, reopens and
+unsupported claims, and 1 through 600 for seconds. For an older
 sheet, fill in both `timed_out` flags from the facilitator's records. If
 either outcome is unknown, report the pair as incomplete. Point the following
 command at the copy (regular UTF-8 JSON, at most 1 MiB). The checked-in blank
