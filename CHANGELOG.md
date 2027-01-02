@@ -10,6 +10,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Added
 
+- **Enterprise journeys.** Contributors can [check site edit recovery, navigation context, service order views and high-volume inventory](docs/verification/enterprise-journeys.md) across roles, contexts and lists, with automated checks separated from unmeasured human acceptance. ([#650](https://github.com/martinthommesen/Bloody-OpenMSP/issues/650))
 - **One-queue trial.** Service leads can [prepare paired synthetic exercises](docs/verification/queue-trial.md) and compare correct cases per staff hour, missed impacts and interventions for each provider. The offline scorecard withholds rates on a safety stop. ([#544](https://github.com/martinthommesen/Bloody-OpenMSP/issues/544), [#624](https://github.com/martinthommesen/Bloody-OpenMSP/issues/624))
 - **Recovery verification.** Contributors can check alarms, acknowledgement retries and pending deliveries on disposable PostgreSQL 17.12→18.7 and 18.7→18.7. The runner identifies failed control stages without printing database output. The application keeps store format v25. ([#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550), [#643](https://github.com/martinthommesen/Bloody-OpenMSP/issues/643))
 - **PostgreSQL incident drill.** Operators can interrupt a commit response, restart a disposable database and recover the exact incident result without duplicating deliveries. The drill reports changed records as unrelated teams grow; the service still uses v25. ([#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550))
@@ -209,6 +210,9 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Fixed
 
+- **Site edits.** Administrators and owners can correct an invalid or unavailable site time zone without losing the submitted name, address, departments, revision or target context, and the edit form accepts 256 checked departments with search headers. ([#650](https://github.com/martinthommesen/Bloody-OpenMSP/issues/650))
+- **On-call and asset navigation.** Operators can keep an on-call preview time or asset purchase source and reference filters through paging and appearance changes without copying private or unrelated query fields. ([#650](https://github.com/martinthommesen/Bloody-OpenMSP/issues/650))
+- **Service order controls.** Signed order and entitlement forms decode controls once, keep explicit blanks separate from omitted edits, and leave balances and the provider directory unchanged on stale resets or refused submissions. ([#650](https://github.com/martinthommesen/Bloody-OpenMSP/issues/650))
 - **Private case replies.** Reporters can correct a missing or stale case revision and retry the same simulated delivery. Staff see a single review item for an ambiguous reply. ([#560](https://github.com/martinthommesen/Bloody-OpenMSP/issues/560))
 - **Service impact checks.** The stored evidence test now initializes the required file index, restoring the full build and test run after the attachment and service impact changes landed together.
 - **Kubernetes runtime check.** Operators can [verify the submitted Job and its Pod](docs/deployment/kubernetes.md#admit-and-observe-the-job) before and after collecting the log and match the container's start and finish to one independently recorded run. Missing or conflicting evidence stops the exercise. ([#653](https://github.com/martinthommesen/Bloody-OpenMSP/issues/653))
