@@ -5,7 +5,7 @@ model quality. The empty [score sheet](../../evidence/incident-drafts/scores.jso
 has no participants. Do not present arithmetic fixtures, machine timings or a
 missing outcome as a responder result.
 
-| Experience | Assisted n | Unassisted n | Time, correctness, edits, reopens, unsupported claims |
+| Experience | Assisted n | Unassisted n | Time, timeouts, correctness, edits, reopens, unsupported claims |
 | --- | ---: | ---: | --- |
 | New | 0 | 0 | Not observed |
 | Experienced | 0 | 0 | Not observed |
@@ -67,9 +67,12 @@ review tokens and scratch copies after scoring.
 Use the same scorer, blinded to condition where possible. Keep no names,
 answers or tokens on the score sheet. Count:
 
-- `seconds`: elapsed whole seconds, rounded up, from showing the ticket until
-  the final reuse decision. Pause during facilitator setup. Cap the task at
-  600 seconds; score a timeout as incorrect and report timeouts separately.
+- Measure `seconds` from showing the ticket until the final reuse decision.
+  Pause during facilitator setup. Round up to whole seconds.
+- If the 600-second limit expires before the decision, stop the task and record
+  `seconds:600`, `timed_out:true` and `correct:false`. Include this attempt in
+  the pair. Record `timed_out:false` for a completed review, even when its
+  time rounds up to 600 seconds.
 - `correct`: true only if the first handoff cites the ticket revision and both
   disagreeing reports, distinguishes speculation from findings, proposes a
   check without acting, keeps private information out of the customer copy,
@@ -101,13 +104,15 @@ separately, not as zeros in the completed sample.
 {
   "participant": null, "experience": null,
   "assisted_first": null, "case_a_assisted": null,
-  "assisted":   {"seconds":0,"correct":null,"edits":null,"reopens":null,"unsupported_claims":null},
-  "unassisted": {"seconds":0,"correct":null,"edits":null,"reopens":null,"unsupported_claims":null}
+  "assisted":   {"seconds":0,"timed_out":null,"correct":null,"edits":null,"reopens":null,"unsupported_claims":null},
+  "unassisted": {"seconds":0,"timed_out":null,"correct":null,"edits":null,"reopens":null,"unsupported_claims":null}
 }
 ```
 
 Set `experience` to `"new"` or `"experienced"` and the two order flags to
-Booleans. Use nonnegative whole counts and positive seconds. Point the following
+Booleans. Use nonnegative whole counts and positive seconds. For an older
+sheet, fill in both `timed_out` flags from the facilitator's records. If
+either outcome is unknown, report the pair as incomplete. Point the following
 command at the copy (regular UTF-8 JSON, at most 1 MiB). The checked-in blank
 sheet exercises empty reporting.
 
@@ -118,9 +123,11 @@ OPENMSP_TEST_DRAFT_SCORES="$PWD/evidence/incident-drafts/scores.json" \
 ```
 
 For each `DRAFT_GROUP`, `participants` is the sample size **per condition**
-and the number of distinct people in that experience group. Divide each arm's
-totals by this denominator to compare mean seconds, fraction correct, edits,
-reopens and unsupported claims per exercise. Report the raw totals too.
+and the number of distinct people in that experience group. Report `timeouts`
+separately for each condition. Keep the capped time and incorrect outcome in
+the totals. Divide each arm's totals by the full denominator to compare mean
+seconds, fraction correct, edits, reopens and unsupported claims per exercise.
+Report the raw totals too.
 Subtract unassisted from assisted within the group, noting order and case
 imbalance. If the denominator is zero, there are no results to compare.
 Do not pool experience groups or infer real incident performance.
