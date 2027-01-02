@@ -1,23 +1,29 @@
 # Limit a company's offline knowledge questions
 
-Every company starts disabled. A company administrator or owner can review a
-specific local fixture, the evidence types it may use and a lifetime ceiling in
-questions. This is **deterministic simulation**, not inference. The only
-admitted models are compiled-in versions of `local-quote`: `1` quotes one
-matching passage and `2` quotes up to three. Neither loads weights, invokes a
-process, contacts a provider or falls back to another model. No real local
-model or remote peer is qualified. Any future remote integration would need
-separate approval and verified post-quantum transport, including peer identity
-and refusal of downgrade. There is no such route or configuration switch here.
+Every company starts disabled. A company administrator or owner can choose
+an exact local model, its allowed evidence types and a lifetime question
+ceiling. [Knowledge search](knowledge.md) works with assistance off.
+
+| Model and version | What runs | What can come back |
+| --- | --- | --- |
+| `local-passage` version `1` | A trained linear classifier in the local process | One exact excerpt and its citation, or a refusal |
+| `local-quote` versions `1` and `2` | A deterministic simulation using the ordinary search order | One or up to three cited excerpts, respectively |
+
+Neither path loads user-supplied code, invokes another process, contacts a
+provider or falls back to a different model. There is no remote route. Any
+future remote integration requires separate approval and verified
+post-quantum transport with peer identity checks and refusal of downgrade.
 
 ## Check every reader before opting in
 
 **Use one matching build for every reader, writer, worker and recovery tool
-before choosing a new evidence type.** Keep that build with its backups.
-The database label is still v25; the allowed evidence names are a closed list
-in the executable. An older build may open the store but fail even on ordinary
-knowledge questions. Previewing is safe; saving the selection changes the
-company's persisted settings.
+before choosing a new model or evidence type.** Keep that build with its backups.
+The database label is still v25. Each build has its own list of models and
+evidence names. A reader that recognises every evidence name but lacks
+`local-passage` may report `model_unavailable` for an active passage policy.
+A reader that cannot decode an evidence name may reject even ordinary
+knowledge questions. Previewing is safe. Saving changes the company's
+persisted settings.
 
 On disposable copies, the earlier `b1a30c3f` binary could read an article-only
 policy and answer a question. With `["runbook","incident_recovery"]` enabled,
@@ -27,10 +33,9 @@ both `GetLocalModelPolicy` and `AskLocalKnowledgeQuestion` returned 400
 
 If a reader fails, stop mismatched processes and use the matching build to
 inspect the policy. With that build, an administrator can preview and approve a
-new article-only selection if appropriate. The earlier binary could then read
-the policy and answer on a **copy**. This does not establish that earlier
-software can safely resume the entire store: old receipts, history and other
-records remain. Follow the [store recovery checks](store-recovery.md) on an
+new article-only `local-quote` selection if appropriate. The earlier binary
+could then read the policy and answer on a **copy**. Old receipts, history and
+other records remain. Treat the entire store as tied to the matching build. Follow the [store recovery checks](store-recovery.md) on an
 isolated copy with the matching key and executable. Never reset the original.
 
 ## Review, activate and stop
@@ -42,13 +47,14 @@ operation names and JSON objects. Do not put private questions in shell
 history or command-line arguments.
 
 1. `GetLocalModelPolicy` returns the current policy version (initially `0`),
-   enabled state, approved fixtures, selected settings if any, used and
+   enabled state, approved models, selected settings if any, used and
    remaining units. This and `PreviewLocalModelPolicy` are administrator reads.
-2. Preview a complete selection. Choose one or more distinct evidence types. For knowledge use:
-   `runbook`, `faq`, `known_error`, `postmortem` or explicitly
-   `provider_shared_runbook`. Separately, `incident_recovery` allows a
-   [cited incident draft](incident-drafts.md) on version `2` only. It selects
-   no articles, and article kinds alone never permit incident drafts.
+2. Preview a complete selection. Choose one or more distinct evidence types.
+   The article types are `runbook`, `faq`, `known_error`, `postmortem` or explicitly
+   `provider_shared_runbook`. Choose **only article types** for
+   `local-passage`. Separately, `incident_recovery` allows a
+   [cited incident draft](incident-drafts.md) on `local-quote` version `2` only.
+   It selects no articles. Article kinds alone never permit incident drafts.
    The ceiling is a positive whole number of
    questions shared by all eligible readers at the company. One reader can
    spend the entire allowance. The preview shows what would be available **after** the change.
@@ -56,10 +62,13 @@ history or command-line arguments.
 
 ```sh
 ./openmsp call GetLocalModelPolicy '{"tenant_id":"acme"}'
-./openmsp call PreviewLocalModelPolicy '{"tenant_id":"acme","expected_version":0,"settings":{"model_id":"local-quote","model_version":"1","evidence_types":["runbook"],"usage_ceiling":1}}'
+./openmsp call PreviewLocalModelPolicy '{"tenant_id":"acme","expected_version":0,"settings":{"model_id":"local-passage","model_version":"1","evidence_types":["runbook"],"usage_ceiling":1}}'
 ```
 
-3. Review the result. `SetLocalModelPolicy` requires administrator access, a
+3. Check that the preview names the selected model and version, shows
+   `engine: passage_ranker`, `simulated: false`, eight maximum candidates,
+   one citation and one remaining unit. A changed preview requires review
+   again, including after a build change that alters the displayed fields. `SetLocalModelPolicy` requires administrator access, a
    fresh key and the current `expected_version`. To enable or replace settings,
    repeat the selection and copy the returned `preview_token` into the request.
    Changing the reviewer, company, policy revision, settings or consumed
@@ -67,8 +76,8 @@ history or command-line arguments.
    settings or a token. Disabling and re-enabling never reset usage.
 
 ```sh
-./openmsp call SetLocalModelPolicy '{"tenant_id":"acme","expected_version":0,"enabled":true,"settings":{"model_id":"local-quote","model_version":"1","evidence_types":["runbook"],"usage_ceiling":1},"preview_token":"<reviewed-token>","idempotency_key":"enable-1"}'
-./openmsp call UpsertKnowledgeEntry '{"tenant_id":"acme","entry_kind":"runbook","visibility":"PUBLIC_REQUESTER","title":"Router indicators","body_markdown":"Check the power indicator first."}'
+./openmsp call SetLocalModelPolicy '{"tenant_id":"acme","expected_version":0,"enabled":true,"settings":{"model_id":"local-passage","model_version":"1","evidence_types":["runbook"],"usage_ceiling":1},"preview_token":"<reviewed-token>","idempotency_key":"enable-1"}'
+./openmsp call UpsertKnowledgeEntry '{"tenant_id":"acme","entry_kind":"runbook","visibility":"PUBLIC_REQUESTER","title":"Router indicators","body_markdown":"Check the router indicators before calling."}'
 ./openmsp call AskLocalKnowledgeQuestion '{"tenant_id":"acme","question":"Router indicators","idempotency_key":"question-1"}'
 ./openmsp call SetLocalModelPolicy '{"tenant_id":"acme","expected_version":1,"enabled":false,"idempotency_key":"stop-1"}'
 ```
@@ -76,7 +85,7 @@ history or command-line arguments.
 ## What one question can do
 
 `AskLocalKnowledgeQuestion` is a tenant command for any current knowledge
-reader. It is a **write only for accounting**: a successful simulation costs
+reader. It is a **write only for accounting**: a successful answer costs
 one unit and records a receipt. No article, ticket or outbound queue changes.
 The question is a nonempty string of at most 1,024 UTF-8 bytes. The company,
 current audience and allowed kinds constrain [retrieval](knowledge.md) before
@@ -98,21 +107,53 @@ budget or lack of eligible evidence refuses a new question without saving any
 charge or receipt. These units are **not** tokens or charges on a
 [monthly usage statement](usage.md).
 
-## Check the simulation
+## How an excerpt is selected
 
-Run the [native scenarios](../tests/model_policy/) and [finite model](../tests/state/model_policy.blood) from the checkout root:
+The [local model](../domains/model_policy/passage.blood) sees only authorized
+search results. If more than eight have readable excerpts, narrow the question.
+The ranker considers each title and its cited window of up to 320 Unicode
+scalars. Only whole words from the source count. If the window cuts
+`portal` down to `port`, that fragment cannot support an answer about `port`.
+The citation still shows the exact window and UTF-8 byte offsets. The ranker counts
+distinct question terms in the title and excerpt, capped at three each, then
+counts terms missing from both, capped at four. It uses the knowledge
+tokenizer and ignores a short list of common English question words.
+
+The [training test](../tests/model_policy/training.blood) starts at zero and
+recreates the shipped perceptron weights from 32 synthetic labeled pairs in
+four passes. The learned weights for title matches, passage matches, missing
+terms and bias are `0, 4, -4, -3`. The title can cover a missing term, but it
+earns no points on its own. The cited excerpt must contain at least one
+distinct question term after filtering. Inference selects the unique highest
+positive score. A title-only match, spelling-only match or weak evidence returns
+`no_permitted_evidence`. Tied positive leaders return `ambiguous_evidence`.
+Both outcomes leave usage unchanged. Select a narrower question or inspect
+the [source articles](knowledge.md) directly.
+
+For example, ask **Which router indicators should I check?** Given an
+article named *Router indicators* about annual maintenance and another named
+*Hardware* saying “Check the router indicators before calling.”, the second
+excerpt supplies all three relevant terms. The [scenario](../tests/model_policy/local_passage.blood)
+checks the exact excerpt, article ID, revision, offsets and refusal to include
+staff-only or excluded articles. The score is a ranking signal. It cannot
+verify facts, understand negation or establish that an instruction is safe.
+Read the original article in context. No generative model, conversational
+memory, external model service or production accuracy claim is involved.
+
+## Verify the local options
+
+Run the [native scenarios](../tests/model_policy/) and [finite model](../tests/state/model_policy.blood) from the checkout root.
 
 ```sh
 blood test tests/model_policy tests/state/model_policy.blood --engine native
 ```
 
-Tested on Linux x86-64 with Blood 0.0.23 and the encrypted v25 store. Two
-independent writers start together on a one-unit ceiling. Exactly one answers;
-the other reports `usage_ceiling_reached`. An exact retry has the same usage
-ID, not another answer. After disabling, both old and fresh keys report
-`policy_disabled` and the store snapshot is unchanged. A later reviewed
-increase lets two simultaneous copies of one request share a single charge.
-The finite model checks 64 cases and 640 generated edges; it does not model
-the scheduler or database locks. The local fixtures exercised both quote
-limits and the RPC handler. No real model ran, so these checks establish
-neither model compatibility nor inference quality, latency or token costs.
+For each engine two independent writers start together on a one-unit ceiling
+in an encrypted v25 store. Require one answer and one
+`usage_ceiling_reached`. An exact retry must return the same usage ID without
+another answer. After disabling, both old and fresh keys must report
+`policy_disabled` and the snapshot must stay unchanged. After a reviewed
+increase, two simultaneous copies of one request must share a single charge.
+The finite model checks 160 states and 1,920 generated edges. It excludes the
+scheduler and database locks. These synthetic checks exercise isolation and
+accounting. They cannot estimate correctness on customer questions.
