@@ -6,8 +6,8 @@ SELECT pg_catalog.format('CREATE TABLE work.incident_%s PARTITION OF work.record
 FROM pg_catalog.generate_series(0, 15) n
 \gexec
 ALTER POLICY revise_records ON work.records
-    USING (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position'))
-    WITH CHECK (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position'));
+    USING (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position','delivery'))
+    WITH CHECK (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position','delivery'));
 
 CREATE VIEW work.incident_catalog AS
 WITH relations AS (

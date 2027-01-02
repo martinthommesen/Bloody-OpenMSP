@@ -1,0 +1,190 @@
+namespace openmsp
+
+priv fn failover_worker_profile(tenant: str,actor: str,hub: str) -> WorkerProfile fails { Fault } {
+    let endpoint = worker_endpoint()
+    endpoint.address = "127.0.0.1:443"
+    endpoint.identity.peer_name = "notify.test"
+    let peer = WorkerPeer { kind:.Event,id:hub.clone(),client:endpoint,path:"/incidents/$tenant" }
+    worker_profile(std.json.encode(WorkerProfile {
+        tenant_id:tenant.clone(),actor:actor.clone(),timers:false,orders:false,actions:false,peers:[peer]
+    }))?
+}
+
+priv fn failover_claim(config: openmsp.postgres.Config,p: WorkerProfile) -> Doc
+    needs { std.sys.Host,openmsp.postgres.Pg } fails { Fault } {
+    let q = field<Vec<ApprovedPeer>>("destinations",[p.peers[0].approval()?])
+    let who = Principal { tenant:p.tenant_id.clone(),actor:p.actor.clone(),role:.Worker }
+    run_record_incident(config,STORE_TEST_KEY,who,.ClaimDelivery,q,.Submit)?
+}
+
+priv layer FailoverChannel: WorkerChannel needs { std.sys.Stdio } {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        if method != .Post || peer.kind != .Event { fail denied() }
+        let key = ""
+        for line in headers.split("\r\n") {
+            if (try line.strip_prefix("X-OpenMSP-Idempotency-Key: ")) is .Ok(id) {
+                if !key.is_empty() { fail denied() }
+                key = id.clone()
+            }
+        }
+        if !safe_segment(key) { fail denied() }
+        std.sys.Stdio.write_out("send $key ${digest(body)}\n") ?? fail conflict("peer unavailable")
+        if failover_input()? != "accepted" { fail denied() }
+        http.Reply { status:204,headers:"",body:[] }
+    }
+}
+
+priv fn failover_send(config: openmsp.postgres.Config,p: WorkerProfile,event: Doc)
+    needs { std.sys.Host,openmsp.postgres.Pg,std.test.Asserts } fails { Fault } {
+    let who = Principal { tenant:p.tenant_id.clone(),actor:p.actor.clone(),role:.Worker }
+    let q = delivery_report(event,204)
+    let arm = q.only("delivery_id lease")
+    let dispatch = run_record_incident(config,STORE_TEST_KEY,who,.CompleteDelivery,arm,.Dispatch)?
+    assert dispatch.require("delivery_id")? == event.require("id")?
+    let status = provide { FailoverChannel,MissingWorkerKey } { dispatch_event(p,event)? }
+    assert status == 204
+    let result = run_record_incident(config,STORE_TEST_KEY,who,.CompleteDelivery,q,.Submit)?
+    assert result.read<DeliveryStatus>("status")? == .Delivered
+}
+
+priv fn failover_worker(config: openmsp.postgres.Config,role: str)
+    needs { std.sys.Host,openmsp.postgres.Pg,std.test.Asserts } fails { Fault,std.sys.IoError } {
+    let route = failover_input()?.split(" ")
+    assert route.len() == 2 && (route[0] == "acme" || route[0] == "west")
+    let p = failover_worker_profile(route[0],role,route[1])?
+    if role == "original" {
+        let creation = failover_claim(config,p)?.read<Doc>("delivery")?
+        failover_send(config,p,creation)?
+        let job = failover_claim(config,p)?.read<Doc>("delivery")?
+        let report = delivery_report(job,204)
+        std.sys.Stdio.write_out("${report.ordered()}\n")?
+        assert failover_input()? == "dispatch"
+        failover_send(config,p,job)?
+        fail conflict("expected the original process to stop")
+    }
+    let result = try failover_claim(config,p)
+    if p.tenant_id == "west" {
+        assert result is .Err(e) && e.code == "reconciliation_required"
+        std.sys.Stdio.write_out("review\n")?
+    } else {
+        let event = result?.read<Doc>("delivery")?
+        assert event.num("attempt_count") == 2
+        std.sys.Stdio.write_out("claimed ${event.text("id")}\n")?
+        assert failover_input()? == "dispatch"
+        failover_send(config,p,event)?
+        assert failover_claim(config,p)?.flag("idle")
+        std.sys.Stdio.write_out("complete\n")?
+    }
+}
+
+priv fn failover_accept(config: openmsp.postgres.Config,mut worker: std.sys.IoChild,row: Doc)
+    needs { std.sys.Fs,std.test.Asserts } fails { Fault,std.sys.IoError } {
+    let id = row.require("id")?
+    let hash = digest(row.require("payload")?)
+    let send = failover_receive(mut worker)?
+    assert safe_segment(id) && send == "send $id $hash"
+    let file = std.sys.Fs.open("${config.directory}/peer-$id",.CreateNew)?
+    defer std.sys.Fs.close(move file)?
+    std.sys.Fs.write_all(file,send)?
+    std.sys.Fs.sync(file,.Stable)?
+}
+
+priv struct InterruptedWorker {
+    priv tenant: str
+    priv hub: str
+    priv start: u64
+    priv operator: u64
+    priv due: u64
+    priv late: Doc
+}
+
+priv fn failover_interrupt_worker(config: openmsp.postgres.Config,tenant: str,mut app: std.sys.IoChild,
+    f: IncidentStorageFixture) -> InterruptedWorker
+    needs { std.sys.Host,openmsp.postgres.Pg,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error,std.sys.IoError } {
+    let (rows,p) = failover_state(config,tenant)?
+    let hub = p.jobs[0].subscription.clone()
+    let id = p.jobs[1].id.clone()
+    let worker = failover_child(config,"original")?
+    defer worker.abort()
+    worker.write_all("$tenant $hub\n")?
+    failover_accept(config,mut worker,rows.get("delivery",p.jobs[0].id)?)?
+    worker.write_all("accepted\n")?
+    let late = parse(failover_receive(mut worker)?)?
+    assert late.require("delivery_id")? == id
+    let accepted = tenant == "west"
+    if accepted {
+        worker.write_all("dispatch\n")?
+        failover_accept(config,mut worker,rows.get("delivery",id)?)?
+    }
+    assert std.sys.Fs.exists("${config.directory}/peer-$id")? == accepted
+    let before = postgres_incident_snapshot(config,STORE_TEST_KEY)?
+    let start = failover_kill(mut worker)?
+    failover_probe(mut app,f,tenant)?
+    let operator = std.perf.now_ns()
+    assert postgres_incident_snapshot(config,STORE_TEST_KEY)? == before
+    let (saved,position) = failover_state(config,tenant)?
+    let job = saved.get("delivery",id)?
+    let due = job.read<u64>("next_attempt_at")?
+    assert job.num("attempt_count") == 1 && job.num("version") == 2 && job.text("lease_actor") == "original"
+    assert job.text("lease_hash") == digest(late.require("lease")?) && position.dispatch.is_some() == accepted
+    let now = wall_seconds()
+    assert job.text("status") == "sending" && due > now && due-now <= 60
+    let early = try failover_claim(config,failover_worker_profile(tenant,"replacement",hub)?)
+    if accepted { assert early is .Err(e) && e.message == "incident send in progress" }
+    else { assert early?.flag("idle") }
+    let arm = late.only("delivery_id lease")
+    let wrong = Principal { tenant:tenant.clone(),actor:"replacement",role:.Worker }
+    let stolen = try run_record_incident(config,STORE_TEST_KEY,wrong,.CompleteDelivery,arm,.Dispatch)
+    assert stolen is .Err(e) && e.status == 403
+    if accepted {
+        let original = Principal { tenant:tenant.clone(),actor:"original",role:.Worker }
+        let repeat = try run_record_incident(config,STORE_TEST_KEY,original,.CompleteDelivery,arm,.Dispatch)
+        assert repeat is .Err(e) && e.code == "reconciliation_required"
+    }
+    assert postgres_incident_snapshot(config,STORE_TEST_KEY)? == before
+    InterruptedWorker { tenant:tenant.clone(),hub,start,operator,due,late }
+}
+
+priv fn failover_replace_worker(config: openmsp.postgres.Config,stopped: InterruptedWorker)
+    needs { std.sys.Host,openmsp.postgres.Pg,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error,std.sys.IoError,std.Malformed } {
+    let tenant = stopped.tenant
+    let id = stopped.late.require("delivery_id")?
+    while wall_seconds() < stopped.due {
+        if std.perf.now_ns()-stopped.start > 65_000_000_000 { fail conflict("lease did not expire") }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000))
+    }
+    let before = postgres_incident_snapshot(config,STORE_TEST_KEY)?
+    let worker = failover_child(config,"replacement")?
+    defer worker.abort()
+    worker.write_all("$tenant ${stopped.hub}\n")?
+    let notice = failover_receive(mut worker)?
+    let available = std.perf.now_ns()
+    let (rows,p) = failover_state(config,tenant)?
+    let row = rows.get("delivery",id)?
+    let claimed = postgres_incident_snapshot(config,STORE_TEST_KEY)?
+    let old = Principal { tenant:tenant.clone(),actor:"original",role:.Worker }
+    let late = try run_record_incident(config,STORE_TEST_KEY,old,.CompleteDelivery,stopped.late,.Submit)
+    assert late is .Err(e) && e.status == 403 && postgres_incident_snapshot(config,STORE_TEST_KEY)? == claimed
+    if tenant == "acme" {
+        assert notice == "claimed $id" && row.text("lease_actor") == "replacement"
+        assert claimed != before && row.num("attempt_count") == 2 && p.dispatch.is_none()
+        assert row.text("lease_hash") != digest(stopped.late.require("lease")?)
+        assert !std.sys.Fs.exists("${config.directory}/peer-$id")?
+        worker.write_all("dispatch\n")?
+        failover_accept(config,mut worker,row)?
+        worker.write_all("accepted\n")?
+        assert failover_receive(mut worker)? == "complete"
+        let (done,final) = failover_state(config,tenant)?
+        let delivered = done.get("delivery",id)?
+        assert delivered.text("status") == "delivered" && delivered.num("last_http_status") == 204
+        assert !delivered.has("lease_hash") && !delivered.has("lease_actor") && final.dispatch.is_none()
+    } else {
+        assert notice == "review" && claimed == before && p.dispatch.is_some()
+        let hash = digest(row.require("payload")?)
+        assert std.sys.Fs.read_text("${config.directory}/peer-$id")? == "send $id $hash"
+    }
+    assert worker.wait_within(5_000_000_000)? == .Some(std.sys.Exit.Code { code:0 })
+    failover_measure(if tenant == "acme" { "before_send" } else { "after_accept" },stopped.start,available,stopped.operator)
+}

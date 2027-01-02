@@ -1,0 +1,197 @@
+namespace release_evidence
+
+priv fn put(path: str,data: str,mode: u32 = 0o600) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,mode)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd,data)?
+}
+
+priv struct Lab {
+    priv paths: Inputs
+    priv installed: str
+    priv provider: str
+    priv directory: str
+    priv build: Build
+    priv issued: Unsigned
+    priv review: Review
+}
+
+priv fn mock_stage(dir: str,revision: str) -> str needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    std.sys.Fs.create_dir_mode(dir,0o700)?
+    let sums = ""
+    for name in ["openmsp","LICENSE","BLOOD-WEB-NOTICE.txt","package.blood","package.lock","INSTALL.md","RELEASE.json"] {
+        let text = match name {
+            "package.lock" | "package.blood" => std.sys.Fs.read_text("../../$name")?
+            "RELEASE.json" => std.json.encode(Release {
+                target:"linux-x86_64",source_commit:revision.clone(),libraries:["libssl.so.3","libcrypto.so.3","libpq.so.5"]
+            })
+            _ => "fixture $name"
+        }
+        put("$dir/$name",text,if name == "openmsp" { 0o700u32 } else { 0o600u32 })?
+        sums.push("${digest(text)}  $name\n")
+    }
+    put("$dir/SHA256SUMS",sums)?
+    digest(sums)
+}
+
+priv fn endorsement(proof: str) -> Review {
+    let controls: Vec<Control> = []
+    for scope in ["storage","transport","key_custody","tenant_separation"] {
+        controls.push(Control {
+            scope:scope.clone(),owner:"lab-$scope",evidence_at:"2026-01-02T00:00:00Z",exclusions:"production"
+        })
+    }
+    Review {
+        provenance_sha256:digest(proof),reviewer:"lab-review",independent:true,releasable:true,positive:true,
+        assessed_at:"2026-01-03T00:00:00Z",expires_at:"2026-02-01T00:00:00Z",controls
+    }
+}
+
+priv fn sign_fixture(lab: Lab,name: str,role: str) needs { std.sys.Fs,std.sys.Process } fails { Stop,std.sys.IoError } {
+    let base = "${lab.paths.bundle}/$name"
+    if !std.sys.Fs.exists("$base.sig")? { put("$base.sig","")? }
+    let _ = openssl(lab.provider,["pkeyutl","-sign","-rawin","-inkey","${lab.directory}/$role.key",
+        "-in","$base.json","-out","$base.sig"])?
+}
+
+priv fn fixture(dir: str,width: u64 = 40) -> Lab needs { std.sys.Host } fails { Stop,std.sys.IoError,std.Malformed } {
+    let provider = provider_path()?
+    let bundle = "$dir/bundle"
+    let trust = "$dir/trust"
+    let installed = "$dir/installed"
+    std.sys.Fs.create_dir_mode(bundle,0o700)?
+    std.sys.Fs.create_dir_mode(trust,0o700)?
+    let revision = std.text.repeat("a",width)
+    let manifest = mock_stage("$bundle/release",revision)?
+    let _ = mock_stage(installed,revision)?
+    put("$dir/closed-store","unchanged")?
+    let package = std.sys.Fs.read_text("../../package.blood")?
+    let version = std.text.split_once(package,"toolchain: \"") ?? fail Stop.Stage
+    let build = Build {
+        source_commit:revision,manifest_sha256:manifest,blood:version.after.split("\"")[0].clone(),
+        compiler_sha256:digest("fixture compiler"),builder:"lab-builder",built_at:"2026-01-01T00:00:00Z"
+    }
+    put("$trust/build.json","${std.json.encode(build)}\n")?
+    put("$trust/reviewer.txt","lab-review\n")?
+    for role in ["builder","reviewer"] {
+        let _ = openssl(provider,["genpkey","-algorithm","ML-DSA-87","-out","$dir/$role.key"])?
+        let pem = openssl(provider,["pkey","-in","$dir/$role.key","-pubout"])?
+        put("$trust/$role.pem",pem)?
+    }
+    let issued = emit("$bundle/release",trust,utc("2026-01-03T00:00:00Z")?)?
+    put("$bundle/SBOM.json",issued.sbom)?
+    put("$bundle/PROVENANCE.json",issued.provenance)?
+    let review = endorsement(issued.provenance)
+    put("$bundle/REVIEW.json","${std.json.encode(review)}\n")?
+    let paths = Inputs { bundle,trust,installed:.Some(installed.clone()) }
+    let lab = Lab { paths,installed,provider,directory:dir.clone(),build,issued,review }
+    sign_fixture(lab,"PROVENANCE","builder")?
+    sign_fixture(lab,"REVIEW","reviewer")?
+    lab
+}
+
+test "the locked inventory carries graph edges, capabilities and test-only pins and rejects unsupported records" {
+    provide { std.sys.Host } {
+        let lock = std.sys.Fs.read_text("../../package.lock")?
+        let nodes = inventory(lock)?
+        assert nodes.len() == 16
+        assert nodes[4].name == "http" && nodes[4].deps == ["html","schedule","tls","tls.io"]
+        assert nodes[4].caps == [".Clock",".Fs",".Net",".Process",".Random",".Scheduler"]
+        assert nodes[13].name == "verify" && nodes[13].test_only && !nodes[14].test_only
+        assert nodes[14].name == "web" && nodes[14].path == "pkg/web"
+        let edge = "deps: [\"tls\"]"
+        for next in ["deps: [\"missing\"]","deps: [\"tls.io\"]","deps: [\"http\"]","deps: [\"tls\", \"tls\"]",
+            "deps: [\"tls\", \"html\"]","allow_ffi: true"] {
+            assert (try inventory(lock.replace(edge,next))) is .Err(.Lock)
+        }
+        assert (try inventory(lock.replace("name: \"csv\"","name: \"html\""))) is .Err(.Lock)
+        assert (try inventory(lock.replace(nodes[0].commit,std.text.repeat("b",64)))) is .Err(.Lock)
+        assert (try inventory(lock.replace("test_only: true","test_only: false"))) is .Err(.Lock)
+    }
+}
+
+test "a valid signature cannot select another revision or omit a lock edge; release and assessment keys are separate" {
+    if std.os.target() == .Linux && std.os.host_arch_raw() == .Some(.X86_64) {
+        provide { std.sys.Host } {
+            let temp = std.r#test.TempDir.with_prefix("release-selection")?
+            defer temp.close_quiet()
+            let dir = std.sys.Fs.resolve(temp.path())?
+            let lab = fixture(dir)?
+            let now = std.time.Timestamp { ns:utc("2026-01-04T00:00:00Z")? }
+            let paths = lab.paths
+            let bundle = paths.bundle
+            let path = "$bundle/PROVENANCE.json"
+            assert inspect(paths,lab.provider,now)?.admitted_for_evaluation
+            sign_fixture(lab,"PROVENANCE","reviewer")?
+            assert (try inspect(paths,lab.provider,now)) is .Err(.Signature)
+            let other = lab.build.clone()
+            other.source_commit = std.text.repeat("b",40)
+            std.sys.write_text(path,statement(other,lab.issued.sbom))?
+            sign_fixture(lab,"PROVENANCE","builder")?
+            assert (try inspect(paths,lab.provider,now)) is .Err(.Evidence)
+            let changed = lab.issued.sbom.replace("\"deps\":[\"tls\"]","\"deps\":[]")
+            assert changed != lab.issued.sbom
+            std.sys.write_text("$bundle/SBOM.json",changed)?
+            std.sys.write_text(path,statement(lab.build,changed))?
+            sign_fixture(lab,"PROVENANCE","builder")?
+            let incomplete = inspect(paths,lab.provider,now)?
+            assert !incomplete.bundle_verified && !incomplete.admitted_for_evaluation && outcome(incomplete) == 1
+            std.sys.write_text("$bundle/SBOM.json",lab.issued.sbom)?
+            std.sys.write_text(path,lab.issued.provenance)?
+            sign_fixture(lab,"PROVENANCE","builder")?
+            sign_fixture(lab,"REVIEW","builder")?
+            assert inspect(paths,lab.provider,now)?.assessment_status == "invalid"
+            std.sys.write_text("${paths.trust}/reviewer.pem",std.sys.Fs.read_text("${paths.trust}/builder.pem")?)?
+            assert inspect(paths,lab.provider,now)?.assessment_status == "invalid"
+            std.sys.Fs.remove("$bundle/SBOM.json")?
+            assert (try inspect(paths,lab.provider,now)) is .Err(.Evidence)
+            assert capture(lab.installed,lab.build)? == lab.issued.sbom
+            assert std.sys.Fs.read_text("$dir/closed-store")? == "unchanged"
+        }
+    } else {
+        provide { std.sys.Host } { assert (try execute(["emit","stage","trust"])) is .Err(.Platform) }
+    }
+}
+
+test "only a releasable signed review of this build appears in procurement output" {
+    if std.os.target() == .Linux && std.os.host_arch_raw() == .Some(.X86_64) {
+        provide { std.sys.Host } {
+            let temp = std.r#test.TempDir.with_prefix("release-report")?
+            defer temp.close_quiet()
+            let lab = fixture(std.sys.Fs.resolve(temp.path())?)?
+            let now = std.time.Timestamp { ns:utc("2026-01-04T00:00:00Z")? }
+            let path = "${lab.paths.bundle}/REVIEW.json"
+            let original = std.sys.Fs.read_text(path)?
+            let report = inspect(lab.paths,lab.provider,now)?
+            let review = report.assessment ?? fail Stop.Review
+            assert review.controls.len() == 4 && review.controls[0].owner == "lab-storage"
+            assert review.controls[2].evidence_at == "2026-01-02T00:00:00Z" && review.controls[3].exclusions == "production"
+            for malformed in [
+                original.replace("\"releasable\":true","\"releasable\":false"),
+                original.replace("\"independent\":true","\"independent\":false"),
+                original.replace("lab-review","lab-builder"),
+                original.replace("2026-01-03","2025-12-31"),
+                original.replace("2026-01-03","2026-01-05"),
+                original.replace("2026-01-02","2026-02-30"),
+                original.replace("2026-01-02","2026-01-04"),
+                original.replace("2026-02-01","2026-01-03"),
+                original.replace("production"," "),
+                original.replace("tenant_separation","storage"),
+                original.replace(review.provenance_sha256,digest("other")),
+                original.replace("\"controls\":","\"findings\":\"private-only\",\"controls\":")
+            ] {
+                std.sys.write_text(path,malformed)?
+                sign_fixture(lab,"REVIEW","reviewer")?
+                let refused = inspect(lab.paths,lab.provider,now)?
+                assert refused.bundle_verified && refused.assessment_status == "invalid" && outcome(refused) == 1
+                assert refused.assessment.is_none() && !std.json.encode(refused).contains("private-only")
+            }
+            std.sys.write_text(path,original.replace("\"positive\":true","\"positive\":false"))?
+            sign_fixture(lab,"REVIEW","reviewer")?
+            let negative = inspect(lab.paths,lab.provider,now)?
+            assert negative.assessment_status == "not_endorsed" && !negative.admitted_for_evaluation && outcome(negative) == 3
+        }
+    } else {
+        provide { std.sys.Host } { assert (try execute(["inspect","bundle","trust"])) is .Err(.Platform) }
+    }
+}
