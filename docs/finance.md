@@ -17,6 +17,18 @@ Customers need an active site grant with `VIEW` and `BILLING`. Revoking it block
 
 ## Review a software renewal
 
+### Open a saved review in Billing
+
+A provider owner can enter the `review_id` from `ImportRenewalReview` under **Billing → Review ID**. Choose **Open renewal review** in the company that owns both deliveries. The original charge and seat assignments come from the imported statement. The shared cloud cost appears below the seat list. With zero activity, the entire charge remains unallocated.
+
+Choose **Open seat** to check the assignment at import, last use and later observations. Only the owner who imported the review can retain a seat or propose a reclaim. A duplicate can be active or unused. Only unused seats without an exemption qualify for a proposal.
+
+Any provider owner can recheck the seat. Enter a later observation in UTC, selecting **Unknown usage or different assignee** if the assignment changed or cannot be verified. A switch between vacant and assigned, new use or unknown usage blocks the reclaim. Use **Approve reclaim** within 24 hours of an unchanged observation and before renewal. Retaining a seat cancels its estimate.
+
+After renewal, owners can still record usage for an open proposal or approved seat until the later statement is reconciled. Open the review again after the comparison to check confirmed savings, remaining seats and any reduction unrelated to an approved reclaim. A stale decision shows the latest seat. Review it before submitting a new decision.
+
+### Import and reconcile the statements
+
 Use the [renewal commands](reference/finance.md#importrenewalreview) as a provider owner. This is a private review of one vendor product, not a customer bill, a margin entry or a change to [subscription entitlements](entitlements.md). It never contacts a supplier, revokes access or cancels a purchase. Use synthetic statements and opaque IDs, not names or credentials.
 
 1. Match one line per purchased seat, including vacancies, to the vendor statement. Name the two company deliveries and the cloud driver. The owner importing the review accepts responsibility for both deliveries for this review. Save the returned `review_id`; use `GetRenewalReview` to check the allocations and current `version`.

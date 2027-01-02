@@ -1,0 +1,228 @@
+namespace openmsp
+
+priv const SOFTWARE_BILLING: str = "/app/finance?tenant=acme"
+priv const SOFTWARE_TAB: str = "/app/finance?tenant=acme&tab=renewal"
+
+test "owners can open the imported seat review from Billing and reconcile the shared charge without a write" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sys.SimFs,std.sim.SimDisk,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(1901)
+        std.sim.ClockCtrl.set_wall_base(CLOSE_APR.to_i64()*1000000000)
+        let s = office_server()?
+        let m = renewal_example()?
+        let receipt = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+        let view = receipt.only("review_id")
+        let id = view.require("review_id")?
+        save_office_company(s,m.t)?
+        let before = test_owner(s,.GetRenewalReview,view)?
+        let path = "$SOFTWARE_TAB&id=$id"
+        provide { Web(s.clone()) } {
+            let owner = office_login(TEST_OWNER)?
+            let home = visit(SOFTWARE_BILLING,owner).body_text()?
+            assert home.contains("Open renewal review")
+            let opened = visit(path,owner)
+            let page = opened.body_text()?
+            assert opened.status == 200 && page.contains("inv-april") && page.contains("compute-42")
+            assert page.contains("6 assigned") && page.contains("1 vacant") && page.contains("USD 28.00")
+            assert page.contains("core-hours") && page.contains("USD 6.67") && page.contains("USD 3.34")
+            assert page.contains("333 + 1/2") && page.contains("334") && page.contains("Unallocated")
+            for label in ["Unknown","Duplicate","Exempt","Active","Unused"] { assert page.contains(label) }
+            let seat = visit("$path&seat=idle",owner).body_text()?
+            assert seat.contains("idle") && seat.contains("Last use") && seat.contains("ada")
+            assert !seat.contains("Propose reclaim") && !seat.contains("Approve reclaim")
+            for key in ["staff","admin",TEST_CLIENT] {
+                let who = office_login(key)?
+                let row = visit(path,who)
+                assert row.status == 403 && !row.body_text()?.contains("compute-42")
+                assert visit("$path&seat=idle",who).status == 403
+                assert !visit(SOFTWARE_BILLING,who).body_text()?.contains("Open renewal review")
+            }
+            let west = visit("/app/finance?tenant=west&tab=renewal&id=$id",owner)
+            assert west.status == 403 && !west.body_text()?.contains("inv-april")
+        }
+        assert test_owner(s,.GetRenewalReview,view)?.ordered() == before.ordered()
+    }
+}
+
+test "no usage leaves the charge unallocated and both delivery unit costs unavailable" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sys.SimFs,std.sim.SimDisk,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(1902)
+        std.sim.ClockCtrl.set_wall_base(CLOSE_APR.to_i64()*1000000000)
+        let s = office_server()?
+        let m = renewal_example(0,0)?
+        let receipt = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+        let id = receipt.require("review_id")?
+        save_office_company(s,m.t)?
+        provide { Web(s.clone()) } {
+            let owner = office_login(TEST_OWNER)?
+            let body = visit("$SOFTWARE_TAB&id=$id",owner).body_text()?
+            assert body.contains("Unallocated") && body.contains("USD 10.01")
+            assert body.split("No activity").len() == 3
+        }
+    }
+}
+
+test "approval requires a later observation at most one day old and keeps its original receipt" {
+    provide { std.sys.Host } {
+        let m = renewal_example()?
+        let imported = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+        let id = imported.require("review_id")?
+        let target = "$SOFTWARE_TAB&id=$id&seat=idle"
+        let proposed = scoped_call(mut m.t,"DecideRenewalSeat",seat_decision(imported,"PROPOSE"))?
+        m.t.now += 30
+        for age in [86400u64,86401u64] {
+            let now = m.t.now+age
+            provide { FixedTime(now) } {
+                let dir = std.r#test.TempDir.with_prefix("renewal-approval")?
+                defer dir.close_quiet()
+                let s = transport_fixture(dir.join("renewal.db")?)?
+                save_office_company(s,m.t)?
+                provide { Web(s.clone()) } {
+                    let owner = office_login(TEST_OWNER)?
+                    let waiting = visit(target,owner).body_text()?
+                    assert waiting.contains("Record usage") && !waiting.contains("Approve reclaim")
+                    let copy = m.t.clone()
+                    let _ = scoped_call(mut copy,"RecordRenewalUsage",recheck_input(proposed,m.t.now))?
+                    save_office_company(s,copy)?
+                    let current = visit(target,owner).body_text()?
+                    assert current.contains("Record usage")
+                    if age == 86401 {
+                        assert !current.contains("Approve reclaim") && current.contains("Recheck usage")
+                    } else {
+                        let approve = finance_fields(current,"renewal-approve")?
+                        let before = std.sys.Fs.read(s.path)?
+                        assert billing_post(approve,owner).status == 400 && std.sys.Fs.read(s.path)? == before
+                        let submit = "$approve&confirm=on"
+                        let location = billing_redirect(billing_post(submit,owner))?
+                        let result = visit(location,owner).body_text()?
+                        assert result.contains("Approved") && result.contains("Record usage")
+                        let after = std.sys.Fs.read(s.path)?
+                        assert billing_redirect(billing_post(submit,owner))? == location
+                        assert std.sys.Fs.read(s.path)? == after
+                        let report = test_owner(s,.GetRenewalReview,imported.only("review_id"))?.child("review")
+                        assert report.num("estimated_savings_minor") == 400 && report.num("confirmed_savings_minor") == 0
+                        assert report.items("seats")[0].child("approval").child("basis").time("observed_at")? == m.t.now
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the renewal closes decisions while newer use can still block an approved seat before comparison" {
+    provide { std.sys.Host,FixedTime(CLOSE_MAY) } {
+        let dir = std.r#test.TempDir.with_prefix("renewal-later")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("renewal.db")?)?
+        let m = renewal_example()?
+        let start = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+        let proposed = scoped_call(mut m.t,"DecideRenewalSeat",seat_decision(start,"PROPOSE"))?
+        m.t.now += 30
+        let usage = scoped_call(mut m.t,"RecordRenewalUsage",recheck_input(proposed,m.t.now))?
+        let _ = scoped_call(mut m.t,"DecideRenewalSeat",seat_decision(usage,"APPROVE"))?
+        save_office_company(s,m.t)?
+        s.keys.insert("service",Principal { role:.Owner,tenant:"*",actor:"ada" })
+        let id = start.require("review_id")?
+        let view = "$SOFTWARE_TAB&id=$id&seat=idle"
+        provide { Web(s.clone()) } {
+            let importer = office_login("service")?
+            let current = visit(view,importer).body_text()?
+            assert current.contains("Record usage") && !current.contains("Retain seat")
+            let form = finance_fields(current,"renewal-usage")?
+            let time = stamp(CLOSE_MAY)
+            let observed = time[0..19].clone().replace(":","%3A")
+            let edit = "$form&confirm=on&usage=LAST_USED&observed_at=$observed"
+            let before = std.sys.Fs.read(s.path)?
+            assert billing_post("$edit&last_used_at=",importer).status == 400 && std.sys.Fs.read(s.path)? == before
+            let location = billing_redirect(billing_post("$edit&last_used_at=$observed",importer))?
+            let result = visit(location,importer).body_text()?
+            assert result.contains("Blocked") && !result.contains("Record usage")
+            let report = test_owner(s,.GetRenewalReview,start.only("review_id"))?.child("review")
+            assert report.items("seats")[0].text("status") == "BLOCKED" && report.num("estimated_savings_minor") == 0
+            assert report.num("confirmed_savings_minor") == 0
+        }
+    }
+}
+
+test "the service owner can propose an unused duplicate once without changing the source charge or deciding another seat" {
+    provide { std.sys.Host,FixedTime(CLOSE_APR) } {
+        let dir = std.r#test.TempDir.with_prefix("renewal-owner")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("renewal.db")?)?
+        s.keys.insert("service",Principal { role:.Owner,tenant:"*",actor:" ada " })
+        s.keys.insert("another",Principal { role:.Owner,tenant:"*",actor:"ada" })
+        let m = renewal_example()?
+        m.t.who = Principal { role:.Owner,tenant:"*",actor:" ada " }
+        let start = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+        save_office_company(s,m.t)?
+        let get = start.only("review_id")
+        let original = test_owner(s,.GetRenewalReview,get)?.child("review")
+        let path = "$SOFTWARE_TAB&id=${start.text("review_id")}"
+        provide { Web(s.clone()) } {
+            let importer = office_login("service")?
+            let second = office_login("another")?
+            for name in ["primary","duty","gap","active"] {
+                let seat = visit("$path&seat=$name",importer).body_text()?
+                assert !seat.contains("Propose reclaim") && seat.contains("Retain seat")
+            }
+            let target = "$path&seat=extra"
+            let page = visit(target,importer).body_text()?
+            let action = "/app/finance?tenant=acme&amp;tab=renewal&amp;id=${start.text("review_id")}&amp;seat=extra"
+            assert page.contains("action=\"$action\"")
+            let proposed = finance_fields(page,"renewal-propose")?
+            let retain = finance_fields(page,"renewal-retain")?
+            let other = visit(target,second).body_text()?
+            assert !other.contains("Propose reclaim") && !other.contains("Retain seat")
+            let token = hidden_value(other,"csrf")?
+            let copied = proposed.replace(hidden_value(page,"csrf")?,token)
+            let before = std.sys.Fs.read(s.path)?
+            assert billing_post("$copied&confirm=on",second).status == 403
+            assert billing_post(proposed,importer).status == 400
+            assert billing_post("$proposed&confirm=on&seat_id=pool",importer).status == 400
+            assert std.sys.Fs.read(s.path)? == before
+            let same = "$proposed&confirm=on"
+            let location = billing_redirect(billing_post(same,importer))?
+            let updated = std.sys.Fs.read(s.path)?
+            assert billing_redirect(billing_post(same,importer))? == location
+            let stale = billing_post("$retain&confirm=on",importer)
+            let recovered = stale.body_text()?
+            assert stale.status == 409 && recovered.contains("Record usage") && recovered.contains("Recheck usage")
+            assert recovered.contains("different assignee") && recovered.contains("action=\"$action\"")
+            assert std.sys.Fs.read(s.path)? == updated
+            let after = test_owner(s,.GetRenewalReview,get)?.child("review")
+            assert after.num("version") == original.num("version")+1
+            assert after.num("estimated_savings_minor") == 400 && after.num("confirmed_savings_minor") == 0
+            assert after.items("seats")[2].text("status") == "PROPOSED"
+            assert after.items("seats")[5].text("status") == "OPEN"
+            assert after.only("statement cloud").ordered() == original.only("statement cloud").ordered()
+        }
+    }
+}
+
+test "an unverified assignee blocks a reclaim even when the original user never used the seat" {
+    provide { std.sys.Host,FixedTime(CLOSE_APR+60) } {
+        let dir = std.r#test.TempDir.with_prefix("renewal-reassigned")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("renewal.db")?)?
+        let m = renewal_example()?
+        let start = scoped_call(mut m.t,"ImportRenewalReview",m.input)?
+        let proposal = renewal_edit(start,"extra")
+        proposal.set("decision","PROPOSE")
+        let _ = scoped_call(mut m.t,"DecideRenewalSeat",proposal)?
+        save_office_company(s,m.t)?
+        let url = "$SOFTWARE_TAB&id=${start.text("review_id")}&seat=extra"
+        provide { Web(s.clone()) } {
+            let reviewer = office_login(TEST_OWNER)?
+            let body = visit(url,reviewer).body_text()?
+            assert body.contains("different assignee") && body.contains("Never used")
+            let form = finance_fields(body,"renewal-usage")?
+            let at = stamp(CLOSE_APR+30)[0..19].clone().replace(":","%3A")
+            let submitted = "$form&confirm=on&usage=UNKNOWN&observed_at=$at&last_used_at="
+            let location = billing_redirect(billing_post(submitted,reviewer))?
+            let blocked = visit(location,reviewer).body_text()?
+            assert blocked.contains("Blocked") && !blocked.contains("Approve reclaim") && !blocked.contains("Record usage")
+            let review = test_owner(s,.GetRenewalReview,start.only("review_id"))?.child("review")
+            assert review.items("seats")[2].child("observation").text("usage") == "UNKNOWN"
+            assert review.num("estimated_savings_minor") == 0 && review.num("confirmed_savings_minor") == 0
+        }
+    }
+}
