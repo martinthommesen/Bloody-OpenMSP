@@ -169,8 +169,8 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Fixed
 
-- **Credits and supplier claims.** Once accounting acknowledges a proposal, the finance queue and decision page ask for settlement evidence. The outage timeline no longer requests a second settlement after an owner records one.
 - **Service impact checks.** The stored evidence test now initializes the required file index, restoring the full build and test run after the attachment and service impact changes landed together.
+- **Credits and supplier claims.** Once accounting acknowledges a proposal, the decision page and `ListServiceDecisions` explain that settlement requires separate evidence. The outage timeline no longer requests a second settlement after an owner records one.
 - **Monitored cases.** Customers and staff now see a confirmed outage on a case opened for impairment. Staff can review priority while the original notice and opening reason stay on record. ([#621](https://github.com/martinthommesen/Bloody-OpenMSP/issues/621))
 - **Work queues.** `ListWorkItems` rejects malformed text and SLA filters with `400 invalid_argument`, even on an empty queue. Previously a wrong type could silently remove a filter.
 - **Work and paging.** Operators get a field error for invalid priorities and malformed alarm, schedule, page and alias filters. Invalid work fields leave the ticket and retry key unchanged. ([#601](https://github.com/martinthommesen/Bloody-OpenMSP/issues/601))
