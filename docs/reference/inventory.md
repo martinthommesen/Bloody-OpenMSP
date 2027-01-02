@@ -50,7 +50,7 @@ Supply the active `site_id`, installed `asset_id`, asset `expected_version`, `ex
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply the exact `site_id` and `asset_id`. Returns `policy`, current `asset_version`, overall `status` and `fields` keyed by `manufacturer`, `model` and `serial`. Each contains `baseline`, `candidates`, `status`, `reason`, `evidence_digest`, a `winner` when eligible and the latest `review` if any. See [how to interpret conflicts](../inventory.md#compare-fields-across-sources). No snapshot, grant or approval is issued.
+Supply the exact `site_id` and `asset_id`. Returns `policy`, current `asset_version`, overall `status` and `fields` keyed by `manufacturer`, `model` and `serial`. Each contains `baseline`, `candidates`, `status`, `reason`, `evidence_digest`, a `winner` when eligible and the latest `review` if any. `current_assignee` is true only when the caller holds the open review under the matching role and, for a provider, the original company assignment. The command checks this again on submission. See [how to interpret conflicts](../inventory.md#compare-fields-across-sources). No snapshot, grant or approval is issued.
 
 ## AssignInventoryFieldDiscrepancy
 
