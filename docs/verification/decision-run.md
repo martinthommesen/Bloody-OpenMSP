@@ -59,7 +59,7 @@ After each series the matching build passed `verify-store --expect` against its 
 
 1. Stop the listener, writers and workers. Use the original v24 executable and key to run `verify-store`. Keep the snapshot ID with the exact build revision.
 2. Make a [consistent backup and verify the restored copy](../store-recovery.md#record-a-checkpoint). Preserve the original v24 database and matching executable. Protect its original key separately. Keep outstanding actions with their original build until reconciled.
-3. For a v25 trial, choose an unused `OPENMSP_DB` and a fresh `OPENMSP_SECRET`. Run every reader, writer and worker from the same build. There is no migration. Never relabel or replace the old store.
+3. For a v25 trial, choose an unused `OPENMSP_DB` and a fresh [store key](../runtime.md#select-the-store-key). Run every reader, writer and worker from the same build. There is no migration. Never relabel or replace the old store.
 4. To return to v24, stop the trial processes. Reopen the preserved v24 store with its original build and key. Confirm the expected snapshot before resuming. Changes in a separate trial stay in that trial.
 
 ## Recorded walkthrough

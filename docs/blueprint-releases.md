@@ -21,7 +21,7 @@ printf '%s\n' "$plan" | jq '{action,can_publish,source,changes}'
 
 Validation checks the file without consulting the active catalog. Planning checks any specified owner and reads the existing releases. With a fresh catalog, a new key should show `CREATE` with `can_publish` true and an inactive source at version zero. Inspect the paths and values in `changes` before continuing.
 
-For an offline preview, set `OPENMSP_SECRET` and leave `OPENMSP_DB` unset or select an unused absolute filename. These two local commands use an empty catalog without creating a file. The plan depends on the key. If you expect existing releases and the store is missing, stop and check the path. Before publishing, select an initialized store and repeat the plan against it.
+For an offline preview, select [one store key source](runtime.md#select-the-store-key) and leave `OPENMSP_DB` unset or select an unused absolute filename. These two local commands use an empty catalog without creating a file. The plan depends on the key. If you expect existing releases and the store is missing, stop and check the path. Before publishing, select an initialized store and repeat the plan against it.
 
 ### Publish the reviewed input
 

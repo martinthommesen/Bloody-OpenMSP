@@ -30,7 +30,7 @@ Start a clean Bash shell without credentials or shell tracing. Set `release` to 
 set +x
 set -euo pipefail
 umask 077
-unset OPENMSP_DB OPENMSP_SECRET OPENMSP_KEYS key
+unset OPENMSP_DB OPENMSP_SECRET OPENMSP_SECRET_FILE OPENMSP_KEYS key
 test ! -L "${release:?select the release directory}"
 cd -- "$release"
 test "$EUID" -ne 0

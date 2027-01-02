@@ -12,6 +12,7 @@ The preview is read-only. Use generated identifiers only. Keep real exports, per
 (
   set -euo pipefail
   umask 077
+  unset OPENMSP_SECRET_FILE
   store=$(mktemp -d)
   [[ $store == /* ]] || store="$PWD/$store"
   export OPENMSP_DB="$store/queue.db"

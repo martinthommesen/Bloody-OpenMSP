@@ -47,6 +47,7 @@ This build uses **v25** with [indexed execution traces](docs/architecture.md#exe
 ```sh
 set -e
 umask 077
+unset OPENMSP_SECRET_FILE
 store=$(mktemp -d)
 [[ $store == /* ]] || store="$PWD/$store"
 OPENMSP_SECRET=$(./openmsp generate-key)

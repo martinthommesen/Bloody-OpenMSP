@@ -291,6 +291,7 @@ After [Windows setup](#windows), [build the application](#build-and-test) to cre
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $store = [IO.Directory]::CreateTempSubdirectory('openmsp-store-')
+$env:OPENMSP_SECRET_FILE = $null
 $env:OPENMSP_SECRET = .\openmsp.exe generate-key
 $env:OPENMSP_DB = Join-Path $store.FullName 'openmsp.db'
 .\openmsp.exe init-store
