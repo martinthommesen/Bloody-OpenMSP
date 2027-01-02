@@ -30,7 +30,7 @@ Run `./openmsp --help` for the forms the executable recognizes. In the table, om
 | `worker PROFILE [--once]` | Process [one tenant](worker.md) on the database host and print a JSON summary each cycle. |
 | `edge PROFILE [--once]` | Pull [reviewed actions for one zone](edge.md) through the gateway. This process needs no local store. |
 
-For `call` and `request`, use `-` in the body position to pass a JSON object on standard input. Omission supplies `{}`. For local commands, the CLI validates `OPENMSP_SECRET` before resolving the method or reading the body: a missing or invalid secret returns the 400 secret fault even for an unknown method. With a valid secret, local `call` resolves the method before reading the body and applies the [shared command body limits](commands.md#check-command-bodies) before decoding. `request` resolves the method, profile and `OPENMSP_TOKEN` before reading the body, applies the same default preflight to the body it sends, and keeps gateway reply and error decoding unchanged. The CLI reads up to 4 MiB from standard input. An individual transport or domain can impose a smaller limit. For example, with the private sample tenant configured, read the queue with the following command.
+For `call` and `request`, use `-` in the body position to pass a JSON object on standard input. Omission supplies `{}`. For local commands, the CLI checks the [store key](#select-the-store-key) before resolving the method or reading the body. Missing or invalid inline keys return 400. An unreadable or invalid mounted key returns 409, even for an unknown method. With a valid secret, local `call` resolves the method before reading the body and applies the [shared command body limits](commands.md#check-command-bodies) before decoding. `request` resolves the method, profile and `OPENMSP_TOKEN` before reading the body, applies the same default preflight to the body it sends, and keeps gateway reply and error decoding unchanged. The CLI reads up to 4 MiB from standard input. An individual transport or domain can impose a smaller limit. For example, with the private sample tenant configured, read the queue with the following command.
 
 ```sh
 printf '%s\n' '{"tenant_id":"acme"}' | ./openmsp call ListWorkItems -
@@ -40,7 +40,7 @@ Look under `work_items` for the authorized page. For a single ticket use `GetWor
 
 ## Select a database
 
-Set `OPENMSP_DB` to an absolute filename on a private local volume. For example, use `/srv/openmsp/data/openmsp.db` on Linux or `D:\OpenMSP\data\openmsp.db` on Windows. On Windows include the drive. Use the same path and `OPENMSP_SECRET` for every local service, worker and command. Changing the working directory must leave the selection unchanged.
+Set `OPENMSP_DB` to an absolute filename on a private local volume. For example, use `/srv/openmsp/data/openmsp.db` on Linux or `D:\OpenMSP\data\openmsp.db` on Windows. On Windows include the drive. Use the same path and matching [store key](#select-the-store-key) for every local service, worker and command. Changing the working directory must leave the selection unchanged.
 
 - **New installation.** Confirm that the intended volume is mounted, prepare the private directory and select an unused filename. Generate a new key and keep it separate from the store. Follow the [private store walkthrough](../README.md#try-a-private-local-database). Run `./openmsp init-store` once before creating the first organization. An existing file, even an empty one, or a leftover SQLite journal, WAL or shared memory file blocks initialization. Check `./openmsp status` after any interrupted attempt. If `init-store` returns `503 commit_unknown`, stop writers, preserve the selected file and check read-only `status` with the original key; do not delete the file or automatically repeat `init-store`.
 - **Existing installation.** Choose the build that matches the [store format](store-formats.md). Find the file used by the old process. If it used a relative name or the old default `openmsp.db`, resolve that name against its original working directory. Configure the original absolute path and original key before starting or rolling back any process. If the build supports it, run `./openmsp status` directly. Skip initialization. To try v25 alongside v24, select a separate store and a new key.
@@ -48,13 +48,54 @@ Set `OPENMSP_DB` to an absolute filename on a private local volume. For example,
 
 For an [offline blueprint preview](blueprint-releases.md), local `call ValidateBlueprintManifest` and `call PlanBlueprintRelease` can use an empty catalog when `OPENMSP_DB` is unset or the selected file is missing. Both still require the key. A selected existing store must authenticate. Previewing creates no files. Publication requires an initialized store.
 
+## Select the store key
+
+Every local database process reads exactly one source at startup. Supply
+`OPENMSP_SECRET` as 64 lowercase hexadecimal digits, or on Linux set
+`OPENMSP_SECRET_FILE` to a private file. Unset the unused variable. An
+empty value still selects that source. If both are set, startup stops
+before reading the key file or opening the store.
+
+On a trusted Linux host, provision the file for the unprivileged service
+account outside the data and release directories. A local custodian may
+materialize the file from its own protected storage. It must check ownership
+and control the parent directories. Use a canonical absolute UTF-8 path,
+a dedicated directory with mode `0700` and a regular file with one link
+and mode `0400` or `0600`. Ancestors must disallow group and other writes
+apart from sticky `/tmp` for a private rehearsal. Links, including projected
+secret symlinks, are unsupported. Supply exactly 64 lowercase hex digits,
+optionally followed by one LF as printed by `generate-key`. The process reads
+at most 66 bytes and checks the file and directory again before proceeding.
+It never asks another provider for a missing key.
+
+For a first installation, keep a separate recoverable copy of the new key.
+For an existing installation, use the original key. To change how it is
+delivered, stop writers, record a [trusted checkpoint](store-recovery.md#record-a-checkpoint)
+and provision the matching key at a fresh private path. In a clean shell
+select that path and the existing store before reopening traffic.
+
+```sh
+unset OPENMSP_SECRET
+export OPENMSP_SECRET_FILE=/run/openmsp-private/database
+./openmsp status
+./openmsp verify-store --expect "$TRUSTED_ID"
+```
+
+Check the location fingerprint and snapshot. Restart each service and worker
+with the same key. A running process retains its startup key. On any refusal
+preserve the store, restore the prior key source, and repeat both checks.
+Replacing a file does not rotate the store key or revoke live processes.
+The adapter receives plaintext key material in process memory. It provides
+no remote KMS session, non-exportable key operations or backup service.
+
 ## Settings
 
 | Setting | Used by | Contract |
 | --- | --- | --- |
 | Port argument | `demo`, `serve` | 1–65,535. Defaults to 3000 on `127.0.0.1`. Open the printed origin for browser forms. Both commands print `http://127.0.0.1` on port 80. Every other port stays explicit, including `:3000`. A different hostname, scheme or port fails the origin check. |
 | `OPENMSP_DB` | `init-store`, `status`, `call`, `verify-store`, `serve`, `gateway`, `worker`, `metrics`, `metrics-gateway` | [Absolute SQLite filename](#select-a-database) required for persistent use. No default. |
-| `OPENMSP_SECRET` | All local database processes | Required key from `generate-key`. Losing the key makes the encrypted store unreadable. |
+| `OPENMSP_SECRET` | Local database processes | Inline key from `generate-key`. Omit when using the Linux file option. |
+| `OPENMSP_SECRET_FILE` | Local database processes on Linux | Absolute path to a [private file](#select-the-store-key) containing the same key. Omit when using the inline option. |
 | `OPENMSP_RUNTIME_PROFILE`, `OPENMSP_RUNTIME_TOKEN` | `serve`, `gateway` | Optional [HTTP process metrics](runtime-metrics.md). Configure both to turn on a separate, authenticated metrics listener. |
 | `OPENMSP_KEYS` | `serve`, `gateway` | Required nonempty JSON object mapping each access key to one principal. Restart to change bindings. |
 | `OPENMSP_FIXTURE_IDP` | `serve` only | Optional [offline identity evidence](company-sign-in.md). Use a disposable loopback installation and fresh synthetic codes for every start. `gateway` rejects this setting; `demo` ignores it. |
@@ -146,6 +187,7 @@ retain the lab and keys privately and investigate before returning to service.
 
 - `call` and `request` print a JSON object on success. A command fault normally exits with status 1 and writes a JSON error to standard error. Inspect `code` and `message`. A version conflict needs a fresh read before editing. A [gateway error](transport.md#recover-from-capacity-limits) with `unexpected gateway response` can leave a write’s outcome uncertain.
 - `rehearse-supplier` exits 1 for a refused step but prints `refused_step`, `reason` and `unchanged` on **standard output**. Inspect the last accepted state before revising the list. A malformed document can fail before replay, with a fault on standard error instead.
+- `rehearse-repair` prints its JSON report on standard output. A refused step, invalid file or failed write exits 1 with a fault on standard error. A `503 repair_held` or `503 commit_unknown` fault leaves the file outcome uncertain; read status with the filename before any other step. Do not resend.
 - After a lost or ambiguous reply, or a `503 commit_unknown` fault, check the command’s [retry policy](commands.md#retry-a-command). For a replayable write sent with an `idempotency_key`, use the same principal, tenant, command, body and key only after confirming the outcome. For an unkeyed write (including `replay`/`omit_secret` sent without an `idempotency_key`) or a `no_receipt` command, check the record, action or lease before acting again. Never automatically retry an uncertain write and never generate or change a key to resolve an uncertain outcome; do not resend a committed command with a fresh key. For `init-store`, a `503 commit_unknown` means the creation outcome is unknown: stop writers, preserve the selected file and check read-only `status` with the original key; do not delete the file or automatically repeat initialization.
 - `worker` and `edge` repeat until stopped unless `--once` is present. With `--once`, status 2 means the cycle returned a summary with conditions requiring attention. See [worker counters](worker.md) and [edge results](edge.md). A zero exit can still leave pending work. Inspect the counters and the affected record.
 - A session table at capacity refuses new logins with HTTP 503. Expired sessions free space. Restarting the process ends all browser sessions. Restart also reloads static credentials and profile settings.

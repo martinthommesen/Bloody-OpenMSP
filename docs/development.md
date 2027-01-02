@@ -291,6 +291,7 @@ After [Windows setup](#windows), [build the application](#build-and-test) to cre
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $store = [IO.Directory]::CreateTempSubdirectory('openmsp-store-')
+$env:OPENMSP_SECRET_FILE = $null
 $env:OPENMSP_SECRET = .\openmsp.exe generate-key
 $env:OPENMSP_DB = Join-Path $store.FullName 'openmsp.db'
 .\openmsp.exe init-store
@@ -358,11 +359,13 @@ This verifies layout and bytes only. Before claiming installation support, verif
 
 ## What CI verifies
 
-The [classifier](../.agents/skills/ci.blood) and [selection script](../.github/scripts/ci-selection.sh), with [classifier tests](../.agents/skills/tests/ci.blood) and [selection tests](../.github/scripts/test-ci-selection.sh), define selection. The summary identifies the tested tree and selected checks.
+The [classifier](../.agents/skills/ci.blood) and [selection script](../.github/scripts/ci-selection.sh), with [classifier tests](../.agents/skills/tests/ci.blood) and [selection tests](../.github/scripts/test-ci-selection.sh), define selection. The summary identifies the tested tree and selected checks. On pull requests, the plan resolves the tested base from the first parent of the checked-out merge commit, so advancing `main` after the event does not make the event base SHA stale for prior evidence, scope selection or the title, subject and Unreleased checks.
 
 - `full` runs application and contributor checks, builds and native exercises on all three hosts, plus the Linux PostgreSQL peer, [source build](toolchain.md#ci-postgresql-source-build) and [both recovery comparisons](verification/record-linux.md).
 - `guides` runs Linux contributor checks, including installer pin and link checks, for eligible Markdown. Deletions, unknown files and deployment inputs used by release or application checks require `full`.
 - `verified` reuses a fresh (at most 24 hours old) full same-repository PR success for the exact tree and base, with intact guard code and final confirmation. Absent, failed, pending or stale former evidence gives no reuse; a failed confirmation forces `full`.
+
+The [review evidence helper](../.github/scripts/review-evidence.sh) and its [synthetic fixtures](../.github/scripts/test-review-evidence.sh) run in `full`; they validate recorded review evidence only, not human approval or branch rules.
 
 Reruns, explicit force, first rollout and changed selection inputs also force `full`; force explicitly by rerunning **all jobs** or setting the Actions repository variable `BLOOD_CI_FULL=true`.
 
@@ -378,9 +381,11 @@ blood pkg fetch
 blood test tests/guides --engine native
 ```
 
-The [guide reader](../.agents/skills/tests/guides/checkout.blood) reads working-tree Markdown, including unstaged edits. It skips symlinks, `bin`, external destinations and hidden directories except top-level `.agents` and `.github`. Raw HTML and unusual heading punctuation can render differently in a browser. See [which guide owns a fact and how to check it](verification/guides.md).
+The [guide reader](../.agents/skills/tests/guides/checkout.blood) reads working-tree Markdown, including unstaged edits. It skips symlinks, `bin`, external destinations and hidden directories except top-level `.agents` and `.github`. Raw HTML and unusual heading punctuation can render differently in a browser. It also compares literal `./openmsp` and `.\openmsp.exe` process names with the [CLI help source](../adapters/console.blood) and checks literal Python or PowerShell script paths in documented commands exist in the checkout. See [which guide owns a fact and how to check it](verification/guides.md).
 
 - `Unlinked` means no route from the README reaches that page under `docs/`. Check file and heading spelling. A link cycle alone is not a route.
+- `UnknownProcess` names a literal CLI process absent from the [CLI help source](../adapters/console.blood). Check the process name, [process table](runtime.md#choose-a-process) and arguments separately.
+- `MissingScript` names a literal Python or PowerShell script path in a documented command that is not in the checkout. Check the spelling and starting directory. Quoted paths and shell variables are not resolved.
 - `MissingTestPath` names a literal [test selection](../.agents/skills/tests/guides/selections.blood) or Blood script path. Check capitalization and the starting package. The reader understands a leading `cd .agents/skills`, not arbitrary shell navigation.
 - `NativeTape` names a [generated test file](../tests/readiness/installation_comparison/generated.blood) selected directly or by directory with `--engine native`. Leave engine selection automatic for generated examples, as in the [handover checks](readiness.md#maintain-support). Forcing native can refuse a `std.Tape` test on a compiler that requires the VM. Run the state model separately with `--engine native` when native evidence is required.
 - `UnknownCommand` names a [literal CLI example](../.agents/skills/tests/guides/calls.blood) without an exact command heading. Compare `./openmsp methods --json` on the matching trusted build with the [reference](reference.md). `InvalidJson` numbers examples in reading order on that page, including JSON fences and recognized single-quoted CLI bodies. A call needs a JSON object.

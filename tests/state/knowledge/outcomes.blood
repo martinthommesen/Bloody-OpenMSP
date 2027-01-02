@@ -1,0 +1,187 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RunbookOutcomeModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RunbookStage { Pending, Changed, Published, Rejected, Retired }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RunbookReader { Owner, Assigned, Client, Requester, OtherCompany }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RunbookCase {
+    priv stage: RunbookStage = .Pending
+    priv reader: RunbookReader = .Owner
+    priv shared: bool = false
+    priv restricted: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RunbookStep { Share, Restrict, Restart, Prepare(RunbookStage), ReadAs(RunbookReader) }
+
+impl verify.Named<RunbookStep> for RunbookOutcomeModel {
+    fn action_name(_m: Self,a: RunbookStep) -> str { std.text.show(a) }
+}
+
+priv fn prepare_runbook_case(mut t: Tx,s: RunbookCase) -> (str,str,str) fails { Fault } {
+    let work = outcome_incident(mut t)?
+    let id = save_article(mut t,article_input("Relay diagnosis","Inspect the relay."))?
+    as_provider(mut t)
+    if s.shared {
+        let share = promote_article(id)
+        share.set("tenant_id","acme")
+        id = commit_test(mut t,.PromoteKnowledgeEntry,share)?.require("knowledge_entry_id")?
+    }
+    let draft = runbook_draft(t,id,work,"tech")
+    draft.set("tenant_id","acme")
+    draft.set("idempotency_key","proposal")
+    let saved = commit_test(mut t,.RecordRunbookOutcome,draft)?
+    let rid = saved.require("revision_id")?
+    let before = std.json.encode(t.data)
+    if commit_test(mut t,.RecordRunbookOutcome,draft)?.ordered() != saved.ordered() ||
+        before != std.json.encode(t.data) { fail conflict("repeated proposal") }
+    if s.restricted {
+        let hide = field("work_item_id",work)
+        hide.set("tenant_id","acme")
+        hide.number("expected_version",1)
+        hide.set("visibility","MSP_INTERNAL")
+        let _ = commit_test(mut t,.UpdateWorkItem,hide)?
+    }
+    match s.stage {
+        .Pending => {}
+        .Changed | .Published | .Rejected => {
+            let chosen = rid.clone()
+            if s.stage == .Changed {
+                let competing = draft.clone()
+                competing.set("idempotency_key","competing")
+                competing.set("correction_body_markdown","A different correction.")
+                chosen = commit_test(mut t,.RecordRunbookOutcome,competing)?.require("revision_id")?
+            }
+            let decision = runbook_review_input(id,chosen,if s.stage == .Rejected { "reject" } else { "publish" })
+            decision.set("tenant_id","acme")
+            let _ = commit_test(mut t,.ReviewRunbookRevision,decision)?
+        }
+        .Retired => {
+            if s.shared {
+                let provider = directory_tx(t)
+                defer std.text.zeroize(mut provider.secret)
+                let _ = commit_test(mut provider,.WithdrawSharedKnowledgeEntry,withdraw_copy(id))?
+                t.directory = provider.data
+            } else {
+                let remove = field("knowledge_entry_id",id)
+                remove.set("tenant_id","acme")
+                remove.number("expected_version",1)
+                let _ = commit_test(mut t,.DeleteKnowledgeEntry,remove)?
+            }
+        }
+    }
+    if s.restart { reopen_knowledge(mut t)? }
+    if s.stage is .Changed | .Published | .Retired {
+        let expected: u64 = if s.stage == .Retired { 404 } else { 409 }
+        if !refused_command(mut t,.RecordRunbookOutcome,draft,expected) { fail conflict("stale replay") }
+    }
+    (id,rid,work)
+}
+
+priv fn check_runbook_case(s: RunbookCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let (id,rid,work) = prepare_runbook_case(mut t,s)?
+    t.who = match s.reader {
+        .Owner => Principal { actor:"publisher",role:.Owner,tenant:"*" }
+        .Assigned => Principal { actor:"tech",role:.Operator,tenant:"acme" }
+        .Client => Principal { actor:"tech",role:.Client,tenant:"acme" }
+        .Requester => Principal { actor:"tech",role:.Requester,tenant:"acme" }
+        .OtherCompany => Principal { actor:"tech",role:.Operator,tenant:"delta" }
+    }
+    let query = field("knowledge_entry_id",id)
+    query.set("tenant_id","acme")
+    query.number("cited_version",1)
+    let history = field("work_item_id",work)
+    history.set("tenant_id","acme")
+    let review = runbook_review_input(id,rid)
+    review.set("tenant_id","acme")
+    review.set("idempotency_key","decision")
+    if s.reader is .Requester | .OtherCompany {
+        return refused_command(mut t,.GetRunbookOutcomeSummary,query,403) &&
+            refused_command(mut t,.ListIncidentRunbookCitations,history,403) &&
+            refused_command(mut t,.ReviewRunbookRevision,review,403)
+    }
+    let internal = s.reader != .Client
+    let may_review = s.reader == .Owner || (internal && !s.shared)
+    let retired = s.stage == .Retired
+    let visible_article = internal || (!s.shared && !retired)
+    let visible_work = internal || !s.restricted
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    if visible_article {
+        let summary = commit_test(mut t,.GetRunbookOutcomeSummary,query)?.child("summary")
+        let pending = may_review && (s.stage is .Pending | .Changed | .Retired)
+        if summary.flag("retired") != retired || (summary.num("reuse") == 1) != visible_work ||
+            (summary.num("pending_revision_count") == 1) != pending || summary.ordered().contains("Private incident") ||
+            summary.ordered().contains("Superseded procedure") || summary.ordered().contains("Check the fuse") != pending {
+            return false
+        }
+        if retired && summary.child("last_citation").num("cited_version") != 1 { return false }
+    } else if !refused_command(mut t,.GetRunbookOutcomeSummary,query,404) { return false }
+    if visible_work {
+        let rows = commit_test(mut t,.ListIncidentRunbookCitations,history)?.items("citations")
+        if rows.is_empty() == visible_article { return false }
+        if visible_article && (rows[0].num("cited_version") != 1 || rows[0].flag("retired") != retired) { return false }
+    } else if !refused_command(mut t,.ListIncidentRunbookCitations,history,404) { return false }
+    if before != std.json.encode(t.data) || directory != std.json.encode(t.directory) { return false }
+    if retired {
+        if !refused_command(mut t,.GetKnowledgeEntry,query,404) { return false }
+        review.set("decision","reject")
+        if s.shared { review.number("expected_article_version",2) }
+    }
+    if !may_review { return refused_command(mut t,.ReviewRunbookRevision,review,403) }
+    if s.stage is .Changed | .Published { review.number("expected_article_version",2) }
+    if s.stage is .Changed | .Rejected | .Published {
+        return refused_command(mut t,.ReviewRunbookRevision,review,409)
+    }
+    let stale = review.clone()
+    stale.number("expected_article_version",99)
+    if !refused_command(mut t,.ReviewRunbookRevision,stale,409) { return false }
+    let result = commit_test(mut t,.ReviewRunbookRevision,review)?
+    let saved = std.json.encode(t.data)
+    let provider = std.json.encode(t.directory)
+    result.text("status") == (if retired { "REJECTED" } else { "PUBLISHED" }) &&
+        commit_test(mut t,.ReviewRunbookRevision,review)?.ordered() == result.ordered() &&
+        std.json.encode(t.data) == saved && std.json.encode(t.directory) == provider
+}
+
+impl verify.Model<RunbookCase,RunbookStep> for RunbookOutcomeModel {
+    fn init(_m: Self,mut out: Vec<RunbookCase>) { out.push(RunbookCase {}) }
+    fn actions(_m: Self,_s: RunbookCase,mut out: Vec<RunbookStep>) {
+        out.push(.Share)
+        out.push(.Restrict)
+        out.push(.Restart)
+        for stage in RunbookStage.values() { out.push(.Prepare(stage)) }
+        for reader in RunbookReader.values() { out.push(.ReadAs(reader)) }
+    }
+    fn step(_m: Self,s: RunbookCase,a: RunbookStep) -> Option<RunbookCase> {
+        let next = s
+        match a {
+            .Share => next.shared = !s.shared
+            .Restrict => next.restricted = !s.restricted
+            .Restart => next.restart = !s.restart
+            .Prepare(stage) => next.stage = stage
+            .ReadAs(reader) => next.reader = reader
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RunbookCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_runbook_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("RunbookOutcome",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a runbook citation never grants access to the incident, proposal or retired article" {
+    let spec = verify.spec<RunbookOutcomeModel,RunbookCase,RunbookStep>(RunbookOutcomeModel {})
+    let run = spec.try_explore(.{ name:"RunbookOutcome",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 200 && run.space.generated_edges() == 2600
+}

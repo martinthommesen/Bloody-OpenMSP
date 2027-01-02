@@ -1,0 +1,109 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum VisitChange { None, Replacement, Placement, Site, Work, Visibility, Shift, WrongRole, OtherTenant, OtherBody }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct VisitPoint {
+    priv change: VisitChange = .None
+    priv decision: bool = false
+    priv replay: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum VisitEdge { Change(VisitChange), ToggleDecision, ToggleRetry }
+
+@derive(Copy)
+priv struct FieldVisitModel {}
+
+priv fn change_trip(mut t: Tx,trip: FieldTrip,s: VisitPoint,mut q: Doc) fails { Fault } {
+    let actor = t.who.clone()
+    t.who = agreement_owner()
+    match s.change {
+        .None => {}
+        .Replacement => { let _ = scoped_call(mut t,"SwapAssets",swap_fixture(trip.asset,trip.spare)?)? }
+        .Placement => {
+            let stopped = asset_action(mut t,trip.asset,"DEACTIVATE")?
+            let _ = asset_action(mut t,stopped,"RELOCATE")?
+        }
+        .Site => {
+            let edit = trip.asset.only("site_id")
+            edit.number("expected_version",1)
+            edit.set("name","New depot")
+            let _ = scoped_call(mut t,"UpdateSite",edit)?
+        }
+        .Work | .Visibility => {
+            let edit = field("work_item_id",trip.work)
+            edit.number("expected_version",1)
+            if s.change == .Work { edit.set("assignee_pseudonym_id","someone-else") }
+            else { edit.set("visibility","MSP_INTERNAL") }
+            let _ = scoped_call(mut t,"UpdateWorkItem",edit)?
+        }
+        .Shift => { t.now += 3600 }
+        .WrongRole => { actor = field_reviewer("rowan") }
+        .OtherTenant => { q.set("tenant_id","west") }
+        .OtherBody => {
+            if s.replay { q.set("decision","DECLINE") }
+            else { q.set("review_token","not-reviewed") }
+        }
+    }
+    t.who = actor
+}
+
+priv fn visit_point_agrees(s: VisitPoint) -> bool fails { Fault } {
+    let t = trial_tx()
+    let trip = field_trip(mut t)?
+    let q = field_review_input(mut t,trip.work,true)?
+    if s.decision {
+        let _ = commit_test(mut t,.SyncFieldVisit,q)?
+        q = field_review_input(mut t,trip.work,false)?
+    }
+    let op = if s.decision { Operation.DecideFieldVisit } else { Operation.SyncFieldVisit }
+    let saved = if s.replay { commit_test(mut t,op,q)? } else { Doc {} }
+    change_trip(mut t,trip,s,mut q)?
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let result = try commit_test(mut t,op,q)
+    if directory != std.json.encode(t.directory) { return false }
+    if s.change != .None { return result.is_err() && before == std.json.encode(t.data) }
+    let .Ok(reply) = result else { return false }
+    if s.replay && (before != std.json.encode(t.data) || reply.ordered() != saved.ordered()) { return false }
+    let row = t.get("field_visit",trip.work)?
+    row.text("asset_id") == trip.asset.text("id") && row.has("decision") == s.decision &&
+        t.all("attachment").len() == 1 && t.all("blob").len() == 1 &&
+        t.all("field_decision").len() == (if s.decision { 1 } else { 0 })
+}
+
+impl verify.Named<VisitEdge> for FieldVisitModel {
+    fn action_name(_m: Self,a: VisitEdge) -> str { std.text.show(a) }
+}
+
+impl verify.Model<VisitPoint,VisitEdge> for FieldVisitModel {
+    fn init(_m: Self,mut out: Vec<VisitPoint>) { out.push(VisitPoint {}) }
+    fn actions(_m: Self,_s: VisitPoint,mut out: Vec<VisitEdge>) {
+        for change in VisitChange.values() { out.push(.Change(change)) }
+        out.push(.ToggleDecision)
+        out.push(.ToggleRetry)
+    }
+    fn step(_m: Self,s: VisitPoint,a: VisitEdge) -> Option<VisitPoint> {
+        let next = s
+        match a {
+            .Change(change) => next.change = change
+            .ToggleDecision => next.decision = !s.decision
+            .ToggleRetry => next.replay = !s.replay
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: VisitPoint,mut errors: Vec<verify.FailureId>) {
+        if !(visit_point_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("field visit evidence stays with the reviewed revision",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: field visit capture and independent decisions recheck authority on first use and replay" {
+    let spec = verify.spec<FieldVisitModel,VisitPoint,VisitEdge>(FieldVisitModel {})
+    let run = spec.try_explore(.{ name:"FieldVisits",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 40 && run.space.generated_edges() == 480
+}

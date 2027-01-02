@@ -1,0 +1,143 @@
+namespace openmsp
+
+priv const ADMIN_MODEL_PATH: str = "/app/directory?tenant=acme&tab=local_model"
+
+priv fn admin_model_article(title: str,body: str) -> Doc {
+    let q = field("title",title)
+    q.set("body_markdown",body)
+    q.set("entry_kind","runbook")
+    q.set("visibility","PUBLIC_REQUESTER")
+    q
+}
+
+priv fn admin_model_hidden(fragment: str,key: str) -> Option<str> {
+    let prefix = "type='hidden' name='$key' value='"
+    let value = fragment.split(prefix).get(1) ?? return .None
+    .Some(value.split("'")[0].clone())
+}
+
+priv fn admin_model_form(page: str,action: str) -> str fails { Fault } {
+    for form in page.split("<form") {
+        let fragment = form.split("</form>")[0].clone()
+        if !fragment.contains("name='action' value='$action'") { continue }
+        let fields: Vec<str> = []
+        for key in ["tenant","csrf","action_key","action","version","model_id","model_version","usage_ceiling","preview_token",
+            "evidence_runbook","evidence_known_error","evidence_faq","evidence_postmortem",
+            "evidence_provider_shared_runbook","evidence_incident_recovery","evidence_service_recurrence"] {
+            let value = admin_model_hidden(fragment,key) ?? continue
+            let entry = "$key="
+            std.url.encode_component(mut entry,value)
+            fields.push(entry)
+        }
+        return std.text.join(fields,"&")
+    }
+    fail missing(action)
+}
+
+test "company administrators preview, enable, ask and disable local model policies in the workspace" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(907)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = office_server()?
+        let _ = test_owner(s,.UpsertKnowledgeEntry,admin_model_article("Latency guide","Reset the gateway before retrying latency checks."))?
+        provide { Web(s.clone()) } {
+            let admin = office_login("admin")?
+            let staff = office_login("staff")?
+            let requester = office_login(TEST_CLIENT)?
+            assert visit(ADMIN_MODEL_PATH,staff).status == 403 && visit(ADMIN_MODEL_PATH,requester).status == 403
+            let initial = visit(ADMIN_MODEL_PATH,admin)
+            assert initial.status == 200
+            let body = initial.body_text()?
+            assert body.contains("Local model policy") && body.contains("Disabled")
+            assert body.contains("local-passage version 1") && body.contains("local-quote version 2")
+            assert body.contains("Preview settings") && body.contains("Lifetime usage ceiling in questions")
+            let preview_fields = admin_model_form(body,"preview_local_model")?
+            let invalid = "$preview_fields&model=local-passage%7C1&usage_ceiling=1&evidence_incident_recovery=on"
+            assert office_post(admin,invalid).status == 400
+            let unchanged = test_owner(s,.GetLocalModelPolicy,Doc {})?
+            assert !unchanged.flag("enabled") && unchanged.num("version") == 0 && unchanged.num("units_used") == 0
+            let preview = office_post(admin,"$preview_fields&model=local-passage%7C1&usage_ceiling=1&evidence_runbook=on")
+            assert preview.status == 200
+            let preview_body = preview.body_text()?
+            assert preview_body.contains("Preview only. Nothing is enabled or reserved until you confirm.")
+            assert preview_body.contains("Local passage ranker (extractive classifier)")
+            assert preview_body.contains("local-passage version 1") && preview_body.contains("Permitted evidence: runbook")
+            assert preview_body.contains("Up to 8 candidates and 1 citation(s).")
+            assert preview_body.contains("0 of 1 units used; 1 remaining.")
+            assert !test_owner(s,.GetLocalModelPolicy,Doc {})?.flag("enabled")
+            let enable_fields = admin_model_form(preview_body,"enable_local_model")?
+            let tampered = enable_fields.replace("usage_ceiling=1","usage_ceiling=2")
+            assert office_post(admin,"$tampered&confirm=on").status == 409
+            assert office_post(admin,enable_fields).status == 400
+            assert !test_owner(s,.GetLocalModelPolicy,Doc {})?.flag("enabled")
+            let enabled = office_post(admin,"$enable_fields&confirm=on")
+            assert enabled.status == 303 && enabled.header("Location") == .Some(ADMIN_MODEL_PATH)
+            assert office_post(admin,"$enable_fields&confirm=on").status == 303
+            let active = test_owner(s,.GetLocalModelPolicy,Doc {})?
+            assert active.flag("enabled") && active.num("version") == 1 && active.text("status") == "available"
+            assert active.num("units_used") == 0 && active.read<u64>("remaining_units")? == 1
+            assert active.text("engine") == "passage_ranker" && !active.flag("simulated")
+            let page = visit(ADMIN_MODEL_PATH,admin).body_text()?
+            assert page.contains("Available") && page.contains("local-passage version 1") && page.contains("Permitted evidence: runbook")
+            assert page.contains("Ask a knowledge question") && page.contains("Disable local model policy")
+            let ask_fields = admin_model_form(page,"ask_local_question")?
+            let before_ask = inspect_store(s.path,s.secret,"")?
+            let answer = office_post(admin,"$ask_fields&question=retrying")
+            assert answer.status == 200
+            let answer_body = answer.body_text()?
+            assert answer_body.contains("Local answer: answered")
+            assert answer_body.contains("Local model result. No external provider or remote fallback ran.")
+            assert answer_body.contains("Reset the gateway before retrying latency checks.")
+            assert answer_body.contains("Latency guide") && answer_body.contains("Revision 1")
+            assert answer_body.contains("1 unit charged")
+            assert inspect_store(s.path,s.secret,"")?.receipts == before_ask.receipts+1
+            let spent = test_owner(s,.GetLocalModelPolicy,Doc {})?
+            assert spent.num("units_used") == 1 && spent.text("status") == "usage_ceiling_reached"
+            let spent_page = visit(ADMIN_MODEL_PATH,admin).body_text()?
+            assert spent_page.contains("Usage ceiling reached")
+            let spent_ask = admin_model_form(spent_page,"ask_local_question")?
+            let refused = office_post(admin,"$spent_ask&question=retrying")
+            assert refused.status == 409
+            let refused_body = refused.body_text()?
+            assert refused_body.contains("Local answer: unavailable") && refused_body.contains("usage_ceiling_reached")
+            assert refused_body.contains("This company has used its local model question budget.")
+            assert test_owner(s,.GetLocalModelPolicy,Doc {})?.num("units_used") == 1
+            let disable_fields = admin_model_form(spent_page,"disable_local_model")?
+            let disabled = office_post(admin,disable_fields)
+            assert disabled.status == 303 && disabled.header("Location") == .Some(ADMIN_MODEL_PATH)
+            let stopped = test_owner(s,.GetLocalModelPolicy,Doc {})?
+            assert !stopped.flag("enabled") && stopped.num("version") == 2 && stopped.num("units_used") == 1
+            assert stopped.child("settings").text("model_id") == "local-passage"
+            let stopped_page = visit(ADMIN_MODEL_PATH,admin).body_text()?
+            assert stopped_page.contains("Disabled") && !stopped_page.contains("ask_local_question")
+            let stopped_ask = office_post(admin,"$ask_fields&question=retrying")
+            assert stopped_ask.status == 409
+            let stopped_body = stopped_ask.body_text()?
+            assert stopped_body.contains("Local answer: unavailable") && stopped_body.contains("policy_disabled")
+            assert stopped_body.contains("Local model questions are disabled for this company.")
+            assert test_owner(s,.GetLocalModelPolicy,Doc {})?.num("units_used") == 1
+            let next_preview = admin_model_form(stopped_page,"preview_local_model")?
+            let simulation = office_post(admin,"$next_preview&model=local-quote%7C2&usage_ceiling=2&evidence_runbook=on")
+            assert simulation.status == 200
+            let simulation_body = simulation.body_text()?
+            assert simulation_body.contains("Offline quote simulation")
+            assert simulation_body.contains("Simulated results; no live inference")
+            assert simulation_body.contains("1 of 2 units used; 1 remaining.")
+            let simulation_enable = admin_model_form(simulation_body,"enable_local_model")?
+            assert office_post(admin,"$simulation_enable&confirm=on").status == 303
+            let switched = test_owner(s,.GetLocalModelPolicy,Doc {})?
+            assert switched.flag("enabled") && switched.num("version") == 3 && switched.text("engine") == "quote_simulation"
+            assert switched.flag("simulated") && switched.read<u64>("remaining_units")? == 1
+            let switched_page = visit(ADMIN_MODEL_PATH,admin).body_text()?
+            let simulation_ask = admin_model_form(switched_page,"ask_local_question")?
+            let simulated = office_post(admin,"$simulation_ask&question=retrying")
+            assert simulated.status == 200
+            let simulated_body = simulated.body_text()?
+            assert simulated_body.contains("Local answer: simulated")
+            assert simulated_body.contains("Offline simulation result. No live inference or external provider ran.")
+            assert simulated_body.contains("Reset the gateway before retrying latency checks.")
+            let exhausted = test_owner(s,.GetLocalModelPolicy,Doc {})?
+            assert exhausted.num("units_used") == 2 && exhausted.text("status") == "usage_ceiling_reached"
+        }
+    }
+}

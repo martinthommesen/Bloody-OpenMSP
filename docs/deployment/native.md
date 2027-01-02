@@ -70,6 +70,7 @@ A missing library or a filesystem mounted without execution permission can preve
 Stay in the verified release directory. Use only a new private directory on local storage with SQLite locking. This disposable example keeps a temporary key in the current shell. Closing the shell loses access to the copies. For any retained store arrange independent key custody before initialization. Keep tracing off.
 
 ```bash
+unset OPENMSP_SECRET_FILE
 lab=$(mktemp -d "$HOME/openmsp-check.XXXXXXXX")
 lab=$(realpath "$lab")
 mkdir "$lab/live" "$lab/backup" "$lab/restored"
@@ -97,6 +98,8 @@ unset -f local_openmsp
 ```
 
 The commands reopen the store between calls. Expect the restored snapshot ID and one Oslo calendar. Only this single-user exercise copies a closed, standalone database. For an occupied installation, stop all writers and workers, account for sidecars and follow [store recovery](../store-recovery.md). Preserve the original database, matching build, original key and trusted pre-copy checkpoint. Never initialize a replacement after a failed start or missing mount. Stage upgrades separately and remove only verified, unused program directories.
+
+Before removing an unused program, [rehearse taking a private installation out of service](../verification/retire-native.md). The separate exercise uses a loopback listener, an order-only worker and a fresh installation copy.
 
 ## Check the stager
 

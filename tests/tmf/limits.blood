@@ -65,3 +65,58 @@ test "TMF order decoding preserves nested characteristic numbers and array order
         assert (try tmf_input(.ServiceOrder,parse(bad)?)).is_err()
     }
 }
+
+test "TMF reads and no-op edits bound replies while 304 and selected fields stay available" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/tmf/reply-limit")?
+        let saved = test_owner(server.clone(),.CreateWorkItem,sized_ticket(4194304))?
+        let detail = "$TICKET_API/${saved.child("work_item").require("id")?}?tenantId=acme"
+        let list = "$TICKET_API?tenantId=acme"
+        provide { Web(server.clone()) } {
+            let refused = exchange(http.TestReq.get(detail.clone()),422)
+            let fault = refused.json<Fault>()?
+            assert fault.status == 422 && fault.code == "reply_too_large" && fault.message.len() < 256
+            let cached = exchange(http.TestReq.get(detail.clone()).header("If-None-Match","*"),304)
+            assert cached.body_text()?.is_empty()
+            let page = exchange(http.TestReq.get("$list&fields=name"),200).json<Vec<Doc>>()?
+            assert page.len() == 1 && page[0].text("name") == "File permissions" && !page[0].has("description")
+            let full = exchange(http.TestReq.get(list),422)
+            assert full.json<Fault>()?.code == "reply_too_large"
+            let before = std.json.encode(order_storage(server.clone())?)
+            let noop = exchange(edits(detail,r#"[{"op":"test","path":"/name","value":"File permissions"}]"#),422)
+            assert noop.json<Fault>()?.code == "reply_too_large"
+            assert std.json.encode(order_storage(server.clone())?) == before
+        }
+    }
+}
+
+test "TMF saved patch replays apply the reply bound before returning" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/tmf/replay-limit")?
+        let (id,path) = provide { Web(server.clone()) } { patch_replay_ticket_pair()? }
+        let request = tmf_patch_request(.Merge,id.clone(),"oversized-replay",false)?
+        let identity = tmf_patch_identity(server.secret,tmf_patch_owner(),request.clone(),.UpdateWorkItem)?
+        let huge = test_owner(server.clone(),.CreateWorkItem,sized_ticket(4194304))?.child("work_item")
+        tmf_seed_receipt(server,identity.key.clone(),Receipt {
+            fingerprint:identity.fingerprint.clone(), result:field("work_item",huge)
+        })?
+        let seal = field("title","Seal replay receipts")
+        seal.set("kind","TROUBLE_TICKET")
+        seal.set("idempotency_key","seal-replay-receipts")
+        let _ = test_owner(server.clone(),.CreateWorkItem,seal)?
+        let before = inspect_store(server.path,server.secret,"")?
+        provide { Web(server.clone()) } {
+            let reply = http.call_req(keyed_patch(path,"oversized-replay",1,request.media,request.body).bearer(TEST_OWNER))
+            assert reply.status == 422
+            let fault = reply.json<Fault>()?
+            assert fault.status == 422 && fault.code == "reply_too_large"
+            assert inspect_store(server.path,server.secret,before.snapshot_id)? == before
+        }
+        let projected: Result<Doc,Fault> = try run_projected(server.path,server.secret,tmf_patch_owner(),request.op,request.input,StoreBudget {},.None,.None,request.context) { move result =>
+            bounded_reply(move result,1)
+        }
+        let .Err(refused) = projected else { fail conflict("expected the projected replay to refuse") }
+        assert refused.status == 422 && refused.code == "reply_too_large"
+        assert inspect_store(server.path,server.secret,before.snapshot_id)? == before
+    }
+}

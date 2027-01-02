@@ -18,11 +18,17 @@ priv struct AttachmentUsage {
     priv expired: Vec<str> = []
 }
 
-priv fn charge_file(mut amount: AttachmentAmount,size: u64,limit: AttachmentAmount,scope: str) fails { Fault } {
-    if amount.count >= limit.count { fail conflict("$scope attachment count limit reached") }
-    if amount.bytes > limit.bytes || size > limit.bytes-amount.bytes {
-        fail conflict("$scope attachment byte limit exceeded")
+priv fn check_capacity(amount: AttachmentAmount,count: u64,bytes: u64,limit: AttachmentAmount,scope: str) fails { Fault } {
+    if amount.count > limit.count || count > limit.count-amount.count {
+        fail Fault { status:409, code:"attachment_capacity", message:"$scope attachment count limit reached" }
     }
+    if amount.bytes > limit.bytes || bytes > limit.bytes-amount.bytes {
+        fail Fault { status:409, code:"attachment_capacity", message:"$scope attachment byte limit exceeded" }
+    }
+}
+
+priv fn charge_file(mut amount: AttachmentAmount,size: u64,limit: AttachmentAmount,scope: str) fails { Fault } {
+    check_capacity(amount,1,size,limit,scope)?
     amount.count += 1
     amount.bytes += size
 }
@@ -77,14 +83,64 @@ priv fn expire_uploads(mut t: Tx,ids: Vec<str>) -> u64 fails { Fault } {
     ids.len()
 }
 
-priv fn reserve_attachment(mut t: Tx,row: Doc) fails { Fault } {
+priv fn queue_reserved_usage(t: Tx,waived: str) -> Map<str,AttachmentAmount> fails { Fault } {
+    let reserved = Map.new<str,AttachmentAmount>()
+    t.data.visit("incident_queue") { queue =>
+        if queue.text("id") != waived && queue.has("run") {
+            let run = queue.read<Doc>("run")?
+            let updates = run.read<Vec<Doc>>("updates")?
+            let confirmed = run.read<u64>("confirmed")?
+            if confirmed > updates.len() { fail conflict("Invalid source position.") }
+            for i in confirmed..updates.len() {
+                let update = updates[i]
+                if update.has("reserved") {
+                    let hold = update.read<Doc>("reserved")?
+                    let work = hold.require("work_item_id")?
+                    let count = hold.read<u64>("count")?
+                    let bytes = hold.read<u64>("bytes")?
+                    if count > 0 || bytes > 0 {
+                        let amount = reserved.get(work) ?? AttachmentAmount {}
+                        amount.count += count
+                        amount.bytes += bytes
+                        reserved.insert(work,amount)
+                    }
+                }
+            }
+        }
+    }?
+    reserved
+}
+
+/// Pending offline positions reserve their future file capacity until delivery.
+priv fn check_reservation(t: Tx,work: str,count: u64,bytes: u64) -> Vec<str> fails { Fault } {
     let limits = AttachmentLimits {}
-    let usage = attachment_usage(t,row.require("work_item_id")?,limits)?
+    let usage = attachment_usage(t,work,limits)?
+    let reserved = queue_reserved_usage(t,t.context.queue_reservation_waiver)?
+    let reserved_work = reserved.get(work) ?? AttachmentAmount {}
+    let reserved_tenant = AttachmentAmount {}
+    for amount in reserved.values_view() {
+        reserved_tenant.count += amount.count
+        reserved_tenant.bytes += amount.bytes
+    }
+    let work_total = AttachmentAmount {
+        count:usage.work.count+reserved_work.count,
+        bytes:usage.work.bytes+reserved_work.bytes
+    }
+    let tenant_total = AttachmentAmount {
+        count:usage.tenant.count+reserved_tenant.count,
+        bytes:usage.tenant.bytes+reserved_tenant.bytes
+    }
+    check_capacity(work_total,count,bytes,limits.work,"Work item")?
+    check_capacity(tenant_total,count,bytes,limits.tenant,"Company")?
+    move usage.expired
+}
+
+priv fn reserve_attachment(mut t: Tx,row: Doc) fails { Fault } {
+    let work = row.require("work_item_id")?
     let size = row.read<u64>("byte_size")?
-    charge_file(mut usage.work,size,limits.work,"Work item")?
-    charge_file(mut usage.tenant,size,limits.tenant,"Company")?
+    let expired = check_reservation(t,work,1,size)?
     // Reject first, so even provisional cleanup waits for an admitted write.
-    let _ = expire_uploads(mut t,usage.expired)?
+    let _ = expire_uploads(mut t,expired)?
 }
 
 priv fn tick_uploads(mut t: Tx) -> u64 fails { Fault } {

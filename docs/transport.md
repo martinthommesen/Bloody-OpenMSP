@@ -60,9 +60,9 @@ Create a private gateway profile like `gateway.json`. Bind to an address on your
 }
 ```
 
-Use the [private database setup](../README.md#try-a-private-local-database) to configure `OPENMSP_SECRET`, `OPENMSP_DB`, a tenant and `OPENMSP_KEYS`. Run `./openmsp gateway gateway.json`. The gateway checks the profile, server name and local TLS identity and chain against the certificate profile before it listens. The server name and port establish the exact HTTPS origin used by browser forms. Trust one client DNS identity per gateway. Restart to load new settings or revoke credentials. A restart also invalidates browser sessions.
+Use the [private database setup](../README.md#try-a-private-local-database) to configure [one store key source](runtime.md#select-the-store-key), `OPENMSP_DB`, a tenant and `OPENMSP_KEYS`. Run `./openmsp gateway gateway.json`. The gateway checks the profile, server name and local TLS identity and chain against the certificate profile before it listens. The server name and port establish the exact HTTPS origin used by browser forms. Trust one client DNS identity per gateway. Restart to load new settings or revoke credentials. A restart also invalidates browser sessions.
 
-Run `./openmsp status` with the same `OPENMSP_DB` and `OPENMSP_SECRET` as the gateway. Then check [store readiness](runtime.md#check-readiness) with `GET /readyz` over the configured TLS connection. `GET /livez` can succeed even when the database is missing or a well-formed `OPENMSP_SECRET` is wrong for that store.
+Run `./openmsp status` with the same `OPENMSP_DB` and key source as the gateway. Then check [store readiness](runtime.md#check-readiness) with `GET /readyz` over the configured TLS connection. `GET /livez` can succeed even when the database is missing or a well-formed key is wrong for that store.
 
 ## Call from a client
 
@@ -108,6 +108,20 @@ echo '{"kind":"TROUBLE_TICKET","title":"Link down","idempotency_key":"outage-1"}
 - Outbound `Endpoint.send` starts one monotonic deadline before address validation, credential loading and HTTP encoding. An expired request stops before connect. Otherwise the socket receives only the remaining time for connect and the original deadline for TLS, request and response. A slow local file operation may finish after expiry.
 - This profile is intended for explicitly provisioned peers. Many browsers and SaaS endpoints cannot negotiate it. Use the [trusted loopback demo](workspace.md) for ordinary browser evaluation. Do not weaken the remote profile to connect a peer. There is no automatic certificate renewal, live CRL or OCSP checking, hardware key custody, multi-node session replication or independent security certification. Keep lifetimes short and restart with fresh trust material when a credential changes.
 
+### Check a reply before retrying
+
+The 4 MiB limit is **4,194,304 encoded body bytes**, inclusive. HTTP headers are separate. JSON quotes, escape sequences and every UTF-8 byte count. A small input can produce a larger reply, for example when a command adds the current work item, consistency position and audit seal.
+
+The [gateway adapters](../adapters/reply.blood) measure the JSON they will return, not the size of the internal record. TMF detail reads, list pages and usage downloads use the same limit after projection; a `304` decision and list field selection happen before measurement, so a cached read and a reduced-field page stay available. No-op edits and saved receipt replays use the same projected reply check. For writes, the [transaction](../adapters/database/transactions.blood) has already checked access and staged any notifications and retry receipt. It has not written a partition or attempted `COMMIT`. A `422 reply_too_large` at that point means **this attempt published no changes**. A first refusal consumes no key. A replay can still have an earlier committed result. Inspect that result locally rather than trying another key. The local `call` command has no gateway reply cap.
+
+If another handler produces an oversized body only after dispatch, the TLS listener replaces it with a small diagnostic. A read can request less data; a write gets a 503 warning, not a promise of rollback. A missing, truncated or unreadable write reply after sending starts is also uncertain. Follow [Retry a command](commands.md#retry-a-command).
+
+### Plaintext lifetime
+
+The TLS transport clears its [plaintext buffers](../transport/plaintext.blood) before replacing or discarding their backing storage. Growth copies live bytes into a new bounded allocation and wipes the old block before release. The one-request [socket path](../transport/socket.blood) keeps ownership of the receive and encoded response buffers through HTTP processing. The same cleanup runs on normal return, refusal, cancellation and I/O errors. The TLS read scratch block and serialized client request are cleared separately.
+
+This is not a process-wide erasure guarantee. It excludes caller-owned inputs and returned results, application records and copies internal to Blood's HTTP/JSON libraries, OpenSSL, the allocator and the OS. It does not cover abrupt process termination, memory dumps or swap.
+
 ### Share one gateway among clients
 
 The [listener plan](../transport/policy/endpoint.blood) pairs a validated address with the [capacity limits](../transport/policy/admission.blood) from `workers` and the optional `admission` object. Its settings apply to all tasks in the serving process for the configured peer. Separate metrics listeners have their own budget. The loopback development server uses Blood's local HTTP server.
@@ -123,6 +137,10 @@ The [listener plan](../transport/policy/endpoint.blood) pairs a validated addres
 
 The first four limits together cannot exceed 128. Choose a smaller total to reduce memory, descriptor and TLS context use. At one worker the defaults allow one setup, one socket waiting for setup and two ready requests, at most one waiting per client. A stalled handshake can delay other handshakes until its deadline. It cannot take the worker from a complete request.
 
+Budget `1 + workers + setups + ready` runtime carrier threads per TLS listener, including its accept loop. `pending` needs descriptors, not extra threads. With the defaults, one gateway needs 17 carriers. Add the metrics listener's requirement when enabled; a loopback application alongside TLS metrics needs one extra carrier. This is a thread ceiling, not a CPU count.
+
+On a capacity error, reduce `workers`, `setups` or `ready`, or raise the process or container thread limit. The [startup check](../transport/startup.blood) gives workers two seconds to see all forks submitted and the accept loop two seconds to see all workers enter. An inline fallback cannot wait indefinitely for the caller that started it. A failed start closes the queue, joins submitted workers and releases the listener and TLS contexts before returning. These bounds cover the startup waits, not certificate I/O, OS scheduling or active request shutdown.
+
 Setup ends after peer verification, a complete single HTTP request and identification. The [gateway](../gateway/capacity.blood) uses the configured principal's home tenant, actor and role across keys and live browser sessions. [Provisioning](../adapters/capacity.blood) uses the issued credential ID after a current read. No lease is held while waiting. Sign-in and unidentified requests share an allowance. The metrics token uses a separate identity. No submitted tenant selects a budget. The application authenticates again and checks current command permissions at dispatch.
 
 The [scheduler](../transport/admission/schedule.blood) grants a free worker immediately when a client has room. On release it takes the earliest eligible client, preferring a different client from the last grant. It keeps each client's order and moves the winner's other requests behind waiting competitors. An independent client can use spare workers while a busy client waits. With one worker, a ready second client gets the next turn ahead of another request from the running client. An eligible client's first request waits at most `ready + 1` grants while eligible. Elapsed time depends on the running handlers. A command already running may finish after the connection deadline.
@@ -131,7 +149,7 @@ The [scheduler](../transport/admission/schedule.blood) grants a free worker imme
 
 - A full setup queue closes the new socket before TLS. Wait before reconnecting. A client that already sent a command must still reconcile an uncertain outcome.
 - The client and shared queue limits apply only when a request must wait. A full client queue returns 429 even if the shared queue is also full. Otherwise, a full shared queue returns 503. An unavailable identity store can return 503 before scheduling. A plain-text reply beginning `Request not started.` with the header `Retry-After: 1` confirms the gateway did not dispatch the command. Wait at least one second before resubmitting the same input, including the original key if supplied.
-- The `request` CLI reports these plain-text refusals as `409 aborted` with `unexpected gateway response`. Other replies can produce the same error. This message alone cannot tell you whether a write started. Follow the [retry policy](commands.md#retry-a-command) for an uncertain outcome.
+- The `request` CLI reports the exact admission refusal and retry header as `429 admission_busy` or `503 admission_busy`. An arbitrary plain-text error does not confirm that a write was refused.
 - A structured `503 store_busy` means the database transaction could not complete. Pause before resending the same request with its original key if supplied.
 - A structured `503 commit_unknown` means the local commit outcome is uncertain, not an automatic-retry response. Stop writers, inspect the store and reconcile the result before considering any retry; never automatically retry a write, never change the key, and never resend a committed command with a fresh key. For an unkeyed `replay`/`omit_secret` write or a `no_receipt` command, inspect the record, action or lease before acting again. Follow the [retry policy](commands.md#retry-a-command).
 - While a request waits, the gateway checks for a socket hangup or error at least once per 50 ms of scheduled waiting and checks again before dispatch. A lost network path may remain undetectable until the deadline or a failed write. Closing a client cannot undo a transaction that has started.

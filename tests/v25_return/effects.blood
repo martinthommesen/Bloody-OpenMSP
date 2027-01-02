@@ -1,0 +1,141 @@
+namespace openmsp
+
+priv fn return_enrollment() -> Doc {
+    let q = identity_policy(0,"SECURITY_KEY")
+    q.set("tenant_id","west")
+    q
+}
+
+priv fn return_revocation() -> Doc {
+    let q = identity_review(1,"REVOKE")
+    q.set("tenant_id","west")
+    q
+}
+
+priv fn return_notice(west: Partition,c: ReturnCase,edited: bool) fails { Fault } {
+    let route = west.get("subscription",c.subscription)?
+    let peer = return_worker("",c.subscription)?.profile.peers[0]
+    if west.all("subscription").len() != 1 || !active_hub(route,"TMF621") || route.num("version") != 1 ||
+        route.text("callback_url") != peer.url()? || route.text("hmac_secret_ref_uri") != peer.secret_ref_uri ||
+        route.read<Doc>("filter")?.ordered() != "{}" { fail conflict("West route differs") }
+    let update = west.get("delivery",c.update)?
+    let seq = update.num("jetstream_seq")
+    if west.all("delivery").len() != 1 || west.all("work_item").len() != 1 || update.text("subscription_id") != c.subscription ||
+        digest(update.text("payload")) != c.payload || seq == 0 || seq > west.journal.len() ||
+        update.text("status") != (if edited { "delivered" } else { "pending" }) ||
+        update.num("attempt_count") != (if edited { 1u64 } else { 0u64 }) ||
+        update.num("version") != (if edited { 3u64 } else { 1u64 }) || update.has("lease_actor") || update.has("lease_hash") ||
+        (if edited { update.num("last_http_status") != 204 } else { update.has("last_http_status") }) {
+        fail conflict("West event unresolved or changed")
+    }
+    let event = parse(update.require("payload")?)?
+    let source = west.journal[seq-1]
+    let ticket = west.get("work_item",c.west_reply.child("work_item").require("id")?)?
+    if source.change.operation != "CreateWorkItem" || source.change.collection != "work_item" ||
+        source.change.deleted || !matches_recorded_change("west",source.change,ticket) ||
+        event.text("eventId") != source.hash || event.text("eventTime") != stamp(source.change.occurred_at) ||
+        event.text("eventType") != "io.openmsp.v1.work_item.upserted" || event.child("event").ordered() != ticket.ordered() {
+        fail conflict("West event source differs")
+    }
+}
+
+priv fn return_purchase(offer: Doc) -> Doc fails { Fault } {
+    let q = storefront_request(offer)?
+    q.set("idempotency_key","purchase-first")
+    q
+}
+
+priv fn return_approval(order: Doc) -> Doc fails { Fault } {
+    let q = storefront_decision(order,true)?
+    q.number("expected_version",1)
+    q.set("idempotency_key","review-first")
+    q
+}
+
+priv fn return_order(acme: TrialLedger,site: str) fails { Fault } {
+    let data = return_partition(acme)?
+    let orders = data.all("site_order")
+    if orders.len() != 1 || data.all("site_offering").len() != 1 || data.all("commercial_subscription").len() != 1 ||
+        data.all("order_step").len() != 2 || !data.all("order_lock").is_empty() { fail conflict("order effects differ") }
+    let order = orders[0]
+    let id = order.require("id")?
+    let work = data.get("work_item",order.require("work_item_id")?)?
+    let sub = data.get("commercial_subscription",order.require("subscription_id")?)?
+    let purchase = return_purchase(data.all("site_offering")[0])?
+    let placed = return_receipt(acme,site_principal("buyer"),.PlaceSiteOrder,purchase)?.child("order")
+    let approved = return_receipt(acme,site_principal("manager"),.DecideSiteOrder,return_approval(order)?)?.child("order")
+    let lines = work.read<Vec<OrderLine>>("order_items")?
+    if placed.text("id") != id || placed.text("site_id") != site || placed.num("version") != 1 ||
+        placed.read<SiteOrderState>("status")? != .PendingApproval ||
+        approved.text("id") != id || approved.text("site_id") != site || approved.num("version") != 2 ||
+        approved.read<SiteOrderState>("status")? != .Approved || order.text("decided_by") != "manager" ||
+        order.text("site_id") != site || order.num("version") != 3 || order.text("status") != "COMPLETED" ||
+        work.text("site_order_id") != id || work.text("lifecycle_state") != "COMPLETED" || work.has("active_operation_id") ||
+        sub.text("site_order_id") != id || sub.text("site_id") != site || lines.len() != 2 {
+        fail conflict("order approvals or fulfillment differ")
+    }
+    let targets = Set.new<str>()
+    for line in lines {
+        let operation = line.operation(.Apply)
+        let step = data.get("order_step",operation)?.read<OrderStep>("step")?
+        let receipt = step.receipt ?? fail conflict("missing published receipt")
+        if step.operation_id != operation || step.work_item_id != work.text("id") || step.item_code != line.item_code ||
+            step.phase != .Published || step.direction != .Apply || line.item_state != .Completed ||
+            receipt.operation_id != operation || receipt.outcome != .Applied || receipt.reference != line.target_cfs_uri {
+            fail conflict("order step receipt differs")
+        }
+        let _ = targets.insert(line.target_cfs_uri.clone())
+    }
+    let held = Map.new<str,str>()
+    let released = Set.new<str>()
+    for entry in acme.journal {
+        let change = entry.change
+        if change.collection != "order_lock" { continue }
+        let key = change.entity_id
+        if change.operation != "ClaimOrderStep" || change.actor != "installer" || !targets.contains(key) || released.contains(key) {
+            fail conflict("unexpected order lock")
+        }
+        if change.deleted {
+            let prior = held.remove(key) ?? fail conflict("unpaired order release")
+            if prior != change.payload_hash { fail conflict("released order lock differs") }
+            let _ = released.insert(key.clone())
+        } else {
+            let t = fixture()
+            t.now = change.occurred_at
+            let row = prepared_record(t,key,field("work_item_id",work.text("id")),Doc {})
+            if held.contains(key) || !matches_recorded_change("acme",change,row) { fail conflict("order reservation differs") }
+            held.insert(key.clone(),change.payload_hash.clone())
+        }
+    }
+    if released.len() != 2 || !held.is_empty() { fail conflict("incomplete order releases") }
+}
+
+priv fn return_retry_effects(path: str,owners: Vec<TrialLedger>,c: ReturnCase,edited: bool)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let before = inspect_store(path,STORE_TEST_KEY,"")?
+    let owner = agreement_owner()
+    let setup = return_enrollment()
+    let configured = return_receipt(owners[0],owner,.ConfigureCompanySignIn,setup)?
+    assert run_command(path,STORE_TEST_KEY,owner,.ConfigureCompanySignIn,setup)?.ordered() == configured.ordered()
+    if edited {
+        let q = return_revocation()
+        let saved = return_receipt(owners[0],owner,.ReviewCompanyAccess,q)?
+        assert run_command(path,STORE_TEST_KEY,owner,.ReviewCompanyAccess,q)?.ordered() == saved.ordered()
+    }
+    let session = return_session(c.grant,wall_seconds())
+    let bare = try run_command(path,STORE_TEST_KEY,session.who,.CreateWorkItem,repeated_ticket("ticket"))
+    assert bare is .Err(e) && e.status == 403
+    let expired = return_session(c.grant,wall_seconds()-600)
+    assert (try return_ticket(path,expired)) is .Err(e) && e.status == 403
+    let acme = return_partition(owners[1])?
+    let order = acme.all("site_order")[0]
+    let purchase = return_purchase(acme.all("site_offering")[0])?
+    let retry = try run_command(path,STORE_TEST_KEY,site_principal("buyer"),.PlaceSiteOrder,purchase)
+    assert retry is .Err(e) && e.status == 403
+    let vote = try run_command(path,STORE_TEST_KEY,site_principal("manager"),.DecideSiteOrder,return_approval(order)?)
+    assert vote is .Err(e) && e.status == 403
+    let worker = Principal { tenant:"acme",actor:"installer",role:.Worker }
+    let claim = field("order_work_item_id",order.require("work_item_id")?)
+    assert run_command(path,STORE_TEST_KEY,worker,.ClaimOrderStep,claim)?.text("action") == "idle"
+    assert inspect_store(path,STORE_TEST_KEY,before.snapshot_id)? == before
+}

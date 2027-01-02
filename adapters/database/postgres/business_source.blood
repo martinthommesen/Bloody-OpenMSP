@@ -1,0 +1,91 @@
+namespace openmsp
+
+// The full transfer is the source of truth. Check its owner list once when
+// issuing the identity and again on complete readback. A directory-only
+// company can have a checkpoint without appearing among the physical owners.
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct BusinessSourceIdentity {
+    priv schema: str
+    priv format: str
+    priv snapshot: str
+    priv owners: str
+    priv header: str
+}
+
+// Keep the same encoded width for all u64 counts.
+priv fn business_owner_count(count: u64) -> str {
+    let digits = "$count"
+    let padded = std.text.repeat(" ",20-digits.len())
+    padded.push(digits)
+    padded
+}
+
+priv fn business_identity(header: TransferHeader,sealed: str) -> BusinessSourceIdentity fails { Fault } {
+    let source = header.source
+    if header.schema != BUSINESS_SCHEMA || source.format != FORMAT || !digest_text(source.snapshot_id) ||
+        source.partitions != header.owners.len() { fail conflict("invalid business transfer") }
+    let provider = false
+    for i in 0..header.owners.len() {
+        let id = header.owners[i]
+        if i > 0 && header.owners[i-1] >= id { fail conflict("invalid business owner order") }
+        if id == "_provider" { provider = true }
+        else if !valid_slug(id) { fail conflict("invalid business owner") }
+    }
+    if !provider { fail conflict("missing business provider") }
+    BusinessSourceIdentity { schema:BUSINESS_SCHEMA,format:FORMAT,snapshot:source.snapshot_id.clone(),
+        owners:business_owner_count(source.partitions),header:digest(sealed) }
+}
+
+priv fn business_identity_binding(secret: str) -> Purpose {
+    record_binding(record_location(secret,"_provider",RecordKey { family:"transfer",id:"business-identity" }),0)
+}
+
+priv fn seal_business_identity(secret: str,header: TransferHeader,sealed: str) -> str
+    needs { std.sys.Random } fails { Fault } {
+    let identity = business_identity(header,sealed)?
+    let random = std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable")
+    sealed_parameter(encrypt(secret,"_provider",business_identity_binding(secret),identity,random)?)?
+}
+
+// The insert-only singleton checks the digest against the stored header at
+// insertion. Later order reads compare that stored value with the authenticated
+// identity without fetching the owner list or hashing it again in PostgreSQL.
+priv fn insert_business_source(mut db: openmsp.postgres.Session,sealed: str,identity: str)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let rows = openmsp.postgres.query(mut db,
+        c"INSERT INTO work.source_snapshot (sealed,business_identity,transfer_digest) VALUES ($1,$2,$3) RETURNING singleton::text",
+        [sealed.clone(),identity.clone(),digest(sealed)],1,1)?
+    if rows.len() != 1 || rows[0][0] != "true" { fail conflict("missing business transfer") }
+}
+
+priv fn open_business_identity(secret: str,identity: str,binding: str) -> (BusinessSourceIdentity,u64) fails { Fault } {
+    let box = std.json.decode<Envelope>(identity) ?? fail conflict("invalid business identity")
+    let value = decrypt<BusinessSourceIdentity>(secret,"_provider",business_identity_binding(secret),box)?
+    if !digest_text(binding) || !std.crypto.ct_eq(value.header,binding) {
+        fail conflict("business identity differs from transfer")
+    }
+    let count = std.num.parse_u64(value.owners.trim()) ?? fail conflict("invalid business owner count")
+    if value.schema != BUSINESS_SCHEMA || value.format != FORMAT || !digest_text(value.snapshot) ||
+        count == 0 || value.owners != business_owner_count(count) { fail conflict("invalid business identity") }
+    (move value,count)
+}
+
+priv fn check_business_transfer(secret: str,header: TransferHeader,sealed: str,identity: str,binding: str) fails { Fault } {
+    let (value,_) = open_business_identity(secret,identity,binding)?
+    if value != business_identity(header,sealed)? { fail conflict("business identity differs from transfer") }
+}
+
+priv fn business_order_snapshot(secret: str,tenant: str,rows: Vec<Vec<str>>,mut work: RecordSourceWork) -> str fails { Fault } {
+    if !valid_slug(tenant) || rows.len() != 1 || rows[0].len() != 2 { fail conflict("invalid business source") }
+    let (identity,count) = open_business_identity(secret,rows[0][0],rows[0][1])?
+    work.owners = count
+    identity.snapshot.clone()
+}
+
+priv fn read_business_order_source(mut db: openmsp.postgres.Session,secret: str,tenant: str,mut work: RecordSourceWork)
+    -> str needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT business_identity,transfer_digest FROM work.source_snapshot WHERE singleton",[],2,1)?
+    business_order_snapshot(secret,tenant,rows,mut work)?
+}

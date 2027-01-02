@@ -14,6 +14,8 @@ Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
 Supply the current `expected_version` and a `settings` object with `model_id`, `model_version`, `evidence_types` and `usage_ceiling`. Select a listed model and exact string version, distinct [evidence types](../model-policy.md#review-activate-and-stop) and a positive whole number of units. Choose only article types for `local-passage`. The separate `incident_recovery` permission requires `local-quote` version `2` and never selects an article. Returns the proposed next version, evidence and budget effect, `engine`, `max_candidates`, `max_citations`, `simulated` and a reviewer-bound `preview_token`. `budget_scope: company_lifetime` means all readers share the allowance, with no per-reader reservation.
 
+The separate `service_report` permission enables report questions on `local-quote` version `1` or `2`. It grants no article access. Article permissions alone do not enable report questions.
+
 The separate `service_recurrence` permission enables service recurrence on `local-quote` version `2`. It grants no article access. Article permissions alone do not enable service recurrence.
 
 ## SetLocalModelPolicy
@@ -40,6 +42,14 @@ Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
 Supply `work_item_id`, `usage_id` and `review_token` together before reuse. Optionally edit `follow_up` to `current_status` (default), `last_occurrence` or `affected_tasks`. Returns only the rechecked `customer_draft` and consistency position. This does not spend another unit. On any refusal, including a changed report, expired review or lost access, discard the local draft and token. Never use the prior text as a fallback.
 
+## AskServiceReport
+
+Write · Access `any` · Scope `tenant` · Retry `require_key`
+
+Send one [supported question](../service-reports.md) in `question` with a fresh `idempotency_key`. Give an unambiguous month in the question or `billing_period`. Optional filters are `site_id` and one of `service_name` or `service_id`. Only the provider owner can ask for one delivery's realized margin with the issued bill's `currency`. For “What was its margin?” send that currency and one unmodified `follow_up` instead of the period and filters. Inspect `interpretation`, `report` and `citations` before relying on `answer`. Each successful simulation uses one unit. An exact authorized retry returns accounting only. Clarifications, denied access and unsupported requests consume no unit.
+
+Named retries require a unique match to the original delivery and site. A follow-up rechecks the selected delivery even if the list covered the whole company. A lost or ambiguous match returns 403 without a new charge.
+
 ## ForecastServiceRecurrence
 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
@@ -56,4 +66,4 @@ Supply `forecast_id` and optionally `days` (1–31, default 1). Returns the orig
 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
-Supply `forecast_id`, `expected_version`, `decision` and a visible `reason`. Choose `DISMISS` or, before a warned window, `ACCEPT` with a reviewed `link_id`, `expected_problem_version` and `expected_target_version`. After that window the same owner can record `KEEP`, `REVISE` or `STOP` with `expected_problem_version` and `evidence_reference`. Returns `forecast_id`, `state` and `version`. This records decisions without changing work, links or service configuration.
+Supply `forecast_id`, `expected_version`, `decision` and a visible `reason`. Choose `DISMISS` or, before a warned window, `ACCEPT` with a reviewed `link_id`, `expected_problem_version` and `expected_target_version`. `ACCEPT` requires `model_warning` to be `true`; a frequency-only warning (`frequency_warning` is `true` and `model_warning` is `false`) cannot be accepted. Use the [ordinary problem workflow](../work.md#trace-a-suspected-cause) for manual review in that case. After that window the same owner can record `KEEP`, `REVISE` or `STOP` with `expected_problem_version` and `evidence_reference`; the follow-up records the window's `coverage` and `reported_recurrences`. Returns `forecast_id`, `state` and `version`. This records decisions without changing work, links or service configuration, and recurrence counts do not establish causation.

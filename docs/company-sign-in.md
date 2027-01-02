@@ -43,7 +43,7 @@ Choose **Retain access** to schedule the next review 1–365 days from the decis
 
 Revocation applies to the next authorization check, including downloads and retries. A command that already obtained a snapshot may finish. OpenMSP sends `Cache-Control: no-store` and checks conditional reads, but cannot erase an already rendered page, a browser's restored snapshot, downloaded files or saved copies. There is no push logout. Close stale views on the device.
 
-**Authorized owner:** if the provider or browser is unavailable, stop `serve` and keep the original database, matching executable and `OPENMSP_SECRET`. Unset `OPENMSP_FIXTURE_IDP`. Local `call` uses owner authority and does not need provider access. For an active company, inspect the current status and version:
+**Authorized owner:** if the provider or browser is unavailable, stop `serve` and keep the original database, matching executable and [original key source](runtime.md#select-the-store-key). Unset `OPENMSP_FIXTURE_IDP`. Local `call` uses owner authority and does not need provider access. For an active company, inspect the current status and version:
 
 ```sh
 ./openmsp call GetCompanySignIn '{"tenant_id":"acme"}'
@@ -118,7 +118,7 @@ For the [interoperability trial](https://github.com/martinthommesen/Bloody-OpenM
 | Google Chrome 159.0.8154.112 to OpenMSP `serve` | Real browser, local SQLite, trusted loopback HTTP, session cookie: passed | Account menu, case, note, exact retry, revocation and browser history below. No remote transport tested. |
 | Offline `desk-id` fixture to OpenMSP | Simulated provider in the same process, no network: passed | Security key claim in Chrome; both factor policies, invalid evidence and scoped decisions in [Blood](verification/workspace.md#company-sign-in-and-recurring-reviews). No real factors, provider signatures or discovery. |
 | Remote provider, browser redirect or token exchange | Disabled | No qualified identity peer. The [gateway](transport.md) requires verified TLS 1.3, ML-KEM-1024, ML-DSA-87 and AES-256-GCM without fallback. It does not accept this fixture. Ordinary HTTPS is insufficient. |
-| Monitoring input and service desk delivery | Not exercised here | Separate peers, approved versions, real installations, delivery reconciliation and operator acceptance remain open in the trial. |
+| Monitoring input and service desk delivery | Simulated peers pass in the [interoperability record](interoperability.md#compatibility-record); real peers open | Separate approved versions, real installations, delivery reconciliation and operator acceptance remain open in the trial. |
 
 Run `blood test tests/company_sign_in tests/state/company_sign_in.blood --engine native` for the [reproducible exercise](../tests/company_sign_in/workspace.blood) and finite model. Provision Acme and West with `shared@example.invalid` and a Responders group in each. Use `desk-id` subjects `id-73` and `id-74` respectively, with each company's own audience. Grant only Acme. To repeat the browser checks, use four separate Acme profiles so that one refusal cannot clear another probe's session. Leave one ticket open, save and repeat the exact note submission in the second profile, navigate from the ticket to the queue in the third, and keep the fourth ready for a new queue request. After the administrator's revoke POST returns 303, start the four checks together.
 

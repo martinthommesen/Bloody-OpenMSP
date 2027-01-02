@@ -6,10 +6,10 @@ Use one unprivileged account on an isolated Linux host and synthetic data. River
 
 ## 1. Receive two selected builds
 
-1. Prepare a Linux x86-64-v3 host with procfs (including `net/tcp` and `net/tcp6`), writable local storage with SQLite locking, a private account, `/tmp`, memory-backed `/dev/shm`, system tzdata including Europe/Oslo and matching libraries. Include threaded OpenSSL 3.5+ in the 3.x series, libpq when linked, Bash, coreutils, jq and Python 3.11+ with its standard library. No compiler is needed here.
+1. Prepare a Linux x86-64-v3 host with procfs (including `net/tcp` and `net/tcp6`), writable local storage with SQLite locking, a private account, `/tmp`, writable memory-backed `/dev/shm`, system tzdata including Europe/Oslo and matching libraries. Include threaded OpenSSL 3.5+ in the 3.x series, libpq when linked, Bash, coreutils, jq and Python 3.11+ with its standard library. No compiler is needed here.
 2. On the build host [stage each release separately](native.md#stage-on-the-build-host). Select two different source revisions and executables that each support [the tested installed check](https://github.com/martinthommesen/Bloody-OpenMSP/blob/d5a8619c96089906b048b831e0f37b40a8d8c4ef/docs/deployment/verify-release.md). If either lacks `verify-release --expect`, stop; `verify-runtime` alone is not enough. Keep the source commit, executable SHA-256 and the **stager's** SHA-256 of `SHA256SUMS` independently for each. Use trusted builds only; a receipt isn't a publisher signature.
 3. Transfer both complete directories privately, preserving modes. Perform the [receiving checks](native.md#verify-without-blood) for **each** before executing it. Verify the approved source, library selection and executable digest as well as the manifest. Keep the directories read-only or exclusively controlled throughout. Do not take expected values from the received files.
-4. Stop the demo. Reserve port 3000 and disable remote forwarding. Check the intended persistent mount and available quota; allow at least 64 MiB free for this tiny four-copy lab, not as production sizing. Verify that the original keys can be protected separately. The exercise uses temporary keys, **lost on reboot** unless secured separately. Use a fresh shell without inherited `OPENMSP_*` settings or tracing.
+4. Stop the demo. Reserve port 3000 and disable remote forwarding. Check the intended persistent mount is local storage and has available quota; allow at least 64 MiB free for this tiny four-copy lab, not as production sizing. Verify that the original keys can be protected separately. The exercise uses temporary keys, **lost on reboot** unless secured separately. Use a fresh shell without inherited `OPENMSP_*` settings or tracing.
 
 ## 2. Run the timed exercise
 
@@ -34,9 +34,9 @@ python3 -I -B evidence/private-install/rehearse.py "$lab" --attended \
 
 At each stop review the evidence, then type `go` only if safe. Any other response stops and leaves the lab. After each `go` the driver verifies both staged releases again. Before creating keys or a database it also confirms that the same private lab directory is still empty and has enough space. Keep both stages and the lab under your control throughout. Omit `--attended` for an unattended disposable run.
 
-1. **Install.** Confirm an empty, private parent on the right volume, key storage and listener scope. The script requires the exact `verify-release --expect` receipt for both stages, checks free space and tests the loopback bind. It creates separate owner-only database, Ada and River keys in memory, checks all three and initializes `live/openmsp.db` once. The `key-directory` file records only a path. The original process creates Acme through the local owner command. River submits `Lost access` and Ada changes it to `Lost access at reception` over authenticated loopback RPC. The script stops and starts `serve`, checks the bound socket and `/readyz`, and reads the incident as River again.
+1. **Install.** Confirm an empty, private parent on local storage, writable key storage and listener scope. The script requires the exact `verify-release --expect` receipt for both stages, checks free space and tests the loopback bind. It creates separate owner-only database, Ada and River keys in memory, checks all three and initializes `live/openmsp.db` once. The `key-directory` file records only a path. The original process creates Acme through the local owner command. River submits `Lost access` and Ada changes it to `Lost access at reception` over authenticated loopback RPC. The script stops and starts `serve`, checks the bound socket and `/readyz`, and reads the incident as River again.
 2. **Upgrade.** Record the printed UUID, `INC-1` and revision 2 **before backup**. Confirm no other clients, jobs or outstanding work. The script reads once more, stops the original server, requires a standalone closed file and records `verify-store`'s `snapshot_id` in `checkpoint`. It copies to `backup`, verifies that copy with the original build and key against the pre-copy ID and copies it to `upgraded`. The candidate must pass `status`, `verify-store --expect` and River's matching read, on its own path. This is a compatible replacement, not a conversion.
-3. **Roll back.** Confirm the original selection and no intervening writes. The script reads on the candidate, stops it and compares the closed files. It rechecks the backup and restores it into a fresh `restored` directory, never over `live`. It verifies the original checkpoint, path and readiness, then starts the original build with the original keys on the restored copy. A matching read ends recovery. It stops the service, checks that all four database files are identical and runs two refusal checks. Exit 0 and a final report are required.
+3. **Roll back.** Confirm the original selection and no intervening writes. The script reads on the candidate, stops it and compares the closed files. It rechecks the backup and restores it into a fresh `restored` directory, never over `live`. It verifies the original checkpoint, path and readiness, then starts the original build with the original keys on the restored copy. A matching read ends recovery. It stops the service, checks that all four database files are identical and runs three refusal checks: a missing key, a mismatched snapshot and a synthetic incompatible store. Each refusal must preserve the lab. Exit 0 and a final report are required.
 
 The driver saves and syncs the private `checkpoint` file before its first copy. Keep it with the lab for [recovery](../store-recovery.md). The deliberately wrong ID must fail specifically because the store does not match the expected snapshot. A busy or unreadable database can also return 409. Stop on those errors. Require a subsequent successful check against the recorded ID and unchanged files.
 
@@ -77,7 +77,7 @@ Repeat the original receiving checks. Set `ticket` and `checkpoint` from your in
 - After a successful rehearsal, set `RESTORED_DB="$lab/restored/openmsp.db"`.
 - After a refusal, follow [the recovery steps](#if-a-check-fails) first. For a fresh copy in `restored-2`, set `RESTORED_DB="$lab/restored-2/openmsp.db"`.
 
-Use only a private restore directory directly under `lab`, named `restored` or `restored-` followed by letters or digits. Never select `live`, `backup`, `upgraded` or a production volume. Keep other processes off the copy throughout verification and startup.
+Use only a private restore directory directly under `lab`, named `restored` or `restored-` followed by letters or digits. Never select `live`, `backup`, `upgraded`, `incompatible` or a production volume. Keep other processes off the copy throughout verification and startup.
 
 ```bash
 set +x
@@ -104,6 +104,7 @@ for name in database ada river; do
   [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h "$file") == 600:1 ]]
   [[ $(<"$file") =~ ^[0-9a-f]{64}$ ]]
 done
+unset OPENMSP_SECRET_FILE
 export OPENMSP_DB="$RESTORED_DB"
 owner() { OPENMSP_SECRET=$(<"$keys/database") ./openmsp "$@"; }
 owner verify-store --expect "${checkpoint:?use the original snapshot ID}"
@@ -128,7 +129,7 @@ To practice the decision, [rehearse an interrupted upgrade](../verification/inte
 | Stop | Corrective action |
 | --- | --- |
 | Host, package or runtime mismatch | Check CPU, procfs, the loader and dependencies, [time zones and scratch](verify-runtime.md). Compare both build records. Obtain a fresh complete stage at another path; never regenerate the pin from the suspect copy. |
-| Open permissions, occupied path or insufficient storage | Check ownership and the intended local mount, free space and quota. Reserve a new, empty, owner-only directory for a new drill. Never empty the old one. |
+| Open permissions, occupied path or insufficient storage | Check ownership, the intended local mount (never a network filesystem), free space, quota and writable `/dev/shm`. Reserve a new, empty, owner-only directory for a new drill. Never empty the old one. |
 | Port occupied or wrong scope | Stop the conflicting process under its owner's control or use a separate isolated host. Keep metrics profiles and forwarding off. Do not switch to a wildcard address. |
 | Missing key or interrupted creation | Retrieve the exact originals from custody, restore private file modes and check the selected path with `status` using the matching build. If unavailable, hold. Do not guess, replace the key or automatically repeat `init-store`. |
 | Incompatible v25, failed snapshot, wrong revision or changed bytes | Reject the candidate. Hold all copies. Verify the frozen original or another consistent copy against the independently retained checkpoint using its matching build and key. A shared format label does not establish compatibility. |

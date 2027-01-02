@@ -1,0 +1,138 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum RunbookOutcome { Helped, Failed, NeedsCorrection }
+
+priv struct RunbookTarget {
+    priv origin: ArticleOrigin
+    priv version: u64
+    priv visibility: str
+    priv retired: bool = false
+}
+
+priv fn runbook_target(t: Tx,id: str,history: bool = false) -> RunbookTarget fails { Fault } {
+    if t.data.lookup("knowledge",id) is .Some(row) {
+        if visible_article(t,row,.Tenant,id).is_none() { fail missing("knowledge") }
+        return RunbookTarget { origin:.Tenant,version:row.num("version"),visibility:row.text("visibility") }
+    }
+    if t.directory.lookup("knowledge",id) is .Some(row) {
+        if visible_article(t,row,.Provider,id).is_some() {
+            return RunbookTarget { origin:.Provider,version:row.num("version"),visibility:"MSP_INTERNAL" }
+        }
+        if history && t.who.allows(.Operations) && row.text("id") == id && row.text("tenant_id") == "_provider" &&
+            (row.time("withdrawn_at") ?? 0) > 0 && !(row.read<bool>("approved_for_sharing") ?? true) &&
+            !row.has("title") && !row.has("body_tokenized_markdown") && row.num("version") > 1 {
+            return RunbookTarget { origin:.Provider,version:row.num("version"),visibility:"MSP_INTERNAL",retired:true }
+        }
+        fail missing("knowledge")
+    }
+    if history && t.who.allows(.Operations) && t.data.lookup("knowledge_retirement",id) is .Some(marker) {
+        if marker.text("id") == id && marker.text("tenant_id") == t.tenant && marker.num("article_version") > 0 &&
+            knowledge_audience(marker).is_some() {
+            return RunbookTarget { origin:.Tenant,version:marker.num("article_version"),visibility:marker.text("visibility"),retired:true }
+        }
+    }
+    fail missing("knowledge")
+}
+
+priv fn cited_runbook(t: Tx,q: Doc) -> RunbookTarget fails { Fault } {
+    let id = service_id_field(q,"knowledge_entry_id")?
+    let version = q.read<u64>("cited_version")?
+    if version == 0 { fail invalid("Choose a published article revision.") }
+    let target = runbook_target(t,id)?
+    if target.version != version { fail conflict("The article changed. Review the latest revision.") }
+    target
+}
+
+priv fn runbook_incident(t: Tx,ref: str) -> Doc fails { Fault } {
+    let work = work_by_ref(t,ref)?
+    if work.text("tenant_id") != t.tenant { fail missing("work item") }
+    if work.read<WorkKind>("kind")? != .TroubleTicket { fail invalid("Choose an incident.") }
+    work
+}
+
+priv fn citation_access(t: Tx,work: Doc) -> bool {
+    if !t.visible(work) || work.text("tenant_id") != t.tenant || work.text("kind") != "TROUBLE_TICKET" { return false }
+    if !work.has("service_case_id") { return true }
+    if !site_staff(t) || work.text("visibility") != "MSP_INTERNAL" { return false }
+    let site = assurance_site(t,work.only("site_id"),true) ?? return false
+    let current = accessible_case(t,site,work.text("service_case_id")) ?? return false
+    current.text("work_item_id") == work.text("id")
+}
+
+priv fn citation_work(t: Tx,row: Doc) -> Option<view Doc> from {t} {
+    if row.text("tenant_id") != t.tenant || (try check_audience(t,row.text("article_visibility"))).is_err() ||
+        (try check_audience(t,row.text("work_visibility"))).is_err() { return .None }
+    let id = row.text("work_item_id")
+    let work = t.data.lookup("work_item",id) ?? return .None
+    if id.is_empty() || work.text("id") != id || !citation_access(t,work) { return .None }
+    .Some(work)
+}
+
+priv fn record_runbook_outcome(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"knowledge_entry_id cited_version work_item_id outcome correction_title correction_body_markdown review_owner due_at")?
+    let work = runbook_incident(t,service_id_field(q,"work_item_id")?)?
+    if !citation_access(t,work) { fail missing("work item") }
+    let target = cited_runbook(t,q)?
+    let outcome = q.read<RunbookOutcome>("outcome")?
+    let row = q.only("knowledge_entry_id cited_version")
+    row.set("article_visibility",target.visibility)
+    row.set("work_item_id",work.require("id")?)
+    row.set("work_visibility",work.require("visibility")?)
+    row.put("outcome",outcome)
+    row.set("recorded_by",t.who.actor)
+    let draft = proposed_runbook_revision(t,q,row,outcome)?
+    let saved = t.add("runbook_outcome",row)
+    let reply = saved.only("knowledge_entry_id cited_version work_item_id outcome")
+    reply.set("work_display_key",work.require("display_key")?)
+    reply.set("outcome_id",saved.require("id")?)
+    if draft is .Some(revision) {
+        revision.set("outcome_id",saved.require("id")?)
+        let proposed = t.add("runbook_revision",revision)
+        reply.set("revision_id",proposed.require("id")?)
+        reply.number("revision_version",proposed.num("version"))
+    }
+    reply
+}
+
+priv fn confirm_self_service(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    if t.who.role != .Requester { fail denied() }
+    service_input(q,"knowledge_entry_id cited_version")?
+    let _ = cited_runbook(t,q)?
+    let row = q.only("knowledge_entry_id cited_version")
+    row.set("confirmed_by",t.who.actor)
+    let _ = t.add("knowledge_self_service",row)
+    let reply = q.only("knowledge_entry_id cited_version")
+    reply.toggle("confirmed",true)
+    reply
+}
+
+priv fn incident_citations(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"work_item_id page")?
+    let work = runbook_incident(t,service_id_field(q,"work_item_id")?)?
+    let work_id = work.require("id")?
+    let ids: Vec<str> = []
+    t.data.scan { kind,id,row =>
+        if kind != "runbook_outcome" || row.text("work_item_id") != work_id || citation_work(t,row).is_none() { return }
+        if (try runbook_target(t,row.text("knowledge_entry_id"),true)).is_ok() { ids.push(id.to_owned()) }
+    }
+    let (lo,hi,meta) = page_range(q,ids.len())?
+    let rows: Vec<Doc> = []
+    for i in lo..hi {
+        let row = t.data.lookup("runbook_outcome",ids[ids.len()-i-1]) ?? fail missing("citation")
+        let id = row.text("knowledge_entry_id")
+        let target = runbook_target(t,id,true)?
+        let entry = row.only("knowledge_entry_id cited_version outcome created_at")
+        entry.toggle("retired",target.retired)
+        if !target.retired && target.version == row.num("cited_version") {
+            let current = if target.origin == .Tenant { t.data.lookup("knowledge",id) } else { t.directory.lookup("knowledge",id) }
+            let article = current ?? fail missing("knowledge")
+            entry.set("title",public_text(t,article.text("title")))
+        }
+        rows.push(entry)
+    }
+    let result = field("citations",rows)
+    result.put("page",meta)
+    result
+}

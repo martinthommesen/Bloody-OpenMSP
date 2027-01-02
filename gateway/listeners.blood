@@ -19,11 +19,12 @@ priv fn runtime_setup(s: Server,app: ApplicationSocket,profile: RuntimeProfile,t
 }
 
 priv fn run_application(socket: ApplicationSocket)
-    needs { http.App,openmsp.transport.ClientSource,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,openmsp.transport.NativeTls,std.tasks.Tasks } fails { Fault } {
+    needs { http.App,openmsp.transport.ClientSource,VisitExpiry,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,openmsp.transport.NativeTls,std.tasks.Tasks } fails { Fault } {
     match socket {
         .Loopback(port) => {
             let options = http.ServeOptions { tick_ms:.Some(100u64) }
             http.serve_with(port,options,|_at: u64| {
+                VisitExpiry.sweep()
                 if std.tasks.scope_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue }
             }) ?? fail conflict("HTTP server failed")
         }
@@ -34,13 +35,14 @@ priv fn run_application(socket: ApplicationSocket)
 /// One Linux listener owns both the signal watcher and the socket. Open
 /// the watcher on the calling thread before serving any requests.
 priv fn serve_standalone(port: u16)
-    needs { http.App,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Signals } fails { Fault } {
+    needs { http.App,VisitExpiry,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Signals } fails { Fault } {
     let signals = std.sys.Signals.open([.Term,.Int]) ?? fail conflict("Cannot watch shutdown signals. Check the Linux service environment.")
     defer { std.sys.Signals.close(move signals) ?? () }
     let listener = http.listen(port) ?? fail conflict("Cannot start the HTTP listener. Choose an available loopback port.")
     defer std.sys.Net.close_quiet(move listener)
     let options = http.ServeOptions { tick_ms:.Some(100u64),drain_ms:5000u64 }
     http.serve_on_signals(listener,signals,options,|_at: u64| {
+        VisitExpiry.sweep()
         if std.tasks.scope_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue }
     }) ?? fail conflict("HTTP server failed")
 }
@@ -61,7 +63,7 @@ priv service RuntimeSockets {
 }
 
 priv layer ProcessSockets(app: ApplicationSocket,profile: RuntimeProfile,token: str): RuntimeSockets
-    needs { http.App,openmsp.transport.ClientSource,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,
+    needs { http.App,openmsp.transport.ClientSource,VisitExpiry,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,
         openmsp.transport.NativeTls,std.tasks.Tasks,openmsp.observability.Recorder } {
     fn listen(side: ListenerSide,stop: std.tasks.CancelToken) fails { Fault } {
         if stop.is_cancelled() { return }
@@ -81,10 +83,17 @@ priv fn watch_listener(side: ListenerSide,stop: std.tasks.CancelToken) -> Result
 /// Each task owns one socket. Either exit cancels the whole pair. Inspect
 /// both results after joining so teardown never outlives a failed start.
 priv fn supervise_listeners() needs { RuntimeSockets,std.tasks.Tasks } fails { Fault } {
+    let start = openmsp.transport.Startup.new()
+    defer start.close()
     let result = scope {
         let stop = std.tasks.scope_token()
-        let task: std.tasks.Task<Result<(),Fault>,std.tasks.NoError> = fork { watch_listener(.Metrics,stop) }
-        let app = watch_listener(.Application,stop)
+        let task: std.tasks.Task<Result<(),Fault>,std.tasks.NoError> = fork {
+            if start.enter() { watch_listener(.Metrics,stop) } else { Result<(),Fault>.Err(network_failure(.Capacity)) }
+        }
+        let app = if start.launch(1) { watch_listener(.Application,stop) } else {
+            stop.cancel()
+            Result<(),Fault>.Err(network_failure(.Capacity))
+        }
         let reader = std.tasks.Task.join_ok<Result<(),Fault>>(move task)
         if reader.is_err() { reader } else { app }
     }
@@ -112,6 +121,12 @@ priv fn check_runtime_listeners(s: Server,app: ApplicationSocket,profile: Runtim
 priv fn serve_measured(s: Server,app: ApplicationSocket,profile: RuntimeProfile,token: str)
     needs { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks } fails { Fault } {
     check_runtime_listeners(s,app,profile,token)?
+    let api = match app {
+        .Loopback(_) => 1u64
+        .Gateway(g) => g.carriers() catch { reason => fail network_failure(reason) }
+    }
+    let metrics = profile.metrics.carriers() catch { reason => fail network_failure(reason) }
+    if api + metrics > std.tasks.Tasks.carrier_limit() { fail network_failure(.Capacity) }
     provide { openmsp.observability.ProcessCounters,Web(s),CountRequests,
         ProcessSockets(app,profile,token) } {
         supervise_listeners()?
