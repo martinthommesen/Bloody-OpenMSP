@@ -240,7 +240,7 @@ After selecting Blood, run the [check command](../.agents/skills/check.blood) fr
 blood run .agents/skills/check.blood
 ```
 
-The application suite runs once; contributor tests run separately. Blood 0.0.30 lists test IDs and names before selecting engines. The [runner](../.agents/skills/suite.blood) requires a complete native observation for each host and state test in the workspace result at the same revision. Follow the last printed package path and command to reproduce a failure. See [verification](verification.md) for proof scope.
+The application suite runs once; contributor tests run separately. The [runner](../.agents/skills/suite.blood) requires a complete native observation for each host and state test in the workspace result at the same revision. Follow the last printed package path and command to reproduce a failure. See [verification](verification.md) for proof scope.
 
 | To check | Run from the checkout root |
 | --- | --- |
@@ -270,7 +270,7 @@ blood test tests/state/orders/decision.blood --engine native
 blood test tests/orders tests/state/orders
 ```
 
-The first command lists the model without running it. Blood 0.0.30 rejects `--list` combined with `--engine`. The second command explores the model. The third runs the order scenarios and models with automatic engine selection. Check the test names and the executed and cached counts. A refusal leaves the selected tests unchecked.
+The first lists without running, the second explores on the native engine, and the third runs order scenarios and models with automatic engine selection. Blood 0.0.30 rejects `--list` combined with `--engine`. Check the test names and the executed and cached counts; a refusal leaves the selected tests unchecked.
 
 Run `blood test --last` in the same package to read the previous report. After a fix, `blood test --failed` reruns just those failures. Save the failing command and any [replay token](verification.md) before starting another selection.
 
@@ -284,7 +284,7 @@ The application check runs [a disposable store exercise](../.agents/skills/guide
 blood run .agents/skills/guide-setup/try_store.blood
 ```
 
-Look for `CLI store check passed`, `CLI problem link check passed` and `CLI closed-store restore check passed`. Each check uses a fresh temporary store and child processes with an explicit environment; closed-store children launch from the checkout root while their private absolute database files live under the temporary directory. It never opens your existing database or application credentials and removes its temporary directory on normal exit. If a step fails, note its name and check the executable, libraries and temporary directory before rerunning.
+Look for `CLI store check passed`, `CLI problem link check passed` and `CLI closed-store restore check passed`. Each check uses a fresh temporary store and never opens your existing database or credentials. If a step fails, note its name and check the executable, libraries and temporary directory before rerunning.
 
 ## Try a private store in PowerShell
 
@@ -384,7 +384,7 @@ blood pkg fetch
 blood test tests/guides --engine native
 ```
 
-The [guide reader](../.agents/skills/tests/guides/checkout.blood) reads working-tree Markdown, including unstaged edits. It skips symlinks, `bin`, external destinations and hidden directories except top-level `.agents` and `.github`. Raw HTML and unusual heading punctuation can render differently in a browser. It also compares literal `./openmsp` and `.\openmsp.exe` process names with the [CLI help source](../adapters/console.blood) and checks literal Python or PowerShell script paths in documented commands exist in the checkout. See [which guide owns a fact and how to check it](verification/guides.md).
+The [guide reader](../.agents/skills/tests/guides/checkout.blood) reads working-tree Markdown, including unstaged edits, and compares literal process names and script paths with the checkout. See [which guide owns a fact and how to check it](verification/guides.md).
 
 - `Unlinked` means no route from the README reaches that page under `docs/`. Check file and heading spelling. A link cycle alone is not a route.
 - `UnknownProcess` names a literal CLI process absent from the [CLI help source](../adapters/console.blood). Check the process name, [process table](runtime.md#choose-a-process) and arguments separately.
@@ -394,7 +394,7 @@ The [guide reader](../.agents/skills/tests/guides/checkout.blood) reads working-
 - `UnknownCommand` names a [literal CLI example](../.agents/skills/tests/guides/calls.blood) without an exact command heading. Compare `./openmsp methods --json` on the matching trusted build with the [reference](reference.md). `InvalidJson` numbers examples in reading order on that page, including JSON fences and recognized single-quoted CLI bodies. A call needs a JSON object.
 - `Missing process` names an entry in the [CLI help source](../adapters/console.blood) without a row in the [process table](runtime.md#choose-a-process). Check arguments and output streams against the executable separately.
 
-These are text checks, **not execution of the examples**. The [pinned shared-root Bash check](toolchain.md#when-a-root-has-to-be-shared) is the only example the guide tests execute, and only on Unix. The checker itself and the wider contributor suite are executable code. Record a separate result for each [authorized walkthrough](verification/guides.md#record-a-walkthrough).
+These are text checks, **not execution of the examples**. The [pinned shared-root Bash check](toolchain.md#when-a-root-has-to-be-shared) is the only example the guide tests execute, and only on Unix. Record a separate result for each [authorized walkthrough](verification/guides.md#record-a-walkthrough).
 
 ## Manage the build cache
 
@@ -412,6 +412,6 @@ The preview removes nothing. The size is an example, in GiB. Omitting `--dry-run
 
 ## Diagnose setup
 
-- If the wrong compiler runs, check `command -v blood` or `(Get-Command blood).Source`. Run `blood --version` in both package directories. The build expects 0.0.30.
+- If the wrong compiler runs, check `command -v blood` or `(Get-Command blood).Source`. Run `blood --version` in both package directories and check both match the toolchain pin in `package.blood` and `.agents/skills/package.blood`.
 - If the linker cannot find OpenSSL, check `LIBRARY_PATH` on macOS and `$env:LIB` on Windows. Keep the CLI and libraries from one installation; on Windows keep the x64 static MD libraries together. Confirm `openssl version -a` satisfies the [native prerequisites](transport.md#dependencies).
 - A failed post-quantum handshake is a failed prerequisite. Keep the [transport policy](transport.md) intact. A local demo can use loopback. Remote endpoints require the configured mutually authenticated profile.

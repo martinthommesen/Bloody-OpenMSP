@@ -6,7 +6,7 @@ Follow [private reporting](SECURITY.md#reporting) for sensitive issues. Otherwis
 
 ## Propose a change without repository access
 
-Rechecked on 2 January 2027: [GitHub repository metadata](https://api.github.com/repos/martinthommesen/Bloody-OpenMSP) reported `pull_request_creation_policy: collaborators_only` and `has_issues: true`. A fork lets you develop a change, not open a pull request here. You don't need a fork to propose work. This route does not grant repository access or change repository settings.
+Rechecked on 2 January 2027: [GitHub repository metadata](https://api.github.com/repos/martinthommesen/Bloody-OpenMSP) reported `pull_request_creation_policy: collaborators_only` and `has_issues: true`. A fork lets you develop a change, not open a pull request here. This route does not grant repository access or change repository settings.
 
 1. **Choose the channel.** Use [private reporting](SECURITY.md#reporting) for sensitive behavior, even if a similar public issue exists. Otherwise [search open and closed issues](https://github.com/martinthommesen/Bloody-OpenMSP/issues?q=is%3Aissue). Use synthetic data only; keep customer data, keys and private contacts out of reports. If you can't participate or posting is restricted, keep your draft and follow public updates. Don't create alternate accounts, ask someone else to post for you or work around a restriction.
 2. **Ask for maintainer review** on the relevant issue, or open one if none matches. Give the revision, platform, synthetic inputs, steps, expected outcome and observed result. Include a small redacted diff or a link to a specific commit if helpful. Ask a maintainer to assess the proposal and record the scope they are willing to take forward.
