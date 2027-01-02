@@ -1,0 +1,120 @@
+namespace openmsp.transport
+
+priv fn observed_growth(life: PlainLifetime) needs { std.test.Asserts } fails { Problem } {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    defer clear_plain(mut buf,life)
+    buf.push_bytes([91u8;64])
+    buf.truncate(50)
+    append_plain(mut buf,[92u8;40],160,life)?
+    assert buf.len() == 90 && buf.cap() == 128 && buf.byte(0) == 91 && buf.byte(89) == 92
+    append_plain(mut buf,[93u8;70],160,life)?
+    assert buf.len() == 160 && buf.cap() == 160 && buf.byte(49) == 91 && buf.byte(90) == 93
+    assert life.replaced.load(.Relaxed) == 2 && life.inspected.load(.Relaxed) == 64+128
+    assert !life.dirty.load(.Relaxed) && life.released.load(.Relaxed) == 0
+    append_plain(mut buf,b"!",160,life)?
+}
+
+test "plaintext growth clears replaced allocations and a limit failure wipes the last block" {
+    let life = PlainLifetime { observe:true }
+    assert (try observed_growth(life)) is .Err(.Limit)
+    assert life.replaced.load(.Relaxed) == 2 && life.released.load(.Relaxed) == 1
+    assert life.inspected.load(.Relaxed) == 64+128+160 && !life.dirty.load(.Relaxed)
+}
+
+@derive(Copy,Eq)
+priv enum WireExit { Complete, Cancel, Interrupt }
+
+priv layer StopAfterDispatch(mode: WireExit,stop: std.tasks.CancelToken,handled: std.sync.Atomic<bool>): http.App needs { http.App,std.tasks.Tasks } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let reply = http.App.handle(mut req)
+        if reply.status == 200 {
+            handled.store(true,.Release)
+            if mode == .Cancel { stop.cancel() }
+        }
+        reply
+    }
+    ..
+}
+
+priv layer InterruptReply(mode: WireExit,handled: std.sync.Atomic<bool>,writes: std.sync.Atomic<u64>): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd,tx: std.bytes.Bytes,start: u64) -> u64 fails { std.sys.IoError } {
+        if mode == .Interrupt && handled.load(.Acquire) && writes.fetch_add(1,.Relaxed) >= 2 {
+            fail std.sys.io(std.sys.IoKind.BrokenPipe,"interrupted after two records")
+        }
+        std.sys.Net.send_from(fd,tx,start)?
+    }
+    ..
+}
+
+priv fn watched_socket(listener: std.os.Fd,server: Context,router: http.Router,until: u64,mode: WireExit,
+    stop: std.tasks.CancelToken,handled: std.sync.Atomic<bool>,writes: std.sync.Atomic<u64>,life: PlainLifetime)
+    needs { std.sys.Host,NativeTls,http.App,std.tasks.Tasks } fails { Problem } {
+    std.sys.Net.set_nonblocking(listener,true) ?? fail Problem.Socket
+    let poll = std.sys.Poll.open() ?? fail Problem.Socket
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token { raw:1 },std.sys.Interest.of(.Readable)) ?? fail Problem.Socket
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+    if (std.sys.Poll.wait(mut poll,mut events,.Some(5000000000)) ?? 0) != 1 { fail Problem.Timeout }
+    provide { StopAfterDispatch(mode,stop,handled),InterruptReply(mode,handled,writes) } {
+        let fd = std.sys.Net.accept(listener) ?? fail Problem.Socket
+        serve_connection(server,move fd,router,until,5000,life)?
+    }
+}
+
+priv fn watched_client(dir: str,address: std.sys.SocketAddr,payload: str,until: u64,life: PlainLifetime) -> http.Reply
+    needs { std.sys.Net,std.sys.Fs,std.sys.Poll,std.sys.Clock,NativeTls } fails { Problem } {
+    let client = context(test_identity(dir,.Client),.Client)?
+    defer client.close()
+    roundtrip(client,address,.Post,"/exchange","X-Test: probe\r\n",payload,until,life)?
+}
+
+priv fn monitored_exchange(dir: str,mode: WireExit)
+    needs { std.sys.Host,std.tasks.Tasks,NativeTls,http.App,std.test.Asserts }
+    fails { Problem,std.sys.IoError,http.RouteConflict } {
+    let server = context(test_identity(dir,.Server),.Server)?
+    defer server.close()
+    let router = http.compile_app()?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let handled = std.sync.Atomic.new(false)
+    defer { let _ = std.sync.Atomic.into_inner(move handled) }
+    let writes = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move writes) }
+    let server_blocks = PlainLifetime { observe:true }
+    let client_blocks = PlainLifetime { observe:true }
+    let payload = std.text.repeat("secretå",10000)
+    let until = deadline_at(std.sys.Clock.now(),5000)?
+    let (served,answer) = scope {
+        let stop = std.tasks.scope_token()
+        let task = fork { try watched_client(dir,address,payload,until,client_blocks) }
+        let served = try watched_socket(listener,server,router,until,mode,stop,handled,writes,server_blocks)
+        (served,std.tasks.Task.join_ok<Result<http.Reply,Problem>>(move task))
+    }
+    assert handled.load(.Acquire)
+    assert server_blocks.replaced.load(.Relaxed) >= 2 && server_blocks.released.load(.Relaxed) == 2
+    assert server_blocks.inspected.load(.Relaxed) >= payload.len()*2 && !server_blocks.dirty.load(.Relaxed)
+    if mode == .Complete {
+        assert served.is_ok() && answer is .Ok(reply) && reply.status == 200 &&
+            (std.text.from_utf8(reply.body) ?? "") == payload
+        assert client_blocks.replaced.load(.Relaxed) >= 2 && client_blocks.inspected.load(.Relaxed) > payload.len()
+    } else {
+        assert served.is_err() && answer is .Err(.Unconfirmed)
+        if mode == .Interrupt {
+            assert writes.load(.Relaxed) == 3 && client_blocks.inspected.load(.Relaxed) > 0
+        }
+    }
+    if mode != .Cancel { assert client_blocks.released.load(.Relaxed) == 1 }
+    assert !client_blocks.dirty.load(.Relaxed)
+}
+
+test "authenticated multirecord traffic wipes RX and TX on success, cancellation and a broken response" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host,NativeTls,Mirror } {
+        let dir = std.r#test.TempDir.with_prefix("plaintext-lifetime")?
+        defer dir.close_quiet()
+        generate_identities(dir.path())?
+        for mode in [WireExit.Complete,WireExit.Cancel,WireExit.Interrupt] {
+            monitored_exchange(dir.path(),mode)?
+        }
+    }
+}

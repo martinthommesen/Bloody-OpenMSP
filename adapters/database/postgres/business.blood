@@ -1,0 +1,143 @@
+namespace openmsp
+
+priv fn business_effects(t: Tx,q: Doc) -> Vec<str> fails { Fault } {
+    match t.op {
+        .GrantSiteAccess | .RevokeSiteAccess => ["site_grant"]
+        .RegisterSite => ["site"]
+        .UpsertSubject => ["subject"]
+        .RegisterInventorySource => ["inventory_source"]
+        .SetExpectedInventory => ["inventory_manifest"]
+        .IngestAssertions => {
+            let kinds: Vec<str> = []
+            for _ in q.items("assertions") { kinds.push("assertion") }
+            kinds
+        }
+        .RegisterServiceResource => ["service_resource"]
+        .RegisterServiceDelivery => ["service_delivery"]
+        .UpdateServiceDelivery => ["service_revision","service_delivery"]
+        .PlaceSiteOrder => ["site_order"]
+        .UploadAttachment => ["attachment","blob"]
+        .DecideSiteOrder => if q.text("decision") == "APPROVE" { ["work_item","site_order"] } else { ["site_order"] }
+        .CreateSubscription => ["commercial_subscription"]
+        .RecordSubscriptionCharge => ["subscription_charge"]
+        .ProposeBillingAdjustment | .DecideBillingAdjustment => ["billing_adjustment"]
+        .IssueSiteBill => ["site_bill"]
+        .PrepareSiteBillDelivery | .ConfirmSiteBillDelivery => ["bill_delivery","bill_delivery_event"]
+        _ => fail conflict("unexpected business mutation")
+    }
+}
+
+priv fn save_business_effects(mut db: openmsp.postgres.Session,t: Tx,p: RecordPosition,q: Doc,key: str)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let expected = business_effects(t,q)?
+    if expected.is_empty() || t.data.journal.len() != expected.len() || !t.changed_peers.is_empty() {
+        fail conflict("unexpected business effects")
+    }
+    let next = p.clone()
+    let checkpoint = p.business.clone() ?? fail conflict("missing business index")
+    checkpoint.index = next_business_selection(checkpoint.index,t)?
+    next.business = .Some(move checkpoint)
+    let replies = stage_record_reply(mut db,t,p,.Some(key.clone()))?
+    let ordinal = p.rows
+    for i in 0..expected.len() {
+        let change = t.data.journal[i].change
+        let family = expected[i]
+        let id = change.entity_id
+        let row = t.get(family,id)?
+        if change.deleted || change.collection != family || !matches_recorded_change(t.tenant,change,row) {
+            fail conflict("business change differs from history")
+        }
+        let v = row.read<u64>("version")?
+        if v == 0 { fail conflict("invalid business revision") }
+        let previous: Option<u64> = if v == 1 {
+            if ordinal == std.u64.MAX { fail conflict("business row count exhausted") }
+            append_row_key(mut db,t.secret,t.tenant,ordinal,"$family/$id")?
+            ordinal += 1
+            .None
+        } else { .Some(v-1) }
+        let address = record_location(t.secret,t.tenant,RecordKey { family:family.clone(),id:id.clone() })
+        store_record(mut db,t.secret,t.tenant,address,v,row,previous)?
+    }
+    save_prefix(mut db,t.secret,t.tenant,next,t.data.journal,ordinal-p.rows,replies)?
+}
+
+@derive(Copy,Eq)
+priv struct BusinessReadWork {
+    priv source: RecordSourceWork = RecordSourceWork {}
+    priv settings_queries: u64 = 0
+    priv settings_bytes: u64 = 0
+}
+
+// Check the company in the provider directory before looking for its own
+// checkpoint. An unknown company returns 404. A lost checkpoint returns 409.
+priv fn business_entry(mut db: openmsp.postgres.Session,mut t: Tx,q: Doc,snapshot: str,mut work: BusinessReadWork,
+    locked: Option<RecordPosition> = .None) -> (RecordPosition,AuthorizedCommand)
+    needs { openmsp.postgres.Pg,std.sys.Clock } fails { Fault,openmsp.postgres.Error } {
+    t.now = wall_seconds()
+    let before = openmsp.postgres.session_work(db)
+    let (directory,settings) = read_directory_pair(mut db,t.secret,t.tenant)?
+    let after = openmsp.postgres.session_work(db)
+    work.settings_queries += after.queries-before.queries
+    work.settings_bytes += after.result_bytes-before.result_bytes
+    t.directory.archived = record_prefix(directory)
+    let row = settings ?? fail missing("tenant")
+    put_row(mut t.directory,"tenant",t.tenant,row)
+    let p = if locked is .Some(position) { position.clone() } else { record_position(mut db,t.secret,t.tenant,false)? }
+    check_business_directory(p,business_directory_pin(snapshot,directory,row)?)?
+    let plan = authorize_record_position(mut db,mut t,p,q)?
+    (move p,move plan)
+}
+
+priv fn process_business(mut db: openmsp.postgres.Session,secret: str,who: Principal,op: Operation,q: Doc,
+    intent: IncidentIntent) -> Doc needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random }
+    fails { Fault,openmsp.postgres.Error } {
+    let work = BusinessReadWork {}
+    process_counted_business(mut db,secret,who,op,q,intent,mut work)?
+}
+
+priv fn process_counted_business(mut db: openmsp.postgres.Session,secret: str,who: Principal,op: Operation,q: Doc,
+    intent: IncidentIntent,mut work: BusinessReadWork) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let tenant = business_scope(who,op,q)?
+    let write = op.route().writes()
+    let lock = write && intent != .Observe
+    let snapshot = select_record_snapshot(mut db,secret,tenant,!lock,BUSINESS_SCHEMA,mut work.source,op == .GetSiteOrder)?
+    let t = Tx { who:who.clone(),op,secret:secret.clone(),tenant:tenant.clone(),now:0 }
+    defer std.text.zeroize(mut t.secret)
+    let (p,plan) = if lock {
+        let precheck = t.clone()
+        defer std.text.zeroize(mut precheck.secret)
+        let _ = business_entry(mut db,mut precheck,q,snapshot,mut work)?
+        let locked = record_position(mut db,secret,tenant,true)?
+        business_entry(mut db,mut t,q,snapshot,mut work,.Some(move locked))?
+    } else { business_entry(mut db,mut t,q,snapshot,mut work)? }
+    load_business_rows(mut db,mut t,p,q)?
+    if !write { return execute_authorized(mut t,q,move plan)? }
+    let identity = plan.retry ?? fail invalid("a keyed business change is required")
+    if read_alarm_retry(mut db,mut t,identity.key)? { return execute_authorized(mut t,q,move plan)? }
+    if intent != .Submit { fail record_problem(.Uncertain) }
+    if p.sequence > std.u64.MAX-8 { fail conflict("journal exhausted") }
+    if op == .UpsertSubject {
+        t.entropy = std.enc.hex_str(std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable"))
+    }
+    let key = identity.key.clone()
+    let result = execute_authorized(mut t,q,move plan)?
+    save_business_effects(mut db,t,p,q,key)?
+    result
+}
+
+priv fn run_business(config: openmsp.postgres.Config,secret: str,who: Principal,op: Operation,q: Doc,
+    intent: IncidentIntent = .Submit) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Env } fails { Fault } {
+    let db = openmsp.postgres.connect(config) catch { e => fail record_problem(e) }
+    let command = try {
+        openmsp.postgres.start(mut db,!op.route().writes() || intent == .Observe) catch { e => fail record_problem(e) }
+        process_business(mut db,secret,who,op,q,intent) catch {
+            Fault { status,code,message } => fail Fault { status,code,message }
+            openmsp.postgres.Error.Conflict(cause) => fail record_problem(.Conflict(cause))
+            openmsp.postgres.Error.Uncertain => fail record_problem(.Uncertain)
+            openmsp.postgres.Error.Failed => fail record_problem(.Failed)
+        }
+    }
+    finish_record_transaction(move db,move command)?
+}

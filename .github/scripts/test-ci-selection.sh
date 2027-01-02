@@ -18,6 +18,23 @@ pass() {
   printf 'ok: %s\n' "$*"
 }
 
+extract_run_block() {
+  local step="$1" target="$2"
+  awk -v target="$step" '
+    !found && index($0, "- name: " target) { found=1; next }
+    found && /^      - (name:|uses:)/ { exit }
+    found && index($0, "        run: |") == 1 { inrun=1; next }
+    inrun {
+      if ($0 ~ /^          /) { sub(/^          /, ""); print; next }
+      if ($0 ~ /^[[:space:]]*$/) { print ""; next }
+      exit
+    }
+  ' "$workflow" > "$target"
+}
+
+resolve_script="$work/resolve-base.sh"
+extract_run_block "Resolve tested base" "$resolve_script"
+
 bin="$work/bin"
 fixtures="$work/fixtures"
 mkdir -p "$bin" "$fixtures"
@@ -88,13 +105,15 @@ git -C "$repo" config commit.gpgsign false
 printf 'base\n' > "$repo/README.md"
 git -C "$repo" add README.md
 git -C "$repo" commit -q -m base
-base=$(git -C "$repo" rev-parse HEAD)
+stale_base=$(git -C "$repo" rev-parse HEAD)
 main_branch=$(git -C "$repo" rev-parse --abbrev-ref HEAD)
 git -C "$repo" checkout -q -b feature
 printf 'feature\n' > "$repo/README.md"
 git -C "$repo" commit -q -am feature
 head=$(git -C "$repo" rev-parse HEAD)
 git -C "$repo" checkout -q "$main_branch"
+git -C "$repo" commit -q --allow-empty -m advance
+base=$(git -C "$repo" rev-parse HEAD)
 git -C "$repo" merge -q --no-ff feature -m merge
 tree=$(git -C "$repo" rev-parse 'HEAD^{tree}')
 
@@ -342,6 +361,35 @@ git -C "$repo" checkout -q "$main_branch"
 expect_prior "non-merge HEAD shape is rejected" "" merge-shape-mismatch
 run_prior 0000000000000000000000000000000000000000
 expect_prior "base mismatch is rejected" "" merge-shape-mismatch
+run_prior "$stale_base"
+expect_prior "stale event base is rejected against current merge parent" "" merge-shape-mismatch
+
+# Pull request base resolution: the checked-out merge parent wins over the event base.
+run_resolve() {
+  local event_name="$1" event_before="$2" event_head="$3"
+  : > "$out"
+  (
+    cd "$repo"
+    env PATH="$bin:$PATH" GITHUB_OUTPUT="$out" EVENT_NAME="$event_name" \
+      EVENT_BEFORE="$event_before" EVENT_HEAD="$event_head" bash "$resolve_script"
+  )
+}
+run_resolve pull_request "$stale_base" "$head"
+grep -qx "base=$base" "$out" || fail "pull request base must resolve from merge parent, not stale event base"
+pass "pull request base resolves from checked-out merge commit"
+run_resolve push "$stale_base" ""
+grep -qx "base=$stale_base" "$out" || fail "push base must use the event before SHA"
+pass "push base uses event before SHA"
+if run_resolve pull_request "$base" "$stale_base" >/dev/null 2>&1; then
+  fail "pull request merge head mismatch must fail"
+fi
+pass "pull request merge head mismatch is rejected"
+git -C "$repo" checkout -q --detach "$head"
+if run_resolve pull_request "$base" "$head" >/dev/null 2>&1; then
+  fail "non-merge pull request checkout must fail"
+fi
+git -C "$repo" checkout -q "$main_branch"
+pass "non-merge pull request checkout is rejected"
 
 # Scope selection: verified reuse, force overrides, guide selection and safe fallback.
 expect_select() {
@@ -518,19 +566,6 @@ select_case "non-merge HEAD at selection falls back to full" full "" guides "pri
 git -C "$repo" checkout -q "$main_branch"
 
 # First rollout: base commit has no selection helper, so plan wrappers fall back to full.
-extract_run_block() {
-  local step="$1" target="$2"
-  awk -v target="$step" '
-    !found && index($0, "- name: " target) { found=1; next }
-    found && /^      - (name:|uses:)/ { exit }
-    found && index($0, "        run: |") == 1 { inrun=1; next }
-    inrun {
-      if ($0 ~ /^          /) { sub(/^          /, ""); print; next }
-      if ($0 ~ /^[[:space:]]*$/) { print ""; next }
-      exit
-    }
-  ' "$workflow" > "$target"
-}
 prior_script="$work/first-rollout-prior.sh"
 select_script="$work/first-rollout-select.sh"
 ack_script="$work/verify-ack.sh"
@@ -589,6 +624,16 @@ expect_contains() {
   grep -Fq -- "$pattern" "$file" || fail "$label"
 }
 expect_contains "$plan_file" "prior: \${{ steps.select.outputs.prior }}" "plan must expose prior output"
+expect_contains "$plan_file" "name: Resolve tested base" "plan must resolve the tested base"
+expect_contains "$plan_file" "id: base" "base resolution step must expose an output"
+expect_contains "$plan_file" "BEFORE: \${{ steps.base.outputs.base }}" "prior lookup must use the resolved base"
+expect_contains "$plan_file" "BASE: \${{ steps.base.outputs.base }}" "selection must use the resolved base"
+expect_contains "$plan_file" "BASE_SHA: \${{ steps.base.outputs.base }}" "PR metadata must use the resolved base"
+if grep -Fq "github.event.pull_request.base.sha" "$plan_file"; then
+  fail "plan must not use the event base SHA"
+fi
+expect_contains "$plan_file" 'test "$base" = "$BASE_SHA"' "PR metadata must verify the resolved merge base"
+expect_contains "$plan_file" 'test "$head" = "$HEAD_SHA"' "PR metadata must verify the merge head"
 expect_contains "$plan_file" "git show \"\$BEFORE:.github/scripts/ci-selection.sh\" > \"\$helper\"" "plan must execute trusted base prior helper"
 expect_contains "$plan_file" "git show \"\$BASE:.github/scripts/ci-selection.sh\" > \"\$helper\"" "plan must execute trusted base select helper"
 expect_contains "$plan_file" "bash \"\$helper\" prior" "plan must call prior helper"

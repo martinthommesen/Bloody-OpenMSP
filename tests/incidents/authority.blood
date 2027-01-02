@@ -1,0 +1,167 @@
+namespace openmsp
+
+priv fn neighbor_export(data: Doc) -> Doc {
+    let q = data.clone()
+    let manifest = q.child("manifest")
+    manifest.set("queue","other")
+    manifest.number("expected_count",1)
+    let row = field("source_id","n1")
+    row.put<Vec<str>>("history_ids",[])
+    row.put<Vec<str>>("attachment_ids",[])
+    manifest.put<Vec<Doc>>("records",[row])
+    q.put("manifest",manifest)
+    let mapping = q.child("mapping")
+    mapping.set("queue","other")
+    q.put("mapping",mapping)
+    q.put("control_totals",QueueTotals { incidents:1,history:0,attachments:0 })
+    let content = field("source_id","n1")
+    content.number("revision",1)
+    content.put<Vec<Doc>>("history",[])
+    content.put<Vec<Doc>>("files",[])
+    q.put<Vec<Doc>>("content",[content])
+    q.set("csv","$QUEUE_COLUMNS\nnorth,other,n1,INC9999,open,2021-06-01T09:00:00+02:00,2021-06-01T08:30:00Z,1,front,,\n")
+    q
+}
+
+priv fn advance_neighbor(mut t: Tx,neighbor: Doc,site: str,position: u64) -> bool fails { Fault } {
+    let id = "lab/north/other"
+    let current = run_read(mut t,id)?
+    let q = queue_update(neighbor,position+1)
+    let edit = run_record(mut t,current,site,q,position)?
+    let _ = commit_test(mut t,.RecordIncidentQueueUpdate,edit)?
+    let pending = run_read(mut t,id)?
+    let _ = commit_test(mut t,.DeliverIncidentQueueUpdate,run_position(pending,site,position,"other-$position"))?
+    let updated = run_read(mut t,id)?
+    updated.text("writer") == "source" && updated.child("run").num("confirmed") == position &&
+        updated.items("bindings")[0].child("source").num("revision") == position+1 &&
+        updated.items("bindings")[0].text("work_item_id") == current.items("bindings")[0].text("work_item_id")
+}
+
+test "a second queue keeps accepting source edits through a freeze, transfer and held return" {
+    provide { std.sys.Host } {
+        let data = import_export()?
+        let t = trial_tx()
+        let site = run_setup(mut t,data)?
+        let neighbor = neighbor_export(data)
+        let review = commit_test(mut t,.ReviewIncidentQueueImport,neighbor)?.child("review")
+        let _ = commit_test(mut t,.StageIncidentQueueImport,queue_input(neighbor,review,0,"neighbor-stage"))?
+        let confirm = queue_approval(neighbor,review,1)
+        confirm.set("idempotency_key","neighbor-confirm")
+        let _ = commit_test(mut t,.ConfirmIncidentQueueImport,confirm)?
+        let other = run_read(mut t,"lab/north/other")?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(other,site,neighbor))?
+        let original = run_read(mut t)?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(original,site,data))?
+        assert advance_neighbor(mut t,neighbor,site,1)?
+        let active = run_read(mut t)?
+        let _ = commit_test(mut t,.FreezeIncidentQueue,run_position(active,site,0,"stop"))?
+        assert advance_neighbor(mut t,neighbor,site,2)?
+        let frozen = run_read(mut t)?
+        let transfer = run_position(frozen,site,0,"move")
+        transfer.merge(data,IMPORT_FIELDS)
+        let _ = commit_test(mut t,.TransferIncidentQueue,transfer)?
+        assert advance_neighbor(mut t,neighbor,site,3)?
+        let local = run_read(mut t)?
+        let reply = local.items("bindings")[0].only("work_item_id")
+        reply.set("body_md","Review before returning")
+        reply.set("visibility","MSP_INTERNAL")
+        let _ = commit_test(mut t,.AppendTimelineEntry,reply)?
+        assert refused_command(mut t,.ResumeIncidentQueueSource,run_resume(local,site,data),409)
+        assert advance_neighbor(mut t,neighbor,site,4)?
+        assert t.all("delivery").len() == 1 && t.all("timeline").len() == 1 && run_read(mut t)?.text("writer") == "openmsp"
+        assert run_read(mut t)?.child("run").items("local_edits")[0].text("operation") == "AppendTimelineEntry"
+        let _ = inspect_partition(t)?
+    }
+}
+
+test "a competing edit is held for explicit review, not substituted for a recorded source revision" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = import_export()?
+        let site = run_setup(mut t,data)?
+        let original = run_read(mut t)?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(original,site,data))?
+        let source = run_read(mut t)?
+        let next = run_edit(data,2)
+        let first = run_record(mut t,source,site,next,1)?
+        let _ = commit_test(mut t,.RecordIncidentQueueUpdate,first)?
+        let recorded = run_read(mut t)?
+        let alt = next.clone()
+        alt.set("csv",next.text("csv").replace(",2,front",",4,front"))
+        for i in 1u64..=2 {
+            let copy = t.clone()
+            let variant = run_record(mut copy,recorded,site,alt,i)?
+            let result = commit_test(mut copy,.RecordIncidentQueueUpdate,variant)?
+            assert result.child("progress").has("conflict") && visible_import_output(result)
+            let held = run_read(mut copy)?
+            let hold = held.child("run").child("conflict")
+            assert hold.text("actor") == copy.who.actor && hold.text("accepted_digest") == first.text("selection_digest")
+            assert hold.items("proposed")[0].num("priority") == 4 && run_matches(mut copy,original,"source",0,1)?
+            assert refused_command(mut copy,.FreezeIncidentQueue,run_position(held,site,1,"freeze"),409)
+            assert refused_command(mut copy,.DeliverIncidentQueueUpdate,run_position(held,site,1,"send"),409)
+            let resolve = run_position(held,site,1,"reject")
+            resolve.set("reason","Compared the saved source export; keep its original priority")
+            assert refused_command(mut copy,.ResolveIncidentQueueConflict,resolve,409)
+            resolve.merge(hold,"position selection_digest")
+            let _ = commit_test(mut copy,.ResolveIncidentQueueConflict,resolve)?
+            let resolved = run_read(mut copy)?
+            assert !resolved.child("run").has("conflict")
+            assert resolved.child("run").child("rejected").text("selection_digest") == variant.text("selection_digest")
+            let _ = commit_test(mut copy,.DeliverIncidentQueueUpdate,run_position(resolved,site,1,"send"))?
+            assert run_matches(mut copy,original,"source",1,0)?
+            assert run_read(mut copy)?.items("bindings")[0].child("source").num("priority") == 2
+        }
+    }
+}
+
+test "a stage is not authority: the latest confirmation, exact queue IDs and current team must all match" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = import_export()?
+        let site = run_setup(mut t,data)?
+        let original = run_read(mut t)?
+        let next = run_edit(data,2)
+        let report = commit_test(mut t,.ReviewIncidentQueueImport,next)?.child("review")
+        let _ = commit_test(mut t,.StageIncidentQueueImport,queue_input(next,report,2,"restage"))?
+        let staged = run_read(mut t)?
+        assert staged.text("writer") == "openmsp" && staged.child("active").ordered() == original.child("active").ordered()
+        assert refused_command(mut t,.ResumeIncidentQueueSource,run_resume(staged,site,data),409)
+        let _ = commit_test(mut t,.ConfirmIncidentQueueImport,queue_approval(next,report,3))?
+        let active = run_read(mut t)?
+        let stale = run_resume(active,site,next)
+        stale.number("cutover_seq",original.child("active").num("cutover_seq"))
+        assert refused_command(mut t,.ResumeIncidentQueueSource,stale,409)
+        assert refused_command(mut t,.ResumeIncidentQueueSource,run_resume(active,site,data),409)
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(active,site,next))?
+        let paired = run_read(mut t)?
+        let changed = run_edit(data,3)
+        let swapped = changed.clone()
+        swapped.set("csv",changed.text("csv").replace("INC0002","INC9998"))
+        let other = parse(changed.ordered().replace("r2","other"))?
+        for mismatch in [swapped,other] {
+            let attempt = run_record(mut t,paired,site,mismatch,1)?
+            assert attempt.has("selection_digest") && refused_command(mut t,.RecordIncidentQueueUpdate,attempt,409)
+        }
+        let edit = run_record(mut t,paired,site,changed,1)?
+        let _ = commit_test(mut t,.RecordIncidentQueueUpdate,edit)?
+        let recorded = run_read(mut t)?
+        let duplicate = run_record(mut t,recorded,site,changed,1)?
+        let before = t.seq()
+        assert commit_test(mut t,.RecordIncidentQueueUpdate,duplicate)?.flag("duplicate") && t.seq() == before
+        let wrong = run_position(recorded,site,1,"wrong")
+        wrong.set("selection_digest",original.child("active").text("selection_digest"))
+        assert refused_command(mut t,.DeliverIncidentQueueUpdate,wrong,409)
+        let team = queue_team()
+        team.set("team_id",recorded.child("run").items("teams")[0].text("team_id"))
+        team.set("display_name","Different desk")
+        team.number("expected_version",1)
+        let _ = commit_test(mut t,.UpsertTeam,team)?
+        let held = run_read(mut t)?
+        assert held.child("run").num("unresolved") == 1 && !held.child("run").flag("teams_current")
+        assert refused_command(mut t,.DeliverIncidentQueueUpdate,run_position(held,site,1,"drain"),409)
+        assert refused_command(mut t,.FreezeIncidentQueue,run_position(held,site,1,"freeze"),409)
+        assert refused_command(mut t,.ResolveIncidentLink,field("source_link","lab/north/other/r1"),404)
+        t.who.role = .Requester
+        assert refused_command(mut t,.ResolveIncidentLink,field("source_link","lab/north/desk/r1"),403)
+    }
+}

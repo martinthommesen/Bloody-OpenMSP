@@ -1,0 +1,109 @@
+namespace openmsp
+
+priv fn return_deadline() -> u64 fails { Fault } { period_april()?+30*86400+3600 }
+
+// A fresh worker and clock for every attempt. Do not age the enclosing
+// rehearsal's leases, sessions or simulated contention budget.
+priv fn return_due_cycle(path: str) -> Cycle
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let profile = WorkerProfile { tenant_id:"acme",actor:"duty-worker",timers:true,orders:false,actions:false,max_per_cycle:1 }
+    let worker = Worker { path:path.clone(),secret:STORE_TEST_KEY,profile:worker_profile(std.json.encode(profile))? }
+    let wall = std.sys.Clock.wall().ns
+    let elapsed = std.sys.Clock.now()
+    let result = provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,TestWorkerKeys,SyntheticProvider } {
+        std.sim.ClockCtrl.set_wall_base(return_deadline()?.to_i64()*1000000000)
+        try run_cycle(worker)
+    }
+    assert std.sys.Clock.wall().ns == wall && std.sys.Clock.now() == elapsed
+    match move result { .Ok(cycle) => cycle, .Err(e) => fail e }
+}
+
+// GetWorkDeadlines projects elapsed time even when nothing has committed.
+// Inspect the stored cursor on the exact customer duty before every probe.
+priv fn return_pending_duty(data: Partition,work: str) -> str needs { std.test.Asserts } fails { Fault } {
+    let binding = data.get("work_agreement",work)?
+    let customers = binding.read<Vec<str>>("customer_ids")?
+    let suppliers = binding.read<Vec<str>>("supplier_ids")?
+    assert customers.len() == 1 && suppliers.len() == 1 && customers[0] != suppliers[0]
+    let customer = data.get("work_duty",customers[0])?
+    let supplier = data.get("work_duty",suppliers[0])?
+    assert customer.text("work_item_id") == work && supplier.text("work_item_id") == work
+    let timer = elapsed_duty(customer,"first_response")?
+    assert timer.flag("clock_running") && !timer.flag("breached") && timer.read<u64>("accumulated_active_secs")? == 0
+    assert timer.num("target_duration_secs") == 3600 && timer.text("projected_breach_at") == stamp(return_deadline()?)
+    assert elapsed_duty(supplier,"first_response")?.num("target_duration_secs") == 7200
+    for event in data.all("work_duty_event") {
+        assert event.text("work_item_id") != work || event.text("event") != "THRESHOLD"
+    }
+    customers[0].clone()
+}
+
+// Derive the expected row solely from the checkpoint. The first tick sees
+// all three thresholds one hour into May, without any excess time.
+priv fn return_breached_duty(prior: Doc) -> Doc needs { std.test.Asserts } fails { Fault } {
+    let due = return_deadline()?
+    let clocks = prior.read<Vec<Doc>>("clocks")?
+    assert clocks.len() == 1
+    let timer = clocks[0].read<Doc>("timer")?
+    timer.number("accumulated_active_secs",3600)
+    timer.set("last_resumed_at",stamp(due))
+    for flag in ["warned_75_pct","warned_90_pct","breached"] { timer.toggle(flag,true) }
+    timer.put<Vec<TimerMonth>>("months",[TimerMonth { month_start:due-3600,breached:true,excess_seconds:0 }])
+    clocks[0].put("timer",timer)
+    let row = prior.clone()
+    row.put("clocks",clocks)
+    row.number("version",prior.read<u64>("version")?+1)
+    row.set("updated_at",stamp(due))
+    row
+}
+
+priv fn return_settle_duty(path: str,c: ReturnCase,checkpoint: StoreInspection) -> StoreInspection
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault,std.sys.IoError } {
+    let before = return_ledgers(path,checkpoint)?
+    assert before.len() == 3 && before[1].owner == "acme"
+    let work = c.incident.work
+    let prior = return_partition(before[1])?
+    let customer = return_pending_duty(prior,work)?
+    let first = return_due_cycle(path)?
+    assert first.timer_journal_changes == 2
+    let settled = inspect_store(path,STORE_TEST_KEY,"")?
+    let expected = checkpoint.clone()
+    expected.rows += 1
+    expected.journal_entries += 2
+    expected.snapshot_id = settled.snapshot_id.clone()
+    assert settled.snapshot_id != checkpoint.snapshot_id && settled == expected
+    let after = return_ledgers(path,settled)?
+    return_compare(before,after,true)?
+    for i in [0u64,2] { assert std.json.encode(before[i]) == std.json.encode(after[i]) }
+    let data = return_partition(after[1])?
+    let offset = before[1].journal.len()
+    assert data.journal.len() == offset+2
+    for i in offset..data.journal.len() {
+        let change = data.journal[i].change
+        assert change.operation == "Tick" && change.actor == "duty-worker" && change.occurred_at == return_deadline()?
+        assert !change.deleted && matches_recorded_change("acme",change,data.get(change.collection,change.entity_id)?)
+    }
+    let revision = data.journal[offset].change
+    let added = data.journal[offset+1].change
+    assert revision.collection == "work_duty" && revision.entity_id == customer && added.collection == "work_duty_event"
+    let duty = data.get("work_duty",customer)?
+    let expected_duty = return_breached_duty(prior.get("work_duty",customer)?)?
+    assert duty.ordered() == expected_duty.ordered()
+    let event = data.get("work_duty_event",added.entity_id)?
+    assert event.num("version") == 1
+    assert event.text("work_item_id") == work && event.text("duty_id") == customer && event.text("event") == "THRESHOLD"
+    assert event.text("actor") == "duty-worker" && event.num("sequence") == added.tenant_seq
+    let deadline = event.read<DeadlineEvent>("deadline")?
+    assert deadline.metric == .FirstResponse && deadline.threshold == .Breached && deadline.due == stamp(return_deadline()?)
+    assert deadline.active_seconds == 3600 && deadline.target_seconds == 3600
+    // Only the customer clock and its private event may change. In particular
+    // the supplier duty, ticket and pending notifications keep their versions.
+    let rows = before[1].rows.clone()
+    rows.insert("work_duty/$customer",duty)
+    rows.insert("work_duty_event/${added.entity_id}",event)
+    assert std.json.encode(rows) == std.json.encode(data.rows)
+    let bytes = std.sys.Fs.read(path)?
+    assert return_due_cycle(path)?.timer_journal_changes == 0
+    assert std.sys.Fs.read(path)? == bytes && inspect_store(path,STORE_TEST_KEY,settled.snapshot_id)? == settled
+    move settled
+}
