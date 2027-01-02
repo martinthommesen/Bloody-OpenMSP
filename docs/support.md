@@ -10,7 +10,9 @@ Open **Cases and notices** and choose a site. Narrow the list to the delivery yo
 - To follow up about a shared outage, open the monitored incident and choose **Report a related problem**. To follow up after a private case closes, use **Open a follow-up**. The conversation stays private in either case.
 - To read a reply, open your case. The newest message appears first. **Needs your reply** shows reports waiting for your information. **Awaiting provider** shows other open reports where you sent the last message.
 
-Provider staff can filter by **Needs a reply**. Use **Send reply** to write to the reporter and **Open internal ticket** for private provider work. Files on that ticket are visible only to provider staff. **Resolve case** separates the customer response from the internal reason and evidence. Refresh before resubmitting if the ticket or conversation has changed.
+Provider staff can filter by **Needs a reply**. Use **Send reply** to write to the reporter and **Open internal ticket** for private provider work. Files on that ticket are visible only to provider staff. **Resolve case** separates the customer response from the internal reason and evidence.
+
+If another update arrives while you write, choose **Open latest conversation** on the refusal page. Check the new messages and, for a resolution, the latest internal work. Your draft was not saved. If a response is still needed, enter it again. The conversation marks a message **You** only for the same author in the same role.
 
 ## Ask for help through the API
 
