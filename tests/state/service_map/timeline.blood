@@ -1,0 +1,122 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct OutageTimelineModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SpareReading { Working, Failed, Missing }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TraceReceipt { None, Uncertain, Refused, Acknowledged, Settled, Premature, WrongAmount }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct OutagePosition {
+    priv reader: IncidentReader = .Staff
+    priv spare: SpareReading = .Working
+    priv receipt: TraceReceipt = .None
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum OutageStep { Read(IncidentReader), Observe(SpareReading), Record(TraceReceipt) }
+
+priv fn verified_trace_receipt(step: TraceReceipt) -> bool {
+    let auth = DecisionAuthorization {
+        actor:"owner",at:1,revision:2,reason:"Reviewed",system_code:"offline",export_reference:"approval/1"
+    }
+    let item = DecisionFinance {
+        id:"claim",kind:.SupplierClaim,currency:"GBP",amount_minor:3500,source:"event",
+        proposed_by:"staff",proposed_at:1,proposed_revision:1,status:.Authorized
+    }
+    let event = DecisionAccountingEvent {
+        proposal_id:"claim",export_reference:"approval/1",system_code:"offline",external_reference:"record/1",
+        source_version:1,occurred_at:stamp(2),amount_minor:3500,currency:"GBP",result:.Accept
+    }
+    match step {
+        .None => {}
+        .Uncertain => { item.status = .Uncertain; event.result = .Uncertain }
+        .Refused => { item.status = .Rejected; event.result = .Reject }
+        .Acknowledged => item.status = .Accepted
+        .Settled | .Premature | .WrongAmount => {
+            if step != .Premature { item.receipts.push(event.clone()) }
+            item.status = .Settled
+            event.external_reference = "settlement/2"
+            event.result = .Settle
+            if step == .WrongAmount { event.amount_minor = 3499 }
+        }
+    }
+    if step != .None { item.receipts.push(event) }
+    let result = try outage_receipts(item,auth)
+    if step is .Premature | .WrongAmount { return result.is_err() }
+    let .Ok(receipts) = result else { return false }
+    let settlement = for receipt in receipts { if receipt.text("result") == "SETTLE" { break true } } else { false }
+    settlement == (step == .Settled)
+}
+
+priv fn verified_outage_read(s: OutagePosition) -> bool fails { Fault } {
+    let t = trial_tx()
+    let core = site_fixture(mut t,"","carrier")?
+    let site = site_fixture(mut t,"","branch")?
+    let grant = site_delegate(mut t,"reader",site)?
+    let fibre = map_monitor(mut t,core,"main")?
+    let radio = map_monitor(mut t,site,"standby")?
+    let root = map_resource(mut t,core,"line",fibre)?
+    let spare = map_resource(mut t,site,"radio",radio)?
+    let input = map_input(site,"business","connectivity")
+    map_links(mut input,[root.clone(),spare],1)?
+    let service = scoped_call(mut t,"RegisterServiceDelivery",input)?.child("delivery")
+    t.now += 1
+    let _ = monitor_sample(mut t,fibre,"DECLARED",false)?
+    if s.spare != .Missing { let _ = monitor_sample(mut t,radio,"DECLARED",s.spare == .Working)? }
+    if s.reader == .Revoked { let _ = site_revoke(mut t,grant)? }
+    t.who = if s.reader == .Staff { period_owner() } else { site_principal("reader") }
+    if s.reader == .Foreign { t.who.tenant = "other" }
+    let at = t.now
+    let q = if s.reader == .Staff { incident_query(root,at) } else { incident_query(service,at) }
+    if s.reader is .Revoked | .Foreign { return refused_command(mut t,.GetOutageTimeline,q,403) }
+    let before = std.json.encode(t.data)
+    let report = scoped_call(mut t,"GetOutageTimeline",q)?.child("timeline")
+    let rows = report.items("deliveries")
+    if rows.len() != 1 || rows[0].text("service_id") != service.text("id") || std.json.encode(t.data) != before { return false }
+    if s.reader == .Customer && (report.ordered().contains(core) || report.ordered().contains(root.text("id")) ||
+        !refused_command(mut t,.GetOutageTimeline,incident_query(root,at),403)) { return false }
+    let expected = match s.spare {
+        .Working => "REDUNDANCY_LOST"
+        .Missing => "UNKNOWN"
+        .Failed => "FAILED"
+    }
+    rows[0].child("revised").text("status") == expected && rows[0].items("cases").is_empty() && rows[0].items("periods").is_empty()
+}
+
+impl verify.Named<OutageStep> for OutageTimelineModel {
+    fn action_name(_m: Self,a: OutageStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<OutagePosition,OutageStep> for OutageTimelineModel {
+    fn init(_m: Self,mut out: Vec<OutagePosition>) { out.push(OutagePosition {}) }
+    fn actions(_m: Self,_s: OutagePosition,mut out: Vec<OutageStep>) {
+        for reader in IncidentReader.values() { out.push(.Read(reader)) }
+        for spare in SpareReading.values() { out.push(.Observe(spare)) }
+        for receipt in TraceReceipt.values() { out.push(.Record(receipt)) }
+    }
+    fn step(_m: Self,s: OutagePosition,a: OutageStep) -> Option<OutagePosition> {
+        let next = s
+        match a {
+            .Read(reader) => next.reader = reader
+            .Observe(spare) => next.spare = spare
+            .Record(receipt) => next.receipt = receipt
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: OutagePosition,mut errors: Vec<verify.FailureId>) {
+        if !(verified_outage_read(s) ?? false) || !verified_trace_receipt(s.receipt) {
+            errors.push(verify.FailureId.invariant("OutageTimeline",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: outage history cannot invent impact, grant access or turn acknowledgement into settlement" {
+    let spec = verify.spec<OutageTimelineModel,OutagePosition,OutageStep>(OutageTimelineModel {})
+    let run = spec.try_explore(.{ name:"OutageTimeline",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 84 && run.space.generated_edges() == 1176
+}

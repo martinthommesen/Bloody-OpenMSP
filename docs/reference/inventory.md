@@ -40,6 +40,30 @@ Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
 Supply `source_id`, the source's `expected_version`, `expected_manifest_version` (0 on first setup), `reason` and all `positions`. Each position requires a unique `source_key`, deployed `asset_id`, the asset's `expected_version` and optional `parent_key`. Returns the new `manifest`. A report acquired in a later second must confirm it. A match stays provisional until the [onboarding lead approves](readiness.md#decidesiteonboarding).
 
+## SetInventoryFieldPolicy
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Supply the active `site_id`, installed `asset_id`, asset `expected_version`, `expected_policy_version` (0 initially), `reason` and the full `sources` array. Each of 1–16 distinct enabled sources needs `source_id`, `source_version`, exact `source_key` and integer `manufacturer_rank`, `model_rank` and `serial_rank` from 1 through 100. The position must not belong to another installed unit. If the source has a manifest it must map the position to this asset. Returns `policy`, sorted by source ID. This grants no manifest or replacement authority.
+
+## GetInventoryFieldReconciliation
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply the exact `site_id` and `asset_id`. Returns `policy`, current `asset_version`, overall `status` and `fields` keyed by `manufacturer`, `model` and `serial`. Each contains `baseline`, `candidates`, `status`, `reason`, `evidence_digest`, a `winner` when eligible and the latest `review` if any. `current_assignee` is true only when the caller holds the open review under the matching role and, for a provider, the original company assignment. The command checks this again on submission. See [how to interpret conflicts](../inventory.md#compare-fields-across-sources). No snapshot, grant or approval is issued.
+
+## AssignInventoryFieldDiscrepancy
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Send `site_id`, `asset_id`, `field` (one of the three keys above), review `expected_version` (0 if no review yet), `expected_evidence` from that field's current `evidence_digest`, exact actor `owner` and `owner_role` (`admin`, `operator`, `provider_operator` or `owner`). Operators can claim unassigned work for themselves. Administrators and owners can assign or reassign staff. Provider operators need the same active company assignment at resolution. Returns `review` including the original finding. Assignment does not grant access.
+
+## ResolveInventoryFieldDiscrepancy
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Only the assigned actor and role can resolve. Send `site_id`, `asset_id`, `field`, review `expected_version`, current `expected_evidence`, `reason` and `evidence_reference`. Requires fresh, unambiguous agreement with the baseline for that field. Returns the resolved `review` with its `finding` and `verification`. Stale versions or evidence return 409 without saving a decision. An exact keyed retry replays the historical reply, not current validity. Read the field again before relying on it.
+
 ## RecordInventorySnapshot
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
