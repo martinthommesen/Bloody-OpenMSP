@@ -62,6 +62,7 @@ priv fn record_timeline(mut t: Tx,w: Doc,body: str,visibility: str,previous: str
     e.set("author_kind", t.who.role.label())
     e.set("body_tokenized_md", tokenize(t, body))
     e.set("entry_type", if previous.is_empty() { "comment" } else { "status_change" })
+    if previous.is_empty() && w.text("kind") == "TROUBLE_TICKET" { e.number("work_version",w.num("version")) }
     if !previous.is_empty() {
         e.set("from_lifecycle_state", previous)
         e.set("to_lifecycle_state", w.text("lifecycle_state"))
@@ -75,6 +76,15 @@ priv fn timeline(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     if t.op == .AppendTimelineEntry {
         let e = entry(mut t, w, q.require("body_md")?, q.require("visibility")?, "", q)?
         return field("entry", e)
+    }
+    if q.has("entry_id") {
+        let id = service_id_field(q,"entry_id")?
+        let e = t.get("timeline",id)?
+        if e.text("id") != id || e.text("tenant_id") != t.tenant || e.text("work_item_id") != w.text("id") ||
+            !(try check_audience(t,e.text("visibility"))).is_ok() {
+            fail missing("timeline")
+        }
+        return page("entries",[e],q)?
     }
     let rows: Vec<Doc> = []
     for e in move t.all("timeline") {
@@ -176,7 +186,12 @@ priv fn work_text(t: Tx,mut w: Doc,fields: Doc) fails { Fault } {
 
 priv fn insert_work(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     let w = work_record(t,q)?
-    t.add("work_item",w)
+    add_local_work(mut t,move w)
+}
+
+priv fn add_local_work(mut t: Tx,move work: Doc) -> Doc {
+    if work.text("kind") == "TROUBLE_TICKET" { work.toggle("handoffs_from_creation",true) }
+    t.add("work_item",work)
 }
 
 priv fn work_record(t: Tx,q: Doc) -> Doc fails { Fault } {
@@ -228,6 +243,7 @@ priv fn change_work(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     let w = work_by_ref(t, q.require("work_item_id")?)?
     let fields = work_fields(q)?
     let impact_update = work_impact_update(q)?
+    let check_assignee = t.op == .UpdateWorkItem && (q.optional<bool>("require_available_assignee")? ?? false)
     check_requester_fields(t,fields)?
     if t.context.verified_only {
         if t.context.tmf_patch is .None { fail invalid("verified patch requires adapter context") }
@@ -239,6 +255,9 @@ priv fn change_work(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     if w.has("service_case_id") && ((fields.has("visibility") && fields.text("visibility") != "MSP_INTERNAL") ||
         fields.has("primary_resource_uri") || impact_update.flag("flag_present")) { fail denied() }
     w.check_version(q)?
+    if check_assignee && !available_responders(t).contains(fields.require("assignee_pseudonym_id")?) {
+        fail conflict("Responder unavailable.")
+    }
     protect_profile_history(t,w,fields)?
     if w.text("kind") == "SERVICE_ORDER" && (q.has("order_items") || fields.has("blueprint_id") || fields.has("custom_fields_json")) { fail conflict("accepted order inputs are immutable") }
     check_work_input_json(fields)?
@@ -260,6 +279,7 @@ priv fn change_work(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     }
     let _ = settle_deadlines(mut t,mut w,policy)?
     let saved = t.save("work_item",w.text("id"),w)
+    record_incident_handoff(mut t,before,saved)
     if before.text("visibility") != saved.text("visibility") { restrict_incident_pages(mut t,saved)? }
     priority_page(mut t,before,saved)?
     if t.op == .TransitionWorkItem && saved.has("service_case_id") && saved.read<WorkStatus>("lifecycle_state")? == .Resolved {
@@ -271,13 +291,26 @@ priv fn change_work(mut t: Tx, q: Doc) -> Doc fails { Fault } {
 /// Read the running interval without persisting a cursor or claiming a
 /// warning. Only a workflow transaction may revise work and emit events.
 priv fn live_work(t: Tx, row: Doc) -> Doc fails { Fault } {
+    let cost = QueueCost {}
+    project_work(t,row,mut cost)?
+}
+
+priv fn project_work(t: Tx,row: Doc,mut cost: QueueCost) -> Doc fails { Fault } {
     let copy = row.clone()
-    if row.has("sla_timers") && !terminal(row.text("lifecycle_state")) { update_timers(t,mut copy)? }
+    if row.has("sla_timers") && !terminal(row.text("lifecycle_state")) {
+        cost.clocks += 1
+        update_timers(t,mut copy)?
+    }
     ticket_impact(t,row,mut copy)?
     copy
 }
 
 priv fn list_work(t: Tx, q: Doc) -> Doc fails { Fault } {
+    let cost = QueueCost {}
+    select_work(t,q,mut cost)?
+}
+
+priv fn select_work(t: Tx,q: Doc,mut cost: QueueCost) -> Doc fails { Fault } {
     let rows: Vec<Doc> = []
     let priority = q.optional<u64>("priority")? ?? 0
     if priority > 5 { fail invalid("priority must be 0 through 5") }
@@ -289,21 +322,29 @@ priv fn list_work(t: Tx, q: Doc) -> Doc fails { Fault } {
     let breached = q.optional<bool>("only_sla_breached")? ?? false
     let kinds = q.selection("kinds")?
     let states = q.selection("lifecycle_states")?
-    for w in t.all("work_item") {
-        if !t.visible(w) { continue }
-        if priority != 0 && priority != w.num("priority") { continue }
-        if !team.is_empty() && team != w.text("assigned_team_id") { continue }
-        if !assignee.is_empty() && assignee != w.text("assignee_pseudonym_id") { continue }
-        if !requester.is_empty() && requester != w.text("requester_pseudonym_id") { continue }
-        if !kinds.is_empty() && !kinds.contains(w.text("kind")) { continue }
-        if !states.is_empty() && !states.contains(w.text("lifecycle_state")) { continue }
-        if !service.is_empty() && !w.strings("impacted_cfs_uris").contains(service) { continue }
-        if !needle.is_empty() && !std.text.lower("${w.text("display_key")} ${w.text("title")} ${w.text("description_tokenized_md")}").contains(needle) { continue }
-        let current = live_work(t,w)?
-        if breached && !current.flag("sla_breached") { continue }
-        rows.push(current)
+    if priority == 0 && needle.is_empty() && team.is_empty() && assignee.is_empty() && requester.is_empty() &&
+        service.is_empty() && !breached && states.is_empty() &&
+        (kinds.is_empty() || (kinds.len() == 1 && kinds[0] == "TROUBLE_TICKET")) &&
+        q.text("queue") == "open" && (!q.has("sort") || q.text("sort") == "priority") {
+        if indexed_incidents(t,q,kinds.is_empty(),mut cost)? is .Some(result) { return result }
     }
-    if q.has("queue") { return work_queue(rows,q,t.who.actor)? }
+    cost.scanned = t.data.rows.len()
+    t.data.visit("work_item") { w =>
+        cost.work += 1
+        if !t.visible(w) { return }
+        if priority != 0 && priority != w.num("priority") { return }
+        if !team.is_empty() && team != w.text("assigned_team_id") { return }
+        if !assignee.is_empty() && assignee != w.text("assignee_pseudonym_id") { return }
+        if !requester.is_empty() && requester != w.text("requester_pseudonym_id") { return }
+        if !kinds.is_empty() && !kinds.contains(w.text("kind")) { return }
+        if !states.is_empty() && !states.contains(w.text("lifecycle_state")) { return }
+        if !service.is_empty() && !w.strings("impacted_cfs_uris").contains(service) { return }
+        if !needle.is_empty() && !std.text.lower("${w.text("display_key")} ${w.text("title")} ${w.text("description_tokenized_md")}").contains(needle) { return }
+        let current = project_work(t,w,mut cost)?
+        if breached && !current.flag("sla_breached") { return }
+        rows.push(current)
+    }?
+    if q.has("queue") { return work_queue(move rows,q,t.who.actor)? }
     page("work_items", rows, q)?
 }
 
@@ -311,7 +352,10 @@ priv fn operations(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     match t.op {
         .Tick => tick(mut t)?
         .ListWorkItems => list_work(t, q)?
+        .GetIncidentProcessView => incident_process_view(t,q)?
         .PreviewIncidentQueue => preview_incident_queue(t,q)?
+        .ReviewIncidentQueueImport | .GetIncidentQueueImport | .StageIncidentQueueImport |
+        .ConfirmIncidentQueueImport | .RollbackIncidentQueueImport => incident_queue_import(mut t,q)?
         .GetWorkItem => field("work_item", live_work(t,work_by_ref(t, q.require("id_or_display_key")?)?)?)
         .CreateWorkItem => field("work_item", create_work(mut t, q)?)
         .TransitionWorkItem | .UpdateWorkItem => field("work_item", change_work(mut t, q)?)

@@ -2,7 +2,7 @@
 
 Can you account for every incident before switching tools? Try the [synthetic export](../tests/incidents/queue.json) for company `north` and queue `desk`. It maps group `front` to Acme’s Help desk team. The first run should preview two incidents. The second deliberately drops a row.
 
-This is a local, read-only exercise. Use generated identifiers only. Keep real exports, personal details, messages, file contents and credentials out of the request. OpenMSP contacts no source system. A clean report cannot activate a queue, import work or upgrade a store.
+The preview is read-only. Use generated identifiers only. Keep real exports, personal details, messages, file contents and credentials out of the request. OpenMSP contacts no source system. A clean preview cannot activate a queue, import work or upgrade a store. To transfer synthetic content, use the [separate import commands](#transfer-a-synthetic-queue).
 
 ## Try it in a disposable store
 
@@ -67,3 +67,53 @@ In a copy of the fixture, change the priority of `r2` from `3` to `9`. Preview i
 Restore the fixture and replace `r2` with `r1` **only in the CSV**. Both holds identify `r1`. Use the row numbers to find both copies. No copy of a repeated ID or incident number wins, and `r2` is still missing. Restore the original CSV and retry to recover the two mappings.
 
 For more examples, run `blood test tests/incidents/held_sources.blood tests/state/incidents/held_sources.blood tests/incidents/queue.blood tests/state/incident_queue.blood --engine native` and see the [verification limits](verification/service-desk.md#investigate-incidents-and-page-responders).
+
+## Transfer a synthetic queue
+
+Use a new disposable v25 store with no workers or outbound integrations. The [ServiceNow exercise](../tests/incidents/import.json) uses the same inventory as the preview, plus `f2` for `r2`. The original desk remains authoritative until a separate confirmation. Keep the original files and inventory outside OpenMSP. Use the owner or company administrator, specify `tenant_id` on every call, and never use live data.
+
+Supply the preview fields and `content` (up to 256 KiB total after JSON normalization). Each incident needs one `source_id`, a positive integer `revision` from the source and two arrays, even if empty:
+
+- `history`: each `id`, whole-second `occurred_at` within the incident dates, synthetic `body` (1–4,096 UTF-8 bytes, no private references) and original `sha256_digest`. Keep entries in source order.
+- `files`: each `id`, `filename`, `content_type`, `byte_size`, original `sha256_digest` and standard base64 `data`. Match the original incident's inventory. Use [supported file types](attachments.md) and lowercase hexadecimal SHA-256 values from the original content, not a tally recomputed from the delivered copy.
+
+Review `accepted`, `held`, `excluded`, `reconciliation.missing_source_ids`, `unmatched_content` and `unresolved_groups`. A missing file body, unsupported format, changed digest or missing history holds the incident. Resolve all discrepancies, including control totals, before staging. `archived` counts accepted closed incidents, not additional rows. `waiting` maps to `PENDING` without guessing who owes a reply. Open, resolved and closed map to their corresponding ticket states. Original dates remain in the source record; they never backdate a local clock.
+
+For a repeatable CLI drill, insert the following **inside the disposable subshell above, after the preview checks**. It stages just one row, reads the checkpoint in a fresh process, finishes staging and confirms the complete selection. Stop before confirmation if the original inventory, bytes or frozen source disagree.
+
+```bash
+input=tests/incidents/import.json
+review=$(./openmsp call ReviewIncidentQueueImport - < "$input" |
+  jq -ce '.review | select(.reconciled) | {queue_id,selection_digest}')
+select_queue=$(jq -cn --argjson r "$review" '{tenant_id:"acme",queue_id:$r.queue_id}')
+submit() {
+  jq --argjson review "$review" --argjson controls "$2" \
+    '. + $review + $controls' "$input" | ./openmsp call "$1" -
+}
+submit StageIncidentQueueImport '{"expected_version":0,"idempotency_key":"part-1","batch_size":1}' |
+  jq -e '.queue.stage.staged == 1 and (.queue.stage.ready | not)'
+./openmsp call GetIncidentQueueImport "$select_queue" | jq '.queue'
+submit StageIncidentQueueImport '{"expected_version":1,"idempotency_key":"part-2"}' |
+  jq -e '.queue.stage.ready and .queue.stage.staged == 2'
+submit ConfirmIncidentQueueImport '{"expected_version":2,"idempotency_key":"freeze-1","source_frozen":true}' |
+  jq -e '.queue.active.transferred == {incidents:2,history:2,attachments:2}'
+./openmsp call GetIncidentQueueImport "$select_queue" | jq '.queue'
+jq -n --argjson r "$review" '$r + {tenant_id:"acme",expected_version:3,
+  idempotency_key:"return-1",source_ready:true}' |
+  ./openmsp call RollbackIncidentQueueImport - | jq -e '.queue.writer == "source"'
+./openmsp call ListWorkItems '{"tenant_id":"acme"}' | jq -e '.work_items == []'
+```
+
+Each call uses a new key. Retry a lost reply with the same key and identical input. A receipt describes the original operation, not the current writer. Read [GetIncidentQueueImport](reference/workspace.md#getincidentqueueimport) for the latest version. A new export, even a reordered CSV, requires a fresh review. To discard a partial stage, resubmit the new selection with `restart: true` and the current version.
+
+Staging stores verified content privately in the encrypted company partition. It creates no tickets, timers, notifications or workflows. Confirmation compares the entire staged selection, current team IDs and versions, then publishes all tickets and files in one writer transaction. A [file capacity](attachments.md#space-for-uploads) failure, including on the last file, publishes nothing. Clean up expired upload reservations separately before importing.
+
+## Apply a later export or return the queue
+
+For a later **full** export, repeat review, stage and confirmation using the current version. Use the original source, company, queue and source IDs. Keep each number and opening date fixed, advance the source revision for changes, never move the update time backward and append rather than rewrite prior history or file declarations. An identical incident retains its work version. An updated incident keeps its work ID and previous file IDs. A previously imported incident cannot silently disappear.
+
+Compare `active.transferred` with the three independent control totals. For each `bindings` entry compare `source` (including source ID, revision, history and file declarations) against the original and `work_item_id` against the local ticket. The administrator's source history is **read-only**, not new timeline replies. Tickets and files start as `MSP_INTERNAL`; use [authorized file pages](reference/workspace.md#listattachments) and match each `source.files` entry to the same position in `attachment_ids`. Verify downloaded bytes against the original. For the next exercise retain the queue ID, version, actor, `active.cutover_seq`, selection digest, bindings and original copy.
+
+Before local edits, confirm the original service has the last reconciled copy and use the active digest to return the queue. Rollback deletes only the imported work and file rows, not the database. It keeps the last source archive and audit history. The local safety check is conservative: **any intervening company journal write** outside this import, even unrelated work, blocks further replacement or rollback. Keep the current writer and reconcile separately; never restore over later edits. Read-only checks and exact retries do not advance this boundary.
+
+`source_frozen` and `source_ready` are operator attestations in this offline rehearsal. They cannot disable a remote writer, certify an independent source, synchronize desks or return later OpenMSP edits. Those are separate [parallel-running exercises](https://github.com/martinthommesen/Bloody-OpenMSP/issues/557).

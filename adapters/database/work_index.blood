@@ -1,0 +1,73 @@
+namespace openmsp
+
+priv const WORK_INDEX_BYTES: u64 = 524288
+
+priv struct WorkSearchRead {
+    priv indexed: bool
+    priv result: Doc
+}
+
+priv fn work_index_binding(t: Tx) -> Purpose {
+    let entries = t.directory.journal
+    let directory = if entries.is_empty() { t.directory.archived.head.clone() } else { entries[entries.len()-1].hash.clone() }
+    let grant = if t.company_session is .Some(session) { session.grant_id.clone() } else { "" }
+    .Record(RecordBinding {
+        schema:"work-search/1",collection:"postings",revision:t.seq(),
+        key:encode_parts([t.epoch(),t.head(),directory,std.json.encode(t.who),grant])
+    })
+}
+
+priv fn seal_work_index(t: Tx,random: [u8]) -> str fails { Fault } {
+    if t.op != .ListWorkItems { fail denied() }
+    let _ = authorize_command(t,field("tenant_id",t.tenant))?
+    let postings = build_work_postings(t)?
+    let sealed = std.json.encode(encrypt(t.secret,t.tenant,work_index_binding(t),postings,random)?)
+    if sealed.len() > WORK_INDEX_BYTES { fail conflict("work index capacity exceeded") }
+    sealed
+}
+
+priv fn current_work_index(t: Tx,sealed: str) -> Option<WorkPostings> {
+    if sealed.is_empty() || sealed.len() > WORK_INDEX_BYTES { return .None }
+    let box = std.json.decode<Envelope>(sealed) ?? return .None
+    (try decrypt<WorkPostings>(t.secret,t.tenant,work_index_binding(t),box)).ok()
+}
+
+priv fn work_search_read(mut t: Tx,q: Doc,sealed: str,move plan: AuthorizedCommand) -> WorkSearchRead fails { Fault } {
+    if t.op != .ListWorkItems { fail denied() }
+    declared_members(q,"tenant_id search_query consistency page")?
+    let needle = std.text.lower(q.read<str>("search_query")?)
+    if needle.len() >= 2 && current_work_index(t,sealed) is .Some(index) {
+        let result = indexed_work_search(t,index,needle,q)?
+        result.put("consistency",current_position(t))
+        return WorkSearchRead { indexed:true,result }
+    }
+    WorkSearchRead { indexed:false,result:execute_authorized(mut t,q,move plan)? }
+}
+
+priv fn work_search_snapshot(path: str,secret: str,who: Principal,q: Doc,session: Option<CompanySession>)
+    -> Tx needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let tenant = resolve_scope(who,q,Operation.ListWorkItems.route())?
+    let db = open_entry_snapshot(path)?
+    defer bsqlite.Database.close(move db)
+    let now = wall_seconds()
+    let directory = read_entry_partition(mut db,secret,"_provider")?
+    if who.role == .ProviderOperator && assigned_period(directory,tenant,who.actor,now)?.is_none() { fail denied() }
+    let data = read_entry_partition(mut db,secret,tenant)?
+    Tx { op:.ListWorkItems,tenant,who:who.clone(),secret:secret.clone(),now,data,directory,company_session:session.clone() }
+}
+
+priv fn rebuild_work_index(path: str,secret: str,who: Principal,tenant: str,session: Option<CompanySession> = .None)
+    -> str needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let t = work_search_snapshot(path,secret,who,field("tenant_id",tenant),session)?
+    defer std.text.zeroize(mut t.secret)
+    seal_work_index(t,std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable"))?
+}
+
+priv fn search_work_index(path: str,secret: str,who: Principal,q: Doc,sealed: str,session: Option<CompanySession> = .None)
+    -> WorkSearchRead needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let t = work_search_snapshot(path,secret,who,q,session)?
+    defer std.text.zeroize(mut t.secret)
+    let plan = authorize_command(t,q)?
+    load_zones(mut t,q)?
+    work_search_read(mut t,q,sealed,move plan)?
+}

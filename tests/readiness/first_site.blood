@@ -1,0 +1,204 @@
+namespace openmsp
+
+priv fn first_site_read(s: TrainingSession,site: str,delivery: str = "",template: str = "managed_network") -> SiteSetupGuide
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let q = field("site_id",site)
+    q.set("template",template)
+    if !delivery.is_empty() { q.set("service_id",delivery) }
+    train_as(s,fixture_lead(),.GetSiteOnboarding,q)?.read<SiteSetupGuide>("guide")?
+}
+
+priv fn first_site_report(s: TrainingSession,source: str,serial: str,extra: bool = false) -> u64
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault } {
+    std.sim.ClockCtrl.advance(1000000000)
+    let items: Vec<Doc> = [inventory_equipment("N-101","west"),inventory_equipment(serial,"east")]
+    if extra { items.push(inventory_equipment("N-404","annex")) }
+    let t = trial_tx()
+    t.now = wall_seconds()
+    let worker = Principal { tenant:"acme",actor:"capture-1",role:.Worker }
+    train_as(s,worker,.RecordInventorySnapshot,inventory_sample(t,source,items))?.read<u64>("sequence")?
+}
+
+priv fn first_site_reconcile(s: TrainingSession,source: str,sequence: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let filter = field("source_id",source)
+    filter.set("status","OPEN")
+    let open = prepare_sample(s,.ListInventoryReviews,filter)?.items("reviews")
+    assert open.len() == 1
+    let decision = field("review_id",open[0].require("id")?)
+    decision.number("expected_version",open[0].read<u64>("version")?)
+    decision.number("expected_sequence",sequence)
+    decision.set("reason","Walked both positions and checked the latest report")
+    decision.set("evidence_reference","inspection/$sequence")
+    let _ = train_as(s,fixture_lead(),.DecideInventoryReview,decision)?
+}
+
+priv fn first_site_proposal(s: TrainingSession,site: str,service: str,config: Doc,serial: str) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let key = field("site_id",site)
+    let lead = fixture_lead()
+    let current = train_as(s,lead,.GetSiteReadiness,key)?.child("readiness")
+    let scope = handover_form(site,config,current.read<u64>("version")?)
+    scope.set("support_summary","Call the support desk for west 101 and east $serial.")
+    let preview = train_as(s,lead,.CheckSiteReadiness,scope)?.child("readiness")
+    assert preview.items("blockers").is_empty() && preview.num("installed_assets") == 2
+    scope.number("onboarding_version",preview.read<u64>("onboarding_version")?)
+    let _ = train_as(s,lead,.PrepareSiteOnboarding,scope)?
+    assert first_site_read(s,site,service)?.next == .LeadReview
+    let draft = train_as(s,lead,.GetSiteOnboarding,key)?.child("onboarding")
+    let approval = train_as(s,lead,.DecideSiteOnboarding,handover_consent(draft)?)?.child("onboarding")
+    assert first_site_read(s,site,service)?.next == .Submit
+    let _ = train_as(s,lead,.SubmitSiteReadiness,approved_request(approval)?)?
+    let guide = first_site_read(s,site,service)?
+    assert guide.next == .SignOff && guide.signatory == "lee" && guide.lead == lead.actor
+    let review = train_as(s,site_principal("lee"),.GetSiteReadiness,key)?.child("readiness")
+    assert review.num("installed_assets") == 2 && review.text("support_summary").contains(serial)
+    assert !review.has("guide") && !review.has("config") && !review.has("lead_decision")
+    handover_consent(review)?
+}
+
+priv fn first_site_config(s: TrainingSession,monitor: str) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let crew = field("slug","dispatch")
+    crew.set("display_name","Operations desk")
+    let team = prepare_sample(s,.UpsertTeam,crew)?.child("team")
+    let member = field("team_id",team.require("id")?)
+    member.number("expected_version",team.read<u64>("version")?)
+    member.set("subject_pseudonym_id","pager-1")
+    let _ = prepare_sample(s,.SetTeamMember,member)?
+    let book = article_input("Branch recovery","Check the fibre and call the duty manager","MSP_INTERNAL")
+    let config = member.only("team_id")
+    config.set("runbook_id",prepare_sample(s,.UpsertKnowledgeEntry,book)?.require("knowledge_entry_id")?)
+    config.put<Vec<str>>("monitor_ids",[monitor.clone()])
+    config
+}
+
+test "first site: retry inventory, supersede two-device review, reopen and request repair for the replacement" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("first-site")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let server = transport_fixture(dir.join("company.db")?)?
+            server.keys.insert("lead",fixture_lead())
+            let s = TrainingSession { server:server.clone(),tenant:"acme" }
+            let registration = site_input("","first")
+            let site = prepare_sample(s,.RegisterSite,registration)?.child("site").require("id")?
+            let setup = "$SITES_URI&id=$site&tab=setup&template=managed_network"
+            let lead = fixture_lead()
+            let customer = site_principal("lee")
+            let requester = site_principal("kim")
+            assert first_site_read(s,site)?.next == .Appoint
+            let _ = prepare_sample(s,.GrantSiteAccess,lead_appointment(site,wall_seconds()))?
+            let t = trial_tx()
+            t.now = wall_seconds()
+            for actor in [lead.actor.clone(),"lee"] {
+                let _ = prepare_sample(s,.GrantSiteAccess,site_permission(t,actor,"site_id",site,["VIEW","SIGN_OFF"]))?
+            }
+            let _ = prepare_sample(s,.GrantSiteAccess,site_permission(t,"kim","site_id",site,["VIEW","SUPPORT"]))?
+            assert first_site_read(s,site)?.next == .Import
+            let order = goods_order(site,"shipment")?
+            order.remove("lines")
+            order.set("csv","$INBOUND_ORDER\nA,Fjord,Edge 4,SW-4,3,N-101,W,12000,\nA,Fjord,Edge 4,SW-4,3,N-102,E,12000,\nA,Fjord,Edge 4,SW-4,3,N-103,S,12000,\n")
+            order.number("amount_minor",36000)
+            order.number("expected_quantity",3)
+            order.number("expected_received_quantity",3)
+            order.set("review_token",train_as(s,lead,.PreviewAssetPurchase,order)?.require("review_token")?)
+            let receipt = train_as(s,lead,.ImportAssetPurchase,order)?
+            let units = receipt.items("assets")
+            assert units.len() == 3 && first_site_read(s,site)?.next == .Install
+            let mounted: Vec<Doc> = []
+            for i in 0..2 {
+                let unit = train_as(s,lead,.TransitionAsset,movement_input(units[i],"INSTALL")?)?.child("asset")
+                mounted.push(train_as(s,lead,.TransitionAsset,movement_input(unit,"ACTIVATE")?)?.child("asset"))
+            }
+            let source = prepare_sample(s,.RegisterInventorySource,inventory_profile(site))?.child("source").require("id")?
+            let west = inventory_position(mounted[0],"west")
+            let _ = prepare_sample(s,.SetExpectedInventory,inventory_manifest(source,[west.clone(),inventory_position(mounted[1],"east")]))?
+            let _ = first_site_report(s,source,"N-102",true)?
+            let drift = first_site_read(s,site)?
+            assert drift.next == .Map && drift.discrepancy == .Some(.Unexpected) && drift.review_position == "annex" && drift.installed == 2
+            provide { Web(server.clone()) } {
+                let page = visit(setup,office_login("lead")?).body_text()?
+                assert page.contains("Unexpected device at annex") && page.contains("Next · onboarding-lead")
+            }
+            first_site_reconcile(s,source,first_site_report(s,source,"N-102")?)?
+            assert first_site_read(s,site)?.next == .Delivery
+            let signal = training_monitor(s,site,"uplink","Branch link",.Primary)?
+            let node = training_circuit(s,site,signal,"east","East equipment")?
+            let service = map_input(site,"internet")
+            map_links(mut service,[node.clone()],1)?
+            let delivery = prepare_sample(s,.RegisterServiceDelivery,service)?.child("delivery")
+            let id = delivery.require("id")?
+            let missing = first_site_read(s,site,id)?
+            assert missing.next == .Coverage && missing.repair == .Missing
+            provide { Web(server.clone()) } {
+                let page = visit(setup,office_login("lead")?).body_text()?
+                assert page.contains("Missing repair duty") && page.contains("Next · Provider owner")
+            }
+            training_coverage(s,site,.Customer)?
+            let config = first_site_config(s,signal.id)?
+            std.sim.ClockCtrl.advance(2000000000)
+            training_sample(s,signal,true)?
+            assert first_site_read(s,site,id)?.next == .Prepare
+            let old = first_site_proposal(s,site,id,config,"102")?
+            let _ = first_site_report(s,source,"N-103")?
+            let reopened = TrainingSession { server:server.clone(),tenant:"acme" }
+            let before = inspect_store(server.path,server.secret,"")?
+            let changed = first_site_read(reopened,site,id)?
+            assert changed.handover == .Blocked && changed.next == .Withdraw && changed.signatory == "lee"
+            assert changed.discrepancy == .Some(.Identity) && changed.review_position == "east"
+            assert prepare_sample(reopened,.RegisterSite,registration)?.child("site").text("id") == site
+            assert train_as(reopened,lead,.ImportAssetPurchase,order)?.ordered() == receipt.ordered()
+            assert (try train_as(reopened,customer,.DecideSiteReadiness,old)) is .Err(stale) && stale.status == 409
+            assert (try train_as(reopened,lead,.SwapAssets,swap_fixture(mounted[1],units[2])?)) is .Err(unsafe_pair) && unsafe_pair.status == 409
+            assert before == inspect_store(server.path,server.secret,before.snapshot_id)?
+            provide { Web(server.clone()) } {
+                let page = visit(setup,office_login("lead")?).body_text()?
+                assert page.contains("Review superseded") && page.contains("Identity mismatch at east")
+                assert page.contains("Next · lee") && page.contains("Withdraw the outdated handover")
+            }
+            let withdrawal = old.only("site_id expected_version reason")
+            let _ = train_as(reopened,customer,.WithdrawSiteReadiness,withdrawal)?
+            let swap = train_as(reopened,lead,.SwapAssets,swap_fixture(mounted[1],units[2])?)?
+            let replacement = swap.child("new_asset")
+            assert replacement.text("serial") == "N-103"
+            let updated = inventory_manifest(source,[west,inventory_position(replacement,"east")],1)
+            let _ = train_as(reopened,lead,.SetExpectedInventory,updated)?
+            let binding = map_edit(node)?
+            map_asset(mut binding,replacement)?
+            let linked = train_as(reopened,lead,.UpdateServiceResource,binding)?.child("resource")
+            assert linked.text("asset_id") == replacement.text("id")
+            first_site_reconcile(reopened,source,first_site_report(reopened,source,"N-103")?)?
+            training_sample(reopened,signal,true)?
+            assert first_site_read(reopened,site,id)?.next == .Prepare
+            let corrected = first_site_proposal(reopened,site,id,config,"103")?
+            let request = field("site_id",site)
+            request.set("service_id",id)
+            request.number("service_version",delivery.read<u64>("version")?)
+            request.set("duty","repair")
+            request.set("subject","East unit 103")
+            request.set("message","The replacement keeps dropping connections.")
+            let pending = inspect_store(server.path,server.secret,"")?
+            assert (try train_as(reopened,customer,.DecideSiteReadiness,old)) is .Err(outdated) && outdated.status == 409
+            assert (try train_as(reopened,lead,.DecideSiteReadiness,corrected)) is .Err(own) && own.status == 403
+            let alias = site_principal(lead.actor)
+            assert !train_as(reopened,alias,.GetSiteReadiness,field("site_id",site))?.child("readiness").has("review_token")
+            assert (try train_as(reopened,alias,.DecideSiteReadiness,corrected)) is .Err(same) && same.status == 403
+            assert (try train_as(reopened,requester,.RequestServiceSupport,request)) is .Err(early) && early.status == 409
+            assert pending == inspect_store(server.path,server.secret,pending.snapshot_id)?
+            let accepted = train_as(reopened,customer,.DecideSiteReadiness,corrected)?.child("readiness")
+            assert accepted.flag("ready") && accepted.num("installed_assets") == 2
+            let ready = first_site_read(reopened,site,id)?
+            assert ready.next == .Request && ready.requester == requester.actor && ready.equipment == 3
+            let ticket = train_as(reopened,requester,.RequestServiceSupport,request)?.child("case")
+            let lookup = conversation(site,ticket.require("id")?)
+            let detail = train_as(reopened,requester,.GetServiceCase,lookup)?
+            assert detail.child("case").text("duty") == "repair" && detail.child("case").text("service_id") == id
+            assert detail.items("deadlines").len() == 2
+            let stored = order_storage(server)?
+            assert stored.all("site").len() == 1 && stored.all("asset").len() == 3 && stored.all("service_case").len() == 1
+            assert stored.all("service_case")[0].child("basis").items("dependencies").len() == 2
+        }
+    }
+}
