@@ -1,6 +1,6 @@
 # Verify service impact on tickets and actions
 
-[GetBlastRadius](../reference/context.md#getblastradius), [ticket creation](../../domains/shared/work.blood) and [action review](../../domains/actions/impact.blood) follow the same [six-hop search](../../domains/topology/commands.blood). Starting from the canonical targets, it follows `DEPENDS_ON` and `REALIZED_BY` in reverse. A service can be a target at distance zero. If any shortest route is stale, the service carries that warning.
+[GetBlastRadius](../reference/context.md#getblastradius), [ticket creation](../../domains/work/commands.blood) and [action review](../../domains/actions/impact.blood) follow the same [six-hop search](../../domains/topology/commands.blood). Starting from the canonical targets, it follows `DEPENDS_ON` and `REALIZED_BY` in reverse. A service can be a target at distance zero. If any shortest route is stale, the service carries that warning.
 
 Tickets keep the reached service IDs in discovery order. Action policy sorts the selected service evidence by URI and checks unresolved and stale targets separately. The staff graph and [local discovery](../../domains/actions/dispatch.blood) retain the reached nodes and all edges between reached URIs. Workers receive a limited action view. [GetServiceSubgraph](../reference/context.md#getservicesubgraph) searches both ways and returns only nodes and edges.
 
