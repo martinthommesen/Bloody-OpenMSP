@@ -96,6 +96,36 @@ def check_page(result, tenant, execution, after, head):
     return rows
 
 
+def checked_cursor(path, expected):
+    lab.private(path)
+    with path.open("rb") as handle:
+        actual = handle.read(len(expected) + 1)
+    lab.need(actual == expected, TRACE)
+    saved = json.loads(actual)
+    return dict(agent_execution_id=saved["agent_execution_id"], since_step_index=saved["since_step_index"])
+
+
+def copy_with_cursor(live, image, path, checkpoint, last):
+    # Save the processed prefix and original checkpoint together before copying anything.
+    execution, step = last["agent_execution_id"], last["step_index"]
+    lab.need(last["tenant_id"] == "acme" and isinstance(execution, str) and execution
+             and type(step) is int and step == 19, TRACE)
+    lab.need(lab.hex64(checkpoint), lab.STORE)
+    saved = dict(tenant_id="acme", agent_execution_id=execution, snapshot_id=checkpoint, since_step_index=step)
+    encoded = (json.dumps(saved, sort_keys=True) + "\n").encode()
+    with path.open("xb") as handle:
+        handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    checked_cursor(path, encoded)
+    return lab.copy(live, "backup", image), encoded
+
+
 def reconcile(call, statements):
     export = call("ExportTenantUsageStatements", billing_period=MONTH)
     rows = list(csv.DictReader(io.StringIO(export["content"])))
@@ -146,16 +176,16 @@ def exercise(parent, build):
         processed = check_page(first, "acme", acme, 0, 35)
         second = rpc("reader", "StreamAgentTrace", dict(query, page=dict(page_token=first["page"]["next_page_token"])))
         processed += check_page(second, "acme", acme, 16, 35)[:3]
-    resume = dict(query, since_step_index=processed[-1]["step_index"])
     original = call("GenerateTenantUsageStatement", billing_period=MONTH)["statement"]
     call("UpdateWorkItem", work_item_id=ticket, expected_version=2, visibility="MSP_INTERNAL")
     checkpoint = build.store(db, keys, "verify-store")["snapshot_id"]
-    lab.need(lab.hex64(checkpoint), lab.STORE)
     image = lab.closed(live)
-    backup = lab.copy(live, "backup", image)
+    record = parent / "trace-resume.json"
+    backup, expected = copy_with_cursor(live, image, record, checkpoint, processed[-1])
     build.verify(backup, keys, checkpoint)
     db = lab.copy(backup, "restored", image)
     build.verify(db, keys, checkpoint)
+    resume = checked_cursor(record, expected)
 
     with clients(build, db, keys) as rpc:
         saved = rpc("writer", "AppendAgentTraceFrames", batch)
@@ -174,6 +204,7 @@ def exercise(parent, build):
     lab.need(lab.closed(db) == image, lab.STORE)
     print("Restored 35 observations. Resumed at step 20. The former reader and other company were refused.")
 
+    checked_cursor(record, expected)
     # Only the restored copy takes a new observation. Keep both source copies intact.
     with clients(build, db, keys) as rpc:
         rpc("writer", "AppendAgentTraceFrames", dict(query, frames=[frame("acme", 36)], idempotency_key="late"))
@@ -185,6 +216,7 @@ def exercise(parent, build):
     lab.need(lab.hex64(updated) and updated != checkpoint, lab.STORE)
     build.verify(db, keys, updated)
     lab.need(all(lab.closed(path) == image for path in (live, backup)), lab.STORE)
+    checked_cursor(record, expected)
     print("Both saved usage statements and the export matched. Prompt/completion totals were 70/35 and 72/36.")
 
 
