@@ -1,0 +1,152 @@
+namespace openmsp
+
+priv fn report_link(method: str,params: Doc) -> Doc {
+    let link = field("method",method)
+    link.put("params",params)
+    link
+}
+
+priv fn report_reply(method: str,params: Doc,fingerprint: str,interpretation: Doc,text: str) -> Doc {
+    let citation = report_link(method,params)
+    citation.set("sha256",fingerprint)
+    let response = field("answer",text)
+    let explanation = interpretation.clone()
+    explanation.set("method",method)
+    explanation.set("timezone","UTC")
+    response.put("interpretation",explanation)
+    response.put<Vec<Doc>>("citations",[citation])
+    response
+}
+
+/// A selection conveys context only. It is bound to the principal, company,
+/// store, policy revision and exact read. It never grants access to a report.
+priv fn report_selection_token(t: Tx,grant: LocalModelGrant,selection: Doc) -> str {
+    let parts = encode_parts([t.epoch(),std.json.encode(t.who),"${grant.policy_version}",selection.ordered()])
+    t.sign("service-report-selection-v1",parts)
+}
+
+priv fn deadline_reply(t: Tx,grant: LocalModelGrant,params: Doc) -> Doc fails { Fault } {
+    let report = service_deadline_report(t,params)?
+    let plan = report.only("tenant_id site_id service_id billing_period period_start period_end scope promise bucket date_field")
+    plan.set("measure","missed_customer_deadlines")
+    plan.set("currency","not_applicable")
+    let month = report.require("billing_period")?
+    let missed = report.num("missed_count")
+    let affected = report.num("delivery_count")
+    let message = "No missed customer deadlines were found in visible cases for $month."
+    if missed > 0 {
+        let deliveries = if affected == 1 { "delivery" } else { "deliveries" }
+        let targets = if missed == 1 { "deadline" } else { "deadlines" }
+        message = "In $month, $affected visible $deliveries missed $missed customer $targets."
+    }
+    if report.num("case_count") == 0 { message = "No visible service cases for $month. Coverage is incomplete." }
+    else if !report.flag("complete") { message.push(" Coverage is incomplete because some cases lack customer targets.") }
+    let fingerprint = digest(report.ordered())
+    let result = report_reply("GetServiceDeadlineReport",params,fingerprint,plan,message)
+    result.put("report",report)
+    if provider_finance(t) {
+        let choices: Vec<Doc> = []
+        for row in report.read<Vec<Doc>>("deliveries")? {
+            let selection = field("service_id",row.require("service_id")?)
+            selection.put("report_params",params)
+            selection.set("report_sha256",fingerprint)
+            let token = report_selection_token(t,grant,selection)
+            selection.set("token",token)
+            choices.push(selection)
+        }
+        result.put("follow_ups",choices)
+    }
+    result
+}
+
+priv fn selected_deadline(t: Tx,q: Doc,grant: LocalModelGrant) -> Doc fails { Fault } {
+    require_finance(t)?
+    let selection = q.read<Doc>("follow_up")?
+    declared_members(selection,"service_id report_params report_sha256 token")?
+    let token = service_id_field(selection,"token")?
+    selection.remove("token")
+    if !std.crypto.ct_eq(token,report_selection_token(t,grant,selection)) { fail denied() }
+    let params = selection.read<Doc>("report_params")?
+    if params.text("tenant_id") != t.tenant { fail denied() }
+    // A company-wide list can include a delivery whose site has since closed.
+    params.set("service_id",service_id_field(selection,"service_id")?)
+    let _ = deadline_report_sites(t,params)?
+    selection
+}
+
+priv fn margin_from_selection(t: Tx,q: Doc,grant: LocalModelGrant) -> Doc fails { Fault } {
+    let selection = selected_deadline(t,q,grant)?
+    let report = service_deadline_report(t,selection.read<Doc>("report_params")?)?
+    if digest(report.ordered()) != selection.text("report_sha256") {
+        fail conflict("The deadline report changed. Ask for the delivery list again.")
+    }
+    let params = report.only("tenant_id billing_period")
+    params.set("service_id",selection.require("service_id")?)
+    params.set("currency",billing_currency(q)?)
+    params
+}
+
+/// Only the existing finance calculation may produce this number. Pin the
+/// evidence revision in both direct links whenever an import exists.
+priv fn realized_margin_reply(t: Tx,params: Doc) -> Doc fails { Fault } {
+    let report = delivery_margin_report(t,params)?
+    let reference = params.clone()
+    if report.has("basis") { reference.set("import_id",report.read<Doc>("basis")?.require("id")?) }
+    let summary = report.only("tenant_id site_id service_id currency billing_period period_start period_end bill_id bill_digest basis complete missing_inputs realized_margin_minor")
+    let plan = summary.only("tenant_id site_id service_id currency billing_period period_start period_end")
+    plan.merge(reference,"import_id")
+    plan.set("measure","realized_margin_minor")
+    let message = if report.read<bool>("complete")? {
+        "Realized margin for ${report.text("billing_period")} was ${report.read<i64>("realized_margin_minor")?} ${report.text("currency")} minor units."
+    } else { "Realized margin unavailable. Coverage is incomplete. See missing_inputs." }
+    let result = report_reply("GetDeliveryMargin",reference,digest(report.ordered()),plan,message)
+    result.put("report",summary)
+    result.put("export",report_link("ExportDeliveryMargin",reference))
+    result
+}
+
+/// A name can later refer to a different delivery. Keep only a keyed binding
+/// on the usage row, never the name, delivery or site in a saved receipt.
+priv fn named_report_scope(t: Tx,q: Doc,id: str) -> str fails { Fault } {
+    let delivery = t.get("service_delivery",id) ?? fail denied()
+    let parts = encode_parts([q.require("idempotency_key")?,delivery.require("site_id")?,id.clone()])
+    t.sign("named-service-report-v1",parts)
+}
+
+priv fn ask_service_report(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let grant = local_model_grant(t)?
+    let question = service_report_question(t,q,grant)?
+    let result = match question.measure {
+        .Deadlines => deadline_reply(t,grant,report_selectors(t,q,question)?)?
+        .RealizedMargin => realized_margin_reply(t,report_selectors(t,q,question)?)?
+        .FollowUp => realized_margin_reply(t,margin_from_selection(t,q,grant)?)?
+    }
+    let scope = ""
+    if q.has("service_name") || !question.name.is_empty() {
+        scope = named_report_scope(t,q,result.child("interpretation").require("service_id")?)?
+    }
+    let usage = record_local_model_usage(mut t,grant,scope)?
+    result.merge(usage,"units simulated model_id model_version policy_version")
+    result.set("status","simulated")
+    result.set("usage_id",usage.require("id")?)
+    result
+}
+
+/// Receipts contain accounting only. Reauthorize the original scope without
+/// spending another unit or resolving a relative month against a new date.
+priv fn check_report_retry(t: Tx,q: Doc,saved: Doc) fails { Fault } {
+    let grant = active_local_model(t)?
+    let question = service_report_question(t,q,grant)?
+    if question.measure == .FollowUp {
+        let _ = selected_deadline(t,q,grant)?
+        return
+    }
+    let name = report_name(q,question)?
+    if name.is_empty() {
+        let _ = deadline_report_sites(t,q)?
+        return
+    }
+    let id = named_report_delivery(t,q,name) ?? fail denied()
+    let usage = t.get("local_model_usage",saved.require("usage_id")?) ?? fail denied()
+    if !std.crypto.ct_eq(usage.text("report_scope"),named_report_scope(t,q,id)?) { fail denied() }
+}

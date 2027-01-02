@@ -57,6 +57,24 @@ For `PUBLIC_REQUESTER` and `TENANT_INTERNAL` articles, OpenMSP replaces each wor
 
 To detach a source ticket, include `"source_work_item_id": null` with the article ID, current `expected_version` and edited content. The editor must still be able to read the linked ticket. Omitting the field preserves the link. An empty string is invalid. Replace the link with another visible ticket ID or clear the service list separately with `"related_cfs_uris": []`. A stale edit leaves the article unchanged.
 
+## Capture and review runbook outcomes
+
+On an active incident, choose **Resolve with guidance** or **Investigate incident**. In **Related reading**, use a suggestion or **Search articles** for another solution. Check the revision, then select **Helped**, **Failed** or **Needs correction** for the guidance you used. This saves one report and returns to the incident. **Cited guidance** keeps the versioned link, including after resolution. **All citations** opens older reports when there are more than eight. A stale suggestion needs a fresh read.
+
+To propose a fix, use **Draft a private correction** instead of the quick buttons. Write a replacement title and instructions, enter the reviewer's operator ID, and set a future UTC deadline within 90 days. No notes, correspondence or attachments are copied. Keep customer details out of your draft. Saving it also records **Needs correction**. Feedback never changes the incident or requires you to wait for a reviewer. For an urgent resolution, change **State** and select **Save changes** without submitting feedback.
+
+In **Knowledge**, look for **Private review due** and open the article. Assigned operators, administrators and the owner can review local drafts. Only the owner reviews shared copies. The ID names the reviewer; it does not grant access. Check **Private drafts** in due-date order, eight at a time. Read the cited incident, the proposed instructions and the publishing audience. Check every line for private material before confirming **Publish revision**. This changes the selected article only and preserves its audience and links. **Reject draft** closes a proposal without changing the article. If the article changed or was retired, the old proposal cannot be published.
+
+### Read the evidence
+
+**Outcomes** covers the last 30 days in this organization across all revisions. It counts distinct visible incidents with explicit feedback, once per category. A case can be both **Helped** and **Reopened**. **Resolved after use** and **Reopened** require visible state changes after a report. **Linked repeats** counts other visible incidents linked as duplicates after use, not a text match. The page shows the latest 16 counted reports. A partial-results notice appears above 1,024 reports or 1,024 distinct confirmed requesters. [GetRunbookOutcomeSummary](reference/knowledge.md#getrunbookoutcomesummary) can narrow the window or select one revision.
+
+Reading and searching are not success signals. Only a requester choosing **This solved my problem without a ticket** on a current article counts toward **Confirmed self-service**. This is a self-report, not an inference from the absence of a ticket.
+
+### Retire guidance and follow an old citation
+
+Select **Retire article** on a local article and confirm the revision, or [withdraw the shared copy](#withdraw-a-shared-runbook) as its owner. Check a new incident and search again: the removed article is no longer offered. Its unversioned link no longer works. Follow **Cited guidance** on an earlier incident as an operator, administrator or owner. The exact cited revision opens its outcome evidence and last visible citation, even after the reporting window expires. If the clock moves back, the link still works. Reports dated later than the current time stay out of the counts until the clock catches up. It never restores the removed title or instructions. Check again after a role, assignment, site or incident access change: a saved URL grants no access.
+
 ## Share a reviewed copy
 
 In **Knowledge**, open a local runbook or postmortem as the owner. Choose **Review for provider sharing**. Edit the proposed title and instructions, check the audience and confirm you removed private information. Choose **Share runbook**. A new page opens for the shared copy. A stale source needs a fresh review.
@@ -122,6 +140,6 @@ A tie, recognized problem report, negation, removal request or absent match sugg
 
 [Reference OpenMSP search](https://github.com/martinthommesen/openmsp/blob/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba/internal/server/knowledge_search.go) can combine full-text retrieval with an embedding provider. This local implementation uses exact word and spelling evidence.
 
-The [knowledge state models](../tests/state/knowledge/), [search checks](../tests/knowledge/) and [workspace requests](../tests/workspace/knowledge_filter.blood) are covered by the [knowledge and catalog proofs](verification/orders.md#review-releases-and-handle-delayed-replies). The [proof limits](verification.md#what-the-proofs-cover) record the aggregate scope.
+The [knowledge state models](../tests/state/knowledge/), [search checks](../tests/knowledge/) and [workspace requests](../tests/workspace/knowledge_filter.blood) are covered by the [knowledge and catalog proofs](verification/orders.md#review-releases-and-handle-delayed-replies). For the feedback loop, run `blood test tests/knowledge/outcomes.blood tests/knowledge/outcome_access.blood tests/state/knowledge/outcomes.blood tests/workspace/runbook_outcomes.blood tests/workspace/runbook_snapshot.blood --engine native` on the disposable fixtures.
 
 These proofs cover the declared data and actions. They do not measure retrieval accuracy on real customer text, guarantee removal of sensitive details or prove correctness for arbitrary languages and catalogs.

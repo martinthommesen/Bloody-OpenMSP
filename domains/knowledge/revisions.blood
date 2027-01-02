@@ -1,0 +1,103 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum RunbookDecision { Publish, Reject }
+
+priv fn reviewed_text(title: str,body: str) fails { Fault } {
+    validate_article_text(title,body)?
+    if private_passage(title) || private_passage(body) {
+        fail invalid("Remove private references from the proposed guidance.")
+    }
+}
+
+priv fn proposed_runbook_revision(t: Tx,q: Doc,citation: Doc,outcome: RunbookOutcome) -> Option<Doc> fails { Fault } {
+    if !q.has("correction_title") && !q.has("correction_body_markdown") && !q.has("review_owner") && !q.has("due_at") {
+        return .None
+    }
+    if outcome != .NeedsCorrection { fail invalid("Choose Needs correction to propose a revision.") }
+    let title = q.require("correction_title")?
+    let body = q.read<str>("correction_body_markdown")?
+    reviewed_text(title,body)?
+    let owner = q.read<str>("review_owner")?
+    if !openmsp.input.exact_line(owner,150) || private_passage(owner) {
+        fail invalid("Enter a reviewer ID on one line, at most 150 bytes, without private references.")
+    }
+    let due = exact_second(q.read<str>("due_at")?)?
+    if due <= t.now || due > t.now + 90*86400 { fail invalid("Choose a future review date within 90 days.") }
+    let proposal = citation.only("knowledge_entry_id cited_version article_visibility work_item_id work_visibility")
+    proposal.set("title",title)
+    proposal.set("body_markdown",body)
+    proposal.set("review_owner",owner)
+    proposal.set("due_at",stamp(due))
+    proposal.set("requested_by",t.who.actor)
+    proposal.set("status","PENDING")
+    .Some(proposal)
+}
+
+priv fn can_review_runbook(who: Principal,origin: ArticleOrigin,revision: Doc) -> bool {
+    who.allows(.Owner) || (origin == .Tenant && who.allows(.Operations) &&
+        (who.allows(.Admin) || who.actor == revision.text("review_owner")))
+}
+
+priv fn authorized_revision(t: Tx,id: str,allow_retired: bool) -> (Doc,RunbookTarget) fails { Fault } {
+    let row = t.get("runbook_revision",id)?
+    if row.text("id") != id || citation_work(t,row).is_none() { fail missing("revision") }
+    let target = runbook_target(t,row.require("knowledge_entry_id")?,allow_retired)?
+    if !can_review_runbook(t.who,target.origin,row) { fail denied() }
+    (row,target)
+}
+
+priv fn publish_runbook_revision(mut t: Tx,target: RunbookTarget,revision: Doc) -> u64 fails { Fault } {
+    let id = revision.require("knowledge_entry_id")?
+    if target.retired || target.version != revision.num("cited_version") {
+        fail conflict("The article changed since this correction was proposed.")
+    }
+    let title = revision.require("title")?
+    let body = revision.read<str>("body_markdown")?
+    reviewed_text(title,body)?
+    if target.origin == .Tenant {
+        let article = local_article(t,id)?
+        let edit = revision.only("knowledge_entry_id title body_markdown")
+        edit.number("expected_version",target.version)
+        edit.merge(article,"entry_kind visibility")
+        return write_article(mut t,edit)?.num("version")
+    }
+    let copy = shared_runbook(t,t.directory,id)?
+    copy.set("title",title)
+    copy.set("body_tokenized_markdown",body)
+    let provider = directory_tx(t)
+    defer std.text.zeroize(mut provider.secret)
+    let updated = provider.save("knowledge",id,copy)
+    t.directory = provider.data
+    updated.num("version")
+}
+
+priv fn review_runbook_revision(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"knowledge_entry_id revision_id expected_version expected_article_version decision")?
+    let id = service_id_field(q,"revision_id")?
+    let decision = q.read<RunbookDecision>("decision")?
+    let (revision,target) = authorized_revision(t,id,decision == .Reject)?
+    if revision.text("knowledge_entry_id") != service_id_field(q,"knowledge_entry_id")? { fail missing("revision") }
+    revision.check_version(q)?
+    if revision.text("status") != "PENDING" { fail conflict("This revision was already reviewed.") }
+    if q.read<u64>("expected_article_version")? != target.version {
+        fail conflict("The article changed. Review the latest revision.")
+    }
+    let version = target.version
+    if decision == .Publish {
+        version = publish_runbook_revision(mut t,target,revision)?
+        revision.number("published_version",version)
+        revision.set("status","PUBLISHED")
+    } else {
+        revision.set("status","REJECTED")
+    }
+    revision.set("decided_by",t.who.actor)
+    revision.set("decided_at",stamp(t.now))
+    let saved = t.save("runbook_revision",id,revision)
+    let reply = saved.only("knowledge_entry_id version status cited_version")
+    reply.set("revision_id",id)
+    reply.number("article_version",version)
+    reply.toggle("retired",target.retired)
+    reply
+}
