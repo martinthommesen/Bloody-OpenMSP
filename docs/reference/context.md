@@ -2,7 +2,7 @@
 
 [Command reference](../reference.md) · [Access and retries](../commands.md)
 
-These operations explain how existing services relate to incidents, changes and approved actions. Inspect the [accepted assertion kinds and predicates](../../domains/assertions/commands.blood) and [traversal rules](../../domains/topology/commands.blood) when interpreting a result. Review the evidence before using it to authorize work.
+These operations explain how existing services relate to incidents, changes and approved actions. Inspect the [accepted assertion kinds and predicates](../../domains/assertions_commands.blood) and [traversal rules](../../domains/topology_commands.blood) when interpreting a result. Review the evidence before using it to authorize work.
 
 ## UpsertEntityAliases
 

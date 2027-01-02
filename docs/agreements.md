@@ -79,12 +79,12 @@ Use [work deadlines](work-deadlines.md) to bind an open incident, follow its cus
 
 ## Use a result in Blood
 
-Call [`agreement_coverage(t,path,duty,at)`](../domains/agreements/coverage.blood) with an authorized transaction, trusted `AgreementPath` and whole Unix seconds. The facade reads the current partition without side effects. Pass all affected resource IDs to [`service_coverage(t,path,resources,duty,at)`](../domains/agreements/paths.blood) for a combined assessment. A failed binding stops processing. Do not accept paths or permission flags from reports or callers as proof of affected services. Independently verify actual impact and a complete path before any effect. Re-evaluate when responsibility, links or time change.
+Call [`agreement_coverage(t,path,duty,at)`](../domains/agreements_coverage.blood) with an authorized transaction, trusted `AgreementPath` and whole Unix seconds. The facade reads the current partition without side effects. Pass all affected resource IDs to [`service_coverage(t,path,resources,duty,at)`](../domains/agreements_paths.blood) for a combined assessment. A failed binding stops processing. Do not accept paths or permission flags from reports or callers as proof of affected services. Independently verify actual impact and a complete path before any effect. Re-evaluate when responsibility, links or time change.
 
 - Use `decision.automatic_case_allowed` and `decision.notification_allowed` separately. A support grant, customer projection or supplier duty alone authorizes neither effect.
 - `customer_clocks` contains active accountable or responsible provider promises with explicit, unambiguous support. An exclusion, unresolved exception or disputed accountability blocks eligibility. A disagreement about one automatic action alone leaves the support clock intact.
 - `supplier_clocks` contains independent accountable or responsible supplier promises. Each clock identifies its agreement, version, clause, party, terms and pinned schedule. Feed its calendar through the [business clock](../domains/shared/calendar.blood) before charging time. Starting, accruing and settling timers belong to the work lifecycle.
-- Preserve the raw decision and publication references inside the provider boundary. The [typed decision](../domains/terms/decision.blood) distinguishes applicable, excluded, expired, future, superseded and withdrawn evidence.
+- Preserve the raw decision and publication references inside the provider boundary. The [typed decision](../domains/terms_decision.blood) distinguishes applicable, excluded, expired, future, superseded and withdrawn evidence.
 
 ## Verify the boundary
 

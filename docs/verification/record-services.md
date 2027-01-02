@@ -16,7 +16,7 @@ The [native scenario](../../tests/postgres/service_transfer.blood) creates a dis
 Acme ── SUBSCRIBES_TO ──► Cold room ── REALIZED_BY ──► Chiller
 ```
 
-The requester selects the cold room on `CreateWorkItem`. The operator gives the second ticket the same requester and `MSP_INTERNAL` visibility. The [impact calculation](../../domains/topology/commands.blood) derives its service from the chiller. A request for the unsubscribed dispatch service must fail with 403. This refusal and the eight reads below must leave the [pinned source](source.md) unchanged.
+The requester selects the cold room on `CreateWorkItem`. The operator gives the second ticket the same requester and `MSP_INTERNAL` visibility. The [impact calculation](../../domains/topology_commands.blood) derives its service from the chiller. A request for the unsubscribed dispatch service must fail with 403. This refusal and the eight reads below must leave the [pinned source](source.md) unchanged.
 
 | Caller | Expected reads |
 | --- | --- |

@@ -72,7 +72,7 @@ No actor or feed may appear in both lanes, even on different entities. An enroll
 
 ## Collect both lanes
 
-The [accepted monitor update](../domains/monitoring/readings.blood) supplies the candidate and every `ENROLLED` reference. Each sample is routed by the series reservation and its assigned lane. Either worker may arrive first. Its evidence and the native samples commit or roll back together. An exact retry still present in monitor history cannot duplicate evidence. Distinct observations within the same interval preserve the first reading and flag a conflict once. The monitor continues to collect and process alerts, even if the comparison already records the conflict. Data from before the active collection epoch or a changed binding cannot enter the comparison.
+The [accepted monitor update](../domains/monitoring_readings.blood) supplies the candidate and every `ENROLLED` reference. Each sample is routed by the series reservation and its assigned lane. Either worker may arrive first. Its evidence and the native samples commit or roll back together. An exact retry still present in monitor history cannot duplicate evidence. Distinct observations within the same interval preserve the first reading and flag a conflict once. The monitor continues to collect and process alerts, even if the comparison already records the conflict. Data from before the active collection epoch or a changed binding cannot enter the comparison.
 
 For `REPORTED` only, the reference worker sends [RecordShadowEvidence](reference/shadow.md#recordshadowevidence) once per scheduled entity interval. Echo the precise scope from the plan and reuse the same idempotency key on a transport retry. Receipt time comes from the server.
 

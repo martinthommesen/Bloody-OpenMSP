@@ -4,7 +4,7 @@ Follow one physical unit from a purchase to a site and eventually to disposal. A
 
 Organize equipment in optional [site spaces](spaces.md). Use [inventory reconciliation](inventory.md) to compare an installation with equipment reports.
 
-The [asset commands](reference/assets.md) use the same [local and authenticated remote interface](runtime.md). The [handler](../domains/assets/commands.blood) allows owners, administrators and operators to manage inventory for an active company. Every write needs an idempotency key and active sites. A stale version returns a conflict. Check the latest placement and evidence before proposing a new move. To recover from a lost response, resend the original request and key. The server checks the original and current sites before releasing the saved result.
+The [asset commands](reference/assets.md) use the same [local and authenticated remote interface](runtime.md). The [handler](../domains/assets_commands.blood) allows owners, administrators and operators to manage inventory for an active company. Every write needs an idempotency key and active sites. A stale version returns a conflict. Check the latest placement and evidence before proposing a new move. To recover from a lost response, resend the original request and key. The server checks the original and current sites before releasing the saved result.
 
 ## In the workspace
 
@@ -69,7 +69,7 @@ The delivery response includes the new probe only. Call `GetAssetPurchase` with 
 - **Describe each product** with `manufacturer`, `model`, `sku`, `quantity` and `unit_amount_minor`. Set a distinct `line_ref` or use the default decimal line number. Include delivered serials with optional asset tags in `units`. A later delivery supplies `line_number` and `units`, once per affected line.
 - **Receive later arrivals** at the active purchase site using the current order version. Set `expected_quantity` to the delivery count and optionally `amount_minor` to this shipment's value. Give every drop a distinct `evidence_reference` on the same order. Receipt values always use the original line prices. The order can move from `ORDERED` through `PARTIALLY_RECEIVED` to `RECEIVED`.
 - **Record times** as RFC 3339 timestamps on exact seconds since the Unix epoch. Supply `received_at` exactly when a shipment includes units. Arrival must fall between purchase and server time, inclusive. Optional `warranty_ends_at` applies to a whole line and must follow purchase. Expired historical warranties are allowed. Recording time comes from the server at commit.
-- **Identify a physical unit** by manufacturer and serial. The company reserves that pair even after disposal. Asset tags also stay unique. The [matching rules](../domains/assets/identity.blood) remove ordinary outer spaces, compare each Unicode scalar by simple case folding and preserve trimmed display spelling. Internal spaces, punctuation, leading zeros and Unicode normalization remain significant. Use the same rules for source, purchase, delivery and line references.
+- **Identify a physical unit** by manufacturer and serial. The company reserves that pair even after disposal. Asset tags also stay unique. The [matching rules](../domains/assets_identity.blood) remove ordinary outer spaces, compare each Unicode scalar by simple case folding and preserve trimmed display spelling. Internal spaces, punctuation, leading zeros and Unicode normalization remain significant. Use the same rules for source, purchase, delivery and line references.
 - **Limit each order** to 256 total units and 256 lines. Each label or reference takes one to 128 Unicode scalars. Other outer whitespace, C0 and C1 controls, DEL and Unicode line and paragraph separators are invalid. The input limit is 256 KiB of UTF-8 CSV or canonical JSON containing the `lines` member.
 
 ### Purchase CSV
@@ -100,13 +100,13 @@ The two manufacturers can reuse a serial. A repeated manufacturer and serial or 
 
 ### Verify before posting
 
-The [intake review](../domains/assets/purchase.blood) runs on preview and again on commit. It applies the same [checked totals](../domains/assets/totals.blood) and [identity checks](../domains/assets/delivery.blood) to both formats. Compare the displayed counts and values against an independent source. Keep original files because the service records their SHA-256 digest and normalized data without retaining the uploaded bytes or filename. For structured input the digest covers the canonical JSON object containing only `lines`.
+The [intake review](../domains/assets_purchase.blood) runs on preview and again on commit. It applies the same [checked totals](../domains/assets_totals.blood) and [identity checks](../domains/assets_delivery.blood) to both formats. Compare the displayed counts and values against an independent source. Keep original files because the service records their SHA-256 digest and normalized data without retaining the uploaded bytes or filename. For structured input the digest covers the canonical JSON object containing only `lines`.
 
-A review belongs to one company, site revision, actor, role, operation, source and order state. Changes require a fresh preview. Confirm once with the review token and an idempotency key. On an uncertain response retry the identical payload and key, then inspect [receipts](../domains/assets/receipts.blood). A new key cannot add a duplicate purchase or repeat the same delivery reference.
+A review belongs to one company, site revision, actor, role, operation, source and order state. Changes require a fresh preview. Confirm once with the review token and an idempotency key. On an uncertain response retry the identical payload and key, then inspect [receipts](../domains/assets_receipts.blood). A new key cannot add a duplicate purchase or repeat the same delivery reference.
 
 ## Move one unit
 
-Supply `asset_id`, its current `site_id`, `expected_version`, `action`, a one-line `reason` of up to 128 characters and an `evidence_reference`. Include only the extra fields required for the [transition](../domains/assets/movement.blood).
+Supply `asset_id`, its current `site_id`, `expected_version`, `action`, a one-line `reason` of up to 128 characters and an `evidence_reference`. Include only the extra fields required for the [transition](../domains/assets_movement.blood).
 
 | Action | Allowed starting status | Result and extra fields |
 | --- | --- | --- |
@@ -139,7 +139,7 @@ A customer with site `VIEW` can inspect the probe as soon as it is installed. Pr
 
 For a signed installation follow the [replacement guide](replacements.md). If a handover still awaits a decision, resolve it first. A direct swap is available only outside those handovers with no active plan. It cannot move a [mapped resource](service-map.md#change-a-definition) or take a spare reserved for a plan at another site.
 
-If the supplier sends a different serial, receive it as a separate unit. [SwapAssets](../domains/assets/swap.blood) checks both current versions and both sites before recording either change. The spare takes over the site, location, custodian and operating status. A unit under maintenance passes on its prior status. The original returns to local stock unless you supply a return authorization. Neither unit changes its acquisition details.
+If the supplier sends a different serial, receive it as a separate unit. [SwapAssets](../domains/assets_swap.blood) checks both current versions and both sites before recording either change. The spare takes over the site, location, custodian and operating status. A unit under maintenance passes on its prior status. The original returns to local stock unless you supply a return authorization. Neither unit changes its acquisition details.
 
 ```sh
 mount_request=$(printf '%s\n' "$intake" | jq -c '.assets[0] | {
@@ -165,7 +165,7 @@ Expect `true`, then `RECEIVE`, `INSTALL` and `SWAP_OUT`. Both histories include 
 
 ## Visibility and limits
 
-Clients and requesters must name one active site with a live `VIEW` grant. They can see only installed, active and maintained units there. [GetAsset and ListAssets](../domains/assets/read.blood) return the same eight fields for each visible unit. They are the ID, company, site, version, manufacturer, model, serial and status. A department or team gives no access.
+Clients and requesters must name one active site with a live `VIEW` grant. They can see only installed, active and maintained units there. [GetAsset and ListAssets](../domains/assets_read.blood) return the same eight fields for each visible unit. They are the ID, company, site, version, manufacturer, model, serial and status. A department or team gives no access.
 
 Staff can search across the company and inspect equipment history at suspended sites. Only staff can filter by purchase or [space](spaces.md), inspect custody and location details or retrieve purchase receipts. On a history request, an optional `site_id` must match the unit's current site. The history includes movements at earlier sites.
 

@@ -13,10 +13,10 @@ Treat a change as consequential when it can affect any of these customer outcome
 | Category | Includes | Examples in this repository |
 | --- | --- | --- |
 | Storage and recovery | Store format, keys, journal and audit, backup, restore, migration, return to an earlier build, database adapters | `kernel/encryption.blood`, `adapters/database/`, `docs/store-formats.md`, `docs/store-recovery.md` |
-| Customer visibility | Tenant isolation, roles and access, projections, workspace pages, notices and inboxes, disclosure | `kernel/access.blood`, `application/authorization.blood`, `workspace/`, `domains/notice_delivery/` |
-| Money | Rates, bills, invoices, credits, payments, usage measurement and statements | `domains/finance/`, `domains/billing/`, `docs/finance.md`, `docs/usage.md` |
-| Timers | Clocks, deadlines, SLA clocks, leases, retries, worker schedules | `kernel/time.blood`, `adapters/clock/`, `domains/duties/`, `domains/oncall/`, `domains/deliveries/`, `worker/` |
-| Irreversible external effects | Customer notices, supplier dispatch, publication, connector or webhook calls, external delivery | `domains/deliveries/`, `domains/actions/`, `domains/notice_delivery/`, `adapters/remote.blood`, `transport/`, `worker/` |
+| Customer visibility | Tenant isolation, roles and access, projections, workspace pages, notices and inboxes, disclosure | `kernel/access.blood`, `application/authorization.blood`, `workspace/`, `domains/` |
+| Money | Rates, bills, invoices, credits, payments, usage measurement and statements | `domains/finance/`, `domains/`, `docs/finance.md`, `docs/usage.md` |
+| Timers | Clocks, deadlines, SLA clocks, leases, retries, worker schedules | `kernel/time.blood`, `adapters/clock/`, `domains/`, `worker/` |
+| Irreversible external effects | Customer notices, supplier dispatch, publication, connector or webhook calls, external delivery | `domains/`, `adapters/remote.blood`, `transport/`, `worker/` |
 | Release tooling | CI workflow, check selection, contributor checks, build, stage and verify scripts, package manifests and locks, release and review rules | `.github/workflows/`, `.github/scripts/`, `.agents/skills/`, `package.blood`, `package.lock`, `docs/release-review.md`, `docs/verification/review-rehearsal.md` |
 
 The examples are a guide, not an allowlist. If you cannot name the customer-visible behavior and its focused check, or you are unsure whether an outcome is affected, treat the change as consequential. Splitting a consequential behavior out of a larger pull request does not make it routine.

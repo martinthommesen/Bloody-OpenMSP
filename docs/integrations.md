@@ -55,4 +55,4 @@ The strict `connection_settings` object contains `endpoint_url` and a `catalog_k
 
 ## Trace and verify
 
-[Workspace routes and forms](../workspace/integrations/) build typed edits and call the ordinary command interface. The [binding contract](../domains/integrations/binding_contract.blood) checks the connector's purpose, credential references and destination before saving. The [integration proofs](verification/provisioning.md#deliver-events-and-manage-subscriptions) cover connector, subscription and delivery behavior, including retries, restarts and access limits.
+[Workspace routes and forms](../workspace/integrations/) build typed edits and call the ordinary command interface. The [binding contract](../domains/integrations_binding_contract.blood) checks the connector's purpose, credential references and destination before saving. The [integration proofs](verification/provisioning.md#deliver-events-and-manage-subscriptions) cover connector, subscription and delivery behavior, including retries, restarts and access limits.

@@ -28,9 +28,11 @@ One ticket render uses a [read-only snapshot](../adapters/database/ticket_snapsh
 
 ## Module boundaries
 
-The [transport policy](../transport/policy/payload.blood) owns the webhook body limit. The [queue](../domains/deliveries/queue.blood) can refuse a ticket before commit without depending on sockets. The [worker](../worker/delivery.blood) and [sender](../transport/socket.blood) check again after commit. [Trace the rule, callers and rollback tests](rule-ownership.md) before changing a delivery policy.
+The [transport policy](../transport/policy/payload.blood) owns the webhook body limit. The [queue](../domains/deliveries_queue.blood) can refuse a ticket before commit without depending on sockets. The [worker](../worker/delivery.blood) and [sender](../transport/socket.blood) check again after commit. [Trace the rule, callers and rollback tests](rule-ownership.md) before changing a delivery policy.
 
-The [layer check](../.agents/skills/review-architecture/layers.blood) checks dependencies, declared effects, resolved boundary calls and `worker`/`workspace` directory cycles during the [build](development.md#build-and-test) and reports violations. The [model](verification/setup.md) describes its limits.
+The [layer check](../.agents/skills/review-architecture/layers.blood) checks dependencies, declared effects, resolved boundary calls and folder-module (directory) dependency cycles in the root `openmsp` package and the `.agents/skills` package during the [build](development.md#build-and-test), and reports violations. The [model](verification/setup.md) describes its limits, including calls within a group.
+
+Folder-module cycles follow directory boundaries in `blood map --deps`; files inside one directory module keep their own namespaces, and `priv` free items resolve only across files in the same package and namespace.
 
 ## Which records move together?
 

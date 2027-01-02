@@ -1,6 +1,6 @@
 # Inventory snapshot formats
 
-[openmsp.discovery.decode](../domains/discovery/read.blood) turns one authenticated feed document into positive observations. The function has no host capabilities. It never connects to a device, changes a baseline, authorizes a source or infers disposal from silence.
+[openmsp.discovery.decode](../domains/discovery_read.blood) turns one authenticated feed document into positive observations. The function has no host capabilities. It never connects to a device, changes a baseline, authorizes a source or infers disposal from silence.
 
 ## Bind the source first
 
@@ -8,7 +8,7 @@ Follow the [reconciliation guide](inventory.md) to register the profile and map 
 
 Give each approved profile a tenant, site, stable source ID and revision. Pin its transport endpoint, expected peer identity and allowed post-quantum transport in trusted configuration. Follow the [security policy](../SECURITY.md). Keep redirects disabled. The sender cannot choose these values through the document. At receipt, recheck the authenticated worker, source revision, site status and acquisition time before committing any evidence.
 
-Call `openmsp.discovery.decode(profile,payload)` with the original UTF-8 JSON text. Re-encoding an untrusted object before decoding it can erase duplicate keys. Use the [typed Profile](../domains/discovery/types.blood). `format` is required. `skip_unserialized_logical` defaults to false.
+Call `openmsp.discovery.decode(profile,payload)` with the original UTF-8 JSON text. Re-encoding an untrusted object before decoding it can erase duplicate keys. Use the [typed Profile](../domains/discovery_types.blood). `format` is required. `skip_unserialized_logical` defaults to false.
 
 - Limit the document to **262,144 bytes**, including whitespace. Cap the feed body while receiving it. Enforce the outer request limit separately for a command that wraps a document. The [transport](../transport/socket.blood) allows at most 4 MiB including any JSON envelope.
 - The decoder permits at most 24 nested containers and 1,024 positions before filtering. A reverse child list has the same limit. A failed decode returns a typed `Problem` and no partial rows.
@@ -34,7 +34,7 @@ Only `description` and `parent_key` may be omitted. Unknown fields, duplicate ke
 
 ### IETF_HARDWARE
 
-The [IETF decoder](../domains/discovery/ietf.blood) uses [RFC 8348 sections 7.1 and 7.2](https://www.rfc-editor.org/rfc/rfc8348#section-7.1). Supply `name`, a qualified `class`, `mfg-name`, `model-name` and `serial-num`. The RFC permits omission of unknown labels. A physical component missing a label cannot establish an identity here.
+The [IETF decoder](../domains/discovery_ietf.blood) uses [RFC 8348 sections 7.1 and 7.2](https://www.rfc-editor.org/rfc/rfc8348#section-7.1). Supply `name`, a qualified `class`, `mfg-name`, `model-name` and `serial-num`. The RFC permits omission of unknown labels. A physical component missing a label cannot establish an identity here.
 
 ```json
 {"ietf-hardware:hardware":{"component":[
@@ -49,7 +49,7 @@ Only the concrete classes listed in the decoder are supported. `iana-hardware:st
 
 ### OPEN_CONFIG
 
-The [OpenConfig decoder](../domains/discovery/openconfig.blood) follows [openconfig-platform](https://github.com/openconfig/public/blob/master/release/models/platform/openconfig-platform.yang) (2026-07-08) and [openconfig-platform-types](https://github.com/openconfig/public/blob/master/release/models/platform/openconfig-platform-types.yang) (2026-08-29). Supply the list key `name` and operational `state`. Any echoed `config/name` and `state/name` must match the key, including on child references.
+The [OpenConfig decoder](../domains/discovery_openconfig.blood) follows [openconfig-platform](https://github.com/openconfig/public/blob/master/release/models/platform/openconfig-platform.yang) (2026-07-08) and [openconfig-platform-types](https://github.com/openconfig/public/blob/master/release/models/platform/openconfig-platform-types.yang) (2026-08-29). Supply the list key `name` and operational `state`. Any echoed `config/name` and `state/name` must match the key, including on child references.
 
 ```json
 {"openconfig-platform:components":{"component":[
@@ -68,7 +68,7 @@ The [OpenConfig decoder](../domains/discovery/openconfig.blood) follows [opencon
 Both YANG examples produce the same two normalized records, sorted by source key. The parent of `card` is `rack`. Each physical row requires a manufacturer, model and serial.
 
 - Source and parent keys are exact case-sensitive strings of 1 to 128 UTF-8 bytes. Descriptions allow 1 to 512 bytes. The [single-line check](../kernel/identifier.blood) rejects surrounding Unicode whitespace, C0 and C1 controls, DEL and Unicode line and paragraph separators. For example, `ø` takes two bytes. A key with 65 copies exceeds the limit even though the same text fits a printed label.
-- [Shared asset rules](../domains/assets/identity.blood) allow 1 to 128 Unicode scalars per printed label after removing ordinary space padding. Duplicate identity means the same manufacturer and serial after simple Unicode case folding. Punctuation, internal spacing and leading zeroes matter. Different manufacturers may reuse a serial.
+- [Shared asset rules](../domains/assets_identity.blood) allow 1 to 128 Unicode scalars per printed label after removing ordinary space padding. Duplicate identity means the same manufacturer and serial after simple Unicode case folding. Punctuation, internal spacing and leading zeroes matter. Different manufacturers may reuse a serial.
 - A missing parent field denotes a root. A supplied parent must exist. Multiple roots are allowed. When present, `contains-child` or `subcomponents/subcomponent` must name each direct child exactly once. Contradictory reverse links, duplicate keys, self-links and longer cycles fail the whole report.
 - With explicit filtering, only an unserialized IETF stack or a recognized OpenConfig software identity is skipped. The entire hierarchy is checked before filtering. A retained item cannot lose its parent. Malformed fields and serialized logical items still fail. Check `Snapshot.skipped_logical` on success. An entirely filtered report fails with `Problem.OnlyLogical(count)`. A zero-row report fails with `Problem.Empty`.
 
@@ -78,4 +78,4 @@ Even a valid snapshot contains **no evidence of removal**. Keep prior inventory 
 
 Run `blood test tests/discovery tests/state/discovery tests/assets/identity.blood tests/state/assets/identity.blood --engine native`. [Examples](../tests/discovery/) cover schema differences, exact byte and scalar limits, and malformed or duplicate fields. The [inventory format proof synopsis](verification/equipment.md#observe-and-reconcile-equipment) and [state checks](../tests/state/discovery/) cover the finite model scope.
 
-Add a schema by mapping its consumed fields into [Component](../domains/discovery/component.blood) and reusing [containment validation](../domains/discovery/containment.blood). The finite cases do not establish source truth, authorization or storage durability. See [service boundaries](adr/0003-service-boundaries.md) for the separation of observations and reviewed baselines.
+Add a schema by mapping its consumed fields into [Component](../domains/discovery_component.blood) and reusing [containment validation](../domains/discovery_containment.blood). The finite cases do not establish source truth, authorization or storage durability. See [service boundaries](adr/0003-service-boundaries.md) for the separation of observations and reviewed baselines.
