@@ -1,0 +1,163 @@
+namespace release_evidence
+
+@derive(std.Json)
+priv struct Dependency {
+    priv name: str
+    priv url: str
+    priv version: str
+    priv reference: str
+    priv commit: str
+    priv hash: str
+    priv path: str
+    priv deps: Vec<str>
+    priv caps: Vec<str>
+    priv test_only: bool
+}
+
+priv fn pin(value: str,size: u64 = 64) -> bool {
+    value.len() == size && std.enc.is_lower_hex(value) && value != std.text.repeat("0",size)
+}
+
+priv fn visible(value: str) -> bool {
+    if value.is_empty() || value.len() > 256 || value.trim() != value { return false }
+    for c in value.chars() { if c < 32 || c > 126 { return false } }
+    true
+}
+
+priv fn quoted(line: str,key: str) -> str fails { Stop } {
+    let raw = line.strip_prefix("      $key: ") ?? fail Stop.Lock
+    let value = std.json.decode<str>(raw) ?? fail Stop.Lock
+    if !visible(value) || std.json.encode(value) != raw { fail .Lock }
+    value
+}
+
+priv fn dependency(lines: Vec<str>) -> Dependency fails { Stop } {
+    if lines.len() < 6 || lines.len() > 10 { fail .Lock }
+    let name = quoted(lines[0],"name")?
+    let url = quoted(lines[1],"url")?
+    let version = quoted(lines[2],"version")?
+    let next = 3u64
+    let reference = ""
+    if lines[next].starts_with("      ref: ") {
+        reference = quoted(lines[next],"ref")?
+        next += 1
+    }
+    if next+3 > lines.len() { fail .Lock }
+    let commit = quoted(lines[next],"commit")?
+    let hash = quoted(lines[next+1],"hash")?
+    let path = quoted(lines[next+2],"path")?
+    if !pin(commit,40) || !pin(hash.strip_prefix("blake3:") ?? "") { fail .Lock }
+    next += 3
+    let deps: Vec<str> = []
+    if next < lines.len() && lines[next].starts_with("      deps: [") {
+        let raw = lines[next].strip_prefix("      deps: ") ?? fail Stop.Lock
+        deps = std.json.decode<Vec<str>>(raw) ?? fail Stop.Lock
+        let encoded: Vec<str> = []
+        for target in deps {
+            if !visible(target) || target == name || (!encoded.is_empty() && encoded[encoded.len()-1] >= std.json.encode(target)) {
+                fail .Lock
+            }
+            encoded.push(std.json.encode(target))
+        }
+        if deps.is_empty() || raw != "[${std.text.join(encoded,", ")}]" { fail .Lock }
+        next += 1
+    }
+    let caps: Vec<str> = []
+    if next < lines.len() && lines[next].starts_with("      caps: [") {
+        let raw = lines[next].strip_prefix("      caps: [") ?? fail Stop.Lock
+        let list = raw.strip_suffix("]") ?? fail Stop.Lock
+        let known: Vec<str> = [".Clock",".Fs",".Net",".Process",".Random",".Scheduler",".Stdio"]
+        for cap in list.split(", ") {
+            if !known.contains(cap) || caps.contains(cap) {
+                fail .Lock
+            }
+            caps.push(cap.clone())
+        }
+        next += 1
+    }
+    let test_only = next < lines.len() && lines[next] == "      test_only: true"
+    if test_only { next += 1 }
+    if next != lines.len() { fail .Lock }
+    Dependency { name,url,version,reference,commit,hash,path,deps,caps,test_only }
+}
+
+priv fn inventory(lock: str) -> Vec<Dependency> fails { Stop } {
+    if lock.len() > 262144 { fail .Lock }
+    let body = lock.strip_prefix("Lock {\n  deps: [\n    LockedDep {\n") ?? fail Stop.Lock
+    let records = body.strip_suffix("\n    }\n  ]\n}\n") ?? fail Stop.Lock
+    let nodes: Vec<Dependency> = []
+    let names = Set.new<str>()
+    for record in records.split("\n    }\n    LockedDep {\n") {
+        if nodes.len() >= 256 || record.len() > 4096 { fail .Lock }
+        let node = dependency(record.split("\n"))?
+        if !names.insert(node.name.clone()) { fail .Lock }
+        nodes.push(node)
+    }
+    let resolved = Set.new<str>()
+    while resolved.len() < nodes.len() {
+        let before = resolved.len()
+        for node in nodes {
+            if resolved.contains(node.name) { continue }
+            let ready = true
+            for target in node.deps {
+                if !names.contains(target) { fail .Lock }
+                if !resolved.contains(target) { ready = false }
+            }
+            if ready { let _ = resolved.insert(node.name.clone()) }
+        }
+        if resolved.len() == before { fail .Lock }
+    }
+    if nodes.is_empty() { fail .Lock }
+    nodes
+}
+
+priv fn declaration(node: Dependency,blood: str) -> str fails { Stop } {
+    let name = std.json.encode(node.name)
+    let caps = "[${std.text.join(node.caps,", ")}]"
+    if node.url == "https://github.com/anomalyco/blood.git" {
+        if node.reference != "refs/tags/v$blood" || node.path != "pkg/${node.name}" { fail .Lock }
+        let permissions = if node.caps.is_empty() { "" } else { ", caps: $caps" }
+        return "Dep { name: $name, source: .Blood$permissions }"
+    }
+    if !node.reference.is_empty() { fail .Lock }
+    let git = "Dep {\n            name: $name\n            source: .Git {\n"
+    git.push("                url: ${std.json.encode(node.url)}\n                rev: \"${node.commit}\"\n")
+    git.push("                path: ${std.json.encode(node.path)}\n            }\n            caps: $caps\n        }")
+    git
+}
+
+priv fn match_declarations(package: str,field: str,move expected: Set<str>) fails { Stop } {
+    let sections = package.split("\n    $field: [\n")
+    if sections.len() != 2 { fail .Lock }
+    let section = std.text.split_once(sections[1],"\n    ]\n") ?? fail Stop.Lock
+    let rows = "\n${section.before}".split("\n        Dep {")
+    if !rows[0].is_empty() || rows.len() != expected.len()+1 { fail .Lock }
+    for i in 1..rows.len() {
+        if !expected.remove("Dep {${rows[i]}") { fail .Lock }
+    }
+}
+
+priv fn check_roots(package: str,blood: str,nodes: Vec<Dependency>) fails { Stop } {
+    let direct = Set.new<str>()
+    let tests = Set.new<str>()
+    let children = Set.new<str>()
+    let runtime = Set.new<str>()
+    for node in nodes {
+        for target in node.deps {
+            let _ = children.insert(target.clone())
+            if !node.test_only { let _ = runtime.insert(target.clone()) }
+        }
+    }
+    for node in nodes {
+        if node.test_only && runtime.contains(node.name) { fail .Lock }
+        if node.url == "https://github.com/anomalyco/blood.git" && node.reference.is_empty() {
+            if !children.contains(node.name) { fail .Lock }
+            continue
+        }
+        let line = declaration(node,blood)?
+        if node.test_only { let _ = tests.insert(line) }
+        else { let _ = direct.insert(line) }
+    }
+    match_declarations(package,"deps",move direct)?
+    match_declarations(package,"test_deps",move tests)?
+}

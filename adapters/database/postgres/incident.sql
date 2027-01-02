@@ -26,8 +26,8 @@ ALTER POLICY revise_records ON work.records
 \set profile 'credit-qualification/1'
 \else
 ALTER POLICY revise_records ON work.records
-    USING (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position'))
-    WITH CHECK (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position'));
+    USING (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position','delivery'))
+    WITH CHECK (tenant = current_setting('openmsp.tenant', true) AND family IN ('work_item','position','delivery'));
 \set profile 'incident-qualification/1'
 \endif
 

@@ -66,6 +66,8 @@ Require exhaustive `Proved` with 1024 states and 20480 generated edges.
 
 Use the [incident drill](record-incident.md) for a keyed resolution, independent public reply and receipt reconciliation after losing the commit response. The dedicated `incident`, `incident-16` and `incident-64` arguments select new disposable databases. They do not run an alarm import, paired timing or logical restore.
 
+Use [incident-failover](incident-failover.md) separately to kill two application processes and two workers at controlled points. Allow a real delivery lease to expire. A normal incident restart run does not count as this exercise.
+
 ## Recover a service credit
 
 The [credit comparison](record-credit.md) uses `credit`, `credit-16` or `credit-64` in place of the target argument. Each selection installs a new disposable layout. Run separately from the incident and alarm trials. It performs a restart, not a logical restore.
