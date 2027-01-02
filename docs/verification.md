@@ -36,6 +36,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | When changing | Start with |
 | --- | --- |
 | [Commands, access and encrypted storage](verification/core.md) | Follow a change from role checks to the restored journal. |
+| [Service report questions](service-reports.md#verify-the-answers) | Reconcile totals, change finance access and recheck a selected delivery through the CLI and RPC. The [report model](../tests/state/service_reports.blood) covers 24 states and 144 transitions. |
 | [Attachment evidence](verification/attachment-evidence.md) | Check stored bytes, private uploader principal bindings, public projection and declarations on download, confirmation and recovery. |
 | [Restored delivery queue](verification/recovery-direction.md) | Compare the restored checkpoint, a later edit and receipts with an independent destination ledger before authorizing a restart. |
 | [Verified source](verification/source.md) | Read a frozen snapshot in order and reject an incomplete transfer. |
@@ -62,6 +63,9 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Ordered transfer](verification/record-order.md) | Reconcile the frozen source, original order, generations and saved replies. |
 | [Service links and ticket visibility](verification/record-services.md) | Check which tickets remain visible to each actor after restoring a company. |
 | [Issued bills](verification/record-finance.md) | Reconcile the signed amount, history and saved replies across a transfer. |
+| [Credit reservation and inventory](verification/record-credit.md) | Compare approval, stale refusal, stock assignment, concurrent resolution and receipt recovery against v25. |
+| [Business transactions](verification/record-business.md) | Change access, inventory, configuration, service links, orders and billing. Reconcile a private attachment and check refusal at the copy boundary. |
+| [Held order and notification](verification/record-held.md) | Preserve released order locks, an enrolled responder and a pending ticket notification without enabling dispatch. |
 | [Database row visibility](verification/record-scope.md) | Check the application role before and after selecting a company and rolling back provisional writes. |
 | [Projected time zones](verification/record-zones.md) | Require the same calendar and roster time zones for fresh commands and retries. |
 | [Sealed field capacity](verification/record-capacity.md) | Reserve space for alarm acknowledgements, nested payloads and delivery leases. |
@@ -91,7 +95,8 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Shared service decisions and period reviews](verification/decision-core.md) | Check access, evidence, escalation, rework, receipts and the executable acceptance matrix. |
 | [Decision walkthrough](verification/decision-walkthrough.md) | Record uncoached operator and customer answers for the disputed maintenance period separately from layout and assistive-technology checks. The checked-in sheet has no participants. |
 | [Carrier outage](verification/decision-carrier.md) | Check protected, interrupted, missing and shared-source reports against [independent answers](verification/decision-carrier-answers.md). Compare credit and supplier proposals after reopen. |
-| [Paired queue exercise](verification/queue-trial.md) | Compare equivalent tasks with an incumbent desk, account for staff effort and stop on lost work, disclosure or missing records. |
+| [Paired queue exercise](verification/queue-trial.md) | Compare equivalent tasks with an incumbent desk, account for staff effort, record unfilled roles and stop on lost work, disclosure or missing records. |
+| [Interoperability trial](interoperability.md) | Compare the four proposed connections and check the reproducible compatibility record keeps end-to-end support open until real installations pass. |
 | [Service changes and exit exercises](verification/decision-transfer.md) | Check line acceptance, scope, timed exercises and retests. |
 | [Supplier commitments](verification/decision-renewals.md) | Trace offer, independent eligibility, execution evidence and read-only terms replay. |
 | [Outcome units](verification/decision-outcome.md) | Follow proof and finality across attempts, reopening and a proposed charge. |
@@ -102,6 +107,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Service maps and shared infrastructure](verification/topology.md) | Check service membership, dependency forecasts, shared evidence and reliability. |
 | [Service impact](verification/service-impact.md) | Check intake limits, projected evidence, the affected services and their required signers through approval and dispatch. |
 | [Parallel monitoring and connections](verification/parallel.md) | Compare independent observations and test topology under different evidence policies. |
+| [Outside contributor route](verification/contributor-route.md) | Check the collaborators-only proposal route, private reporting, maintainer sponsorship and the controlled synthetic exercise record. |
 
 The [revision model](../tests/state/revisions.blood) and [database tests](../tests/database.blood) cover command-boundary replay and persistent SQLite commits; their sources define the exact cases and exclusions.
 

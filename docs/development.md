@@ -358,7 +358,7 @@ This verifies layout and bytes only. Before claiming installation support, verif
 
 ## What CI verifies
 
-The [classifier](../.agents/skills/ci.blood) and [selection script](../.github/scripts/ci-selection.sh), with [classifier tests](../.agents/skills/tests/ci.blood) and [selection tests](../.github/scripts/test-ci-selection.sh), define selection. The summary identifies the tested tree and selected checks.
+The [classifier](../.agents/skills/ci.blood) and [selection script](../.github/scripts/ci-selection.sh), with [classifier tests](../.agents/skills/tests/ci.blood) and [selection tests](../.github/scripts/test-ci-selection.sh), define selection. The summary identifies the tested tree and selected checks. On pull requests, the plan resolves the tested base from the first parent of the checked-out merge commit, so advancing `main` after the event does not make the event base SHA stale for prior evidence, scope selection or the title, subject and Unreleased checks.
 
 - `full` runs application and contributor checks, builds and native exercises on all three hosts, plus the Linux PostgreSQL peer, [source build](toolchain.md#ci-postgresql-source-build) and [both recovery comparisons](verification/record-linux.md).
 - `guides` runs Linux contributor checks, including installer pin and link checks, for eligible Markdown. Deletions, unknown files and deployment inputs used by release or application checks require `full`.

@@ -1,0 +1,162 @@
+namespace openmsp
+
+priv struct BusinessMeter {
+    priv calls: u64 = 0
+    priv writes: u64 = 0
+    priv refused: u64 = 0
+    priv queries: u64 = 0
+    priv rows: u64 = 0
+    priv bytes: u64 = 0
+    priv scans: u64 = 0
+    priv fetches: u64 = 0
+    priv inserts: u64 = 0
+    priv updates: u64 = 0
+    priv sealed: u64 = 0
+    priv window: u64 = 0
+}
+
+priv fn business_name(area: BusinessArea) -> str {
+    match area { .Access => "Access",.Plant => "Plant",.Orders => "Orders",.Charges => "Charges" }
+}
+
+priv fn business_metric(area: BusinessArea,m: BusinessMeter) -> str {
+    "BUSINESS_${business_name(area)} calls=${m.calls} writes=${m.writes} refused=${m.refused} queries=${m.queries} rows=${m.rows} inserts=${m.inserts} updates=${m.updates} bytes=${m.bytes} scans=${m.scans} fetches=${m.fetches} sealed=${m.sealed} blocked_ns=${m.window}"
+}
+
+priv fn business_amplification(mut m: BusinessMeter,before: Vec<Vec<str>>,after: Vec<Vec<str>>,stats: Vec<str>,write: bool)
+    fails { Fault } {
+    let prior = Map.new<str,u64>()
+    for i in 0..before.len() { prior.insert("${before[i][0]}/${before[i][1]}",i) }
+    let inserts = 0u64
+    let updates = 0u64
+    for row in after {
+        if prior.remove("${row[0]}/${row[1]}") is .Some(i) {
+            if row == before[i] { continue }
+            let old = std.num.parse_u64(before[i][2]) ?? fail missing("prior revision")
+            if row[2] != "${old+1}" || row[4] == before[i][4] { fail conflict("invalid business update") }
+            updates += 1
+        } else { inserts += 1 }
+        m.sealed += std.num.parse_u64(row[3]) ?? fail missing("business sealed length")
+    }
+    if !prior.is_empty() || stats[2] != "$inserts" || stats[3] != "$updates" || stats[4] != "0" ||
+        (write && (inserts < 3 || updates < 1)) || (!write && before != after) {
+        fail conflict("unexpected business write amplification")
+    }
+    m.inserts += inserts
+    m.updates += updates
+    m.scans += std.num.parse_u64(stats[0]) ?? fail missing("record scans")
+    m.fetches += std.num.parse_u64(stats[1]) ?? fail missing("record fetches")
+}
+
+priv fn measure_business(mut db: openmsp.postgres.Session,c: BusinessCase,mut m: BusinessMeter,before: Vec<Vec<str>>)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let start = openmsp.postgres.session_work(db)
+    let answer = process_business(mut db,STORE_TEST_KEY,c.who,c.op,c.q,.Submit) catch {
+        Fault { status,.. } if status == c.refusal => Doc {}
+        _ => ?
+    }
+    let end = openmsp.postgres.session_work(db)
+    if answer.ordered() != c.reply.ordered() { fail conflict("unexpected business reply for ${c.op.wire()}") }
+    let write = c.refusal == 0 && c.op.route().writes()
+    m.calls += 1
+    if c.refusal != 0 { m.refused += 1 }
+    if write { m.writes += 1 }
+    m.queries += end.queries-start.queries
+    m.rows += end.result_rows-start.result_rows
+    m.bytes += end.result_bytes-start.result_bytes
+    let counts = openmsp.postgres.query(mut db,
+        c"SELECT sum(seq_tup_read)::text,sum(idx_tup_fetch)::text,sum(n_tup_ins)::text,sum(n_tup_upd)::text,sum(n_tup_del)::text FROM pg_catalog.pg_stat_xact_user_tables WHERE schemaname='work' AND relname ~ '^incident_[0-9]+$'",
+        [],5,1)?
+    if counts.len() != 1 { fail conflict("missing transaction counters") }
+    business_amplification(mut m,before,incident_records(mut db,STORE_TEST_KEY,"acme")?,counts[0],write)?
+}
+
+priv fn business_rollback(config: openmsp.postgres.Config,c: BusinessCase)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Env,std.sys.Poll,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let before = postgres_incident_snapshot(config,STORE_TEST_KEY)?
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    assert process_business(mut db,STORE_TEST_KEY,c.who,c.op,c.q,.Submit)?.ordered() == c.reply.ordered()
+    let fault = try openmsp.postgres.query(mut db,c"SELECT (1 / $1::integer)::text",["0"],1,1)
+    assert fault is .Err(.Failed) && (try openmsp.postgres.commit(mut db)) is .Err(.Failed)
+    for intent in [IncidentIntent.Observe,IncidentIntent.Replay] {
+        let held = try run_business(config,STORE_TEST_KEY,c.who,c.op,c.q,intent)
+        assert held is .Err(e) && e.code == "commit_unknown"
+    }
+    assert before == postgres_incident_snapshot(config,STORE_TEST_KEY)?
+}
+
+priv fn business_rival(channel: std.sync.Channel<openmsp.postgres.Session>,c: BusinessCase) -> bool
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let db = channel.recv() ?? fail missing("business rival")
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let q = c.q.clone()
+    q.set("idempotency_key","other-${c.op.wire()}")
+    let lost = try {
+        let _ = process_business(mut db,STORE_TEST_KEY,c.who,c.op,q,.Submit)?
+        false
+    } catch {
+        openmsp.postgres.Error.Conflict(.Serialization) => true
+        _ => ?
+    }
+    lost && (try openmsp.postgres.commit(mut db)) is .Err(.Failed)
+}
+
+priv fn business_independent(config: openmsp.postgres.Config,west: BusinessCase,pid: u64) -> u64
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.sys.Clock,std.sys.Random }
+    fails { Fault,openmsp.postgres.Error } {
+    if !incident_blocked(config,pid)? { fail conflict("business rival did not wait") }
+    let start = std.perf.now_ns()
+    let saved = run_business(config,STORE_TEST_KEY,west.who,west.op,west.q)?
+    let elapsed = std.perf.now_ns()-start
+    if saved.ordered() != west.reply.ordered() || !incident_blocked(config,pid)? {
+        fail conflict("West did not commit during the lock wait")
+    }
+    elapsed
+}
+
+priv fn business_race(config: openmsp.postgres.Config,c: BusinessCase,west: BusinessCase,mut meter: BusinessMeter)
+    needs { openmsp.postgres.Pg,openmsp.postgres.CommitResponsePg,std.sys.Env,std.sys.Fs,std.sys.Random,
+        std.sys.Clock,std.sys.Poll,std.tasks.Tasks,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    business_rollback(config,c)?
+    let before = incident_census(config,STORE_TEST_KEY,"acme")?
+    let sessions = std.sync.Channel.new<openmsp.postgres.Session>(1)
+    defer sessions.close_drain(|move s: openmsp.postgres.Session| { let _ = try openmsp.postgres.close(move s) })
+    let rival = openmsp.postgres.connect(config)?
+    match sessions.try_send(move rival) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => { openmsp.postgres.close(move item)?; fail conflict("business queue full") }
+        .Err(.Closed { item }) => { openmsp.postgres.close(move item)?; fail conflict("business queue closed") }
+    }
+    sessions.close()
+    let winner = openmsp.postgres.connect(config)?
+    let pid = try {
+        openmsp.postgres.start(mut winner)?
+        let rows = openmsp.postgres.query(mut winner,c"SELECT pg_catalog.pg_backend_pid()::text",[],1,1)?
+        if rows.len() != 1 { fail conflict("missing business writer") }
+        measure_business(mut winner,c,mut meter,before)?
+        std.num.parse_u64(rows[0][0]) ?? fail conflict("invalid business writer")
+    } catch {
+        e => { openmsp.postgres.close(move winner)?; fail e }
+    }
+    let (elapsed,interrupted,lost) = scope {
+        let task = fork { business_rival(sessions,c) ?? false }
+        let elapsed = business_independent(config,west,pid) ?? 0
+        let interrupted = try openmsp.postgres.lose_incident_commit(move winner)
+        let lost = match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+            .Ok(result) => result
+            .Err { .. } => false
+        }
+        (elapsed,interrupted,lost)
+    }
+    assert elapsed > 0 && lost && record_problem(interrupted?).code == "commit_unknown"
+    meter.window = elapsed
+    for intent in [IncidentIntent.Observe,IncidentIntent.Replay] {
+        let seen = run_business(config,STORE_TEST_KEY,c.who,c.op,c.q,intent)?
+        assert seen.ordered() == c.reply.ordered()
+    }
+}
