@@ -84,6 +84,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Assets, discovery and activation](verification/equipment.md) | Trace equipment from purchase through handover, repair and replacement. |
 | [Subscriptions and site orders](verification/commerce.md) | Check customer offers, revisions, installation controls and included units. |
 | [Shared service decisions and period reviews](verification/decision-core.md) | Check access, evidence, escalation, rework, receipts and the executable acceptance matrix. |
+| [Decision walkthrough](verification/decision-walkthrough.md) | Record uncoached operator and customer answers for the disputed maintenance period separately from layout and assistive-technology checks. The checked-in sheet has no participants. |
 | [Carrier outage](verification/decision-carrier.md) | Check protected, interrupted, missing and shared-source reports against [independent answers](verification/decision-carrier-answers.md). Compare credit and supplier proposals after reopen. |
 | [Paired queue exercise](verification/queue-trial.md) | Compare equivalent tasks with an incumbent desk, account for staff effort and stop on lost work, disclosure or missing records. |
 | [Service changes and exit exercises](verification/decision-transfer.md) | Check line acceptance, scope, timed exercises and retests. |
