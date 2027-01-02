@@ -34,6 +34,24 @@ The [incident drill](../verification/record-incident.md) reuses the record envel
 
 An unpartitioned trial saw a serialization abort at the supposed winner's commit while another company posted a reply. The incident profile splits the record heap and indexes by a hash of the opaque company scope. These two companies must occupy different partitions; that is not a guarantee for arbitrary companies. Keep serializable isolation, check committed inventory independently and require receipt reconciliation after shutdown and restart. Socket readiness alone establishes no outcome.
 
+For [incident failover qualification](../verification/incident-failover.md), keep both delivery identities in order even after completion. Import only untouched jobs. A lease alone cannot tell a replacement whether an external request left the process. Before dispatch, lock the checkpoint, verify the live lease and commit its exact slot as the one possible send for that company. Do not send without confirmation. A known result updates the delivery, journal and checkpoint together. Keep the slot on ambiguity and refuse automatic takeover, including after restart. This can hold an unsent task for review, but avoids repeating a possibly accepted one. This restriction belongs to the incident trial, not to ordinary v25 webhook retry policy.
+
+## Reserve a reviewed service credit
+
+The [credit comparison](../verification/record-credit.md) adds a separate, opt-in layout. Freeze the admitted identity, commercial and stock selections in the encrypted checkpoint. Rebuild and compare them on full readback. Reject an unknown dependency or oversized selection rather than making a decision from an incomplete set. Authorization, the review token, service relationships and the exact remaining balance must still agree inside the transaction. A decision changes the reservation, not the issued statement.
+
+Commit the current record, immutable event, both journal entries, append order, reply and next generation together. Observation and replay must not submit a missing command. Keep the incident and alarm layouts distinct. This is a bounded comparison with trusted synthetic inputs, not a general directory writer, settlement mechanism or migration route.
+
+## Separate access, service, order and billing changes
+
+The [business comparison](../verification/record-business.md) admits a small provider catalog and four groups of company records in a separate private layout. Bind each ordered selection and its content to the encrypted checkpoint. Read live authority with the command, check every resulting journal entry against the affected row, and reconstruct the selections on full readback. Enforce the combined record limit, not a separate allowance per group.
+
+Preserve a receipt without promising that it will always be visible. Recheck current access on retry. An ended grant must not restore access and a confirmed accounting transfer must not expose the old preparation action. An active incident hub in this same company or an enrolled sign-in policy in the directory still prevents importing this profile. Refuse the copy rather than omit a job or bypass policy.
+
+## Hold evidence without activating a writer
+
+Use a [separate held profile](../verification/record-held.md) to compare the history of a completed local order with an enrolled responder's pending notification. The mutable business profile still refuses a source with deleted locks, a sign-in policy or event delivery. An order release is a journal fact even when no lock row remains. Bind both the selection of pending jobs and the entire imported owner content to generation one. Recheck released targets, ticket events and sign-in authorization on readback. A retained pending event is not permission to send it. Refuse a sending lease or an unsupported queue without committing the import.
+
 ## Protect records
 
 The [schema](../../adapters/database/postgres/schema.sql) separates records from ordered membership. The application role has no database ownership or schema creation rights. Row policies restrict queries to the transaction's selected scopes. The adapter supplies those scopes, so the policies cannot authenticate an end user or protect against an untrusted application role with arbitrary SQL access.
@@ -44,7 +62,7 @@ Use the [local libpq client](../verification/postgres.md) on a trusted Linux hos
 
 ## Conditions for cutover
 
-**No production PostgreSQL profile selected.** The [deployment comparison](../verification/postgres-profiles.md) separates the private Linux exercise from a bundled service, a customer database and a cloud service. Use the local store for the application. A different permanent backend needs a demonstrated customer or operating need and the same qualification as the first.
+**Keep v25 selected; no production PostgreSQL profile is qualified.** The [database profile decision](../database-profiles.md) records the selected store, one row per deployment profile and version, tested limits, unavailable environments, security requirements and the owner decisions still needed. The [private Linux trials](../verification/postgres-profiles.md) reproduce the bounded lab evidence. Use the local store for the application. A different permanent backend needs a demonstrated customer or operating need and the same qualification as the first.
 
 A whole-partition transaction is straightforward to restore and audit, but opening one alarm can require decoding unrelated records. The record path trades that work for more index entries, separate lookups and another database process. Measure the cost of both paths with the same data, authorization, durability and retry mix.
 

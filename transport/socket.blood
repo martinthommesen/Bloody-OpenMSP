@@ -56,10 +56,11 @@ priv fn send_bytes(mut c: Channel, mut peer: http.Socket, until: u64, plain: [u8
     }
 }
 
-priv fn read_bytes(mut c: Channel, mut peer: http.Socket, until: u64, mut out: std.bytes.Bytes) -> bool
+priv fn read_bytes(mut c: Channel,mut peer: http.Socket,until: u64,mut out: std.bytes.Bytes,
+    limit: u64 = REPLY_WIRE_LIMIT,life: PlainLifetime = PlainLifetime {}) -> bool
     needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
     loop {
-        match unprotect(mut c,mut out)? {
+        match unprotect(mut c,mut out,limit,life)? {
             .Data => return true
             .End => {
                 // The authenticated message is complete. Attempt our own
@@ -81,7 +82,7 @@ priv fn read_bytes(mut c: Channel, mut peer: http.Socket, until: u64, mut out: s
 /// One bounded request to a deployment-pinned address and authenticated
 /// host. No redirects, proxy discovery, automatic retry or fallback.
 priv fn roundtrip(ctx: Context,address: std.sys.SocketAddr,method: http.Method,
-    target: str,headers: str,body: str,until: u64) -> http.Reply
+    target: str,headers: str,body: str,until: u64,life: PlainLifetime = PlainLifetime {}) -> http.Reply
     needs { NativeTls,std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Problem } {
     if ctx.side != .Client || address.port() == 0 { fail Problem.Profile }
     if !body_fits(body) || headers.len() > 16384 || target.len() > 8192 { fail Problem.Limit }
@@ -96,48 +97,45 @@ priv fn roundtrip(ctx: Context,address: std.sys.SocketAddr,method: http.Method,
     let c = channel(ctx)?
     defer end_channel(move c)
     establish(mut c,mut peer,until)?
-    send_bytes(mut c,mut peer,until,request)?
+    send_bytes(mut c,mut peer,until,request) ?? fail Problem.Unconfirmed
     let rx = std.bytes.Bytes.new()
-    defer rx.zeroize()
-    while read_bytes(mut c,mut peer,until,mut rx)? {
-        if rx.len() > BODY_LIMIT * 2 + 65536 { fail Problem.Limit }
-    }
-    http.parse_reply_bounded(rx.view_of(),method == .Head,BODY_LIMIT) ?? fail Problem.Protocol
+    defer clear_plain(mut rx,life)
+    while read_bytes(mut c,mut peer,until,mut rx,REPLY_WIRE_LIMIT,life) ?? fail Problem.Unconfirmed {}
+    http.parse_reply_bounded(rx.view_of(),method == .Head,BODY_LIMIT) ?? fail Problem.Unconfirmed
 }
 
 /// Owns the accepted descriptor, including on every error path. Dispatch
 /// only after mutual authentication. No upgrade, pipeline or keep-alive.
-priv fn serve_connection(ctx: Context, move fd: std.os.Fd, router: http.Router, until: u64, timeout_ms: u64)
+priv fn serve_connection(ctx: Context,move fd: std.os.Fd,router: http.Router,until: u64,timeout_ms: u64,
+    life: PlainLifetime = PlainLifetime {})
     needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.App } fails { Problem } {
     let peer = http.Socket.from_fd(move fd) ?? fail Problem.Socket
     defer peer.close_before(until)
-    if std.sys.Clock.now() >= until { fail Problem.Timeout }
+    if timeout_ms == 0 || std.sys.Clock.now() >= until { fail Problem.Timeout }
     if ctx.side != .Server { fail Problem.Profile }
     let c = channel(ctx)?
     defer end_channel(move c)
     establish(mut c,mut peer,until)?
-    let config = http.Config { max_requests:1, max_body:BODY_LIMIT, idle_ms:timeout_ms, write_ms:timeout_ms }
-    let conn = http.Conn.open(config,std.sys.Clock.now()/1000000)
-    defer conn.rx.zeroize()
-    defer conn.tx.zeroize()
-    let cache = http.DateCache.new()
-    while read_bytes(mut c,mut peer,until,mut conn.rx)? {
-        if std.sys.Clock.now() >= until { fail Problem.Timeout }
-        http.received_service_closing(mut conn,router,config,cache.now())
-        if conn.tx.len() > conn.sent {
-            let count = conn.tx.len() - conn.sent
-            send_bytes(mut c,mut peer,until,conn.tx.view_of()[conn.sent..conn.tx.len()])?
-            http.wrote(mut conn,count,config,std.sys.Clock.now()/1000000)
+    let rx = std.bytes.Bytes.new()
+    defer clear_plain(mut rx,life)
+    let tx = std.bytes.Bytes.new()
+    defer clear_plain(mut tx,life)
+    let frame = receive_request(mut c,mut peer,until,mut rx,router,life)?
+    let date = http.date_header(std.sys.Clock.wall())
+    match frame {
+        .Refused(status) => {
+            let head = rx.len() >= 5 && rx.view_range(0,5).eq(b"HEAD ")
+            http.write_response(mut tx,http.Response.status(status),date,true,if head { .HeadOnly } else { .Full })
         }
-        match conn.phase() {
-            .Reading { .. } => continue
-            .Closing { .. } | .Closed => {
-                finish(mut c)?
-                flush(c,mut peer,until)?
-                return
+        .Complete(wire) => {
+            let req = http.Request.from_wire(wire,std.mem.replace(mut rx,std.bytes.Bytes.new()))
+            defer clear_plain(mut req.rx,life)
+            provide { BoundedReply } {
+                let _ = http.response_service(router,mut req,date,mut tx)
             }
-            _ => fail Problem.Protocol
         }
     }
-    fail Problem.Truncated
+    send_bytes(mut c,mut peer,until,tx.view_of())?
+    finish(mut c)?
+    flush(c,mut peer,until)?
 }

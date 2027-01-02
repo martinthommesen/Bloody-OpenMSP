@@ -1,0 +1,172 @@
+namespace openmsp
+
+test "publishing a shared correction updates only the reviewed copy and keeps the originating incident, private file and draft local" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        std.sim.TapeCtrl.seed(580)
+        let s = desk_server()?
+        let owner = agreement_owner()
+        let other = Principal { actor:"reviewer",tenant:"delta",role:.Admin }
+        let _ = run_command(s.path,s.secret,owner,.CreateTenant,parse(r#"{"slug":"delta","display_name":"Delta"}"#)?)?
+        let source = test_owner(s,.UpsertKnowledgeEntry,article_input("Original relay","Local instructions."))?.require("knowledge_entry_id")?
+        let id = test_owner(s,.PromoteKnowledgeEntry,promote_article(source))?.require("knowledge_entry_id")?
+        let incident = field("kind","TROUBLE_TICKET")
+        incident.set("title","Private incident title")
+        incident.set("description_md","Private incident narrative")
+        incident.set("visibility","MSP_INTERNAL")
+        let work = test_owner(s,.CreateWorkItem,incident)?.child("work_item").require("id")?
+        let upload = principal_upload(work,"MSP_INTERNAL","original-attachment")
+        let file = test_owner(s,.UploadAttachment,upload)?.require("attachment_id")?
+        let lookup = field("knowledge_entry_id",id)
+        let draft = runbook_draft(trial_tx(),id,work,"operator")
+        let pending = test_owner(s,.RecordRunbookOutcome,draft)?
+        let revision = pending.require("revision_id")?
+        let decision = runbook_review_input(id,revision)
+        decision.set("idempotency_key","publish-current")
+        let private = test_owner(s,.GetRunbookOutcomeSummary,lookup)?.child("summary")
+        assert private.items("pending_revisions").len() == 1
+        for text in ["Private incident","principal.log",file.clone(),"YWJj"] { assert !private.ordered().contains(text) }
+        let local = field("knowledge_entry_id",source)
+        let original = test_owner(s,.GetKnowledgeEntry,local)?
+        let foreign = run_command(s.path,s.secret,other,.GetRunbookOutcomeSummary,lookup)?.child("summary")
+        assert foreign.num("reuse") == 0 && !foreign.ordered().contains(work) && !foreign.ordered().contains("fuse")
+        let before = std.sys.Fs.read(s.path)?
+        let refused = try run_command(s.path,s.secret,other,.ReviewRunbookRevision,decision)
+        assert refused is .Err(e) && e.status == 404 && std.sys.Fs.read(s.path)? == before
+        let published = test_owner(s,.ReviewRunbookRevision,decision)?
+        let after = std.sys.Fs.read(s.path)?
+        assert test_owner(s,.ReviewRunbookRevision,decision)?.ordered() == published.ordered()
+        let current = test_owner(s,.GetKnowledgeEntry,local)?
+        assert current.child("entry").ordered() == original.child("entry").ordered()
+        assert current.child("consistency").num("jetstream_seq") == original.child("consistency").num("jetstream_seq")+1
+        let shared = run_command(s.path,s.secret,other,.GetKnowledgeEntry,lookup)?.child("entry")
+        assert shared.num("version") == 2 && shared.text("body_tokenized_markdown") == "Check the fuse first."
+        for text in ["Private incident",work,revision,file,"principal.log","YWJj","review_owner","source_work_item_id"] {
+            assert !shared.ordered().contains(text)
+        }
+        assert std.sys.Fs.read(s.path)? == after
+    }
+}
+
+test "a withdrawn provider copy has only local evidence and loses even that when a responder’s assignment ends" {
+    let t = trial_tx()
+    let work = outcome_incident(mut t)?
+    let source = reviewed_copy(mut t)?
+    let id = commit_test(mut t,.PromoteKnowledgeEntry,source)?.require("knowledge_entry_id")?
+    let terms = assignment_terms(t.now)
+    let shift = assign_operator(mut t,terms)?
+    t.who = assigned_responder()
+    let query = field("knowledge_entry_id",id)
+    query.set("tenant_id","acme")
+    query.number("cited_version",1)
+    let incident = field("work_item_id",work)
+    incident.set("tenant_id","acme")
+    let draft = runbook_draft(t,id,work,"rowan")
+    draft.set("tenant_id","acme")
+    draft.set("idempotency_key","provider-draft")
+    let saved = commit_test(mut t,.RecordRunbookOutcome,draft)?
+    let decision = runbook_review_input(id,saved.require("revision_id")?,"reject",2)
+    decision.set("tenant_id","acme")
+    decision.set("idempotency_key","decline")
+    assert outcome_summary(mut t,id)?.items("pending_revisions").is_empty()
+    assert refused_command(mut t,.ReviewRunbookRevision,decision,403)
+    let provider = directory_tx(t)
+    defer std.text.zeroize(mut provider.secret)
+    provider.who = agreement_owner()
+    let _ = commit_test(mut provider,.WithdrawSharedKnowledgeEntry,withdraw_copy(id))?
+    t.directory = provider.data
+    reopen_knowledge(mut t)?
+    let old = commit_test(mut t,.GetRunbookOutcomeSummary,query)?.child("summary")
+    assert old.flag("retired") && old.num("reuse") == 1 && old.num("article_version") == 2
+    assert old.child("last_citation").text("work_item_id") == work
+    assert !old.ordered().contains("Superseded procedure") && !old.ordered().contains("Check latency")
+    assert !old.ordered().contains("fuse") && !old.ordered().contains("withdrawn_by")
+    let history = commit_test(mut t,.ListIncidentRunbookCitations,incident)?.items("citations")
+    assert history.len() == 1 && history[0].flag("retired") && !history[0].has("title")
+    assert refused_command(mut t,.RecordRunbookOutcome,draft,404)
+    let neighbor = library_reader(t.directory)
+    assert refused_command(mut neighbor,.GetRunbookOutcomeSummary,field("knowledge_entry_id",id),404)
+    let _ = end_assignment(mut t,shift)?
+    t.who = assigned_responder()
+    assert refused_command(mut t,.GetRunbookOutcomeSummary,query,403)
+    assert refused_command(mut t,.ListIncidentRunbookCitations,incident,403)
+    assert refused_command(mut t,.RecordRunbookOutcome,draft,403)
+    assert refused_command(mut t,.ReviewRunbookRevision,decision,403)
+    as_provider(mut t)
+    assert outcome_summary(mut t,id)?.items("pending_revisions").len() == 1
+    let wrong = decision.clone()
+    wrong.number("expected_article_version",1)
+    assert refused_command(mut t,.ReviewRunbookRevision,wrong,409)
+    assert commit_test(mut t,.ReviewRunbookRevision,decision)?.text("status") == "REJECTED"
+    assert outcome_summary(mut t,id)?.items("pending_revisions").is_empty()
+}
+
+test "article and incident audiences at citation and at read both constrain outcomes and replay" {
+    let t = trial_tx()
+    let old = outcome_incident(mut t,"MSP_INTERNAL")?
+    let visible = outcome_incident(mut t)?
+    let article = article_input("Relay","Inspect it.","MSP_INTERNAL")
+    let id = save_article(mut t,article)?
+    let _ = commit_test(mut t,.RecordRunbookOutcome,outcome_input(id,visible))?
+    article.set("knowledge_entry_id",id)
+    article.number("expected_version",1)
+    article.set("visibility","PUBLIC_REQUESTER")
+    let _ = save_article(mut t,article)?
+    let _ = commit_test(mut t,.RecordRunbookOutcome,outcome_input(id,old,"FAILED",2))?
+    let change = field("work_item_id",old)
+    change.number("expected_version",1)
+    change.set("visibility","TENANT_INTERNAL")
+    let _ = commit_test(mut t,.UpdateWorkItem,change)?
+    t.who = Principal { actor:"staff",role:.Client,tenant:"acme" }
+    let counts = outcome_summary(mut t,id)?
+    assert counts.num("reuse") == 0 && counts.items("recent_outcomes").is_empty()
+    for work in [old,visible.clone()] {
+        assert commit_test(mut t,.ListIncidentRunbookCitations,field("work_item_id",work))?.items("citations").is_empty()
+    }
+    let result = outcome_input(id,visible,"HELPED",2)
+    result.set("idempotency_key","feedback")
+    let _ = commit_test(mut t,.RecordRunbookOutcome,result)?
+    assert outcome_summary(mut t,id)?.num("reuse") == 1
+    t.who = trial_tx().who
+    assert outcome_summary(mut t,id)?.num("reuse") == 2
+    change.set("work_item_id",visible)
+    change.set("visibility","MSP_INTERNAL")
+    let _ = commit_test(mut t,.UpdateWorkItem,change)?
+    t.who = Principal { actor:"staff",role:.Client,tenant:"acme" }
+    assert outcome_summary(mut t,id)?.num("reuse") == 0
+    assert refused_command(mut t,.RecordRunbookOutcome,result,404)
+    t.who = trial_tx().who
+    article.number("expected_version",2)
+    article.set("visibility","MSP_INTERNAL")
+    let _ = save_article(mut t,article)?
+    t.who = Principal { actor:"staff",role:.Client,tenant:"acme" }
+    assert refused_command(mut t,.GetRunbookOutcomeSummary,field("knowledge_entry_id",id),404)
+}
+
+test "suspending a case site hides drafts, citations and recorded outcomes without moving private messages to knowledge" {
+    let t = trial_tx()
+    let delivery = supported_delivery(mut t)?
+    t.who = site_principal("lee")
+    let support = scoped_call(mut t,"RequestServiceSupport",request_for(delivery))?.child("case")
+    t.who = trial_tx().who
+    let work = t.get("service_case",support.require("id")?)?.require("work_item_id")?
+    let id = save_article(mut t,article_input("Relay","Check equipment."))?
+    let draft = runbook_draft(t,id,work)
+    draft.set("idempotency_key","case-draft")
+    let rid = commit_test(mut t,.RecordRunbookOutcome,draft)?.require("revision_id")?
+    let pending = outcome_summary(mut t,id)?
+    assert pending.num("pending_revision_count") == 1 && pending.num("reuse") == 1
+    assert !pending.ordered().contains("West door") && !pending.ordered().contains("pat@example.org")
+    assert !t.get("runbook_revision",rid)?.ordered().contains("West door")
+    let site = delivery.item.site
+    let version = t.get("site",site)?.num("version")
+    change_site_status(mut t,site,"SUSPENDED",version)?
+    let invisible = outcome_summary(mut t,id)?
+    assert invisible.num("pending_revision_count") == 0 && invisible.num("reuse") == 0
+    assert !commit_test(mut t,.ListKnowledgeEntries,Doc {})?.ordered().contains("review_due_at")
+    assert refused_command(mut t,.RecordRunbookOutcome,draft,404)
+    assert refused_command(mut t,.ReviewRunbookRevision,runbook_review_input(id,rid),404)
+    assert commit_test(mut t,.ListIncidentRunbookCitations,field("work_item_id",work))?.items("citations").is_empty()
+    change_site_status(mut t,site,"ACTIVE",version+1)?
+    assert outcome_summary(mut t,id)?.num("pending_revision_count") == 1
+}

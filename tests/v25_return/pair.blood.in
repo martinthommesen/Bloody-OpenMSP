@@ -8,9 +8,7 @@ priv const RETURN_BACK: str = "../run/return.db"
 priv const RETURN_WITNESS: str = "../run/witness.db"
 
 priv fn pair_record(name: str,text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("../run/$name"),.CreateNew,384)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd,text)?
+    pair_new_file("../run/$name",text)?
 }
 
 priv fn pair_leg(back: bool,head: str) -> ReturnLeg {
@@ -20,10 +18,13 @@ priv fn pair_leg(back: bool,head: str) -> ReturnLeg {
     ReturnLeg { from:RETURN_FROM,to:RETURN_TO,source:RETURN_SRC,target:RETURN_DST,generation:1,snapshot:head.clone() }
 }
 
-priv fn pair_step(phase: str)
+priv fn pair_step(attempt: PairAttempt)
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error,std.sys.IoError,std.Malformed } {
+    let phase = attempt.phase
     if phase == "source" {
         let c = return_fixture(RETURN_SRC)?
+        // Record the synthetic receiver's state separately before export.
+        pair_record("pending",std.json.encode(PairPeer { id:c.update.clone(),payload:c.payload.clone(),outcome:"pending" }))?
         let start = inspect_store(RETURN_SRC,STORE_TEST_KEY,"")?
         return_restore(RETURN_SRC,"../run/closed.db",start)?
         let packet = return_export(RETURN_SRC,c,start,false)?
@@ -36,6 +37,8 @@ priv fn pair_step(phase: str)
     let wire = std.sys.Fs.read_text("../run/outbound")?
     let packet = return_open(out,wire)?
     let c = packet.control
+    let forward = phase == "drain" || phase == "stage" || phase == "activate" || phase == "edit"
+    let pending = if forward { pair_peer("../run",out,packet)? } else { RecoveryDestinationLedger { available:false } }
     assert inspect_store("../run/closed.db",STORE_TEST_KEY,start.snapshot_id)? == start
     assert inspect_store(RETURN_SRC,STORE_TEST_KEY,start.snapshot_id)? == start
     if phase == "drain" {
@@ -43,9 +46,10 @@ priv fn pair_step(phase: str)
         return_held(RETURN_SRC,c,false)?
         return
     }
-    return_held(RETURN_SRC,c,false)?
+    if !attempt.stopped.is_empty() { return_require_fence(RETURN_SRC,"retired")? }
+    else { return_held(RETURN_SRC,c,false)? }
     if phase == "stage" {
-        let permit = return_prepare(out,wire,RETURN_WITNESS,return_pending(c))?
+        let permit = return_prepare(out,wire,RETURN_WITNESS,pending)?
         let checkpoint = inspect_store(RETURN_DST,STORE_TEST_KEY,permit.staged)?
         return_restore(RETURN_DST,"../run/backup.db",checkpoint)?
         pair_record("forward",std.json.encode(permit))?
@@ -54,56 +58,70 @@ priv fn pair_step(phase: str)
     let permit = std.json.decode<ReturnPermit>(std.sys.Fs.read_text("../run/forward")?) ?? fail invalid("forward decision")
     if phase == "activate" {
         assert return_reconcile(out,wire)? == permit
-        return_activate(RETURN_WITNESS,permit,c)?
+        pair_release(attempt,permit,wire,pending)?
         return
     }
     if phase == "edit" {
-        let (current,ledger) = return_destination(out,wire)?
+        return_confirm(RETURN_WITNESS,permit,wire,pending)?
+        if pair_attempt("..",phase)? != attempt { fail conflict("release changed before admission") }
+        pair_record("admitted",digest(std.json.encode(permit)))?
+        let (current,ledger) = return_destination(out,wire,pending)?
         let record = ledger.records.get(c.update) ?? fail missing("independent update")
-        let proof = field("id",c.update)
-        proof.set("payload",record.payload)
-        proof.number("response",record.response ?? fail missing("response"))
+        let proof = PairPeer { id:c.update.clone(),payload:record.payload.clone(),outcome:"completed",response:record.response }
         pair_record("peer",std.json.encode(proof))?
         pair_record("current",std.json.encode(current.origin))?
         pair_record("inbound",return_seal(pair_leg(true,current.origin.snapshot_id),"inventory",current)?)?
         return
     }
+    if std.sys.Fs.read_text("../run/admitted")? != digest(std.json.encode(permit)) {
+        fail conflict("missing destination admission")
+    }
     let current = std.json.decode<StoreInspection>(std.sys.Fs.read_text("../run/current")?) ?? fail invalid("latest control")
     let back = pair_leg(true,current.snapshot_id)
     let reverse = std.sys.Fs.read_text("../run/inbound")?
+    let ledger = pair_peer("../run",back,return_open(back,reverse)?)?
     assert inspect_store(RETURN_DST,STORE_TEST_KEY,current.snapshot_id)? == current
-    return_held(RETURN_DST,c,true)?
+    if !attempt.stopped.is_empty() { return_require_fence(RETURN_DST,"retired")? }
+    else { return_held(RETURN_DST,c,true)? }
     if phase == "restore" {
         let checkpoint = inspect_store("../run/backup.db",STORE_TEST_KEY,permit.staged)?
         return_restore("../run/backup.db","../run/stale.db",checkpoint)?
         assert (try inspect_store("../run/stale.db",STORE_TEST_KEY,current.snapshot_id)) is .Err(e) && e.status == 409
-        return_held("../run/stale.db",c,false)?
+        return_held("../run/stale.db",c,false,"waiting")?
         return_restore(RETURN_DST,"../run/recent.db",current)?
         return_compare(return_open(back,reverse)?.owners,return_ledgers("../run/recent.db",current)?,false)?
-        let proof = parse(std.sys.Fs.read_text("../run/peer")?)?
-        let ledger = RecoveryDestinationLedger { available:true }
-        ledger.records.insert(proof.require("id")?,DestinationRecord { outcome:.Completed,
-            payload:proof.require("payload")?,response:.Some(proof.read<u64>("response")?) })
         let cleared = return_prepare(back,reverse,RETURN_WITNESS,ledger)?
         pair_record("reverse",std.json.encode(cleared))?
         return
     }
-    if phase != "finish" { fail invalid("unknown rehearsal phase") }
     let cleared = std.json.decode<ReturnPermit>(std.sys.Fs.read_text("../run/reverse")?) ?? fail invalid("return decision")
-    assert return_reconcile(back,reverse)? == cleared
-    return_activate(RETURN_WITNESS,cleared,c)?
-    return_finish(RETURN_BACK,c)?
+    if phase == "reactivate" {
+        assert return_reconcile(back,reverse)? == cleared
+        pair_release(attempt,cleared,reverse,ledger)?
+        return
+    }
+    if phase != "finish" { fail invalid("unknown rehearsal phase") }
+    return_confirm(RETURN_WITNESS,cleared,reverse,ledger)?
+    if pair_attempt("..",phase)? != attempt { fail conflict("release changed before admission") }
+    pair_record("resumed",digest(std.json.encode(cleared)))?
+    let before_tick = return_finish(RETURN_BACK,c)?
+    pair_record("before-tick",std.json.encode(before_tick))?
+    let settled = return_settle_duty(RETURN_BACK,c,before_tick)?
     return_held(RETURN_SRC,c,false)?
     return_held(RETURN_DST,c,true)?
-    pair_record("final",std.json.encode(inspect_store(RETURN_BACK,STORE_TEST_KEY,"")?))?
+    assert inspect_store(RETURN_BACK,STORE_TEST_KEY,settled.snapshot_id)? == settled
+    pair_record("final",std.json.encode(settled))?
 }
 
 test "v25 two build boundary" {
     provide { std.sys.Host } {
         let phase = std.sys.Fs.read_text("../run/phase")?
+        let attempt = pair_attempt("..",phase) catch {
+            e => { std.sys.Stdio.eprintln("Hold $phase: ${e.status} ${e.code} ${e.message}"); fail e }
+        }
         provide { std.sim.SimClockStore,std.sim.SimClock } {
             std.sim.ClockCtrl.set_wall_base((period_april()?+30*86400).to_i64()*1000000000)
-            pair_step(phase) catch {
+            pair_step(attempt) catch {
                 Fault { status,code,message } => {
                     std.sys.Stdio.eprintln("Hold $phase: $status $code $message")
                     fail Fault { status,code,message }
@@ -111,7 +129,14 @@ test "v25 two build boundary" {
                 _ => ?
             }
         }
-        pair_record("$phase.ready",phase)?
+        if !attempt.ticket.is_empty() && attempt.stopped.is_empty() {
+            // Host time only. A supervisor must stop this process before
+            // it reaches the ordinary phase marker or admits any work.
+            std.sys.Clock.sleep(std.time.nanos(60000000000))
+            fail conflict("expected interruption before the release marker")
+        }
+        let marker = if attempt.stopped.is_empty() { phase.clone() } else { attempt.stopped.clone() }
+        pair_record("$phase.ready",marker)?
         if std.sys.Fs.exists("../run/interrupt")? {
             std.sys.Clock.sleep(std.time.nanos(60000000000))
             fail conflict("expected process interruption")

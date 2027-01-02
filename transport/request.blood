@@ -1,0 +1,82 @@
+namespace openmsp.transport
+
+priv enum RequestFrame { Refused(u16), Complete(http.WireRequest) }
+
+priv fn routing_target(rx: [u8],head: http.RequestHead) -> [u8] from { rx } {
+    let end = head.target.off.to_u64()+head.target.len.to_u64()
+    if head.authority.len == 0 { return rx[head.target.off.to_u64()..end] }
+    let start = head.authority.off.to_u64()+head.authority.len.to_u64()
+    if start == end { return b"/" }
+    if start < end && rx[start] == '?' {
+        return if std.bytes.find_byte(rx,start,end,'#') < end { b"" } else { b"/" }
+    }
+    if start < end && rx[start] == '/' { rx[start..end] } else { b"" }
+}
+
+priv fn receive_request(mut c: Channel,mut peer: http.Socket,until: u64,mut rx: std.bytes.Bytes,router: http.Router,life: PlainLifetime)
+    -> RequestFrame needs { NativeTls,std.sys.Net,std.sys.Poll,std.sys.Clock } fails { Problem } {
+    let scan = 0u64
+    let (head,end) = loop {
+        if !read_bytes(mut c,mut peer,until,mut rx,REQUEST_WIRE_LIMIT,life)? { fail Problem.Truncated }
+        if std.sys.Clock.now() >= until { fail Problem.Timeout }
+        match http.next_head(rx.view_of(),mut scan) {
+            .More => continue
+            .Refused { status,.. } => return .Refused(status)
+            .Whole { head,end } => break (head,end)
+        }
+    }
+    head.keep_alive = false
+    let wire = http.WireRequest { head,body:std.bytes.Span { off:end.to_u32(),len:0 } }
+    if head.method == .Connect { return .Complete(wire) }
+    let spans = [http.ParamSpan { off:0,len:0 };16]
+    let cap = match router.match_target_bytes(head.method,routing_target(rx.view_of(),head),mut spans) {
+        .Found { policy,.. } => std.num.min(policy.effective_max_body() ?? BODY_LIMIT,BODY_LIMIT)
+        .BadTarget | .OptionsStar { .. } => return .Complete(wire)
+        .WrongMethod { .. } | .NotFound => BODY_LIMIT
+    }
+    if !head.chunked && head.content_length > cap { return .Refused(413) }
+    let decoded = 0u64
+    let chunks = http.ChunkedDecoder.new()
+    let expect = head.expect_continue
+    loop {
+        if head.chunked {
+            let _ = chunks.feed_in_place(mut rx,end,mut decoded,cap,cap*2+65536) catch {
+                http.BadReply { .. } => return .Refused(400)
+                http.BodyTooLarge { .. } => return .Refused(413)
+            }
+            if chunks.is_done() { break }
+        } else if rx.len()-end >= head.content_length {
+            decoded = head.content_length
+            break
+        }
+        if expect {
+            send_bytes(mut c,mut peer,until,b"HTTP/1.1 100 Continue\r\n\r\n")?
+            expect = false
+        }
+        if !read_bytes(mut c,mut peer,until,mut rx,REQUEST_WIRE_LIMIT,life)? { fail Problem.Truncated }
+        if std.sys.Clock.now() >= until { fail Problem.Timeout }
+    }
+    wire.body.len = decoded.to_u32()
+    .Complete(wire)
+}
+
+priv layer BoundedReply: http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let answer = http.App.handle(mut req)
+        if req.method() == .Head || answer.body.len() <= BODY_LIMIT { return answer }
+        let http.Response { body,headers,content_type,.. } = move answer
+        std.text.zeroize(mut headers)
+        std.text.zeroize(mut content_type)
+        match move body {
+            .Text(text) => std.text.zeroize(mut text)
+            .Bytes(data) => std.crypto.Wipe.wipe_in_place(mut data)
+            .Empty | .SizedEmpty(_) => ()
+        }
+        if req.method() is .Get | .Options {
+            return http.Response.text(422,"Reply exceeds the gateway limit. Request a smaller result.\n").with_header("Cache-Control","no-store")
+        }
+        http.Response.text(503,"Reply exceeded the gateway limit after dispatch. Outcome unknown; reconcile before retrying.\n")
+            .with_header("Cache-Control","no-store")
+    }
+    ..
+}
