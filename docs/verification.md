@@ -86,6 +86,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [Shared service decisions and period reviews](verification/decision-core.md) | Check access, evidence, escalation, rework, receipts and the executable acceptance matrix. |
 | [Carrier outage](verification/decision-carrier.md) | Check protected, interrupted, missing and shared-source reports against [independent answers](verification/decision-carrier-answers.md). Compare credit and supplier proposals after reopen. |
 | [Paired queue exercise](verification/queue-trial.md) | Compare equivalent tasks with an incumbent desk, account for staff effort and stop on lost work, disclosure or missing records. |
+| [One-queue trial decision](verification/queue-trial-decision.md) | Record costs, settlement evidence, unfilled roles and the expansion decision; rehearse the mechanics with [invented providers](../evidence/queue-trial/synthetic/README.md). |
 | [Service changes and exit exercises](verification/decision-transfer.md) | Check line acceptance, scope, timed exercises and retests. |
 | [Supplier commitments](verification/decision-renewals.md) | Trace offer, independent eligibility, execution evidence and read-only terms replay. |
 | [Outcome units](verification/decision-outcome.md) | Follow proof and finality across attempts, reopening and a proposed charge. |

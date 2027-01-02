@@ -1,6 +1,6 @@
 # Compare one queue and a shared carrier outage
 
-Use this proposed brief to decide what a second provider must be able to repeat. [#544](https://github.com/martinthommesen/Bloody-OpenMSP/issues/544) needs agreement before the two independent runs in [#624](https://github.com/martinthommesen/Bloody-OpenMSP/issues/624). The [decision map](https://github.com/martinthommesen/Bloody-OpenMSP/issues/543) remains open.
+Use this proposed brief to decide what a second provider must be able to repeat. [#544](https://github.com/martinthommesen/Bloody-OpenMSP/issues/544) needs agreement before the two independent runs in [#624](https://github.com/martinthommesen/Bloody-OpenMSP/issues/624). The [decision map](https://github.com/martinthommesen/Bloody-OpenMSP/issues/543) remains open. Use the [decision record](queue-trial-decision.md) to hold unfilled slots, choose an outcome and keep the current hold explicit.
 
 **No provider has agreed to this brief here.** All examples are invented. Keep the incumbent authoritative. Use isolated, disposable stores, synthetic records and offline peers. No outreach, live connections, customer notices or transfers of money are part of this exercise.
 
@@ -17,13 +17,13 @@ Select two unrelated providers operating different networks. Each needs an incum
 
 Before the first run each owner records privately the agreed cases, build commit, architecture, documented setup revision, incumbent version, input revisions, time limit per case, equipment, permitted aids and judging rules. Use the same build and setup instructions across providers. Record every deviation on the second network. A scorer observes without coaching. The reviewer of a task must be independent of its performer. Use role labels in the shareable record.
 
-Give both tools equivalent sealed inputs with different synthetic identifiers. Freeze the [carrier network, agreements, operator and witness readings, changed input and answers](decision-carrier-answers.md) before opening either desk. Keep the answer key with the scorer. Alternate which tool goes first on each pair, including setup, and reverse the sequence for B. Use fresh copies for each pair, with the same evidence availability, authority and clock. Carry no edits or cached answers between variants.
+Give both tools equivalent sealed inputs with different synthetic identifiers. Freeze the [#622](https://github.com/martinthommesen/Bloody-OpenMSP/issues/622) [carrier network, agreements, operator and witness readings, changed input and answers](decision-carrier-answers.md) before opening either desk. Keep the answer key with the scorer. Alternate which tool goes first on each pair, including setup, and reverse the sequence for B. Use fresh copies for each pair, with the same evidence availability, authority and clock. Carry no edits or cached answers between variants.
 
 Use a separate customer session for each site. Each reviewer sees only their authorized service and customer amount. An independent provider reviewer with the appropriate scope compares sites. Only authorized finance staff check private supplier claims. Check [what the buyer can see](../../tests/decisions/carrier/period.blood) before sharing evidence.
 
 ## What to observe
 
-Each row starts when the observer reveals the same task and evidence to the performer. Stop at the verified outcome below or the pre-agreed timeout, whichever comes first. The incumbent column describes the matching task in its isolated training environment. OpenMSP links identify entry points or test fixtures. The separate fixtures below do not constitute a single preloaded nine-company installation. If a workflow cannot be presented in either tool, score it as unavailable. A developer test cannot substitute for a timed operator attempt.
+Each row starts when the observer reveals the same task and evidence to the performer. Stop at the verified outcome below or the pre-agreed timeout, whichever comes first. The cases cover the ninth-company outage ([#562](https://github.com/martinthommesen/Bloody-OpenMSP/issues/562)), escalation ([#621](https://github.com/martinthommesen/Bloody-OpenMSP/issues/621)), missed timer poll ([#604](https://github.com/martinthommesen/Bloody-OpenMSP/issues/604)), working backup, stale readings, late supplier reply and a disputed maintenance window. The incumbent column describes the matching task in its isolated training environment. OpenMSP links identify entry points or test fixtures. The separate fixtures below do not constitute a single preloaded nine-company installation. If a workflow cannot be presented in either tool, score it as unavailable. A developer test cannot substitute for a timed operator attempt.
 
 | Case | Incumbent task | OpenMSP route | Scorer and required outcome |
 | --- | --- | --- | --- |
@@ -43,16 +43,17 @@ Each row starts when the observer reveals the same task and evidence to the perf
 
 The [offline scorer](../../evidence/queue-trial/score.py) uses the Python 3 standard library. It reads observations from standard input and writes the result to standard output. The [optional cost comparison](#compare-costs-for-one-provider) also reads a private JSON file. For externally supplied code, first follow the [review and isolation rules](../../CONTRIBUTING.md#review-external-changes-safely).
 
-From the repository root, run the two arithmetic controls and both test suites.
+From the repository root, run the two arithmetic controls and all three test suites.
 
 ```sh
 python3 -I evidence/queue-trial/score.py --example A | python3 -I evidence/queue-trial/score.py
 python3 -I evidence/queue-trial/score.py --example B | python3 -I evidence/queue-trial/score.py
 python3 -I evidence/queue-trial/test_score.py
 python3 -I evidence/queue-trial/test_costs.py
+python3 -I evidence/queue-trial/test_exercise.py
 ```
 
-A is the 8 versus 10 control. Two staff hours give 4 versus 5 correct cases per hour, a 25% gain. B is faster but fails the backup case and needs help with the late reply. Both outputs say `example`. They measure arithmetic only.
+A is the 8 versus 10 control. Two staff hours give 4 versus 5 correct cases per hour, a 25% gain. B is faster but fails the backup case and needs help with the late reply. Both outputs say `example`. They measure arithmetic only. The [synthetic rehearsal](queue-trial-decision.md#synthetic-rehearsal-invented-data-only) checks the complete pipeline on invented providers, cost sheets, settlement evidence, anonymized reports and a safety stop; it is not a provider trial.
 
 Generate a separate packet for each provider in a new private directory. Redirect the output of `python3 -I evidence/queue-trial/score.py --blank A` to a new CSV file. Repeat for B. Keep the headings, identities and row order intact. Feed each completed file separately to `python3 -I evidence/queue-trial/score.py` on standard input. The scorer reads up to 64 KiB of UTF-8 CSV per provider. It refuses missing or repeated pairs, mixed evidence types, unknown columns, impossible times and incomplete decisions. Do not combine providers.
 
@@ -71,7 +72,7 @@ For **each provider and each tool**, use the same horizon and currency. Record d
 
 Compare net cost as the sum of those costs and documented losses less recoveries with independent settlement evidence. Report unrecovered loss separately. Track proposed customer credits, proposed supplier claims and estimated errors avoided beside the calculation, without treating them as cash. Keep each party's liability separate. Record the evidence reference and who checked the settlement in the private record.
 
-The optional cost sheet uses the [same offline scorer](../../evidence/queue-trial/score.py). Work in a private copy with synthetic cases only. Keep amounts, observations, reference codes and reports out of the repository.
+The optional cost sheet uses the [same offline scorer](../../evidence/queue-trial/score.py). For a real trial, work in a private copy with synthetic cases only and keep real amounts, observations, reference codes and reports out of the repository. The [synthetic rehearsal](../../evidence/queue-trial/synthetic/README.md) contains invented examples only.
 
 1. Run `python3 -I evidence/queue-trial/score.py --blank-costs A` and save its output in a new private JSON file. Use `B` for the other provider. Each file belongs with just one observation packet. Match the build, dates and exercise in the observer's records before scoring. The program can check the provider and evidence type, but it cannot distinguish two runs by the same provider.
 2. Set `start` and `end` to dates in `YYYY-MM-DD` format. Include the start date and exclude the end date. Use the same three-letter currency and scale for both tools. With `currency` set to `GBP` and `digits` to 2, enter £35 as 3500. Check the currency and scale with finance. Use whole minor units and explicit zeroes where there is no cost.
@@ -96,9 +97,11 @@ For example, a £16 loss with one independently verified £6 settlement leaves �
 
 Supply the completed CSV on standard input to `python3 -I evidence/queue-trial/score.py --costs PATH`, replacing `PATH` with the matching private file. The sheet has a 64 KiB UTF-8 limit. A safety stop leaves the sheet unread and returns only the stop record. For a refusal, check the original observations, dates, units and missing or repeated entries before trying again. Keep the original observations unchanged.
 
-The report adds `costs` to the ordinary score. Party numbers in the report follow ascending private codes across both tools. A negative `openmsp_minus_incumbent_minor` means lower cost for this rehearsal. In the [invented controls](../../evidence/queue-trial/test_costs.py), provider B costs £40.60 less with OpenMSP but still has a missed case, an intervention and a false notice. Keep every quality hold in the decision.
+The report adds `costs` to the ordinary score. Party numbers in the report follow ascending private codes across both tools. A negative `openmsp_minus_incumbent_minor` means lower cost for this rehearsal. In the [invented controls](../../evidence/queue-trial/test_costs.py) and the [synthetic rehearsal](../../evidence/queue-trial/synthetic/README.md), provider B costs £40.60 less with OpenMSP but still has a missed case, an intervention and a false notice. Keep every quality hold in the decision.
 
 ## Decide separately, then compare
+
+Use the [decision record](queue-trial-decision.md) to record each provider's outcome and owner before comparing them. The [synthetic rehearsal](queue-trial-decision.md#synthetic-rehearsal-invented-data-only) shows the accounting and decision fields with invented data only.
 
 | Decision record | Provider A | Provider B |
 | --- | --- | --- |
