@@ -15,7 +15,8 @@ for its current revision. Keep observations running. Staff need current operatio
 site and incident access. A provider operator also needs a live assignment.
 Use the same company throughout. The local [CLI](commands.md) runs as the owner named `local`.
 
-1. Ask a company administrator to [preview and enable](model-policy.md#review-activate-and-stop)
+1. Confirm that readers, workers and recovery tools use the matching build.
+   Ask a company administrator to [preview and enable](model-policy.md#review-activate-and-stop)
    the settings below. Start with the current version. Include any other
    permitted evidence types the company wants to retain. One successful
    forecast consumes one shared lifetime unit. This scope alone permits

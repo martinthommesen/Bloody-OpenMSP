@@ -12,6 +12,14 @@ and refusal of downgrade. There is no such route or configuration switch here.
 
 ## Review, activate and stop
 
+Use one matching build for all readers, writers, workers and recovery
+tools before saving a new evidence type. Keep that build with its backups.
+An older reader can open the store yet reject the saved settings, even
+for ordinary knowledge questions. Disabling assistance retains the selected
+types. If a reader fails, stop the mismatched processes and follow the
+[store recovery checks](store-recovery.md) on an isolated copy with the
+matching build and key. Preserve the original.
+
 Use the [command interface](commands.md) with synthetic data on a fresh
 [private store](../README.md#try-a-private-local-database). The local CLI runs
 as owner. For company administrators use authenticated RPC with the same
@@ -21,7 +29,9 @@ history or command-line arguments.
 1. `GetLocalModelPolicy` returns the current policy version (initially `0`),
    enabled state, approved fixtures, selected settings if any, used and
    remaining units. This and `PreviewLocalModelPolicy` are administrator reads.
-2. Preview a complete selection. Choose one or more distinct article kinds:
+2. Preview a complete selection. Choose one or more distinct evidence types.
+   For recurrence forecasts alone, select only `service_recurrence` on
+   `local-quote` version `2`. For knowledge questions, select
    `runbook`, `faq`, `known_error`, `postmortem` or explicitly
    `provider_shared_runbook`. The ceiling is a positive whole number of
    questions shared by all eligible readers at the company. One reader can
