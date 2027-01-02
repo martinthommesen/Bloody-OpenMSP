@@ -19,7 +19,7 @@ The [incident and service credit rehearsal](verification/store-format.md) uses t
 
 Early v24 builds predate `status`. If your matching build lacks this command, follow its own recovery instructions.
 
-`status` checks the provider directory. A newly initialized store and a populated one can both report `initialized: true` and `ready: true`. In Bash, use the original `OPENMSP_DB` and `OPENMSP_SECRET` for this read-only check as the local owner. Replace `acme` with the expected company ID and keep the company settings private.
+`status` checks the provider directory. A newly initialized store and a populated one can both report `initialized: true` and `ready: true`. As the local owner, use the original `OPENMSP_DB` and keep the [selected key source](runtime.md#select-the-store-key) for this read-only Bash check. Replace `acme` with the expected company ID and keep the company settings private.
 
 ```sh
 ./openmsp status &&

@@ -88,6 +88,28 @@ status=0
 mounted status > "$lab/out" 2> "$lab/err" || status=$?
 [[ $status == 1 && ! -s $lab/out ]]
 jq -e '.status == 409 and (.message | contains("OPENMSP_SECRET_FILE"))' "$lab/err" >/dev/null
+unchanged
+
+# Restore under a different path. Keep the file selected through loss and recovery.
+check_mounted_restore() {
+    local db=$lab/restored/openmsp.db status=0 fingerprint
+    cp "$lab/backup" "$db"
+    mounted verify-store --expect "$checkpoint" > "$lab/out" 2> "$lab/err" || status=$?
+    [[ $status == 1 && ! -s $lab/out ]]
+    jq -e '.status == 409 and (.message | contains("OPENMSP_SECRET_FILE"))' "$lab/err" >/dev/null
+    cmp "$lab/backup" "$db"
+    [[ $(ls -A "$lab/restored") == openmsp.db ]]
+
+    printf '%s\n' "$key" > "$keys/database"
+    fingerprint=$(printf '%s' "$db" | sha256sum | cut -d' ' -f1)
+    mounted status | jq -e --arg path "$fingerprint" '.ready and .location_fingerprint == $path' >/dev/null
+    mounted verify-store --expect "$checkpoint" | jq -e --arg id "$checkpoint" '.snapshot_id == $id' >/dev/null
+    mounted call GetWorkItem '{"tenant_id":"acme","id_or_display_key":"ORD-1"}' |
+        jq -e '.work_item.display_key == "ORD-1" and .work_item.version == 2' >/dev/null
+    cmp "$lab/backup" "$db"
+    [[ $(ls -A "$lab/restored") == openmsp.db ]]
+}
+check_mounted_restore
 clear_key_fixture
 trap - EXIT
 app verify-store --expect "$checkpoint" | jq -e --arg id "$checkpoint" '.snapshot_id == $id' >/dev/null
@@ -146,7 +168,6 @@ done
 cd "$release"
 ready
 (key=$(env -i ./openmsp generate-key); refuse 409 ./openmsp status)
-cp "$lab/backup" "$lab/restored/openmsp.db"
 db=$lab/restored/openmsp.db
 app verify-store --expect "$checkpoint" >/dev/null
 app status | jq -e '.ready' >/dev/null
