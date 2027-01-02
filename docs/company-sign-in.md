@@ -24,7 +24,7 @@ Have `TOKEN` and `CODE` available for private entry. Start `./openmsp serve 3000
 2. In the **responder** profile, enter organization `acme` and the value of `CODE`, not its digest. Open the account menu. Check the operator name, verified issuer, subject, company and second factor. Open `INC-1` and add an internal note. Keep the ticket open.
 3. As administrator, review the account, choose **Revoke access now**, enter a reason, confirm and record the decision. Check the reviewer and time under **Access reviews**. Refresh the responder's page. The first protected request should return 403 and clear the session; a later navigation asks for sign-in. A new unused code for this grant cannot sign in either.
 
-For multiple profiles, prepare a JSON array with a fresh code digest per profile before starting. Supply 1 to 64 distinct rows, at most 65,536 bytes total. Use 64 lowercase hex characters for each code and digest. Trusted startup configuration supplies the evidence; the form accepts only the company and code. The optional `email` is discarded. Never reuse a fixture after restart: redeemed codes and sessions are held only in this process.
+For multiple profiles, prepare a JSON array with a fresh code digest per profile before starting. Supply 1 to 64 distinct rows, at most 65,536 bytes total. Use 64 lowercase hex characters for each code and digest. Trusted startup configuration supplies the evidence; the form accepts only the company and code. The optional `email` is discarded. Never reuse a fixture after restart. Redeemed codes and sessions are held only in this process.
 
 ## Check which identity is allowed
 

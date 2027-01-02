@@ -31,7 +31,7 @@ Both profiles recorded 36 sessions, 108 commits, 792 SQL calls, one poll at each
 
 ## Reproduce locally
 
-Use the [sealed builds](../toolchain.md#validate-a-sealed-postgresql-toolchain) and [private runner](postgres-runner.md#exercise-the-private-database). While building 18.7, after `make install` and **before** sealing its prefix, run `make -C contrib/pg_stat_statements install` in the same pinned source tree. Use only a trusted prefix: the disposable server loads that module. Run the ordinary 17.12 to 18.7 and 18.7 to 18.7 recovery checks first. Leave all database selectors unset.
+Use the [sealed builds](../toolchain.md#validate-a-sealed-postgresql-toolchain) and [private runner](postgres-runner.md#exercise-the-private-database). While building 18.7, after `make install` and **before** sealing its prefix, run `make -C contrib/pg_stat_statements install` in the same pinned source tree. Use only a trusted prefix. The disposable server loads that module. Run the ordinary 17.12 to 18.7 and 18.7 to 18.7 recovery checks first. Leave all database selectors unset.
 
 From the checkout root, set `PG18` to the absolute 18.7 prefix and use the same private package cache used to build `pgcheck`. Run the profiles **serially** on an otherwise quiet host:
 

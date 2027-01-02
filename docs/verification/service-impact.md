@@ -13,15 +13,15 @@ The Blood decoder and storage depth guard count containers only, not scalars. A 
 | Representation | Enclosing containers before the nested arrays | Maximum `n` |
 | --- | ---: | ---: |
 | Raw stored `attributes_json` object | 1 | 127 |
-| `GetNode` response (`root`, `node`, `properties`) | 3 | 125 |
-| `ListNodes` response (`root`, `nodes`, `node`, `properties`) | 4 | 124 |
-| `CorrelateRecentChanges` response (`root`, `changes`, `detail`) | 3 | 125 |
+| `GetNode` response (root object containing `node` containing `properties`) | 3 | 125 |
+| `ListNodes` response (root object containing `nodes` containing `node` containing `properties`) | 4 | 124 |
+| `CorrelateRecentChanges` response (root object containing `changes` containing `detail`) | 3 | 125 |
 | Blast-radius or context response graph | 4 | 124 |
 | Stored local-discovery graph in an action | 7 | 121 |
 | Action or approval row policy | 6 | 122 |
 | Saved `DecideApprovalRequest` receipt policy | 8 | 120 |
 
-A policy is stored under `Partition`, then `rows`, then the action or approval, then policy. A saved vote or amendment receipt adds `receipts`, then `Receipt`, then `result`, then `approval`. `pin_payload` reserves five containers before the standalone policy object so every stored policy, action, approval and receipt fits within 128 containers. The intake reserve of six counted levels matches that `n + 8` stored receipt envelope. The accepted depth survives persistence and reopening. `GetNode`, `ListNodes`, `CorrelateRecentChanges`, `GetBlastRadius`, `GetServiceSubgraph` and saved policies use the same typed bounded JSON helper and keep the exact attribute type and value. Projected node reads refuse with 400 only when the requested node, a row selected by the `ListNodes` filter/page, or a returned change exceeds its complete response envelope; shallow rows remain readable while an unselected or hidden row is deep. Present malformed or undecodable historical attributes still fail projection closed. Reads never rewrite valid stored v25 bytes. Production services enter `all_production_cfs_uris` and require client sign-off when configured; staging services remain in the authorized service list without entering the production quorum or forcing client sign-off.
+A policy is the `policy` field of an action or approval row in `Partition.rows`. A saved vote or amendment receipt stores it under `approval` in `result` of its `Receipt` in `Partition.receipts`. `pin_payload` reserves five containers before the standalone policy object so every stored policy, action, approval and receipt fits within 128 containers. The intake reserve of six counted levels matches that `n + 8` stored receipt envelope. The accepted depth survives persistence and reopening. `GetNode`, `ListNodes`, `CorrelateRecentChanges`, `GetBlastRadius`, `GetServiceSubgraph` and saved policies use the same typed bounded JSON helper and keep the exact attribute type and value. Projected node reads refuse with 400 only when the requested node, a row selected by the `ListNodes` filter/page, or a returned change exceeds its complete response envelope; shallow rows remain readable while an unselected or hidden row is deep. Present malformed or undecodable historical attributes still fail projection closed. Reads never rewrite valid stored v25 bytes. Production services enter `all_production_cfs_uris` and require client sign-off when configured; staging services remain in the authorized service list without entering the production quorum or forcing client sign-off.
 
 ## Run the checks
 

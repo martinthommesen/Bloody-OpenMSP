@@ -50,7 +50,7 @@ The [inventory](../../tests/v25_return/inventory.blood) reads the complete [veri
 
 The packet carries ordered current documents, all journal entries including deletions, and keyed receipts for each stored owner. It does not copy SQLite pages, index addresses or closed segment references. The local writer rebuilds lookup keys, trace indexes, token balances, segments and receipt pages. Compare every key, fingerprint, result and private receipt evidence, not enumeration order: v25 walks pages, not a global receipt append log. Compare row and journal order separately. Require the original journal as a prefix and every old receipt intact on return. A receipt-only change invalidates an approval even when both journal heads match.
 
-The [test fence](../../tests/v25_return/fence.blood) uses `BEGIN IMMEDIATE` to drain the SQLite writer and a persistent trigger to refuse the final partition publication. The source's business seals stay unchanged. The trigger and phase table change the working file's bytes. Preserve a separate byte-identical closed original. The exercise leaves that backup out of service. Never put a writable backup on a service path.
+The [test fence](../../tests/v25_return/fence.blood) uses `BEGIN IMMEDIATE` to drain the SQLite writer and a persistent trigger to refuse the final partition publication. The source's business seals stay unchanged. The trigger and phase table change the working file's bytes. Preserve a separate byte-identical closed original and keep that backup out of service. Never put a writable backup on a service path.
 
 ## Check the first staging commit
 

@@ -2,7 +2,7 @@
 
 [Shared request and access rules](decision-core.md) · [Worked example](../service-decisions.md#shared-carrier-example) · [Verification](../verification/decision-core.md)
 
-One accepted service, purchased item and customer duty define the scope. Every write takes the [shared envelope](decision-core.md). Use UTC timestamps at whole seconds. A versioned evidence reference starts with a letter or digit and contains up to 160 ASCII letters, digits, underscores, hyphens, periods or slashes. Use references cleared for the customer. Keep operational notes and supplier records private.
+One accepted service, purchased item and customer duty define the scope. Every write takes the [shared envelope](decision-core.md#submit-a-decision). Use UTC timestamps at whole seconds. A versioned evidence reference starts with a letter or digit and contains up to 160 ASCII letters, digits, underscores, hyphens, periods or slashes. Use references cleared for the customer. Keep operational notes and supplier records private.
 
 For an approval, review, finding or repair check, `input` includes `decision`, a one-line `reason`, `evidence_reference` and positive `source_version`. Only `REPAIR` and `VERIFIED` include `work_item_id` and `work_version`.
 

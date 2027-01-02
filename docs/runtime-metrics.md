@@ -47,7 +47,7 @@ To rotate, issue a fresh metrics CA, service and collector keys and certificates
 
 | Series | Unit and scope |
 | --- | --- |
-| `openmsp_http_requests_total` | Completed handler calls by interface and `status`. The nine interfaces are `probe`, `rpc`, `workspace`, `scim`, `tmf`, `schema`, `events`, `objects` and `unmatched`. Status is `1xx` through `5xx` or `other`. |
+| `openmsp_http_requests_total` | Completed handler calls by `surface` and `status`. The nine interfaces are `probe`, `rpc`, `workspace`, `scim`, `tmf`, `schema`, `events`, `objects` and `unmatched`. Status is `1xx` through `5xx` or `other`. |
 | `openmsp_http_request_duration_seconds` | Histogram of all handler durations in this process. The 11 finite upper limits range from 5 ms to 10 s. `+Inf` includes every request. The histogram count should equal the sum of all 54 request series in the same scrape. |
 
 To [check store readiness](runtime.md#check-readiness), send `GET /readyz` to the application listener. The `probe` series combines `/healthz`, `/livez` and `/readyz`. A `2xx` can come from a liveness check alone. The runtime metrics listener returns counters without checking the store.

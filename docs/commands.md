@@ -53,12 +53,14 @@ Router dispatch runs before bearer authentication or handler code. `POST /rpc/` 
 
 For a matched `POST /rpc/{method}`, the order is:
 
-1. 401 unauthenticated.
-2. 404 unknown method.
-3. 403 wrong role.
-4. Entry preflight: SCIM credential on a `.Scim` route, or known-tenant status for a non-SCIM tenant-scope command with a non-wildcard, non-ProviderOperator principal. Invalid credentials or an inactive tenant return 403. Store failures return 503 or 404.
-5. 400 body preflight.
-6. The command.
+1. Bearer authentication returns 401 `unauthenticated` for a missing, malformed or unrecognized non-SCIM bearer.
+2. Method lookup returns 404 for an unknown method.
+3. Route capability returns 403 `permission_denied` for a wrong role.
+4. Entry preflight returns 403 for an invalid SCIM credential or inactive tenant, 500 `internal` for a non-busy store fault, or 503/404 for a store lookup failure.
+5. Body preflight returns 400 `invalid_argument` for a malformed, duplicate-key, over-limit or trailing-data body.
+6. Command execution runs under `run_command`.
+
+Entry preflight checks the SCIM credential on a `.Scim` route. It checks known-tenant status on a non-SCIM tenant-scope command with a non-wildcard, non-ProviderOperator principal.
 
 RPC and CloudEvents apply `Principal.allows` to the route's access class after authentication and, for RPC, after method resolution, before measuring the body. A wrong-role caller therefore receives 403 `permission_denied` before malformed or over-limit input can produce 400. An unknown RPC method returns 404 before capability and body checks.
 
