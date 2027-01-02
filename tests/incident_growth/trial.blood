@@ -1,0 +1,153 @@
+namespace openmsp
+
+priv const GROWTH_ROUNDS: u64 = 3
+priv const GROWTH_VISITS: u64 = 34
+priv const GROWTH_TARGET_NS: u64 = 200000000
+
+priv struct GrowthImage {
+    priv base: GrowthStore
+    priv bytes: Vec<u8>
+}
+
+priv fn growth_image(size: GrowthSize) -> GrowthImage
+    needs { std.sys.Host,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { std.sys.IoError,Fault,bsqlite.Error } {
+    let dir = std.r#test.TempDir.with_prefix("incident-source")?
+    defer dir.close_quiet()
+    let path = dir.join("image.db")?
+    let base = growth_store(path,size)?
+    if std.sys.Fs.stat(path)?.len > 32*1024*1024 { fail conflict("oversized growth store") }
+    GrowthImage { base,bytes:std.sys.Fs.read(path)? }
+}
+
+priv fn growth_run(image: GrowthImage,busy: bool) -> GrowthVisit
+    needs { std.sys.Host,std.sys.Fs,std.sys.Clock,std.sys.Random,std.tasks.Tasks } fails { std.sys.IoError,Fault } {
+    let dir = std.r#test.TempDir.with_prefix("incident-run")?
+    defer dir.close_quiet()
+    let f = image.base.clone()
+    f.server.path = dir.join("sample.db")?
+    f.worker.path = f.server.path.clone()
+    std.sys.Fs.write(f.server.path,image.bytes)?
+    growth_visit(f,busy)?
+}
+
+@derive(std.Json)
+priv struct GrowthReport {
+    priv completed: u64
+    priv over_target: u64 = 0
+    priv round_p95_ns: Vec<u64> = []
+    priv latency_ns: Vec<u64>
+    priv dispatch_ns: Vec<u64>
+    priv milliops_per_second: u64
+    priv totals: GrowthSample
+}
+
+priv fn growth_quantiles(mut values: Vec<u64>) -> Vec<u64> {
+    values.sort()
+    let result: Vec<u64> = []
+    for rank in [50u64,95,99] { result.push(values[(values.len()*rank+99)/100-1]) }
+    result
+}
+
+priv fn growth_report(samples: Vec<GrowthSample>,op: GrowthOp) -> GrowthReport fails { Fault } {
+    if samples.len() != GROWTH_ROUNDS*GROWTH_VISITS { fail conflict("incomplete growth run") }
+    let totals = GrowthSample {}
+    let over_target = 0u64
+    for s in samples {
+        if s.elapsed == 0 || s.dispatch_ns > s.elapsed || (s.dispatch_ns > 0) != (op == .Worker) {
+            fail conflict("invalid incident sample")
+        }
+        if s.elapsed > GROWTH_TARGET_NS { over_target += 1 }
+        totals.elapsed += s.elapsed
+        totals.heap += s.heap
+        totals.opens += s.opens
+        totals.file_opens += s.file_opens
+        totals.retries += s.retries
+        totals.retry_ns += s.retry_ns
+        totals.reader_ns += s.reader_ns
+        totals.writer_ns += s.writer_ns
+        totals.admit_ns += s.admit_ns
+        totals.load_ns += s.load_ns
+        totals.command_ns += s.command_ns
+        totals.commit_ns += s.commit_ns
+        totals.open_bytes += s.open_bytes
+        totals.load_bytes += s.load_bytes
+        totals.read_bytes += s.read_bytes
+        totals.written_bytes += s.written_bytes
+        totals.dispatch_ns += s.dispatch_ns
+    }
+    let elapsed = samples.map { s => s.elapsed }
+    let round_p95_ns: Vec<u64> = []
+    for i in 0..GROWTH_ROUNDS {
+        let block = elapsed.slice(i*GROWTH_VISITS,(i+1)*GROWTH_VISITS)
+        round_p95_ns.push(growth_quantiles(mut block)[1])
+    }
+    let delay = samples.map { s => s.dispatch_ns }
+    GrowthReport {
+        completed:samples.len(),over_target,round_p95_ns,latency_ns:growth_quantiles(mut elapsed),
+        dispatch_ns:if op == .Worker { growth_quantiles(mut delay) } else { [] },
+        milliops_per_second:samples.len()*1000000000000/totals.elapsed,totals
+    }
+}
+
+test "growth summaries reject missing observations and count retries only as cost" {
+    let samples: Vec<GrowthSample> = []
+    for i in 0..102 {
+        samples.push(GrowthSample { elapsed:(102-i)*4000000,retries:1,opens:3,file_opens:3 })
+    }
+    let report = growth_report(samples,.Queue)?
+    assert report.latency_ns == [204000000u64,388000000,404000000]
+    assert report.round_p95_ns == [404000000u64,268000000,132000000]
+    assert report.over_target == 52 && report.completed == 102
+    assert report.totals.opens == 306 && report.totals.file_opens == 306 && report.totals.retries == 102
+    assert report.milliops_per_second == 4854 && report.dispatch_ns.is_empty()
+    assert (try growth_report(samples,.Worker)) is .Err
+    samples[0].elapsed = 0
+    assert (try growth_report(samples,.Queue)) is .Err
+    assert (try growth_report(samples.slice(1,102),.Queue)) is .Err
+}
+
+@tag("measure")
+test "measure the fixed incident on bounded v25 growth fixtures" {
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        if std.sys.Env.var("OPENMSP_TEST_INCIDENT_GROWTH").is_none() { return }
+        assert std.sys.Env.var("OPENMSP_TEST_INCIDENT_GROWTH") == .Some("bounded-95x24")
+        assert std.sys.Env.var("BLOOD_NO_VERDICT_CACHE") == .Some("1")
+        let cases = GrowthCase.values()
+        let ops = GrowthOp.values()
+        let images = Map.new<GrowthCase,GrowthImage>()
+        let slots: Vec<Vec<GrowthSample>> = []
+        for c in cases {
+            let size = growth_size(c,true)
+            if c != .Busy { images.insert(c,growth_image(size)?) }
+            std.sys.Stdio.eprintln("GROWTH_PLAN ${std.text.show(c)} ${std.json.encode(size)}")
+            for _op in ops { slots.push([]) }
+        }
+        let began = std.perf.now_ns()
+        let pages: Vec<str> = []
+        for round in 0..GROWTH_ROUNDS {
+            for turn in 0..GROWTH_VISITS+1 {
+                for i in 0..cases.len() {
+                    let c = cases[(i+round+turn)%cases.len()]
+                    let source = if c == .Busy { GrowthCase.Idle } else { c }
+                    let image = images.get_view(source) ?? fail missing("growth image")
+                    let run = growth_run(image,c == .Busy)?
+                    if pages.is_empty() { pages = run.pages.clone() }
+                    assert pages.len() == 2 && run.pages == pages && run.samples.len() == ops.len()
+                    assert run.west.len() == (if c == .Busy { ops.len() } else { 0 })
+                    if turn == 0 { continue }
+                    for op in ops { slots[c.index()*ops.len()+op.index()].push(run.samples[op.index()].clone()) }
+                }
+            }
+        }
+        let duration = std.perf.now_ns()-began
+        for c in cases {
+            let source = if c == .Busy { GrowthCase.Idle } else { c }
+            let image = images.get_view(source) ?? fail missing("growth image")
+            for op in ops {
+                let report = growth_report(slots[c.index()*ops.len()+op.index()],op)?
+                std.sys.Stdio.eprintln("GROWTH_COST ${std.text.show(c)} ${std.text.show(op)} ${image.bytes.len()} ${std.json.encode(report)}")
+            }
+        }
+        std.sys.Stdio.eprintln("GROWTH_COMPLETE seed=$GROWTH_SEED rounds=$GROWTH_ROUNDS visits=$GROWTH_VISITS elapsed_ns=$duration")
+    }
+}
