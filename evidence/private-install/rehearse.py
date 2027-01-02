@@ -8,6 +8,7 @@ import select
 import signal
 import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -29,6 +30,10 @@ SELECTION = "Check both trusted build records and all staged files. Restage sepa
 KEY = "Recover the original private key files separately. Do not generate replacements."
 STORE = "Check the mount, original build, key, snapshot and incident. Do not initialize or replay writes."
 LISTENER = "Reserve 127.0.0.1:3000 on an isolated host with procfs. Stop other listeners and check serve."
+NETWORK_FILESYSTEMS = {
+    "9p", "afs", "ceph", "cifs", "davfs", "fuse.cephfs", "fuse.gcsfuse", "fuse.glusterfs",
+    "fuse.rclone", "fuse.s3fs", "fuse.sshfs", "glusterfs", "ncpfs", "nfs", "nfs4", "smb3",
+}
 
 
 class Stop(Exception):
@@ -236,6 +241,67 @@ def require_mismatch(build, db, keys, previous):
          message.partition(".")[0].lower() == "store does not match the expected snapshot", STORE)
 
 
+def unescape_mount(value):
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
+
+
+def mount_type(path, table=Path("/proc/self/mountinfo")):
+    target = os.fsencode(path)
+    best = -1
+    kind = ""
+    for line in table.read_text(errors="surrogateescape").splitlines():
+        left, separator, right = line.partition(" - ")
+        if not separator:
+            continue
+        fields = left.split()
+        if len(fields) < 5:
+            continue
+        mount = os.fsencode(unescape_mount(fields[4]))
+        prefix = b"/" if mount == b"/" else mount.rstrip(b"/") + b"/"
+        if target == mount or target.startswith(prefix):
+            if len(mount) >= best:
+                best = len(mount)
+                kind = right.split()[0] if right.split() else ""
+    return kind
+
+
+def local_storage(path):
+    try:
+        kind = mount_type(path)
+    except OSError:
+        raise Stop("Check the local filesystem for the lab volume and procfs mounts.")
+    need(kind and kind not in NETWORK_FILESYSTEMS,
+         "Use local storage for the lab volume. Never share v25 over a network filesystem.")
+
+
+def create_incompatible(db):
+    private(db.parent, 0o700, directory=True)
+    need(not any(db.parent.iterdir()), "Select a fresh private directory for the synthetic incompatible store.")
+    connection = sqlite3.connect(db)
+    try:
+        connection.execute("CREATE TABLE tenants (id TEXT PRIMARY KEY, state TEXT NOT NULL)")
+        connection.execute("INSERT INTO tenants VALUES ('_provider', '{}')")
+        connection.commit()
+    finally:
+        connection.close()
+    private(db)
+
+
+def require_incompatible(build, db, keys):
+    before = closed(db)
+    for args in [("status",), ("verify-store",)]:
+        fault = build.run(*args, env=environment(db, keys), refusal=409)
+        message = fault.get("message")
+        need(fault.get("code") == "aborted" and isinstance(message, str) and
+             message.partition(".")[0].lower() == "unsupported store format" and
+             "Preserve the file" in message and "Do not run init-store" in message, STORE)
+    fault = build.run("init-store", env=environment(db, keys), refusal=409)
+    message = fault.get("message")
+    need(fault.get("code") == "aborted" and isinstance(message, str) and
+         message.startswith("store already exists, check status with the original key"), STORE)
+    need(closed(db) == before, STORE)
+
+
 def copy(source, name, expected):
     need(closed(source) == expected, STORE)
     target = source.parent.parent / name / "openmsp.db"
@@ -260,11 +326,21 @@ def confirm(pauses, step, message, old, new):
 
 def empty_lab(parent, processes):
     private(parent, 0o700, directory=True)
+    local_storage(parent)
     need(not any(parent.iterdir()), "Preserve this directory. Select a fresh, empty private lab parent.")
     space = 128 if processes else 64
     need(shutil.disk_usage(parent).free >= space * 1024**2, f"Check the local mount and allow {space} MiB free.")
-    need(any(line.split()[1:3] == ["/dev/shm", "tmpfs"] for line in Path("/proc/mounts").read_text().splitlines()),
-         "Provide a private memory-backed /dev/shm for the temporary keys.")
+    try:
+        shm = Path("/dev/shm")
+        info = shm.lstat()
+        writable = stat.S_ISDIR(info.st_mode) and os.access(shm, os.W_OK | os.X_OK)
+        free = shutil.disk_usage(shm).free
+        mounted = any(line.split()[1:3] == ["/dev/shm", "tmpfs"]
+                      for line in Path("/proc/mounts").read_text(errors="surrogateescape").splitlines())
+    except OSError:
+        raise Stop("Provide a writable private memory-backed /dev/shm for the temporary keys.")
+    need(mounted, "Provide a private memory-backed /dev/shm for the temporary keys.")
+    need(writable and free >= 1024**2, "Provide a writable /dev/shm with at least 1 MiB free for the temporary keys.")
     return parent.stat()
 
 
@@ -292,8 +368,12 @@ def install(parent, old):
     live.parent.mkdir()
     private(live.parent, 0o700, directory=True)
     keys = Path(tempfile.mkdtemp(prefix="openmsp.", dir="/dev/shm"))
-    with (parent / "key-directory").open("x") as handle:
+    key_record = parent / "key-directory"
+    with key_record.open("x") as handle:
         handle.write(str(keys) + "\n")
+    private(key_record)
+    private(keys, 0o700, directory=True)
+    need(str(keys).startswith("/dev/shm/"), KEY)
     for name in ["database", "ada", "river"]:
         with (keys / name).open("xb") as handle:
             handle.write(old.run("generate-key"))
@@ -522,6 +602,10 @@ def rehearse(parent, old, new, pauses, processes):
     require_mismatch(old, restored, keys, sha256(b"other").hexdigest())
     need(closed(restored) == image, STORE)
     old.verify(restored, keys, checkpoint)
+    incompatible = parent / "incompatible" / "openmsp.db"
+    incompatible.parent.mkdir()
+    create_incompatible(incompatible)
+    require_incompatible(old, incompatible, keys)
     need(all(closed(db) == image for db in [live, backup, upgraded, restored]), STORE)
     seconds = {
         "install": installed - start, "upgrade": upgraded_read - installed,
@@ -532,6 +616,7 @@ def rehearse(parent, old, new, pauses, processes):
     report = {
         "old_manifest": old.pin, "new_manifest": new.pin, "incident": ticket, "revision": 2,
         "snapshot_id": checkpoint, "closed_sha256": image, "prompt_seconds": pauses,
+        "refusals": ["missing_key", "snapshot_mismatch", "incompatible_store"],
         "seconds": {name: round(value, 3) for name, value in seconds.items()},
     }
     if processes:

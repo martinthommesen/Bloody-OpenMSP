@@ -1,0 +1,183 @@
+namespace openmsp
+
+priv fn held_reply(directory: Partition,west: Partition,c: HeldCase,revoked: bool)
+    needs { std.sys.Clock,std.test.Asserts } fails { Fault } {
+    let t = Tx { who:c.session.who.clone(),op:.CreateWorkItem,now:wall_seconds(),tenant:"west",
+        secret:STORE_TEST_KEY,data:west.clone(),directory:directory.clone() }
+    let q = repeated_ticket("held-ticket")
+    let before = transfer_content(t.data)
+    assert (try execute(mut t,q)) is .Err(e) && e.status == 403
+    t.company_session = .Some(c.session.clone())
+    if revoked {
+        assert (try execute(mut t,q)) is .Err(e) && e.status == 403
+    } else {
+        assert execute(mut t,q)?.ordered() == c.ticket.ordered()
+        t.now = c.session.evidence.expires_at
+        assert (try execute(mut t,q)) is .Err(e) && e.status == 403
+    }
+    assert transfer_content(t.data) == before
+}
+
+priv fn held_readback(mut db: openmsp.postgres.Session,path: str,c: HeldCase,settled: bool)
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let header = read_transfer(mut db,STORE_TEST_KEY)? ?? fail conflict("missing held source")
+    assert header.schema == HELD_SCHEMA && header.owners == ["_provider","acme","west"] && header.source.format == FORMAT
+    let directory = restore_record_partition(mut db,STORE_TEST_KEY,"_provider")?
+    let acme = restore_record_partition(mut db,STORE_TEST_KEY,"acme")?
+    assert directory_only_companies(directory,header.owners)? == ["north"]
+    assert same_alarm_partition(empty_partition(),restore_record_partition(mut db,STORE_TEST_KEY,"north")?,true)
+    let west = restore_record_partition(mut db,STORE_TEST_KEY,"west")?
+    let p = record_position(mut db,STORE_TEST_KEY,"west",false)?
+    let snapshot = inspect_store(path,STORE_TEST_KEY,"")?
+    let source = open_verified_source(path,STORE_TEST_KEY,snapshot.snapshot_id)?
+    defer close_verified_source(move source)
+    assert source.owners == header.owners
+    let provider = next_source_partition(mut source)? ?? fail missing("held directory")
+    let order = next_source_partition(mut source)? ?? fail missing("held order")
+    let incident = next_source_partition(mut source)? ?? fail missing("held incident")
+    assert next_source_partition(mut source)?.is_none()
+    assert same_alarm_partition(provider.data,directory,true)
+    assert same_alarm_partition(order.data,acme,true)
+    assert same_alarm_partition(incident.data,west,true)
+    assert acme.all("order_lock").is_empty() && acme.all("commercial_subscription").len() == 1
+    let deleted = 0u64
+    for entry in acme.journal {
+        if entry.change.deleted {
+            assert entry.change.operation == "ClaimOrderStep" && entry.change.collection == "order_lock"
+            deleted += 1
+        }
+    }
+    let t = Tx { who:business_owner(),op:.GetOrderJournal,now:wall_seconds(),tenant:"acme",
+        secret:STORE_TEST_KEY,data:acme.clone(),directory:directory.clone() }
+    let q = field("order_work_item_id",c.work)
+    q.set("tenant_id","acme")
+    let actual = execute(mut t,q)?
+    let reference = run_command(path,STORE_TEST_KEY,t.who,t.op,q)?
+    assert actual.ordered() == reference.ordered() && actual.items("steps").len() == 2 && deleted == 2
+    held_reply(directory,west,c,settled)?
+    let job = west.all("delivery")[0]
+    assert job.text("subscription_id") == c.subscription && p.generation == 1 && p.held.is_some()
+    if settled {
+        assert p.jobs.is_empty() && job.read<DeliveryStatus>("status")? == .Delivered
+        assert directory.all("company_access_review").len() == 1
+    } else {
+        assert p.jobs.len() == 1 && p.jobs[0].id == job.text("id") && job.read<DeliveryStatus>("status")? == .Pending
+        assert directory.all("company_access_review").is_empty()
+    }
+}
+
+priv fn held_probe(config: openmsp.postgres.Config,path: str,reason: str,settled: Option<HeldCase> = .None)
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let before = inspect_store(path,STORE_TEST_KEY,"")?
+    let bytes = std.sys.Fs.read(path) ?? fail missing("held fixture")
+    let source = open_verified_source(path,STORE_TEST_KEY,before.snapshot_id)?
+    defer close_verified_source(move source)
+    {
+        let db = openmsp.postgres.connect(config)?
+        defer openmsp.postgres.close(move db)?
+        let accepted = try {
+            stage_incident_source(mut db,mut source,.Held)? == .Install
+        } catch {
+            Fault { status,message,.. } if status == 409 && !reason.is_empty() && message == reason => false
+            _ => ?
+        }
+        assert read_transfer(mut db,STORE_TEST_KEY)?.is_some()
+        if settled is .Some(c) {
+            assert reason.is_empty() && accepted
+            held_readback(mut db,path,c,true)?
+        } else { assert !reason.is_empty() && !accepted }
+    }
+    assert empty_directory_trial(config)? && inspect_store(path,STORE_TEST_KEY,"")? == before
+    assert (std.sys.Fs.read(path) ?? fail missing("held fixture")) == bytes
+}
+
+priv fn held_probes(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error,bsqlite.Error } {
+    let (server,work) = held_order(path)?
+    held_probe(config,path,"order targets still reserved")?
+    let c = held_source(server,work)?
+    let ticket = run_command(path,STORE_TEST_KEY,held_worker(),.ClaimDelivery,held_claim(c))?.child("delivery")
+    held_probe(config,path,"unsettled or unsupported delivery attempt")?
+    held_complete(path,c,ticket)?
+    held_probe(config,path,"",.Some(c.clone()))?
+    let extra = incident_storage_hub_request("west")
+    extra.set("tmf_api_code","TMF642")
+    extra.set("callback_url","https://notify.test/alarms/west")
+    let alarm = run_command(path,STORE_TEST_KEY,business_owner(),.RegisterHubSubscription,extra)?.child("subscription")
+    let issue = disk_issue("sid:resource:held","offline")
+    issue.set("tenant_id","west")
+    let raised = run_command(path,STORE_TEST_KEY,business_owner(),.IngestAlarm,issue)?
+    let jobs = incident_storage_partition(path,STORE_TEST_KEY,"west")?.all("delivery")
+    assert jobs.len() == 3 && jobs[0].read<DeliveryStatus>("status")? == .Delivered
+    let pending = Map.new<str,str>()
+    for i in 1..jobs.len() {
+        assert jobs[i].read<DeliveryStatus>("status")? == .Pending
+        pending.insert(jobs[i].require("subscription_id")?,parse(jobs[i].require("payload")?)?.child("event").require("id")?)
+    }
+    assert (pending.get(alarm.require("id")?) ?? "") == raised.child("alarm").require("id")?
+    assert (pending.get(c.subscription) ?? "") == raised.require("correlated_work_item_id")?
+    held_probe(config,path,"qualify one held TMF621 notification")?
+}
+
+priv fn check_held_source(config: openmsp.postgres.Config,path: str,c: HeldCase)
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let before = postgres_incident_snapshot(config,STORE_TEST_KEY)?
+    let refused = try run_record_alarm(config,STORE_TEST_KEY,held_worker(),.ClaimDelivery,held_claim(c))
+    assert refused is .Err(e) && e.status == 409 && e.message == "not an alarm checkpoint"
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    openmsp.postgres.check_qualification(mut db,false)?
+    check_incident_layout(mut db,HELD_SCHEMA)?
+    held_readback(mut db,path,c,false)?
+    let updates = openmsp.postgres.query(mut db,
+        c"UPDATE work.records SET sealed=sealed WHERE family='delivery' RETURNING revision::text",[],1,1)?
+    assert updates.is_empty()
+    openmsp.postgres.commit(mut db)?
+    assert postgres_incident_snapshot(config,STORE_TEST_KEY)? == before
+}
+
+test "held evidence restores two released locks and one enrolled notification without dispatch" {
+    provide { std.sys.Env.Test } {
+        assert incident_trial_selection(.Held)?.is_none()
+        std.sys.Env.Test.set("OPENMSP_TEST_HELD","64")
+        assert (try incident_trial_selection(.Held)).is_err()
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","/tmp/.openmsp-pg.blood-tmp-123-456")
+        std.sys.Env.Test.set("OPENMSP_TEST_USER","runner")
+        std.sys.Env.Test.set("OPENMSP_TEST_HELD","0")
+        assert incident_trial_selection(.Held)?.is_some()
+        std.sys.Env.Test.set("OPENMSP_TEST_BUSINESS","0")
+        assert (try incident_trial_selection(.Held)).is_err() && (try incident_trial_selection(.Business)).is_err()
+    }
+    provide { std.sys.Host } {
+        if incident_trial_selection(.Held)? is .Some(trial) {
+            if std.os.target() is .Linux {
+                assert openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid())
+                let dir = std.r#test.TempDir.with_prefix("held-evidence")?
+                defer dir.close_quiet()
+                let path = dir.join("pending.db")?
+                provide { std.sim.SimClockStore,std.sim.SimClock,openmsp.postgres.Pg } {
+                    let config = trial.config
+                    assert openmsp.postgres.control_preflight(config)?
+                    std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+                    if !trial.reopen { held_probes(config,dir.join("probe.db")?)? }
+                    let (server,work) = held_order(path)?
+                    let c = held_source(server,work)?
+                    let bytes = std.sys.Fs.read(path)?
+                    if !trial.reopen { install_business_trial(config,path,.Held)? }
+                    check_held_source(config,path,c)?
+                    assert std.sys.Fs.read(path)? == bytes
+                    if trial.reopen {
+                        assert output("HELD_REOPEN locks=2 pending=1 enrolled=required dispatch=refused unchanged=true") == 0
+                    } else {
+                        assert output("HELD_FRESH locks=2 pending=1 reserved=refused sending=refused extra=refused delivered=1 revoked=denied") == 0
+                    }
+                }
+            } else { fail invalid("the held evidence trial requires Linux") }
+        }
+    }
+}

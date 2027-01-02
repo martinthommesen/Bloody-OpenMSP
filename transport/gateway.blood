@@ -14,6 +14,7 @@ priv fn next_connection(listener: std.os.Fd, pending: std.sync.Channel<Accepted>
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let fd = std.sys.Net.accept(listener) catch {
         _ => {
+            if std.tasks.scope_cancelled() { return }
             std.sys.Stdio.eprintln("gateway accept failed")
             std.sys.Clock.sleep(std.time.nanos(100000000))
             return
@@ -104,8 +105,9 @@ priv fn prepare_contexts(g: Gateway,count: u64,contexts: std.sync.Channel<Contex
 pub fn serve(g: Gateway)
     needs { NativeTls, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.App, ClientSource, std.tasks.Tasks } fails { Problem } {
     let ListenerPlan { address,limits } = listener_plan(g)?
-    let router = http.compile_app() ?? fail Problem.Protocol
     let count = lanes(limits)
+    if count >= std.tasks.Tasks.carrier_limit() { fail Problem.Capacity }
+    let router = http.compile_app() ?? fail Problem.Protocol
     let pool = new_pool(g.identity.peer_name,limits)
     defer close_pool(move pool)
     let contexts = std.sync.Channel.new<Context>(count)
@@ -115,15 +117,26 @@ pub fn serve(g: Gateway)
     defer pending.close_drain(|move job: Accepted| { discard(move job) })
     let listener = std.sys.Net.listen(address,std.sys.ListenOptions {}) ?? fail Problem.Socket
     defer std.sys.Net.close_quiet(move listener)
-    std.sys.Stdio.eprintln("OpenMSP gateway listening")
-    scope {
+    let start = Startup.new()
+    defer start.close()
+    let launched = scope {
         let tasks = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         for lane in 0..count {
-            let task: std.tasks.Task<(),std.tasks.NoError> = fork { worker(contexts,pending,router,pool,lane) }
+            if start.aborted() || std.tasks.scope_cancelled() || count >= std.tasks.Tasks.carrier_limit() { break }
+            let task: std.tasks.Task<(),std.tasks.NoError> = fork {
+                if start.enter() { worker(contexts,pending,router,pool,lane) }
+            }
             tasks.push_linear(move task)
         }
-        while !std.tasks.scope_cancelled() { next_connection(listener,pending,g.timeout_ms) }
+        let submitted = tasks.len()
+        let ready = start.launch(submitted) && submitted == count && count < std.tasks.Tasks.carrier_limit()
+        if ready && !std.tasks.scope_cancelled() {
+            std.sys.Stdio.eprintln("OpenMSP gateway listening")
+            while !std.tasks.scope_cancelled() { next_connection(listener,pending,g.timeout_ms) }
+        }
         pending.close()
         for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+        ready
     }
+    if !launched && !std.tasks.scope_cancelled() { fail Problem.Capacity }
 }

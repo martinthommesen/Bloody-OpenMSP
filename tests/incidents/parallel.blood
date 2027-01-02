@@ -1,0 +1,360 @@
+namespace openmsp
+
+priv fn run_query(id: str = "lab/north/desk") -> Doc {
+    let q = field("tenant_id","acme")
+    q.set("queue_id",id)
+    q
+}
+
+priv fn run_read(mut t: Tx,id: str = "lab/north/desk") -> Doc fails { Fault } {
+    commit_test(mut t,.GetIncidentQueueImport,run_query(id))?.child("queue")
+}
+
+priv fn run_controls(queue: Doc,site: str,key: str) -> Doc {
+    let q = run_query(queue.text("id"))
+    q.number("expected_version",queue.num("version"))
+    q.number("cutover_seq",queue.child("active").num("cutover_seq"))
+    q.set("site_id",site)
+    q.number("site_version",1)
+    q.set("idempotency_key",key)
+    q
+}
+
+priv fn run_resume(queue: Doc,site: str,data: Doc) -> Doc {
+    let q = run_controls(queue,site,"resume-${queue.text("id")}-${queue.num("version")}")
+    q.merge(data,IMPORT_FIELDS)
+    let ids: Vec<str> = []
+    for row in queue.items("bindings") { ids.push(row.child("source").text("source_id")) }
+    q.put("source_ids",ids)
+    q.toggle("source_ready",true)
+    q.merge(queue.child("active"),"selection_digest")
+    q
+}
+
+priv fn run_record(mut t: Tx,queue: Doc,site: str,data: Doc,position: u64) -> Doc fails { Fault } {
+    let q = run_controls(queue,site,"edit-${queue.text("id")}-${queue.num("version")}")
+    q.number("position",position)
+    q.merge(data,IMPORT_FIELDS)
+    q.merge(commit_test(mut t,.ReviewIncidentQueueImport,data)?.child("review"),"selection_digest")
+    q
+}
+
+priv fn run_position(queue: Doc,site: str,position: u64,key: str) -> Doc {
+    let q = run_controls(queue,site,key)
+    q.number("position",position)
+    if position == 0 { q.merge(queue.child("active"),"selection_digest") }
+    else { q.merge(queue.child("run").items("updates")[position-1],"selection_digest") }
+    q
+}
+
+priv fn run_edit(data: Doc,revision: u64) -> Doc {
+    let q = queue_update(data,revision)
+    q.set("csv",q.text("csv").replace("08:31:00Z,2","08:31:00Z,$revision").replace("h1|h2,","h1|h2|h3,"))
+    let manifest = q.child("manifest")
+    let records = manifest.items("records")
+    records[0].put<Vec<str>>("history_ids",["h1","h2","h3"])
+    manifest.put("records",records)
+    q.put("manifest",manifest)
+    let totals = q.child("control_totals")
+    totals.number("history",3)
+    q.put("control_totals",totals)
+    let content = q.items("content")
+    let history = content[0].items("history")
+    let note = field("id","h3")
+    note.set("occurred_at","2021-06-01T08:31:00Z")
+    note.set("body","Source reply")
+    note.set("sha256_digest",digest("Source reply"))
+    history.push(note)
+    content[0].put("history",history)
+    q.put("content",content)
+    q
+}
+
+priv fn run_setup(mut t: Tx,data: Doc) -> str fails { Fault } {
+    let site = site_fixture(mut t,"","desk")?
+    let _ = commit_test(mut t,.UpsertTeam,queue_team())?
+    let _ = commit_test(mut t,.RegisterHubSubscription,hub_input("TMF621"))?
+    let _ = commit_test(mut t,.CreateWorkItem,audit_incident(7))?
+    let policy = parse(r#"{"name":"Desk","default_for_new_work":true,"target_rules":[{"resolution_target_secs":40}]}"#)?
+    let _ = commit_test(mut t,.UpsertSlaPolicy,policy)?
+    let _ = queue_snapshot(mut t,data,0)?
+    site
+}
+
+priv fn run_old_link(mut t: Tx) -> Doc fails { Fault } {
+    let admin = t.who.clone()
+    defer { t.who = admin }
+    t.who.role = .Operator
+    commit_test(mut t,.ResolveIncidentLink,field("source_link","lab/north/desk/r1"))?.child("incident")
+}
+
+priv fn run_matches(mut t: Tx,original: Doc,writer: str,confirmed: u64,lag: u64) -> bool fails { Fault } {
+    let queue = run_read(mut t)?
+    let run = queue.child("run")
+    let rows = queue.items("bindings")
+    let first = rows[0].child("source")
+    let item = t.get("work_item",rows[0].text("work_item_id"))?
+    let link = run_old_link(mut t)?
+    let write_at = if writer == "source" { "lab/north/desk/r1" } else if writer == "openmsp" { item.text("id") } else { "" }
+    queue.text("writer") == writer && !queue.has("pending") && run.num("confirmed") == confirmed &&
+        run.num("lag") == lag && run.flag("site_current") && link.text("write_at") == write_at &&
+        link.text("writer") == writer && link.text("work_item_id") == item.text("id") &&
+        rows[1].ordered() == original.items("bindings")[1].ordered() &&
+        rows[0].text("work_item_id") == original.items("bindings")[0].text("work_item_id") &&
+        rows[0].strings("attachment_ids") == original.items("bindings")[0].strings("attachment_ids") &&
+        first.text("source_id") == "r1" && first.num("revision") == confirmed+1 &&
+        first.items("history").len() == (if confirmed == 0 { 2 } else { 3 }) &&
+        item.num("version") == confirmed+1 && !item.has("sla_timers") && t.all("timeline").is_empty() &&
+        t.all("page").is_empty() && t.all("delivery").len() == 1
+}
+
+test "the frozen queue drains in position order across a restart, then holds a stale return without replaying side effects" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = import_export()?
+        let site = run_setup(mut t,data)?
+        let original = run_read(mut t)?
+        let resume = run_resume(original,site,data)
+        let began = commit_test(mut t,.ResumeIncidentQueueSource,resume)?
+        assert run_matches(mut t,original,"source",0,0)?
+        let first = run_edit(data,2)
+        let second = run_edit(data,3)
+        for i in 1u64..=2 {
+            let current = run_read(mut t)?
+            let edit = run_record(mut t,current,site,if i == 1 { first } else { second },i)?
+            let _ = commit_test(mut t,.RecordIncidentQueueUpdate,edit)?
+            assert run_matches(mut t,original,"source",0,i)?
+        }
+        let both = run_read(mut t)?
+        let edits = both.child("run").items("updates")
+        assert edits[0].text("source_updated_at") == edits[1].text("source_updated_at")
+        assert edits[0].num("revision") == 2 && edits[1].num("revision") == 3
+        assert refused_command(mut t,.DeliverIncidentQueueUpdate,run_position(both,site,2,"gap"),409)
+        let one = run_position(both,site,1,"apply-one")
+        let receipt = commit_test(mut t,.DeliverIncidentQueueUpdate,one)?
+        assert run_matches(mut t,original,"source",1,1)?
+        let paused = std.json.encode(t.data)
+        t.data = std.json.decode<Partition>(paused) ?? fail conflict("reopen")
+        assert commit_test(mut t,.DeliverIncidentQueueUpdate,one)?.ordered() == receipt.ordered()
+        assert std.json.encode(t.data) == paused
+        let half = run_read(mut t)?
+        let _ = commit_test(mut t,.FreezeIncidentQueue,run_position(half,site,2,"freeze"))?
+        assert run_matches(mut t,original,"frozen",1,1)?
+        let frozen = run_read(mut t)?
+        let premature = run_position(frozen,site,2,"early")
+        premature.merge(second,IMPORT_FIELDS)
+        assert refused_command(mut t,.TransferIncidentQueue,premature,409)
+        let late = run_record(mut t,frozen,site,run_edit(data,4),3)?
+        assert refused_command(mut t,.RecordIncidentQueueUpdate,late,409)
+        let _ = commit_test(mut t,.DeliverIncidentQueueUpdate,run_position(frozen,site,2,"reverse-two"))?
+        assert run_matches(mut t,original,"frozen",2,0)?
+        let drained = run_read(mut t)?
+        let before = t.seq()
+        assert commit_test(mut t,.DeliverIncidentQueueUpdate,run_position(drained,site,1,"reverse-one"))?.flag("duplicate")
+        assert before == t.seq() && run_matches(mut t,original,"frozen",2,0)?
+        let transfer = run_position(drained,site,2,"switch")
+        transfer.merge(second,IMPORT_FIELDS)
+        let _ = commit_test(mut t,.TransferIncidentQueue,transfer)?
+        assert run_matches(mut t,original,"openmsp",2,0)?
+        assert commit_test(mut t,.ResumeIncidentQueueSource,resume)?.ordered() == began.ordered()
+        let local = run_read(mut t)?
+        let run = local.child("run")
+        assert run.child("origin").num("cutover_seq") == original.child("active").num("cutover_seq")
+        assert run.child("transferred").num("seq") == local.child("active").num("cutover_seq")
+        assert run.child("transferred").text("actor") == t.who.actor && run.child("frozen").num("position") == 2
+        assert run.child("last_reconciled").child("transferred").ordered() == second.child("control_totals").ordered()
+        let safe = t.clone()
+        let back = run_resume(local,site,second)
+        let _ = commit_test(mut safe,.ResumeIncidentQueueSource,back)?
+        assert run_matches(mut safe,original,"source",2,0)?
+        let edit = local.items("bindings")[0].only("work_item_id")
+        edit.set("title","New local diagnosis")
+        edit.number("expected_version",3)
+        let _ = commit_test(mut t,.UpdateWorkItem,edit)?
+        assert refused_command(mut t,.ResumeIncidentQueueSource,back,409)
+        let final = run_read(mut t)?
+        assert final.text("writer") == "openmsp" && final.child("run").num("lag") == 1
+        assert final.child("run").items("local_edits")[0].text("source_id") == "r1"
+        assert t.get("work_item",edit.text("work_item_id"))?.text("title") == "New local diagnosis"
+        assert t.all("delivery").len() == 2 && run_old_link(mut t)?.num("work_version") == 4
+        let _ = inspect_partition(t)?
+    }
+}
+
+priv fn capacity_setup(mut t: Tx,data: Doc) -> str fails { Fault } {
+    let site = site_fixture(mut t,"","desk")?
+    let _ = commit_test(mut t,.UpsertTeam,queue_team())?
+    let _ = commit_test(mut t,.RegisterHubSubscription,hub_input("TMF621"))?
+    let _ = commit_test(mut t,.CreateWorkItem,audit_incident(7))?
+    let policy = parse(r#"{"name":"Desk","default_for_new_work":true,"target_rules":[{"resolution_target_secs":40}]}"#)?
+    let _ = commit_test(mut t,.UpsertSlaPolicy,policy)?
+    let review = commit_test(mut t,.ReviewIncidentQueueImport,data)?.child("review")
+    let first = queue_input(data,review,0,"capacity-stage-0")
+    first.number("batch_size",16)
+    let staged = commit_test(mut t,.StageIncidentQueueImport,first)?
+    let second = queue_input(data,review,staged.child("queue").num("version"),"capacity-stage-1")
+    let ready = commit_test(mut t,.StageIncidentQueueImport,second)?
+    assert ready.child("queue").child("stage").flag("ready")
+    let confirm = queue_approval(data,review,ready.child("queue").num("version"))
+    let _ = commit_test(mut t,.ConfirmIncidentQueueImport,confirm)?
+    site
+}
+
+priv fn capacity_file(id: str,index: u64) -> Doc {
+    let body = "file-$index"
+    let file = field("id",id)
+    file.set("filename","$id.txt")
+    file.set("content_type","text/plain")
+    file.number("byte_size",body.len())
+    file.set("sha256_digest",digest(body))
+    file.set("data",std.enc.base64_str(body,.Standard))
+    file
+}
+
+priv fn capacity_export(before_last: u64,last_files: u64,last_revision: u64) -> Doc {
+    let remaining = before_last
+    let records: Vec<Doc> = []
+    let content: Vec<Doc> = []
+    let csv = "$QUEUE_COLUMNS\n"
+    let total = 0u64
+    for i in 1u64..=17 {
+        let sid = "r$i"
+        let number = if i < 10 { "INC000$i" } else { "INC00$i" }
+        let count = if i <= 16 { std.num.min(remaining,32) } else { last_files }
+        if i <= 16 { remaining -= count }
+        let ids: Vec<str> = []
+        let files: Vec<Doc> = []
+        if count > 0 {
+            for j in 1u64..=count {
+                let id = "f$i-$j"
+                ids.push(id.clone())
+                files.push(capacity_file(id,i*1000+j))
+            }
+        }
+        total += count
+        let joined = std.text.join(ids,"|")
+        let record = field("source_id",sid)
+        record.put<Vec<str>>("history_ids",[])
+        record.put<Vec<str>>("attachment_ids",ids)
+        records.push(record)
+        let item = field("source_id",sid.clone())
+        item.number("revision",if i == 17 { last_revision } else { 1 })
+        item.put<Vec<Doc>>("history",[])
+        item.put<Vec<Doc>>("files",files)
+        content.push(item)
+        csv.push("north,desk,$sid,$number,open,2021-06-01T09:00:00+02:00,2021-06-01T08:30:00Z,1,front,,$joined\n")
+    }
+    let manifest = field("format","synthetic-incident-queue-v1")
+    manifest.set("source","lab")
+    manifest.set("company","north")
+    manifest.set("queue","desk")
+    manifest.number("expected_count",17)
+    manifest.put<Vec<Doc>>("records",records)
+    let mapping = field("company","north")
+    mapping.set("queue","desk")
+    mapping.set("tenant_id","acme")
+    let group = field("group_id","front")
+    group.set("team_slug","helpdesk")
+    mapping.put<Vec<Doc>>("groups",[group])
+    let q = field("tenant_id","acme")
+    q.put("manifest",manifest)
+    q.put("mapping",mapping)
+    q.put("control_totals",QueueTotals { incidents:17,history:0,attachments:total })
+    q.set("csv",csv)
+    q.put<Vec<Doc>>("content",content)
+    q
+}
+
+priv fn neighbor_file_export(base: Doc) -> Doc {
+    let q = neighbor_export(base)
+    let manifest = q.child("manifest")
+    let record = manifest.items("records")[0].clone()
+    record.put<Vec<str>>("attachment_ids",["n1f"])
+    manifest.put<Vec<Doc>>("records",[record])
+    q.put("manifest",manifest)
+    let content = q.items("content")
+    let item = content[0].clone()
+    item.number("revision",2)
+    item.put<Vec<Doc>>("files",[capacity_file("n1f",99999)])
+    q.put<Vec<Doc>>("content",content)
+    let totals = q.child("control_totals")
+    totals.number("attachments",1)
+    q.put("control_totals",totals)
+    q.set("csv","$QUEUE_COLUMNS\nnorth,other,n1,INC9999,open,2021-06-01T09:00:00+02:00,2021-06-01T08:30:00Z,1,front,,n1f\n")
+    q
+}
+
+test "a source position that would exceed the company file limit is refused before freeze while transfer stays possible" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = capacity_export(512,0,1)
+        let site = capacity_setup(mut t,data)?
+        let original = run_read(mut t)?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(original,site,data))?
+        let source = run_read(mut t)?
+        let full = capacity_export(512,1,2)
+        let refused = run_record(mut t,source,site,full,1)?
+        assert refused_command(mut t,.RecordIncidentQueueUpdate,refused,409)
+        let held = run_read(mut t)?
+        assert held.text("writer") == "source" && !held.has("pending") && held.child("run").items("updates").is_empty()
+        assert held.child("run").num("confirmed") == 0 && t.all("attachment").len() == 512
+        let _ = commit_test(mut t,.FreezeIncidentQueue,run_position(held,site,0,"stop"))?
+        let stopped = run_read(mut t)?
+        assert stopped.text("writer") == "frozen"
+        let transfer = run_position(stopped,site,0,"release")
+        transfer.merge(data,IMPORT_FIELDS)
+        let _ = commit_test(mut t,.TransferIncidentQueue,transfer)?
+        let released = run_read(mut t)?
+        assert released.text("writer") == "openmsp" && released.child("run").num("confirmed") == 0
+        let _ = inspect_partition(t)?
+    }
+}
+
+test "pending source positions reserve capacity against later positions, another queue and ordinary uploads" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let data = capacity_export(510,0,1)
+        let site = capacity_setup(mut t,data)?
+        let original = run_read(mut t)?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(original,site,data))?
+        let source = run_read(mut t)?
+        let first = capacity_export(510,1,2)
+        let first_q = run_record(mut t,source,site,first,1)?
+        let _ = commit_test(mut t,.RecordIncidentQueueUpdate,first_q)?
+        let after_one = run_read(mut t)?
+        assert after_one.child("run").items("updates").len() == 1 && t.all("attachment").len() == 510
+        let second = capacity_export(510,2,3)
+        let second_q = run_record(mut t,after_one,site,second,2)?
+        let _ = commit_test(mut t,.RecordIncidentQueueUpdate,second_q)?
+        let after_two = run_read(mut t)?
+        assert after_two.child("run").items("updates").len() == 2 && t.all("attachment").len() == 510
+        let third = capacity_export(510,3,4)
+        let third_q = run_record(mut t,after_two,site,third,3)?
+        assert refused_command(mut t,.RecordIncidentQueueUpdate,third_q,409)
+        let neighbor = neighbor_export(data)
+        let review = commit_test(mut t,.ReviewIncidentQueueImport,neighbor)?.child("review")
+        let _ = commit_test(mut t,.StageIncidentQueueImport,queue_input(neighbor,review,0,"neighbor-stage"))?
+        let confirm = queue_approval(neighbor,review,1)
+        confirm.set("idempotency_key","neighbor-confirm")
+        let _ = commit_test(mut t,.ConfirmIncidentQueueImport,confirm)?
+        let other = run_read(mut t,"lab/north/other")?
+        let _ = commit_test(mut t,.ResumeIncidentQueueSource,run_resume(other,site,neighbor))?
+        let other_source = run_read(mut t,"lab/north/other")?
+        let next = neighbor_file_export(data)
+        let neighbor_q = run_record(mut t,other_source,site,next,1)?
+        assert refused_command(mut t,.RecordIncidentQueueUpdate,neighbor_q,409)
+        let work = file_work(mut t,"Reserved capacity")?
+        assert refused_command(mut t,.UploadAttachment,projection_upload(work,"blocked"),409)
+        let current = run_read(mut t)?
+        let _ = commit_test(mut t,.DeliverIncidentQueueUpdate,run_position(current,site,1,"first-deliver"))?
+        let after_first = run_read(mut t)?
+        assert after_first.child("run").num("confirmed") == 1 && t.all("attachment").len() == 511
+        let _ = commit_test(mut t,.DeliverIncidentQueueUpdate,run_position(after_first,site,2,"second-deliver"))?
+        let after_second = run_read(mut t)?
+        assert after_second.child("run").num("confirmed") == 2 && t.all("attachment").len() == 512
+        let changed = after_second.items("bindings").find_index { binding => binding.child("source").text("source_id") == "r17" } ?? fail conflict("missing binding")
+        assert after_second.items("bindings")[changed].child("source").num("revision") == 3
+        let _ = inspect_partition(t)?
+    }
+}
+
