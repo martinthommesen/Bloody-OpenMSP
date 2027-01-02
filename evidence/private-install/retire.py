@@ -63,6 +63,12 @@ def eligible(parent, archive, active, keys, ticket, checkpoint, expected, key_se
         lab.need(lab.closed(db) == expected, lab.STORE)
 
 
+def move_to_free_path(source, target):
+    # The lab has one operator and no other writers. Check again after the child processes.
+    lab.need(not os.path.lexists(target), HOLD)
+    return source.rename(target)
+
+
 def run(parent, archive):
     os.umask(0o077)
     lab.need(sys.platform == "linux" and os.geteuid() != 0 and os.uname().machine == "x86_64",
@@ -124,11 +130,11 @@ def run(parent, archive):
     else:
         raise lab.Stop(HOLD)
     recorded(marker, b"retain\n", HOLD)
-    marker.rename(parent / "exercise-note")
+    move_to_free_path(marker, parent / "exercise-note")
 
     # No client, worker or supervisor can restart this private copy.
     eligible(*args)
-    retired = installed.rename(parent / "retired")
+    retired = move_to_free_path(installed, parent / "retired")
     withdrawn = monotonic()
     lab.need(not os.path.lexists(installed), HOLD)
     recorded(retired / "worker.json", PROFILE, HOLD)
