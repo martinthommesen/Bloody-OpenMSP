@@ -1,0 +1,107 @@
+namespace openmsp
+
+priv struct CompanyOrder {
+    priv q: Doc
+    priv reply: Doc
+}
+
+priv struct CompanyReference {
+    priv source: StoreInspection
+    priv control: str
+    priv directory_bytes: u64
+    priv acme_bytes: u64
+}
+
+// Complete Acme before creating any peer. Its authorized order, attachment,
+// grant, clock, query and journal position must stay fixed throughout.
+priv fn company_order(path: str) -> CompanyOrder
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let seed = business_seed(transport_fixture(path)?)?
+    let cases: Vec<BusinessCase> = []
+    business_orders(path,mut cases,seed)?
+    for c in cases {
+        if c.order_probe is .Some(p) {
+            let order = p.after.child("order")
+            assert order.text("status") == "APPROVED" && order.has("work_item_id") && p.q.text("tenant_id") == "acme"
+            return CompanyOrder { q:p.q.clone(),reply:p.after.clone() }
+        }
+    }
+    fail conflict("missing approved Acme order")
+}
+
+// Fixed-width numeric slugs precede both _provider and acme in the v25
+// owner list. Each peer gets an actual partition, site, journal and reply.
+priv fn company_peer_id(i: u64) -> str { "0peer-${1000+i}" }
+
+priv fn company_peer(path: str,i: u64) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let id = company_peer_id(i)
+    let company = field("slug",id)
+    company.set("display_name","Separate depot")
+    let _ = run_command(path,STORE_TEST_KEY,business_owner(),.CreateTenant,company)?
+    let q = site_input("","depot")
+    q.set("tenant_id",id)
+    q.set("idempotency_key","depot-registration")
+    let site = run_command(path,STORE_TEST_KEY,business_owner(),.RegisterSite,q)?.child("site")
+    if site.text("tenant_id") != id || site.num("version") != 1 { fail conflict("missing peer registration") }
+}
+
+priv fn company_partition_bytes(mut source: VerifiedSource,tenant: str) -> u64 needs { std.sys.Fs } fails { Fault } {
+    let text = partition_text(mut source.db,tenant) catch { _ => fail conflict("could not read company fixture") }
+    let value = text ?? fail missing("company partition")
+    value.len()
+}
+
+priv fn company_reference(path: str,fixed: CompanyOrder,extra: u64) -> CompanyReference
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let owner = business_owner()
+    let actual = run_command(path,STORE_TEST_KEY,owner,.GetSiteOrder,fixed.q)?
+    if actual.ordered() != fixed.reply.ordered() { fail conflict("changed Acme reply") }
+    let source = inspect_store(path,STORE_TEST_KEY,"")?
+    if source.partitions != extra+2 { fail conflict("unexpected stored owner count") }
+    let input = open_verified_source(path,STORE_TEST_KEY,source.snapshot_id)?
+    defer close_verified_source(move input)
+    let directory_bytes = company_partition_bytes(mut input,"_provider")?
+    let acme_bytes = company_partition_bytes(mut input,"acme")?
+    for i in 0..extra {
+        let peer = next_source_partition(mut input)? ?? fail missing("peer company")
+        if peer.owner != company_peer_id(i) || peer.data.rows.len() != 1 || peer.data.all("site").len() != 1 ||
+            peer.data.journal.len() != 1 || peer.data.receipts.len() != 1 { fail conflict("unexpected company history") }
+    }
+    let provider = next_source_partition(mut input)? ?? fail missing("company directory")
+    let acme = next_source_partition(mut input)? ?? fail missing("Acme")
+    if provider.owner != "_provider" || provider.data.all("tenant").len() != extra+1 || acme.owner != "acme" ||
+        !acme.data.all("team").is_empty() || next_source_partition(mut input)?.is_some() {
+        fail conflict("company fixture scope changed")
+    }
+    let settings = provider.data.get("tenant","acme")?
+    let control = digest(encode_parts([owner.actor.clone(),owner.tenant.clone(),owner.role.label(),fixed.q.ordered(),
+        provider.data.first_hash(),settings.ordered(),std.json.encode(business_catalog(provider.data)?),transfer_content(acme.data)]))
+    CompanyReference { source,control,directory_bytes,acme_bytes }
+}
+
+test "the company fixture fixes the original Acme history and rejects drift and missing owners" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/acme.db"
+        let fixed = company_order(path)?
+        let alone = company_reference(path,fixed,0)?
+        assert alone.source.partitions == 2
+        let copy = company_order("/second.db")?
+        let rebuilt = company_reference("/second.db",copy,0)?
+        assert rebuilt.control == alone.control && copy.reply.ordered() == fixed.reply.ordered()
+        assert (try company_reference(path,fixed,1)) is .Err(e) && e.status == 409
+        company_peer(path,0)?
+        let paired = company_reference(path,fixed,1)?
+        assert paired.source.partitions == 3 && paired.source.journal_entries == alone.source.journal_entries+2
+        assert paired.acme_bytes == alone.acme_bytes && paired.directory_bytes > alone.directory_bytes
+        assert paired.control == alone.control && paired.source.snapshot_id != alone.source.snapshot_id
+        let drift = fixed.clone()
+        drift.reply.set("changed","wrong reply")
+        assert (try company_reference(path,drift,1)) is .Err(e) && e.status == 409
+        let q = field("tenant_id","acme")
+        q.set("slug","unexpected")
+        q.set("display_name","Changed history")
+        let _ = run_command(path,STORE_TEST_KEY,business_owner(),.UpsertTeam,q)?
+        assert (try company_reference(path,fixed,1)) is .Err(e) && e.status == 409
+    }
+}
