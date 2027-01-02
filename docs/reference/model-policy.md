@@ -12,7 +12,9 @@ Returns `approved_models`, policy `version`, `enabled`, `settings` if selected, 
 
 Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
-Supply the current `expected_version` and a `settings` object with `model_id`, `model_version`, `evidence_types` and `usage_ceiling`. Select a listed model and exact string version, distinct article kinds and a positive unsigned question count. Returns the proposed next version, evidence and budget effect, `engine`, `max_candidates`, `max_citations`, `simulated` and a reviewer-bound `preview_token`. `budget_scope: company_lifetime` means all readers share the allowance, with no per-reader reservation.
+Supply the current `expected_version` and a `settings` object with `model_id`, `model_version`, `evidence_types` and `usage_ceiling`. Select a listed model and exact string version, distinct [evidence types](../model-policy.md#which-tasks-can-use-the-allowance) and a positive unsigned unit count. Returns the proposed next version, evidence and budget effect, `engine`, `max_candidates`, `max_citations`, `simulated` and a reviewer-bound `preview_token`. `budget_scope: company_lifetime` means all readers share the allowance, with no per-reader reservation.
+
+Use article kinds with either engine. The `incident_recovery` scope requires `local-quote` version `2`. Each scope grants only the corresponding task to an otherwise authorized reader. [Check all readers](../model-policy.md#check-every-reader-before-opting-in) before saving a new type.
 
 ## SetLocalModelPolicy
 
@@ -24,4 +26,16 @@ Supply `expected_version` and `enabled`. Enabling requires the reviewed `setting
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Send `question` (1–1,024 UTF-8 bytes, not blank). Returns `status: answered` for `local-passage` version `1` or `status: simulated` for `local-quote` versions `1` and `2`, plus `answer`, `citations`, `model_id`, `model_version`, `policy_version`, `usage_id` and `units: 1`. The passage ranker requires at least one filtered question term in the cited text. A title-only match leaves usage unchanged. A permitted exact retry returns only `already_charged` and accounting metadata. A changed body conflicts. A fresh call can fail with 409 `policy_disabled`, `model_unavailable`, `usage_ceiling_reached`, `evidence_limit_exceeded`, `ambiguous_evidence` or `no_permitted_evidence`; none stores a receipt. A disabled policy or unavailable model also blocks receipt lookup results. A revoked assignment denies both new and repeated calls.
+Send `question` (1–1,024 UTF-8 bytes, not blank). Returns `status: answered` for `local-passage` version `1` or `status: simulated` for `local-quote` versions `1` and `2`, plus `answer`, `citations`, `model_id`, `model_version`, `policy_version`, `usage_id` and `units: 1`. The passage ranker requires at least one filtered question term in the cited text. For `local-passage`, a title-only match leaves usage unchanged. The `local-quote` simulation can return a quote on a title match and spend one unit. A permitted exact retry returns only `already_charged` and accounting metadata. A changed body conflicts. A fresh call can fail with 409 `policy_disabled`, `model_unavailable`, `usage_ceiling_reached`, `evidence_limit_exceeded`, `ambiguous_evidence` or `no_permitted_evidence`; none stores a receipt. A disabled policy or unavailable model also blocks receipt lookup results. A revoked assignment denies both new and repeated calls.
+
+## DraftIncidentReply
+
+Write · Access `operations` · Scope `tenant` · Retry `require_key`
+
+Supply `work_item_id` (ID or display key) for a public, active incident. The [offline exercise](../incident-drafts.md) uses `incident_recovery` and the same lifetime ceiling. Success returns `status: simulated`, `staff_brief`, `customer_draft`, `review_token`, `usage_id`, `units: 1` and model and policy versions. Only accounting persists; an exact retry returns `already_charged` without the text or token, including after resolution or closure if the reader, policy and public ticket are still eligible. A fresh key or review on an ended incident cannot return text. Too many reports to cite together return 409 `evidence_limit_exceeded` without charging. No ticket change or dispatch is available.
+
+## ReviewIncidentReply
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+Supply `work_item_id`, `usage_id` and `review_token` together before reuse. Optionally edit `follow_up` to `current_status` (default), `last_occurrence` or `affected_tasks`. Returns only the rechecked `customer_draft` and consistency position. This does not spend another unit. On any refusal, including a changed report, expired review or lost access, discard the local draft and token. Never use the prior text as a fallback.

@@ -1,8 +1,11 @@
-# Limit a company's offline knowledge questions
+# Choose and limit offline assistance
 
 Every company starts disabled. A company administrator or owner can choose
-an exact local model, its allowed article types and a lifetime question
-ceiling. [Knowledge search](knowledge.md) works with assistance off.
+a local model and version, permitted evidence and a lifetime allowance.
+[Knowledge search](knowledge.md) and the ordinary work queues remain
+available with assistance off.
+
+For knowledge questions, choose one of these engines.
 
 | Model and version | What runs | What can come back |
 | --- | --- | --- |
@@ -13,6 +16,44 @@ Neither path loads user-supplied code, invokes another process, contacts a
 provider or falls back to a different model. There is no remote route. Any
 future remote integration requires separate approval and verified
 post-quantum transport with peer identity checks and refusal of downgrade.
+
+## Which tasks can use the allowance?
+
+Both engines accept the article types listed below. Only the quote simulation
+supports the additional task below. Select each evidence type separately.
+An article permission alone cannot enable these tasks. An additional task
+does not grant article access or change the reader's ordinary permissions.
+
+| Task | Evidence type | `local-quote` version | When one unit is spent |
+| --- | --- | --- | --- |
+| [Draft an incident reply](incident-drafts.md) | `incident_recovery` | `2` | The draft command commits, even if the reply is lost. It sends no customer message. |
+
+Incident drafts and knowledge questions draw on one company allowance. An exact retry spends no
+additional unit. Check the specific task guide for the permissions, evidence,
+review steps and retry result.
+
+## Check every reader before opting in
+
+**Use one matching build for every reader, writer, worker and recovery tool
+before choosing a new evidence type.** Keep that build with its backups.
+The database label is still v25. The allowed evidence names are a closed list
+in the executable. An older build may open the store but fail even on ordinary
+knowledge questions. A preview reads the current policy. Saving changes the
+company's persisted settings.
+
+On disposable copies, the earlier `b1a30c3f` binary could read an article-only
+policy and answer a question. With `["runbook","incident_recovery"]` enabled,
+both `GetLocalModelPolicy` and `AskLocalKnowledgeQuestion` returned 400
+`invalid settings` without changing the copy. Disabling stops questions and
+**retains** the selected types. The store still needs the matching build.
+
+If a reader fails, stop mismatched processes and use the matching build to
+inspect the policy. With that build, an administrator can preview and approve a
+new article-only selection if appropriate. The earlier binary could then read
+the policy and answer on a **copy**. This does not establish that earlier
+software can safely resume the entire store. Old receipts, history and other
+records remain. Follow the [store recovery checks](store-recovery.md) on an
+isolated copy with the matching key and executable. Never reset the original.
 
 ## Review, activate and stop
 
@@ -25,10 +66,11 @@ history or command-line arguments.
 1. `GetLocalModelPolicy` returns the current policy version (initially `0`),
    enabled state, approved models, selected settings if any, used and
    remaining units. This and `PreviewLocalModelPolicy` are administrator reads.
-2. Preview a complete selection. Choose one or more distinct article kinds:
+2. Preview a complete selection. Choose at least one distinct evidence type. For articles use
    `runbook`, `faq`, `known_error`, `postmortem` or explicitly
-   `provider_shared_runbook`. The ceiling is a positive whole number of
-   questions shared by all eligible readers at the company. One reader can
+   `provider_shared_runbook`. For a separate task select its evidence type
+   from the table above. The ceiling is a positive whole number of units
+   shared by all eligible readers at the company. One reader can
    spend the entire allowance. The preview shows what would be available **after** the change.
    It neither turns the policy on nor reserves capacity.
 
@@ -73,7 +115,8 @@ The local writer transaction checks the policy and counts prior units before
 selecting evidence. A successful answer, its one usage entry and the keyed
 receipt commit together. The receipt keeps the standard keyed input
 fingerprint and accounting metadata, never the question, answer or citations.
-An exact retry returns `already_charged` without regenerating text; changed
+If you still have access and the policy has an available model enabled,
+an exact retry returns `already_charged` without regenerating text. Changed
 input under that key conflicts. A disabled policy, unavailable model, exhausted
 budget or lack of eligible evidence refuses a new question without saving any
 charge or receipt. These units are **not** tokens or charges on a
