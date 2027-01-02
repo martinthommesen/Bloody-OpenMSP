@@ -1,0 +1,100 @@
+namespace openmsp
+
+test "discovery distinguishes the local profile from every pinned TM Forum comparison" {
+    provide { std.sys.Host } {
+        let guide = std.sys.Fs.read_text("docs/verification/service-standards.md")?
+        let dir = std.r#test.TempDir.with_prefix("service-profile")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("profile.db")?)?
+        provide { Web(s) } {
+            for api in tmf_resources() {
+                let spec = http.call_req(http.TestReq.get("/openapi/tmf/${api.code}.json")).json<Doc>()?
+                let info = spec.child("info")
+                assert info.text("version") == "openmsp-v5-profile.1"
+                let version = info.require("x-tmf-reference-version")?
+                let prefix = "| [${api.code} $version](https://github.com/tmforum-apis/"
+                let rows = guide.split("\n").filter { line => line.starts_with(prefix) }
+                assert rows.len() == 1 && rows[0].contains("`${api.path}`")
+                let schema = http.call_req(http.TestReq.get("/tmf-api/schema/v5/${api.entity}.schema.json")).json<Doc>()?
+                let props = schema.child("properties")
+                assert props.has("ticketType") == (api.code == "TMF621")
+                if api.code == "TMF621" {
+                    assert props.child("ticketType").strings("enum") == ["incident"]
+                    assert props.child("status").strings("enum") == ["acknowledged","rejected","pending","held","inProgress","cancelled","closed","resolved"]
+                }
+            }
+        }
+    }
+}
+
+test "TMF633 and TMF669 expose catalog and role details only to their respective audiences" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = tmf_entry_fixture("/profile/administration")?
+        let _ = order_offer(s,false)?
+        let subject = field("external_idp_subject","reader")
+        subject.set("email","reader@example.test")
+        let actor = test_owner(s,.UpsertSubject,subject)?.require("subject_pseudonym_id")?
+        let grant = field("engaged_subject_id",actor)
+        grant.set("spicedb_relation","viewer")
+        grant.set("role_name","Reader")
+        let id = test_owner(s,.UpsertPartyRole,grant)?.require("party_role_id")?
+        let before = inspect_store(s.path,s.secret,"")?
+        provide { Web(s) } {
+            let catalog = "/tmf-api/serviceCatalogManagement/v5/serviceSpecification"
+            let roles = "/tmf-api/partyRoleManagement/v5/partyRole"
+            let specs = exchange(http.TestReq.get(catalog),200,TEST_CLIENT).json<Vec<Doc>>()?
+            assert specs.len() == 1 && specs[0].text("name") == "VPN access" && specs[0].text("lifecycleStatus") == "Active"
+            let spec = exchange(http.TestReq.get(specs[0].require("href")?),200,TEST_CLIENT).json<Doc>()?
+            assert spec.ordered() == specs[0].ordered()
+            let grants = exchange(http.TestReq.get(roles),200,"tmf-admin").json<Vec<Doc>>()?
+            assert grants.len() == 1 && grants[0].text("name") == "Reader" && grants[0].text("id") == id
+            let detail = grants[0].require("href")?
+            let role = exchange(http.TestReq.get(detail),200,"tmf-admin").json<Doc>()?
+            assert role.ordered() == grants[0].ordered() && role.child("engagedParty").text("id") == actor
+            for path in [roles.clone(),detail] {
+                let _ = exchange(http.TestReq.get(path),403,TEST_CLIENT)
+            }
+            for path in [catalog,roles] {
+                let _ = exchange(http.TestReq.post(path).json(Doc {}),404,"tmf-admin")
+            }
+        }
+        assert before == inspect_store(s.path,s.secret,"")?
+    }
+}
+
+test "TMF655 and TMF656 keep staff edits and subscriptions scoped to their work kind" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = tmf_entry_fixture("/profile/improvement")?
+        provide { Web(s) } {
+            for change in [false,true] {
+                let service = if change { "changeManagement" } else { "serviceProblemManagement" }
+                let resource = if change { "changeRequest" } else { "serviceProblem" }
+                let base = "/tmf-api/$service/v5/$resource"
+                let hub = "/tmf-api/$service/v5/hub"
+                let subscribe = http.TestReq.post(hub).json(field("callback",HUB_RECEIVER))
+                let sub = exchange(move subscribe,201,"tmf-admin").json<Doc>()?.require("id")?
+                let body = field("name",if change { "Replace switch" } else { "Repeated packet loss" })
+                if change { body.set("changeType","normal") }
+                let first = exchange(http.TestReq.post(base).json(body),201,"tmf-admin").json<Doc>()?
+                assert first.text("status") == (if change { "scheduled" } else { "acknowledged" })
+                assert !first.has("ticketType") && first.has("changeType") == change
+                let path = first.require("href")?
+                let edit = r#"{"status":"inProgress"}"#
+                for url in [base.clone(),path.clone()] {
+                    assert tmf_denied_unchanged(s,http.TestReq.get(url),TEST_CLIENT,403,"permission_denied")?
+                }
+                assert tmf_denied_unchanged(s,http.TestReq.post(base).json(body),TEST_CLIENT,403,"permission_denied")?
+                assert tmf_denied_unchanged(s,edits(path,edit,1,MERGE_JSON),TEST_CLIENT,403,"permission_denied")?
+                let current = exchange(edits(path,edit,1,MERGE_JSON),200,"tmf-admin").json<Doc>()?
+                assert current.text("status") == "inProgress" && current.text("id") == first.text("id")
+                let wrong = "/tmf-api/troubleTicket/v5/hub/$sub"
+                assert tmf_denied_unchanged(s,http.TestReq.delete(wrong),"tmf-admin",404,"not_found")?
+                let deliveries = test_owner(s,.ListWebhookDeliveries,field("subscription_id",sub))?.items("deliveries")
+                assert deliveries.len() == 2
+                let _ = exchange(http.TestReq.delete("$hub/$sub"),204,"tmf-admin")
+                let _ = exchange(http.TestReq.post(base).json(body),201,"tmf-admin")
+                assert test_owner(s,.ListWebhookDeliveries,field("subscription_id",sub))?.items("deliveries").len() == 2
+            }
+        }
+    }
+}
