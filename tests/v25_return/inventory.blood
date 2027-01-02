@@ -1,0 +1,238 @@
+namespace openmsp
+
+priv const RETURN_LAYOUT: str = "openmsp/test/v25-indexed-traces/1"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct ReturnCase {
+    priv incident: TrialCase
+    priv execution: str
+    priv action: str
+    priv subscription: str
+    priv update: str
+    priv payload: str
+    priv grant: str
+    priv west_reply: Doc
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct ReturnInventory {
+    priv layout: str = RETURN_LAYOUT
+    priv origin: StoreInspection
+    priv control: ReturnCase
+    priv owners: Vec<TrialLedger>
+}
+
+priv fn return_server(path: str) -> Server {
+    Server { path:path.clone(),secret:STORE_TEST_KEY,keys:Map.new() }
+}
+
+priv fn return_worker(path: str,id: str) -> Worker fails { Fault } {
+    let peer = WorkerPeer {
+        kind:.Event,id:id.clone(),path:"/events",client:worker_endpoint(),
+        secret_ref_uri:"openbao://tenants/west/events",credential_env:"OPENMSP_WORKER_KEY_EVENTS"
+    }
+    let profile = WorkerProfile {
+        tenant_id:"west",actor:"fresh-worker",orders:false,timers:false,actions:false,max_per_cycle:1,peers:[peer]
+    }
+    Worker { path:path.clone(),secret:STORE_TEST_KEY,profile:worker_profile(std.json.encode(profile))? }
+}
+
+priv fn return_session(grant: str,now: u64) -> CompanySession {
+    let facts = identity_facts(now)
+    facts.tenant_id = "west"
+    facts.audience = "openmsp:west"
+    let who = Principal { tenant:"west",actor:"responder",role:.Operator }
+    CompanySession { who,grant_id:grant.clone(),evidence:facts }
+}
+
+priv fn return_ticket(path: str,session: CompanySession) -> Doc
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    run_command(path,STORE_TEST_KEY,session.who,.CreateWorkItem,repeated_ticket("ticket"),StoreBudget {},.None,.Some(session.clone()))?
+}
+
+priv fn return_fixture(path: str) -> ReturnCase
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts } fails { Fault,bsqlite.Error } {
+    let incident = trial_incident(path)?
+    let s = return_server(path)
+    for slug in ["north","west"] {
+        let q = field("slug",slug)
+        q.set("display_name",slug)
+        let _ = run_command(path,s.secret,agreement_owner(),.CreateTenant,q)?
+    }
+    let contact = field("external_idp_subject","night-shift")
+    contact.set("display_name","Night Shift")
+    contact.set("email","night@example.invalid")
+    let _ = test_owner(s,.UpsertSubject,contact)?
+    let settings = field("expected_version",1u64)
+    settings.put("default_autonomy_tier",AutonomyTier.Supervised)
+    settings.put("autonomy_governance",Governance { lease_seconds:60 })
+    let _ = test_owner(s,.UpdateTenant,settings)?
+    let start = field("work_item_id",incident.work)
+    let execution = test_owner(s,.CreateAgentExecution,start)?.child("execution").require("id")?
+    traced_steps(s,execution,"transfer",0,64)?
+    let request = field("agent_execution_id",execution)
+    request.set("idempotency_key","retained-discovery")
+    request.put("mcp_tool_name",AgentTool.Discover)
+    request.put("tool_input",ActionInput { target_uris:["sid:db"] })
+    let result = test_owner(s,.EvaluateAgentAction,request)?
+    let action = result.require("agent_action_id")?
+    let _ = test_owner(s,.SealMerkleAnchor,Doc {})?
+    let peer = return_worker(path,"event")?.profile.peers[0]
+    let hub = incident_storage_hub_request("west")
+    hub.set("callback_url",peer.url()?)
+    hub.set("hmac_secret_ref_uri",peer.secret_ref_uri)
+    let subscription = run_command(path,s.secret,agreement_owner(),.RegisterHubSubscription,hub)?.child("subscription").require("id")?
+    let enrollment = identity_policy(0,"SECURITY_KEY")
+    enrollment.set("tenant_id","west")
+    let policy = run_command(path,s.secret,agreement_owner(),.ConfigureCompanySignIn,enrollment)?.child("policy")
+    let grant = policy.require("grant_id")?
+    let west_reply = return_ticket(path,return_session(grant,wall_seconds()))?
+    let west = incident_storage_partition(path,s.secret,"west")?
+    let updates = west.all("delivery")
+    if updates.len() != 1 { fail conflict("expected one West event") }
+    ReturnCase { incident,execution,action,subscription,grant,west_reply,
+        update:updates[0].require("id")?,payload:digest(updates[0].require("payload")?) }
+}
+
+priv fn return_ledgers(path: str,expected: StoreInspection) -> Vec<TrialLedger>
+    needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    let source = open_verified_source(path,STORE_TEST_KEY,expected.snapshot_id)?
+    defer close_verified_source(move source)
+    if expected != source.report || expected.format != FORMAT { fail conflict("unmatched inventory totals") }
+    let owners: Vec<TrialLedger> = []
+    loop {
+        let .Some(item) = next_source_partition(mut source)? else { break }
+        if item.ordinal != owners.len() { fail conflict("out of order partition") }
+        owners.push(TrialLedger { owner:move item.owner,rows:move item.data.rows,
+            journal:move item.data.journal,receipts:move item.data.receipts })
+    }
+    if owners.len() != expected.partitions { fail conflict("incomplete inventory") }
+    owners
+}
+
+priv fn return_partition(ledger: TrialLedger) -> Partition fails { Fault } {
+    let data = trial_partition(ledger)
+    let traces = Map.new<str,TraceIndex>()
+    data.visit("trace") { row =>
+        index_trace(mut traces,row.require("id")?,row)
+    }?
+    data.traces = move traces
+    data.trace_months = recorded_trace_months(data)?
+    data
+}
+
+priv fn return_compare(before: Vec<TrialLedger>,after: Vec<TrialLedger>,advance: bool) fails { Fault } {
+    if before.len() != after.len() { fail conflict("partition count differs") }
+    for i in 0..before.len() {
+        let a = before[i]
+        let b = after[i]
+        if a.owner != b.owner { fail conflict("partition owner differs") }
+        if !advance && std.json.encode(a.rows) != std.json.encode(b.rows) { fail conflict("ordered records differ") }
+        if a.journal.len() > b.journal.len() || (!advance && a.journal.len() != b.journal.len()) ||
+            std.json.encode(a.journal) != std.json.encode(b.journal.slice(0,a.journal.len())) {
+            fail conflict("history diverged")
+        }
+        if !advance && a.receipts.len() != b.receipts.len() { fail conflict("receipt count differs") }
+        for key in a.receipts.keys_view() {
+            let old = a.receipts.get_view(key) ?? fail missing("original receipt")
+            let current = b.receipts.get_view(key) ?? fail conflict("missing retained receipt")
+            if std.json.encode(old) != std.json.encode(current) { fail conflict("retained receipt changed") }
+        }
+    }
+}
+
+priv fn return_controls(path: str,c: ReturnCase,edited: bool)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    check_trial_case(path,c.incident,edited)?
+    let s = return_server(path)
+    let tenants = test_owner(s,.ListAuthorizedTenants,Doc {})?.items("tenants")
+    let directory_only = tenants.filter { t => t.text("id") == "north" }
+    if tenants.len() != 3 || directory_only.len() != 1 {
+        fail conflict("directory-only company missing")
+    }
+    let acme = incident_storage_partition(path,s.secret,"acme")?
+    let job = acme.get("action",c.action)?
+    if job.text("agent_execution_id") != c.execution || job.text("status") != "READY" ||
+        job.text("execution_plane") != "LOCAL" || acme.all("action").len() != 1 {
+        fail conflict("pending local action differs")
+    }
+    let read = field("agent_execution_id",c.execution)
+    read.number("since_step_index",63)
+    let tail = test_owner(s,.StreamAgentTrace,read)?.items("frames")
+    let month = usage_month(wall_seconds()).start
+    let counts = acme.trace_months.get("$month") ?? fail missing("trace month")
+    if tail.len() != 1 || tail[0].text("frame_id") != "transfer-64" || counts != (TokenCounts { prompt:64*65/2 }) {
+        fail conflict("trace order or monthly usage differs")
+    }
+    let west = incident_storage_partition(path,s.secret,"west")?
+    let update = west.get("delivery",c.update)?
+    let seq = update.num("jetstream_seq")
+    if west.all("delivery").len() != 1 || west.all("work_item").len() != 1 || update.text("subscription_id") != c.subscription ||
+        digest(update.text("payload")) != c.payload || seq == 0 || seq > west.journal.len() ||
+        parse(update.text("payload"))?.text("eventId") != west.journal[seq-1].hash ||
+        update.text("status") != (if edited { "delivered" } else { "pending" }) ||
+        update.num("attempt_count") != (if edited { 1u64 } else { 0u64 }) {
+        fail conflict("West event unresolved or changed")
+    }
+}
+
+priv fn return_receipt(owner: TrialLedger,who: Principal,op: Operation,input: Doc,session: Option<CompanySession> = .None) -> Doc fails { Fault } {
+    let t = Tx { tenant:owner.owner.clone(),op,who:who.clone(),now:0,secret:STORE_TEST_KEY,company_session:session.clone() }
+    let q = input.clone()
+    if session.is_none() { q.set("tenant_id",owner.owner) }
+    let key = request_identity(t,q,"")? ?? fail missing("control key")
+    let receipt = owner.receipts.get_view(key.key) ?? fail conflict("missing control receipt")
+    if receipt.fingerprint != key.fingerprint { fail conflict("control fingerprint differs") }
+    receipt.result.clone()
+}
+
+priv fn return_access(owners: Vec<TrialLedger>,c: ReturnCase,edited: bool) needs { std.sys.Clock } fails { Fault } {
+    let session = return_session(c.grant,wall_seconds())
+    let saved = return_receipt(owners[2],session.who,.CreateWorkItem,repeated_ticket("ticket"),.Some(session.clone()))?
+    let directory = return_partition(owners[0])?
+    let policy = directory.get("company_sign_in","west")?
+    let access = try check_company_session(directory,session.who,.Some(session.clone()),wall_seconds())
+    if policy.text("grant_id") != c.grant || policy.text("required_mfa") != "SECURITY_KEY" ||
+        saved.ordered() != c.west_reply.ordered() || saved.child("work_item").text("tenant_id") != "west" {
+        fail conflict("West grant or original reply differs")
+    }
+    if edited {
+        let reviews = directory.all("company_access_review")
+        if !(access is .Err(e) && e.status == 403) || reviews.len() != 1 || reviews[0].text("decision") != "REVOKE" ||
+            reviews[0].text("grant_id") != c.grant { fail conflict("West revocation missing") }
+    } else if access.is_err() { fail conflict("West enrollment missing") }
+}
+
+priv fn return_check_receipts(acme: TrialLedger,c: TrialCase,edited: bool) fails { Fault } {
+    let who = decision_financier()
+    let credit = return_receipt(acme,who,.AuthorizeDecisionExport,c.authorization)?
+    if credit.ordered() != c.reply.ordered() { fail conflict("credit receipt differs") }
+    let saved = return_receipt(acme,who,.UpdateWorkItem,trial_edit(c.work,edited))?.child("work_item")
+    if saved.text("id") != c.work || saved.num("version") != (if edited { 3u64 } else { 2u64 }) ||
+        saved.text("title") != (if edited { TRIAL_EDIT } else { SOURCE_EDIT }) {
+        fail conflict("edit receipt differs")
+    }
+    if edited {
+        let operator = Principal { tenant:"*",actor:"operator",role:.Owner }
+        let idle = return_receipt(acme,operator,.SealMerkleAnchor,field("idempotency_key","return-receipt"))?
+        if !idle.flag("no_unanchored_entries") { fail conflict("receipt-only result differs") }
+    }
+}
+
+priv fn return_export(path: str,c: ReturnCase,expected: StoreInspection,edited: bool) -> ReturnInventory
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    return_controls(path,c,edited)?
+    let owners = return_ledgers(path,expected)?
+    let extra = if edited { 1u64 } else { 0u64 }
+    if owners.len() != 3 || owners[0].owner != "_provider" || owners[1].owner != "acme" || owners[2].owner != "west" ||
+        expected.rows != 142+3*extra || expected.journal_entries != 169+7*extra || expected.receipts != 50+3*extra ||
+        expected.profiles != 1 || expected.trace_frames != 64 || expected.trace_indexes != 1 ||
+        expected.journal_segments != 1 || expected.anchors != 1+extra {
+        fail conflict("unmatched v25 control counts")
+    }
+    return_check_receipts(owners[1],c.incident,edited)?
+    return_access(owners,c,edited)?
+    ReturnInventory { origin:expected.clone(),control:c.clone(),owners }
+}

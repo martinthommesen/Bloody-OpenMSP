@@ -1,0 +1,119 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WorkReadModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum WorkRead { All, Snapshot, Open, Mine, Unassigned, Closed, Priority, Invalid }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct WorkReadCase {
+    priv role: Role
+    priv read: WorkRead = .All
+}
+
+priv fn work_projection_fixture(role: Role) -> Tx {
+    let t = trial_tx()
+    for id in ["staff","resolved","other","mine","free","team"] {
+        let row = field("kind","TROUBLE_TICKET")
+        row.set("lifecycle_state",if id == "resolved" { "RESOLVED" } else { "OPEN" })
+        row.set("visibility",if id == "staff" { "MSP_INTERNAL" } else if id == "team" { "TENANT_INTERNAL" } else { "PUBLIC_REQUESTER" })
+        row.set("requester_pseudonym_id",if id == "other" { "bob" } else { "ada" })
+        if id == "mine" || id == "team" { row.set("assignee_pseudonym_id","ada") }
+        if id == "staff" { row.set("assignee_pseudonym_id","bob") }
+        row.number("priority",if id == "mine" { 2 } else { 1 })
+        let _ = t.save("work_item",id,row)
+    }
+    t.who.role = role
+    t
+}
+
+priv fn check_work_read(mut t: Tx,s: WorkReadCase) -> bool fails { Fault } {
+    let team = s.role != .Requester
+    let staff = s.role == .Admin
+    let visible: Vec<str> = ["resolved","mine","free"]
+    if team { visible.push("other"); visible.push("team") }
+    if staff { visible.push("staff") }
+    if s.read == .Invalid {
+        let bad = field("queue","open")
+        bad.set("sort","unknown")
+        if !refused_command(mut t,.ListWorkItems,bad,400) { return false }
+    }
+    if s.read is .All | .Snapshot | .Invalid {
+        let result = if s.read == .Snapshot {
+            commit_test(mut t,.BootstrapSyncSnapshot,field<Vec<str>>("subscribed_collections",["WORK_ITEMS"]))?
+        } else { commit_test(mut t,.ListWorkItems,Doc {})? }
+        let rows = result.read<Vec<Doc>>("work_items")?
+        let ids = rows.map { row => row.text("id") }
+        if s.read == .Snapshot {
+            let cursor = result.read<Vec<SyncCursor>>("cursors")?[0]
+            if staff && !cursor.visible_work_ids.is_empty() { return false }
+            if !staff && cursor.visible_work_ids != ids { return false }
+        } else if result.child("page").num("total_count") != visible.len() { return false }
+        ids.sort()
+        visible.sort()
+        return ids == visible
+    }
+    let open: Vec<str> = ["free"]
+    if team { open.push("other") }
+    if staff { open.push("staff") }
+    if team { open.push("team") }
+    if s.read != .Priority { open.push("mine") }
+    let mine: Vec<str> = if team { ["team","mine"] } else { ["mine"] }
+    let free: Vec<str> = if team { ["free","other"] } else { ["free"] }
+    let closed: Vec<str> = ["resolved"]
+    let (tab,expected) = match s.read {
+        .Closed => ("closed",closed)
+        .Mine => ("mine",mine.clone())
+        .Unassigned => ("unassigned",free.clone())
+        _ => ("open",open.clone())
+    }
+    let query = field("queue",tab)
+    if s.read == .Priority { query.number("priority",1) }
+    let page = field("page_size",1u64)
+    for i in 0..expected.len() {
+        query.put("page",page)
+        let result = commit_test(mut t,.ListWorkItems,query)?
+        let totals = result.read<Totals>("totals")?
+        let expected_mine = if s.read == .Priority { mine.len()-1 } else { mine.len() }
+        if totals.open != open.len() || totals.mine != expected_mine || totals.unassigned != free.len() || totals.closed != 1 { return false }
+        let meta = result.child("page")
+        let rows = result.read<Vec<Doc>>("work_items")?
+        if meta.num("total_count") != expected.len() || rows.len() != 1 || rows[0].text("id") != expected[i] { return false }
+        if i+1 == expected.len() { return !meta.has("next_page_token") }
+        if meta.text("next_page_token") != "${i+1}" { return false }
+        page.set("page_token",meta.text("next_page_token"))
+    }
+    false
+}
+
+impl verify.Named<WorkRead> for WorkReadModel {
+    fn action_name(_m: Self,a: WorkRead) -> str { std.text.show(a) }
+}
+
+impl verify.Model<WorkReadCase,WorkRead> for WorkReadModel {
+    fn init(_m: Self,mut out: Vec<WorkReadCase>) {
+        for role in [Role.Requester,.Client,.Admin] { out.push(WorkReadCase { role }) }
+    }
+    fn actions(_m: Self,_s: WorkReadCase,mut out: Vec<WorkRead>) {
+        for read in WorkRead.values() { out.push(read) }
+    }
+    fn step(_m: Self,s: WorkReadCase,a: WorkRead) -> Option<WorkReadCase> {
+        .Some(WorkReadCase { role:s.role,read:a })
+    }
+    fn check(_m: Self,s: WorkReadCase,mut errors: Vec<verify.FailureId>) {
+        let t = work_projection_fixture(s.role)
+        let before = std.json.encode(t.data)
+        let directory = std.json.encode(t.directory)
+        if !(check_work_read(mut t,s) ?? false) || before != std.json.encode(t.data) || directory != std.json.encode(t.directory) {
+            errors.push(verify.FailureId.invariant("WorkRead",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: visible work agrees across sync, filtered totals and one-row continuations" {
+    let spec = verify.spec<WorkReadModel,WorkReadCase,WorkRead>(WorkReadModel {})
+    let run = spec.try_explore(.{name:"WorkRead",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 192
+}

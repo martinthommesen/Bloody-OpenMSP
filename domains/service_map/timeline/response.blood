@@ -1,0 +1,100 @@
+namespace openmsp
+
+priv fn outage_duties(t: Tx,work: str,mut trace: OutageTrace) -> Vec<Doc> fails { Fault } {
+    require_finance(t)?
+    let head = t.get("work_agreement",work)?
+    let duties: Vec<Doc> = []
+    for duty in projected_duties(t,head,.Supplier)? {
+        let subject = duty.read<openmsp.terms.Subject>("subject")?
+        if subject.company_id != t.tenant || subject.site_id != trace.site || subject.service_id != trace.service { fail denied() }
+        let row = duty.only("id party_id agreement_id agreement_version clause_id state")
+        row.put("deadlines",duty_deadlines(duty)?)
+        duties.push(move row)
+    }
+    t.data.visit("work_duty_event") { event =>
+        if event.text("work_item_id") != work || event.text("event") != "SUPPLIER_PROGRESS" { return }
+        outage_update(mut trace,event.time("created_at")?,"SUPPLIER_PROGRESS",event.only("duty_id from to evidence_reference"))?
+    }?
+    duties
+}
+
+priv fn outage_cases(t: Tx,episode: Doc,monitoring: str,mut trace: OutageTrace) fails { Fault } {
+    if !site_rights(t,require_site(t,trace.site,.View)?)?.contains(.Support) { return }
+    t.data.visit("service_case") { row =>
+        if row.text("site_id") != trace.site || row.text("service_id") != trace.service || !case_reader(t,row) { return }
+        let id = row.require("id")?
+        if row.read<ServiceCaseOrigin>("origin")? == .Monitoring {
+            if row.text("impact_id") != episode.text("id") || id != monitoring { return }
+        } else {
+            if !trace.audience.provider && (row.text("reported_by") != t.who.actor || row.text("reporter_role") != t.who.role.label()) { return }
+            let related = !monitoring.is_empty() && row.text("related_case_id") == monitoring
+            let opened = row.time("created_at")?
+            if !related && (opened < episode.num("detected_at") ||
+                (episode.has("recovered_at") && opened >= episode.num("recovered_at"))) { return }
+        }
+        let record = accessible_case(t,trace.site,id)?
+        let view = service_case_view(t,record,true)?
+        let summary = view.child("case").only("id origin duty lifecycle_state status_changed_at first_reply_at current_impact impact_assessed_at")
+        summary.merge(view,"deadlines")
+        if trace.audience.finance { summary.put("supplier",outage_duties(t,row.require("work_item_id")?,mut trace)?) }
+        trace.cases.push(summary)
+        outage_update(mut trace,row.time("created_at")?,"CASE_OPENED",row.only("id origin"))?
+        t.data.visit("service_case_message") { note =>
+            if note.text("case_id") == id && note.text("kind") != "REPORT" {
+                let update = field("case_id",id)
+                update.merge(note,"kind")
+                outage_update(mut trace,note.time("created_at")?,"CASE_UPDATE",update)?
+            }
+        }?
+    }?
+}
+
+priv fn outage_assessments(t: Tx,id: str,mut trace: OutageTrace) fails { Fault } {
+    t.data.visit("impact_event") { event =>
+        if event.text("impact_id") != id { return }
+        let row = event.read<Doc>("impact")?
+        if row.text("site_id") != trace.site || row.text("service_id") != trace.service { fail denied() }
+        let assessment = row.only("id status recovery_hold_secs recovered_at")
+        assessment.number("impact_version",row.read<u64>("version")?)
+        assessment.merge(row.child("proof"),"oldest_observed_at assessed_at valid_until")
+        assessment.merge(row.child("watch"),"after since")
+        if row.has("review") { assessment.merge(row.child("review"),"decision evidence_reference") }
+        outage_update(mut trace,event.time("created_at")?,"ASSESSMENT",assessment)?
+    }?
+    t.data.visit("service_action_event") { event =>
+        if event.text("impact_id") != id { return }
+        let action = event.read<Doc>("action")?
+        if action.text("site_id") != trace.site || action.text("service_id") != trace.service { fail denied() }
+        let detail = action.only("impact_id impact_version version status gate case_allowed notice_allowed closure_pending")
+        outage_update(mut trace,event.time("created_at")?,"PERMISSION",detail)?
+    }?
+    for check in t.all("impact_investigation") {
+        if check.text("impact_id") == id && check.text("site_id") == trace.site && check.text("service_id") == trace.service {
+            trace.checks.push(check.only("id impact_version status state outcome concluded_at"))
+        }
+    }
+}
+
+priv fn outage_response(t: Tx,mut trace: OutageTrace) fails { Fault } {
+    let episode = Doc {}
+    t.data.visit("service_impact") { row =>
+        if row.text("site_id") != trace.site || row.text("service_id") != trace.service ||
+            row.num("detected_at") > trace.at || (row.has("recovered_at") && row.num("recovered_at") <= trace.at) { return }
+        if episode.has("id") { fail conflict("Review overlapping service impacts.") }
+        episode = row.clone()
+    }?
+    if !episode.has("id") { return }
+    let impact = episode.require("id")?
+    if trace.audience.provider { outage_assessments(t,impact,mut trace)? }
+    let action = t.get("service_action",impact) ?? Doc {}
+    if action.has("id") && (action.text("site_id") != trace.site || action.text("service_id") != trace.service) { fail denied() }
+    for field_name in ["notice_id","restored_notice_id"] {
+        if !action.has(field_name) { continue }
+        let input = field("site_id",trace.site)
+        input.set("notice_id",action.require(field_name)?)
+        let notice = permitted_notice(t,input)?
+        if notice.text("service_id") != trace.service || notice.text("tenant_id") != t.tenant { fail denied() }
+        outage_update(mut trace,notice.time("created_at")?,"INBOX_NOTICE",notice.only("id kind"))?
+    }
+    outage_cases(t,episode,action.text("case_id"),mut trace)?
+}

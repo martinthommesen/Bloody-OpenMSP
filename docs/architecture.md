@@ -22,11 +22,13 @@ After a write reaches `COMMIT`, only a successful rollback on a usable connectio
 
 The [request handler](../workspace/http.blood) binds browser sessions to [WorkspaceQueries](../workspace/commands.blood) and [ReviewSeals](../workspace/form_review.blood) to the server key. Queries include a company and refuse writes before opening the store. Only the [screen handler](../workspace/http/screens.blood) for a submission or attachment change provides `FormActions`. The [command layer](../workspace/commands.blood) rechecks company, action key and current permissions, including across [companies](workspace.md#compare-two-companies). Shared-article withdrawal goes to the provider.
 
+One ticket render, including recovery from an unsaved edit, uses a [read-only snapshot](../adapters/database/ticket_snapshot.blood) instead of reopening the store for each section. The [ticket read snapshot decision](adr/0009-ticket-read-snapshot.md) explains the choice. The adapter reads the clock after acquiring the transaction, loads the directory and company partition together, and closes the database before rendering. `TicketQueries` runs only the detail page's read commands against those records. Each command still checks the signed-in principal, scope and company sign-in evidence, and applies its own visibility rules. The page cannot hold a writer open or carry authority into a later request. [Refreshing, paging, submitting and downloading](workspace.md#work-an-incident-from-both-sides) each check current access. Edits compare the submitted revision inside the writer transaction.
+
 [Company sign-in](adr/0008-company-sign-in.md) keeps provider evidence in the session, separate from the operator's identity and directory membership. Each command checks the current grant before looking up a saved reply.
 
 ## Module boundaries
 
-When an event exceeds the webhook size limit, the command must fail before the ticket commits. Both the [queue](../domains/deliveries/queue.blood) and [sender](../transport/socket.blood) need the limit. Keeping it in [transport policy](../transport/policy/payload.blood) lets the queue validate without depending on sockets.
+The [transport policy](../transport/policy/payload.blood) owns the webhook body limit. The [queue](../domains/deliveries/queue.blood) can refuse a ticket before commit without depending on sockets. The [worker](../worker/delivery.blood) and [sender](../transport/socket.blood) check again after commit. [Trace the rule, callers and rollback tests](rule-ownership.md) before changing a delivery policy.
 
 The [layer check](../.agents/skills/review-architecture/layers.blood) checks dependencies, declared effects and resolved boundary calls during the [build](development.md#build-and-test) and reports violations. The [model](verification/setup.md) describes its limits.
 
@@ -39,12 +41,15 @@ Each tenant has a separate active SQLite row and [sealed journal segments](#jour
 | Connect [shared infrastructure](sharing.md) | Write consent with the local connection. Publish expiring readings alongside source changes. Receivers use their own resource and the authorized projection. |
 | Publish shared knowledge | Write the provider copy and the source tenant's promotion record together. A later edit to the source leaves the published copy unchanged. |
 | Coordinate a [major incident](work.md#coordinate-a-major-incident) | The owner can load a master ticket's participating tenants. The adapter checks each child tenant before committing membership and affected peer changes. |
+| Review a [blueprint upgrade](blueprint-upgrades.md) | The directory transaction reads affected company overrides and order pins in the same snapshot. Publication rechecks the review and writes only to the directory. Moving pending lines requires a separate company transaction. |
 
 A failed local transaction can discard provisional writes, but cannot undo a request already sent to a provider. The [worker](worker.md) closes the transaction before making a network call and records the result in a separate command. Uncertain changes need [reconciliation](orders.md).
 
 ## Read a collection
 
 [Secondary indexes](../kernel/lookups.blood) narrow a search to candidate records. Each read still depends on the current caller’s visibility. A [selection](../kernel/selection.blood) belongs to one snapshot. A later request can see different data and a different order.
+
+The [provider contracts and work index exercise](infrastructure.md) distinguish disposable search data from authenticated records that must be restored together.
 
 ## Storage protection
 

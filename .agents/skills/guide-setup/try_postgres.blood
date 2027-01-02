@@ -316,7 +316,7 @@ priv fn ambient_library_path() -> bool needs { std.sys.Env } {
 // runner's valid measurement selector; every other variable stays visible so
 // ambient loader, PG and OPENMSP data still refuse.
 priv fn verify_prefix(prefix: str,user: str,host: HostEvidence,deadline: u64,
-    stop: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> Option<postgres_toolchain.Toolchain>
+    stop: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>,base_backup: bool = false) -> Option<postgres_toolchain.Toolchain>
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
     let measured = match std.sys.Env.var_bytes("OPENMSP_TEST_MEASURE") {
         .Some(raw) => std.bytes.eq(raw.view_of(),['1']),
@@ -329,7 +329,7 @@ priv fn verify_prefix(prefix: str,user: str,host: HostEvidence,deadline: u64,
     }
     let result = provide { std.sys.Env.Overlay(move patch) } {
         postgres_toolchain.verify_toolchain_bounded(prefix,user,host.os,host.arch,host.uid,"",
-            || -> Option<u64> { probe_budget_remaining(deadline,stop,watch) })
+            || -> Option<u64> { probe_budget_remaining(deadline,stop,watch) },base_backup)
     }
     match result {
         .Ok(value) => .Some(value)
@@ -338,12 +338,13 @@ priv fn verify_prefix(prefix: str,user: str,host: HostEvidence,deadline: u64,
 }
 
 priv fn preflight(mut t: Trial,host: HostEvidence,deadline: u64,stop: std.sync.Atomic<u64>,
-    watch: Option<std.sys.SignalWatcher>) -> bool
+    watch: Option<std.sys.SignalWatcher>,standby: bool = false) -> bool
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
     if trial_stopped(deadline,stop,watch) { return false }
     if !valid_host(host.os,host.arch,host.uid) || ambient_library_path() { return false }
     let source_prefix = prefix_for(t.source.bin) ?? return false
-    let source = verify_prefix(source_prefix,t.user,host,deadline,stop,watch) ?? return false
+    if standby && (t.source.bin != t.target.bin || t.user == REPLICA_ROLE) { return false }
+    let source = verify_prefix(source_prefix,t.user,host,deadline,stop,watch,standby) ?? return false
     if trial_stopped(deadline,stop,watch) { return false }
     t.source.bin = source.bindir.clone()
     t.source.lib = source.libdir.clone()
@@ -365,7 +366,7 @@ priv fn preflight(mut t: Trial,host: HostEvidence,deadline: u64,stop: std.sync.A
 }
 
 priv fn initialize(t: Cluster,user: str,deadline: u64,stop: std.sync.Atomic<u64>,
-    watch: Option<std.sys.SignalWatcher>) -> bool
+    watch: Option<std.sys.SignalWatcher>,standby: bool = false) -> bool
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
     let data = "${t.root}/data"
     let init = pg_command(t,"initdb",["-D",data.clone(),"--username",user.clone(),"--encoding=UTF8",
@@ -378,8 +379,13 @@ priv fn initialize(t: Cluster,user: str,deadline: u64,stop: std.sync.Atomic<u64>
     config.push("log_statement = 'none'\nlog_min_error_statement = 'panic'\n")
     config.push("log_parameter_max_length = 0\nlog_parameter_max_length_on_error = 0\n")
     let rules = "local qualification openmsp peer map=application\nlocal all \"$user\" peer\nlocal all all reject\nhost all all all reject\n"
+    let mappings = "application $user openmsp\n"
+    if standby {
+        rules = "local replication $REPLICA_ROLE peer map=stream\n$rules"
+        mappings.push("stream $user $REPLICA_ROLE\n")
+    }
     std.sys.write_text("$data/postgresql.conf",config) ?? return false
-    std.sys.write_text("$data/pg_ident.conf","application $user openmsp\n") ?? return false
+    std.sys.write_text("$data/pg_ident.conf",mappings) ?? return false
     std.sys.write_text("$data/pg_hba.conf",rules) ?? return false
     !trial_stopped(deadline,stop,watch)
 }
@@ -910,7 +916,7 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64
 }
 
 // Only signal our own unreaped foreground child. Do not use a pid read from disk.
-priv fn stop(move server: std.sys.IoChild) -> bool needs { std.sys.Process } {
+priv fn stop(move server: std.sys.IoChild,immediate: bool = false) -> bool needs { std.sys.Process } {
     let exited = server.try_wait() ?? {
         server.abort()
         return false
@@ -923,7 +929,8 @@ priv fn stop(move server: std.sys.IoChild) -> bool needs { std.sys.Process } {
         server.abort()
         return false
     }
-    std.sys.Process.kill(server.pid().to_u64(),std.os.SIGINT) ?? {
+    let signal = if immediate { LINUX_SIGQUIT } else { std.os.SIGINT }
+    std.sys.Process.kill(server.pid().to_u64(),signal) ?? {
         server.abort()
         return false
     }
@@ -1102,7 +1109,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // std.os.args() excludes argv[0]; this executable takes its two or three
     // positional arguments directly. Never insert a "--" separator.
     let args = std.os.args()
-    let incident_teams = incident_selector(args)
+    let standby = standby_selector(args) ?? {
+        std.sys.Stdio.eprintln("The standby trial reserves openmsp_replica for replication. Use a different OS username.")
+        return 2
+    }
+    let incident_teams = if standby { Option<u64>.Some(64) } else { incident_selector(args) }
     let failover = args.len() == 3 && args[2] == "incident-failover"
     let deadline = fresh_deadline(if incident_teams.is_some() { INCIDENT_BUDGET_NS } else { TRIAL_BUDGET_NS })
     let host = HostEvidence { os:std.os.target(), arch:std.os.host_arch_raw(), uid:std.os.current_euid() }
@@ -1119,7 +1130,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         (directory && !(std.sys.Fs.exists(DIRECTORY_LIVE) ?? false)) ||
         !(std.sys.Fs.exists(TEMPORARY) ?? false) || !(std.sys.Fs.exists(ROLLBACK) ?? false) ||
         !(std.sys.Fs.exists(QUALIFICATION) ?? false) {
-        std.sys.Stdio.eprintln("Build in .agents/skills with blood pkg fetch and blood build pgcheck.main --dev -o bin/pgcheck, then from the checkout root run .agents/skills/bin/pgcheck ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN] under a clean environment. For a dedicated trial, replace the target with directory, incident, incident-16, incident-64 or incident-failover.")
+        std.sys.Stdio.eprintln("Build in .agents/skills with blood pkg fetch and blood build pgcheck.main --dev -o bin/pgcheck, then from the checkout root run .agents/skills/bin/pgcheck ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN] under a clean environment. For a dedicated trial, replace the target with directory, incident, incident-16, incident-64, incident-failover or standby.")
         return 2
     }
     let watch = open_watch()
@@ -1163,8 +1174,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     let progress = Progress {}
     let result = if source_id.is_some() && target_id.is_some() {
-        if preflight(mut t,host,deadline,halt,watch) {
-            exercise(t,mut progress,deadline,halt,watch)
+        if preflight(mut t,host,deadline,halt,watch,standby) {
+            if standby { exercise_standby(t,mut progress,deadline,halt,watch) }
+            else { exercise(t,mut progress,deadline,halt,watch) }
         } else if trial_stopped(deadline,halt,watch) {
             Option<u64>.None
         } else {
@@ -1193,6 +1205,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // point. An interruption observed before this check never succeeds; a signal
     // delivered after this last pre-write check is outside the no-marker
     // guarantee because the write is already committed and cannot be retracted.
+    if standby {
+        if trial_stopped(deadline,halt,watch) { return 1 }
+        std.sys.Stdio.eprintln("PostgreSQL standby trial passed. Fresh and promoted native runs each executed=1 passed=1 failed=0 skipped=0 refused=0 cached=0")
+        return 0
+    }
     if t.incident_teams.is_some() {
         if trial_stopped(deadline,halt,watch) { return 1 }
         if t.failover {

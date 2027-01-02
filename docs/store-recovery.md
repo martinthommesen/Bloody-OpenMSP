@@ -37,6 +37,13 @@ A later write can change the ID. Running the first inspection against the restor
 
 ## Interpret the result
 
+If the command stops, leave the workers off. Keep the database files and the original checkpoint.
+
+| Diagnostic | How to proceed |
+| --- | --- |
+| `400`, missing or unreadable `OPENMSP_SECRET` | Check that the original key was supplied as 64 lowercase hex digits. If needed, retrieve it from separate custody. Both examples restore the previous database selection. For `status`, temporarily set `OPENMSP_DB` to `RESTORED_DB` again and use the matching build. Repeat the same copy check above with the trusted ID. If the original key is unavailable, stop. Never initialize a replacement. |
+| `409`, snapshot mismatch | Confirm the backup selection, build and separately saved ID. A readable store may be older or newer than the backup. Keep both histories and [account for later writes](#preserve-work-since-the-backup). Never replace the trusted ID with a value from the rejected copy. |
+
 A successful check returns the [format](store-formats.md), aggregate counts and the snapshot ID. The partition count includes the provider directory. Companies with no writes can have a directory entry without a separate partition. The ID covers the ordered partition identities and their encrypted state, including the recorded journal heads, trace index references and receipt page revisions. It identifies the logical snapshot, independent of SQLite page layout.
 
 [Verification](../adapters/database/verification.blood) checks all of the following in one read transaction.
@@ -72,6 +79,8 @@ Compare the [company lists](reference/organization.md#listauthorizedtenants) and
 2. On the later copy, omit `to_seq` and set `from_seq` to the earlier `head_seq` plus one (1 for an empty history). [Page through](reference.md#common-fields) the changes and compare affected records' IDs, versions and contents.
 
 Two copies that accepted writes independently can have different tickets with the same ID and version. A saved [retry receipt](architecture.md#retry-receipts) can also change the snapshot ID without advancing the journal. Never submit a write to check whether it already ran. Without the receipt, OpenMSP could run it again.
+
+The [two-company return rehearsal](verification/v25-return.md) tests this distinction with a closed backup, an accepted customer update and an operator whose access was revoked. It uses a test-only writer fence. A normal v25 database has no such protection: keep every restored copy isolated.
 
 ## Before resuming work
 

@@ -1,0 +1,86 @@
+namespace openmsp
+
+priv fn recurrence_scope(grant: LocalModelGrant) fails { Fault } {
+    if !grant.settings.evidence_types.contains(.ServiceRecurrence) {
+        fail Fault { status:409,code:"no_permitted_evidence",message:"The policy does not allow service recurrence analysis." }
+    }
+}
+
+priv fn checked_forecast(t: Tx,id: str) -> Doc fails { Fault } {
+    recurrence_scope(active_local_model(t)?)?
+    let row = t.get("recurrence_forecast",id)?
+    if row.text("tenant_id") != t.tenant || row.text("id") != id { fail denied() }
+    let _ = recurrence_service(t,row)?
+    if t.now < row.time("updated_at")? { fail conflict("Check the forecast clock.") }
+    for incident in row.read<Vec<RecurrenceIncident>>("incidents")? {
+        let work = recurrence_ticket(t,row,incident.case_id)?
+        if work.text("id") != incident.work_item_id { fail denied() }
+        require_service_links(t,service_node(t,incident.input_id)?)?
+    }
+    if row.has("action") { let _ = retained_parent(t,row.child("action").require("problem_id")?)? }
+    row
+}
+
+/// Freeze exactly one prospective trial per delivery and UTC day. An
+/// alternate key must not buy a second look at the same prediction window.
+priv fn forecast_service_recurrence(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id service_id objective_id")?
+    let grant = local_model_grant(t)?
+    recurrence_scope(grant)?
+    let service = recurrence_service(t,q)?
+    let objective = scoped_objective(t,q)?
+    let _ = read_objective_day(t,objective)?
+    let version = service.read<u64>("version")?
+    let day = utc_service_day(t.now)
+    let width = openmsp.reliability.DAY_SECS
+    if day > 9223372036-2*width { fail conflict("Choose a representable observation window.") }
+    let start = day+width
+    let end = start+width
+    if objective.has("ends_at") || objective.read<u64>("starts_at")? > start ||
+        objective.read<u64>("service_version")? != version {
+        fail conflict("Choose an active objective on this delivery revision.")
+    }
+    let id = "${service.require("id")?}/$start"
+    if t.data.has("recurrence_forecast",id) { fail conflict("A forecast already exists for this service and day.") }
+    let row = q.only("site_id service_id objective_id")
+    row.number("service_version",version)
+    let from = t.now-std.num.min(t.now,30*width)
+    let window = RecurrenceWindow { scope:row.clone(),from,until:t.now+1 }
+    let history = recurrence_histories(t,[window])?[0]
+    history.incidents.sort_by { a,b => b.reported_at.cmp(a.reported_at).then(a.case_id.cmp(b.case_id)) }
+    let incidents = history.incidents.slice(0,std.num.min(history.incidents.len(),grant.profile.max_citations))
+    if incidents.is_empty() {
+        fail Fault { status:409,code:"no_permitted_evidence",message:"No recent monitored outage with a single observed input." }
+    }
+    let matched = 0u64
+    for incident in incidents { if same_recurrence(incidents[0],incident) { matched += 1 } }
+    row.put("incidents",incidents)
+    row.number("unclassified",history.unclassified)
+    row.number("candidate_incidents",history.candidates)
+    row.number("history_from",from)
+    row.number("cutoff",t.now)
+    row.number("cutoff_seq",t.seq())
+    row.number("starts_at",start)
+    row.number("ends_at",end)
+    row.number("matching_incidents",matched)
+    row.set("method","same_input_revision_v1")
+    row.set("baseline","two_outages_v1")
+    row.toggle("frequency_warning",incidents.len() >= 2)
+    row.toggle("model_warning",matched >= 2)
+    row.set("uncertainty",if matched >= 2 { "A repeat is possible. The small sample cannot establish its probability or cause." }
+        else { "There is too little matching evidence to predict a repeat. Another outage remains possible." })
+    row.set("suggested_check",if matched >= 2 {
+        "Compare the last failed input with an independent probe and review its recent configuration changes."
+    } else { "Check monitoring coverage and compare the reported symptoms with independent evidence." })
+    row.set("state","PROPOSED")
+    let usage = record_local_model_usage(mut t,grant)?
+    row.merge(usage,"units simulated policy_version model_id model_version")
+    row.set("usage_id",usage.require("id")?)
+    checked_next_change(t,0)?
+    let saved = t.save("recurrence_forecast",id,row)
+    let result = saved.only("units simulated policy_version model_id model_version usage_id")
+    result.set("status","simulated")
+    result.set("forecast_id",id)
+    result.put("forecast",saved)
+    result
+}
