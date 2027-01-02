@@ -41,12 +41,15 @@ Each row starts when the observer reveals the same task and evidence to the perf
 
 ## Use the scorecard
 
-The [offline scorer](../../evidence/queue-trial/score.py) uses only the Python 3 standard library and standard input and output. From the repository root, run the two arithmetic controls and the regression suite. For externally supplied code, first follow the [review and isolation rules](../../CONTRIBUTING.md#review-external-changes-safely).
+The [offline scorer](../../evidence/queue-trial/score.py) uses the Python 3 standard library. It reads observations from standard input and writes the result to standard output. The [optional cost comparison](#compare-costs-for-one-provider) also reads a private JSON file. For externally supplied code, first follow the [review and isolation rules](../../CONTRIBUTING.md#review-external-changes-safely).
+
+From the repository root, run the two arithmetic controls and both test suites.
 
 ```sh
 python3 -I evidence/queue-trial/score.py --example A | python3 -I evidence/queue-trial/score.py
 python3 -I evidence/queue-trial/score.py --example B | python3 -I evidence/queue-trial/score.py
 python3 -I evidence/queue-trial/test_score.py
+python3 -I evidence/queue-trial/test_costs.py
 ```
 
 A is the 8 versus 10 control. Two staff hours give 4 versus 5 correct cases per hour, a 25% gain. B is faster but fails the backup case and needs help with the late reply. Both outputs say `example`. They measure arithmetic only.
