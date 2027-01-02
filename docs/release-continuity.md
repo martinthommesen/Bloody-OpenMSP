@@ -1,6 +1,6 @@
 # Check a build and rehearse a patch
 
-**Experimental. There is no supported release or commitment to response hours.** Use synthetic data only. `main` is the [integration branch](../CONTRIBUTING.md#review-a-release-candidate). A package version and passing checks do not make a release. The [changelog](../CHANGELOG.md) records unreleased work.
+**Experimental. There is no supported release or commitment to response hours.** Use synthetic data only. `main` is the [integration branch and release candidate source](release-review.md). A package version and passing checks do not make a release. The [changelog](../CHANGELOG.md) records unreleased work.
 
 ## Is this installation affected?
 
@@ -59,4 +59,4 @@ Use a private lab, no live integrations and **no publication**. For external cha
 5. Rehearse a withdrawal even after success. Stop use, quarantine the candidate, account for every copy and relay the hold. On a failed upgrade, preserve both histories and escalate with the failed step, build IDs and last verified checkpoint. [Reconcile later edits, receipts and external effects](store-recovery.md#preserve-work-since-the-backup) before any restart. Never reset a store or replay a write to discover its outcome.
 6. The MSP approves and executes a separate restore of the untouched backup. Its alternate verifies the old executable digest and the restored copy with the original key, `verify-store --expect` and `status`. The operator reads `INC-1` and compares its ID, revision and title. Record both results, elapsed time and unresolved gaps. Restoring the baseline does not fix its defect.
 
-Stop at a missing permission or failed check. A walkthrough cannot establish staffing, [review enforcement](https://github.com/martinthommesen/Bloody-OpenMSP/issues/631), artifact trust or [installed host qualification](https://github.com/martinthommesen/Bloody-OpenMSP/issues/652). Record those gaps before considering a support offer.
+Stop at a missing permission or failed check. A walkthrough cannot establish staffing, [review enforcement](release-review.md#current-enforcement-status), artifact trust or [installed host qualification](https://github.com/martinthommesen/Bloody-OpenMSP/issues/652). Record those gaps before considering a support offer.
