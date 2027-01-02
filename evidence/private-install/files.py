@@ -158,10 +158,12 @@ def run(parent, build):
     attachment = metadata(build, live, keys)
     build.verify(live, keys, checkpoint)
     check_other_company(build, live, keys, west["id"])
+    lab.record_checkpoint(parent, checkpoint)
     backup = lab.copy(live, "backup", image)
     build.verify(backup, keys, checkpoint)
     restored = lab.copy(backup, "restored", image)
-    build.run("verify-store", "--expect", initial, env=lab.environment(restored, keys), refusal=409)
+    lab.require_mismatch(build, restored, keys, initial)
+    lab.need(lab.closed(restored) == image, lab.STORE)
     build.verify(restored, keys, checkpoint)
     lab.need(metadata(build, restored, keys) == attachment, FILE)
     with lab.serving(build, restored, keys):
@@ -175,6 +177,7 @@ def run(parent, build):
     check_other_company(build, restored, keys, west["id"])
     build.verify(restored, keys, checkpoint)
     lab.need(all(lab.closed(db) == image for db in (live, backup, restored)), lab.STORE)
+    lab.check_checkpoint(parent, checkpoint)
     print("One verified file after replay. Changed retry refused. Nine sessions ended.")
     print("Fresh download matched. West stayed separate. All three closed copies and the recorded checkpoint agree.")
 

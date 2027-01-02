@@ -86,9 +86,10 @@ class Release:
         except (OSError, subprocess.TimeoutExpired):
             raise Stop(action)
         if refusal:
-            need(result.returncode == 1 and not result.stdout and
-                 json.loads(result.stderr)["status"] == refusal, STORE)
-            return
+            need(result.returncode == 1 and not result.stdout, STORE)
+            fault = json.loads(result.stderr)
+            need(isinstance(fault, dict) and type(fault.get("status")) is int and fault["status"] == refusal, STORE)
+            return fault
         need(result.returncode == 0 and not result.stderr, action)
         return result.stdout
 
@@ -190,6 +191,34 @@ def closed(db):
     need(list(db.parent.iterdir()) == [db], "Stop all writers and preserve every file. Use a consistent SQLite backup.")
     private(db)
     return digest(db)
+
+
+def check_checkpoint(parent, checkpoint):
+    record = parent / "checkpoint"
+    private(record)
+    need(record.read_bytes() == checkpoint.encode() + b"\n", STORE)
+
+
+def record_checkpoint(parent, checkpoint):
+    need(hex64(checkpoint), STORE)
+    with (parent / "checkpoint").open("x") as handle:
+        handle.write(checkpoint + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    check_checkpoint(parent, checkpoint)
+
+
+def require_mismatch(build, db, keys, previous):
+    fault = build.run("verify-store", "--expect", previous, env=environment(db, keys), refusal=409)
+    # Newer builds append recovery advice after the same first sentence.
+    message = fault.get("message")
+    need(fault.get("code") == "aborted" and isinstance(message, str) and
+         message.partition(".")[0].lower() == "store does not match the expected snapshot", STORE)
 
 
 def copy(source, name, expected):
