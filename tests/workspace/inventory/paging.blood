@@ -1,0 +1,229 @@
+namespace openmsp
+
+priv fn installed_batch(s: Server,site: str,count: u64) -> Vec<Doc>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let q = goods_order(site,"paging")?
+    let line = q.items("lines")[0].clone()
+    let units: Vec<Doc> = []
+    for i in 0..count { units.push(field("serial","Unit-$i")) }
+    line.put("units",units)
+    line.number("quantity",count)
+    q.put<Vec<Doc>>("lines",[line])
+    q.number("expected_quantity",count)
+    q.number("expected_received_quantity",count)
+    q.number("amount_minor",count*12000)
+    q.set("idempotency_key","batch")
+    review_stock_host(s,mut q)?
+    for asset in test_owner(s,.ImportAssetPurchase,q)?.items("assets") {
+        let move_in = movement_input(asset,"INSTALL")?
+        move_in.set("idempotency_key","deploy-${asset.text("serial")}")
+        let _ = test_owner(s,.TransitionAsset,move_in)?
+    }
+    test_owner(s,.ListAssets,field("site_id",site))?.items("assets")
+}
+
+test "discarding a rejected position lets staff save only the staged rack without changing the search" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(967)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = office_server()?
+        let site = enrolled_office(s)?.require("id")?
+        let id = office_source(s,site)?.require("id")?
+        let assets = installed_batch(s,site,2)?
+        let rack = "${assets[0].text("id")}:${assets[0].num("version")}"
+        let tray = "${assets[1].text("id")}:${assets[1].num("version")}"
+        let q = field("source_id",id)
+        let before = test_owner(s,.GetInventorySource,q)?
+        provide { Web(s.clone()) } {
+            let who = office_login("staff")?
+            let start = visit("$INVENTORY_URI&id=$id&tab=expected",who).body_text()?
+            let add = "${submitted_draft(start,id)?}&step=add&unit=$rack&source_key=rack"
+            let staged = office_post(who,add,INVENTORY_PATH).body_text()?
+            assert !staged.contains("Next units") && staged.contains(tray)
+            let plan = hidden_value(staged,"plan")?
+            let fields = "listed_status=INSTALLED&listed_serial=&serial=Unit-1&reason=Keep+rack&offset=0&candidates=0"
+            let pending = "${submitted_draft(staged,id)?}&$fields&unit=$tray&source_key=tray&parent_key=tray"
+            let refused = office_post(who,"$pending&step=add",INVENTORY_PATH)
+            let body = refused.body_text()?
+            assert refused.status == 400 && body.contains("value='$tray' checked")
+            let retry = "${submitted_draft(body,id)?}&$fields&unit=$tray&source_key=tray&parent_key=tray"
+            assert office_post(who,"$retry&step=save",INVENTORY_PATH).status == 400
+            let discard = "$retry&step=discard"
+            let cleared = office_post(who,discard,INVENTORY_PATH)
+            assert cleared.status == 200
+            assert body.contains("value=\"discard\" formnovalidate>Discard pending position")
+            let ready = cleared.body_text()?
+            assert ready.contains("role='status' tabindex='-1' autofocus>Pending position discarded.")
+            assert ready.contains(tray) && !ready.contains("value='$tray' checked")
+            assert !ready.contains("value=\"tray\"") && ready.contains("value=\"Keep rack\"")
+            assert hidden_value(ready,"listed_serial")? == "" && ready.contains("value=\"Unit-1\"")
+            for key in ["plan","manifest_version","version","offset","candidates","listed_status"] {
+                assert hidden_value(ready,key)? == hidden_value(staged,key)?
+            }
+            assert test_owner(s,.GetInventorySource,q)?.ordered() == before.ordered()
+            let save = "${submitted_draft(ready,id)?}&$fields&step=save&source_key=&parent_key="
+            assert office_post(who,save,INVENTORY_PATH).status == 303
+            let saved = test_owner(s,.GetInventorySource,q)?
+            let rows = saved.child("manifest").read<Vec<ExpectedPosition>>("positions")?
+            assert rows.len() == 1 && rows == decode_installation(plan)? && rows[0].source_key == "rack"
+            assert office_post(who,save,INVENTORY_PATH).status == 303
+            assert office_post(who,discard,INVENTORY_PATH).status == 409
+            assert test_owner(s,.GetInventorySource,q)?.ordered() == saved.ordered()
+        }
+    }
+}
+
+test "installation repairs retain the fields but never silently select a new asset revision" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(965)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = office_server()?
+        let site = enrolled_office(s)?.require("id")?
+        let id = office_source(s,site)?.require("id")?
+        let asset = inventory_office_asset(s,site)?
+        let unit = "${asset.text("id")}:${asset.num("version")}"
+        let q = field("source_id",id)
+        provide { Web(s.clone()) } {
+            let who = office_login("staff")?
+            let url = "$INVENTORY_URI&id=$id&tab=expected"
+            let start = visit(url,who).body_text()?
+            let input = submitted_draft(start,id)?
+            let form = "$input&step=add&source_key=router&unit=$unit&reason=Replace"
+            let staged = office_post(who,form,INVENTORY_PATH).body_text()?
+            let move_in = movement_input(asset,"RELOCATE")?
+            move_in.set("idempotency_key","change-rack")
+            let moved = test_owner(s,.TransitionAsset,move_in)?.child("asset")
+            let revised = "${moved.text("id")}:${moved.num("version")}"
+            let before = test_owner(s,.GetInventorySource,q)?
+            let retry = office_post(who,form,INVENTORY_PATH)
+            let body = retry.body_text()?
+            assert retry.status == 409 && body.contains("value=\"router\"") && body.contains("value=\"Replace\"")
+            assert body.contains("value='$revised'") && !body.contains("value='$revised' checked")
+            assert hidden_value(body,"plan")? == hidden_value(start,"plan")?
+            let save = "${submitted_draft(staged,id)?}&step=save&reason=Replace"
+            let stale = office_post(who,save,INVENTORY_PATH)
+            assert stale.status == 409 && stale.body_text()?.contains("Unit changed.")
+            assert hidden_value(stale.body_text()?,"plan")? == hidden_value(staged,"plan")?
+            assert test_owner(s,.GetInventorySource,q)?.ordered() == before.ordered()
+        }
+    }
+}
+
+test "a unit transferred off the last page preserves the draft without revealing its destination" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(966)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = office_server()?
+        let site = enrolled_office(s)?.require("id")?
+        let target = site_input("","other-depot")
+        target.set("idempotency_key","second-depot")
+        let destination = test_owner(s,.RegisterSite,target)?.child("site").require("id")?
+        let id = office_source(s,site)?.require("id")?
+        let assets = installed_batch(s,site,INVENTORY_PAGE_SIZE+1)?
+        let first = "${assets[0].text("id")}:${assets[0].num("version")}"
+        let last = assets[INVENTORY_PAGE_SIZE]
+        let selected = "${last.text("id")}:${last.num("version")}"
+        provide { Web(s.clone()) } {
+            let who = office_login("staff")?
+            let start = visit("$INVENTORY_URI&id=$id&tab=expected",who).body_text()?
+            let add = "${submitted_draft(start,id)?}&step=add&unit=$first&source_key=rack"
+            let staged = office_post(who,add,INVENTORY_PATH).body_text()?
+            let next = "${submitted_draft(staged,id)?}&step=next_assets"
+            let page = office_post(who,next,INVENTORY_PATH).body_text()?
+            assert page.contains(selected)
+            let input = "${submitted_draft(page,id)?}&candidates=$INVENTORY_PAGE_SIZE&unit=$selected&step=add"
+            let stock = movement_input(last,"RETURN_TO_STOCK")?
+            stock.set("idempotency_key","return-last")
+            let transfer = movement_input(test_owner(s,.TransitionAsset,stock)?.child("asset"),"TRANSFER")?
+            transfer.set("target_site_id",destination)
+            transfer.set("idempotency_key","transfer-last")
+            let _ = test_owner(s,.TransitionAsset,transfer)?
+            let q = field("source_id",id)
+            let before = test_owner(s,.GetInventorySource,q)?
+            let refused = office_post(who,"$input&reason=Reviewed&source_key=tray&parent_key=rack",INVENTORY_PATH)
+            assert refused.status == 409
+            let body = refused.body_text()?
+            assert body.contains("role='alert'") && !body.contains(destination) && !body.contains(last.text("id"))
+            assert body.contains("action=\"/app/inventory\"") && body.contains("no longer on this page")
+            assert body.contains("value=\"tray\"") && body.contains("value=\"rack\"") && body.contains("value=\"Reviewed\"")
+            assert hidden_value(body,"plan")? == hidden_value(staged,"plan")?
+            assert hidden_value(body,"candidates")? == "$INVENTORY_PAGE_SIZE" && body.contains("Previous units")
+            assert test_owner(s,.GetInventorySource,q)?.ordered() == before.ordered()
+        }
+    }
+}
+
+test "the last deployed unit survives refusal, correction and a single reviewed installation" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(954)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = office_server()?
+        let site = enrolled_office(s)?.require("id")?
+        let id = office_source(s,site)?.require("id")?
+        let assets = installed_batch(s,site,INVENTORY_PAGE_SIZE+1)?
+        let first = "${assets[0].text("id")}:${assets[0].num("version")}"
+        let last = assets[INVENTORY_PAGE_SIZE]
+        let selected = "${last.text("id")}:${last.num("version")}"
+        let q = field("source_id",id)
+        let before = test_owner(s,.GetInventorySource,q)?
+        provide { Web(s.clone()) } {
+            let who = office_login("staff")?
+            let url = "$INVENTORY_URI&id=$id&tab=expected"
+            let start = visit(url,who).body_text()?
+            assert start.contains(first) && !start.contains(selected)
+            let initial = submitted_draft(start,id)?
+            let staged = office_post(who,"$initial&step=add&unit=$first&source_key=rack",INVENTORY_PATH).body_text()?
+            let plan = hidden_value(staged,"plan")?
+            let next = submitted_draft(staged,id)?
+            let page = office_post(who,"$next&step=next_assets",INVENTORY_PATH).body_text()?
+            assert page.contains(selected) && !page.contains("Next units") && page.contains("Previous units")
+            assert page.contains("autofocus>Unit 21 of 21")
+            let current = submitted_draft(page,id)?
+            let fields = "candidates=$INVENTORY_PAGE_SIZE&unit=$selected&reason=Reviewed+mapping&parent_key=rack"
+            let bad = "$current&$fields&source_key=rack"
+            for step in ["add","save","next_assets","next_positions"] {
+                let refused = office_post(who,"$bad&step=$step",INVENTORY_PATH)
+                assert refused.status == 400
+                let body = refused.body_text()?
+                assert hidden_value(body,"plan")? == plan && hidden_value(body,"candidates")? == "$INVENTORY_PAGE_SIZE"
+                assert body.contains("value='$selected' checked") && body.contains("role='alert'")
+                assert body.contains("value=\"rack\"") && body.contains("value=\"Reviewed mapping\"")
+                assert test_owner(s,.GetInventorySource,q)?.ordered() == before.ordered()
+            }
+            let rejected = office_post(who,"$bad&step=add&serial=Unit-9",INVENTORY_PATH).body_text()?
+            assert rejected.contains("value=\"Unit-9\"") && rejected.contains("value='$selected' checked")
+            let discarded = office_post(who,"$bad&step=discard&serial=Unit-9",INVENTORY_PATH)
+            let clean = discarded.body_text()?
+            assert discarded.status == 200 && hidden_value(clean,"candidates")? == "$INVENTORY_PAGE_SIZE"
+            assert hidden_value(clean,"plan")? == plan && clean.contains("value=\"Unit-9\"")
+            assert clean.contains("value='$selected'") && !clean.contains("value='$selected' checked")
+            let invalid_serial = office_post(who,"$bad&step=filter&serial=+",INVENTORY_PATH)
+            assert invalid_serial.status == 400 && invalid_serial.body_text()?.contains("value='$selected' checked")
+            assert hidden_value(invalid_serial.body_text()?,"candidates")? == "$INVENTORY_PAGE_SIZE"
+            let limit = std.u64.MAX-INVENTORY_PAGE_SIZE
+            let boundary = office_post(who,"$current&step=next_assets&candidates=$limit",INVENTORY_PATH)
+            assert boundary.status == 400 && hidden_value(boundary.body_text()?,"candidates")? == "$limit"
+            assert hidden_value(boundary.body_text()?,"plan")? == plan && boundary.body_text()?.contains("Invalid page offset.")
+            let reset = office_post(who,"${submitted_draft(boundary.body_text()?,id)?}&step=filter&candidates=$limit",INVENTORY_PATH)
+            assert reset.status == 200 && hidden_value(reset.body_text()?,"candidates")? == "0"
+            assert hidden_value(reset.body_text()?,"plan")? == plan
+            let retry = submitted_draft(rejected,id)?
+            let corrected = office_post(who,"$retry&$fields&source_key=tray&step=add",INVENTORY_PATH)
+            let ready = corrected.body_text()?
+            let rows = decode_installation(hidden_value(ready,"plan")?)?
+            assert corrected.status == 200 && rows.len() == 2 && rows[0] == decode_installation(plan)?[0]
+            assert rows[1].asset_id == last.text("id") && rows[1].expected_version == last.num("version")
+            assert rows[1].source_key == "tray" && rows[1].parent_key == .Some("rack")
+            assert hidden_value(ready,"candidates")? == "$INVENTORY_PAGE_SIZE" && ready.contains("Already mapped")
+            assert !ready.contains("value='$selected' checked") && !ready.contains("value=\"rack\"")
+            assert test_owner(s,.GetInventorySource,q)?.ordered() == before.ordered()
+            let save = "${submitted_draft(ready,id)?}&step=save&reason=Reviewed+mapping&candidates=$INVENTORY_PAGE_SIZE"
+            assert office_post(who,save,INVENTORY_PATH).status == 303
+            assert office_post(who,save,INVENTORY_PATH).status == 303
+            let saved = test_owner(s,.GetInventorySource,q)?
+            assert saved.child("manifest").read<Vec<ExpectedPosition>>("positions")? == rows
+            assert office_post(who,"$bad&step=add",INVENTORY_PATH).status == 409
+            assert test_owner(s,.GetInventorySource,q)?.ordered() == saved.ordered()
+        }
+    }
+}

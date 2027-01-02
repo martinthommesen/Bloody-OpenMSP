@@ -1,0 +1,99 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Enum,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum CasePeer { OfflineEmail, OfflineChat }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct CaseChannelLink {
+    priv peer: CasePeer
+    priv token: str
+}
+
+priv fn case_channel_key(id: str,peer: CasePeer) -> str { "$id/${peer.name()}" }
+
+priv fn channel_case(t: Tx,q: Doc,staff: bool) -> Doc fails { Fault } {
+    if site_staff(t) != staff { fail denied() }
+    let row = accessible_case(t,assurance_site(t,q,true)?,service_id_field(q,"case_id")?)?
+    if row.read<ServiceCaseOrigin>("origin")? != .Customer { fail denied() }
+    row
+}
+
+priv fn channel_grant(t: Tx,site: Doc,row: Doc,grant: Doc) -> bool fails { Fault } {
+    if grant.text("subject") != row.text("reported_by") || grant.text("subject_role") != row.text("reporter_role") ||
+        !grant_matches(grant,site) || !grant_live(t,grant)? { return false }
+    let rights = grant.read<Vec<SiteRight>>("rights")?
+    rights.contains(.View) && rights.contains(.Support)
+}
+
+priv fn current_case_channel(t: Tx,row: Doc,peer: CasePeer) -> Option<Doc> fails { Fault } {
+    let key = case_channel_key(row.require("id")?,peer)
+    let .Some(channel) = t.data.lookup("case_channel",key) else { return .None }
+    if !channel.read<bool>("enabled")? || channel.text("tenant_id") != t.tenant ||
+        channel.text("site_id") != row.text("site_id") || channel.text("case_id") != row.text("id") ||
+        channel.read<CasePeer>("peer")? != peer || channel.text("reported_by") != row.text("reported_by") ||
+        channel.text("reporter_role") != row.text("reporter_role") { return .None }
+    let site = t.get("site",row.require("site_id")?)?
+    let grant = t.get("site_grant",channel.require("grant_id")?) ?? return .None
+    if site.read<SiteStatus>("status")? != .Active || channel.read<u64>("site_epoch")? != site.num("resume_revision") ||
+        !channel_grant(t,site,row,grant)? { return .None }
+    .Some(channel.to_owned())
+}
+
+priv fn case_channel_link(t: Tx,channel: Doc) -> CaseChannelLink fails { Fault } {
+    CaseChannelLink {
+        peer:channel.read<CasePeer>("peer")?,
+        token:t.sign("private-case-link",encode_parts([t.epoch(),channel.ordered()]))
+    }
+}
+
+priv fn check_case_link(t: Tx,row: Doc,link: CaseChannelLink) fails { Fault } {
+    if site_staff(t) { fail denied() }
+    let channel = current_case_channel(t,row,link.peer)? ?? fail denied()
+    if !std.crypto.ct_eq(case_channel_link(t,channel)?.token,link.token) { fail denied() }
+}
+
+priv fn set_case_channel(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id case_id peer enabled expected_version")?
+    let row = channel_case(t,q,false)?
+    let peer = q.read<CasePeer>("peer")?
+    let enabled = q.read<bool>("enabled")?
+    let key = case_channel_key(row.require("id")?,peer)
+    let prior = t.get("case_channel",key) ?? Doc {}
+    if q.read<u64>("expected_version")? != prior.num("version") { fail conflict("review the current channel consent") }
+    if !enabled && !prior.flag("enabled") { fail conflict("channel already disabled") }
+    let channel = row.only("site_id reported_by reporter_role")
+    channel.set("case_id",row.require("id")?)
+    channel.put("peer",peer)
+    channel.toggle("enabled",enabled)
+    if enabled {
+        let site = t.get("site",row.require("site_id")?)?
+        channel.number("site_epoch",site.num("resume_revision"))
+        for grant in t.all("site_grant") {
+            if channel_grant(t,site,row,grant)? {
+                channel.set("grant_id",grant.require("id")?)
+                break
+            }
+        }
+        if !channel.has("grant_id") { fail denied() }
+    }
+    let saved = t.save("case_channel",key,channel)
+    let result = field("channel",saved.only("case_id peer version enabled"))
+    if enabled { result.put("channel_link",case_channel_link(t,saved)?) }
+    result
+}
+
+priv fn replay_case_channel(t: Tx,q: Doc,saved: Doc) fails { Fault } {
+    let row = channel_case(t,q,t.op == .SimulateCaseDelivery)?
+    if t.op == .SimulateCaseDelivery { return }
+    if t.op == .SetCaseChannelConsent {
+        let key = case_channel_key(row.require("id")?,q.read<CasePeer>("peer")?)
+        if t.get("case_channel",key)?.num("version") != saved.child("channel").num("version") { fail denied() }
+        if saved.has("channel_link") { check_case_link(t,row,saved.read<CaseChannelLink>("channel_link")?)? }
+    } else {
+        let peer = q.read<OfflineCaseReply>("offline_reply")?.peer
+        let channel = current_case_channel(t,row,peer)? ?? fail denied()
+        if channel.num("version") != saved.num("channel_version") { fail denied() }
+    }
+}
