@@ -1,0 +1,198 @@
+namespace pgcheck
+
+@derive(Copy,Eq)
+priv enum UpdateMode { Off, Standard, Sparse }
+
+priv const UPDATE_LIVE: str = "tests/postgres/update_live.blood"
+priv const UPDATE_CASE: str = "matched alarm updates retain receipts journal and pending work"
+priv const UPDATE_SQL: str = "4f85b3ccaa1ec4e6c1ad2547d480180091c8a371e4aa77cded5814967b0b80b9"
+
+// Read one closed count marker from the fresh child. A recovered
+// reference performs no additional timed calls.
+priv fn update_counts(raw: str) -> Option<str> {
+    if raw.len() > 16384 { return .None }
+    let counts: Option<str> = .None
+    for line in raw.split("\n") {
+        if line.starts_with("OPENMSP_MATCHED=") {
+            if counts.is_some() { return .None }
+            let n = match line {
+                "OPENMSP_MATCHED=6" => 6u64
+                "OPENMSP_MATCHED=42" => 42u64
+                _ => return .None
+            }
+            counts = .Some("Attempted pairs=$n refusals=0 timeouts=0 failures=0")
+            continue
+        }
+        let text = line.strip_prefix("OPENMSP_REJECTED=") ?? continue
+        let parts = text.split(":")
+        if counts.is_some() || parts.len() != 4 { return .None }
+        let values: Vec<u64> = []
+        for part in parts {
+            let n = std.num.parse_u64(part) ?? return .None
+            if n > 72 || "$n" != part { return .None }
+            values.push(n)
+        }
+        let rejected = values[1]+values[2]+values[3]
+        // Reaching the measured batch means all twelve warm-up calls succeeded.
+        let maximum = match values[0] {
+            6 => 12u64
+            42 => 72u64
+            _ => return .None
+        }
+        if rejected == 0 || rejected > maximum { return .None }
+        counts = .Some("Attempted pairs=${values[0]} refusals=${values[1]} timeouts=${values[2]} failures=${values[3]}")
+    }
+    counts
+}
+
+priv fn rejected_updates(progress: Progress) -> Option<str> {
+    let counts = progress.update_counts.clone() ?? return .None
+    .Some("$counts rejected_runs=1")
+}
+
+priv fn update_load(text: str) -> Option<u64> {
+    let fields = text.split_whitespace()
+    if fields.is_empty() { return .None }
+    let parts = fields[0].split(".")
+    if parts.len() != 2 || parts[0].is_empty() || parts[0].len() > 6 || parts[1].len() != 2 { return .None }
+    let whole = std.num.parse_u64(parts[0]) ?? return .None
+    let fraction = std.num.parse_u64(parts[1]) ?? return .None
+    .Some(whole*100+fraction)
+}
+
+priv fn update_host_ready() -> bool needs { std.sys.Fs } {
+    let load = update_load(std.sys.Fs.read_text("/proc/loadavg") ?? return false) ?? return false
+    let memory = std.sys.Fs.read_text("/proc/meminfo") ?? return false
+    for line in memory.split("\n") {
+        let words = line.split_whitespace()
+        if words.len() == 3 && words[0] == "MemAvailable:" && words[2] == "kB" {
+            return load <= 200 && (std.num.parse_u64(words[1]) ?? 0) >= 1048576
+        }
+    }
+    false
+}
+
+priv fn update_space(deadline: u64,stop: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> bool
+    needs { std.sys.Process,std.sys.Clock,std.sys.Signals } {
+    let cmd = std.sys.command("/usr/bin/df")
+    cmd.env = .Some(["PATH=/usr/bin:/bin","LC_ALL=C"])
+    cmd.args = ["-B1","--output=avail",".","/tmp"]
+    cmd.timeout_ns = 5_000_000_000
+    let text = output(cmd,deadline,stop,watch) ?? return false
+    let rows = text.split_whitespace()
+    rows.len() == 3 && rows[0] == "Avail" &&
+        (std.num.parse_u64(rows[1]) ?? 0) >= 1073741824 && (std.num.parse_u64(rows[2]) ?? 0) >= 1073741824
+}
+
+priv fn update_ready(deadline: u64,stop: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> bool
+    needs { std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Signals } {
+    let cutoff = deadline-TRIAL_BUDGET_NS+450_000_000_000
+    loop {
+        if trial_stopped(deadline,stop,watch) || std.sys.Clock.now() > cutoff { return false }
+        let text = std.sys.Fs.read_text("/proc/loadavg") ?? return false
+        let load = update_load(text) ?? return false
+        if load <= 200 { return update_space(deadline,stop,watch) && update_host_ready() && std.sys.Clock.now() <= cutoff }
+        let left = remaining_ns(cutoff)
+        if left == 0 { return false }
+        std.sys.Clock.sleep(std.time.nanos(bounded_timeout(1_000_000_000,left)))
+    }
+}
+
+priv fn update_inventory_sql() -> str {
+    r#"SELECT current_setting('data_directory'),system_user,current_user,current_database(),
+      (SELECT encode(sha256(convert_to(sealed,'UTF8')),'hex') FROM work.source_snapshot),
+      count(*),count(*) FILTER (WHERE family='reply'),(SELECT count(*) FROM work.members)
+      FROM work.records HAVING count(*) FILTER (WHERE family='alarm')=42
+      AND count(*) FILTER (WHERE family='alarm' AND revision=2)=42
+      AND count(*) FILTER (WHERE family='delivery')=42
+      AND count(DISTINCT tenant) FILTER (WHERE family='delivery' AND revision=1)=42
+      AND count(DISTINCT tenant) FILTER (WHERE family='reply')=42
+      AND (SELECT count(*) FROM work.source_snapshot)=1"#
+}
+
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct UpdatePair {
+    priv seed: u64
+    priv record_first: bool
+    priv v25_us: u64
+    priv record_us: u64
+    priv delta_us: i64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct UpdateCosts {
+    priv sessions: u64
+    priv commits: u64
+    priv rollbacks: u64
+    priv wal: u64
+    priv calls: u64
+    priv sql_wal: u64
+    priv exec_us: u64
+    priv relation_read: u64
+    priv relation_write: u64
+    priv wal_write: u64
+    priv wal_syncs: u64
+    priv wal_init_zero: bool
+    priv wal_init_bytes: u64
+    priv wal_init_us: u64
+    priv busy: u64
+    priv idle: u64
+    priv in_kib: u64
+    priv out_kib: u64
+    priv client_writes: u64
+    priv peak_kib: u64
+    priv polls_before: u64
+    priv polls_after: u64
+    priv load_before: u64
+    priv load_after: u64
+    priv client_ns: u64
+    priv wait_ns: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct UpdateRun {
+    priv setup_us: u64
+    priv pairs: Vec<UpdatePair>
+    priv warmups: u64
+    priv measured: u64
+    priv refusals: u64
+    priv timeouts: u64
+    priv failures: u64
+    priv verified: u64
+    priv counters: UpdateCosts
+    priv statements: str
+}
+
+priv fn update_report(raw: str,phase: Phase,mode: UpdateMode) -> Option<str> {
+    if mode == .Off { return .None }
+    if phase != .Fresh {
+        if !marked_pass(raw,UPDATE_CASE,"Recovered 42 alarm updates.") { return .None }
+        return .Some("")
+    }
+    if raw.len() > 16384 { return .None }
+    let lines = raw.trim().split("\n")
+    if lines.len() != 7 || lines[3] != "OPENMSP_MATCHED=42" ||
+        !marked_pass(raw,UPDATE_CASE,"${lines[3]}\n${lines[4]}") { return .None }
+    let json = lines[4].strip_prefix("OPENMSP_UPDATES=") ?? return .None
+    let m = std.json.decode<UpdateRun>(json) ?? return .None
+    if std.json.encode(m) != json || m.setup_us == 0 || m.pairs.len() != 42 || m.warmups != 6 ||
+        m.measured != 36 || m.refusals != 0 || m.timeouts != 0 || m.failures != 0 || m.verified != 42 ||
+        m.statements != UPDATE_SQL { return .None }
+    let c = m.counters
+    if c.sessions != 36 || c.commits != 108 || c.rollbacks != 0 || c.wal == 0 || c.calls != 792 ||
+        c.sql_wal == 0 || c.exec_us == 0 || c.busy > c.idle || c.idle == 0 || c.peak_kib == 0 ||
+        c.polls_before == 0 || c.polls_before > 100 || c.polls_after == 0 || c.polls_after > 100 ||
+        c.load_before > 200 || c.load_after > 200 || c.client_ns == 0 || c.wal_write == 0 ||
+        c.wal_init_zero != (mode == .Standard) || c.wal_init_bytes == 0 || c.wal_init_bytes > c.wal_write ||
+        (c.wal_init_zero && c.wal_init_bytes%16777216 != 0) { return .None }
+    for i in 0..42 {
+        let p = m.pairs[i]
+        if p.seed != 64500+i || p.record_first != (i%2 == 1) ||
+            p.record_us == 0 || p.record_us >= 30000000 || p.v25_us == 0 || p.v25_us >= 30000000 ||
+            p.delta_us != p.record_us.to_i64()-p.v25_us.to_i64() { return .None }
+    }
+    .Some(lines[4].clone())
+}

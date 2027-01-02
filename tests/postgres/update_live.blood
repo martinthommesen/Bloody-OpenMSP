@@ -1,0 +1,245 @@
+namespace openmsp
+
+@derive(Copy,std.Json)
+priv struct AlarmUpdatePair {
+    priv seed: u64
+    priv record_first: bool
+    priv v25_us: u64
+    priv record_us: u64
+    priv delta_us: i64
+}
+
+@derive(std.Json)
+priv struct AlarmUpdates {
+    priv setup_us: u64 = 0
+    priv pairs: Vec<AlarmUpdatePair> = []
+    priv warmups: u64 = 0
+    priv measured: u64 = 0
+    priv refusals: u64 = 0
+    priv timeouts: u64 = 0
+    priv failures: u64 = 0
+    priv verified: u64 = 0
+    priv counters: UpdateCosts = UpdateCosts {}
+    priv statements: str = ""
+}
+
+priv fn update_actor(q: Doc) -> Principal {
+    Principal { tenant:q.text("tenant_id"),role:.Operator,actor:"night-watch" }
+}
+
+priv fn update_requests(s: Server) -> Vec<Doc>
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let admin = s.keys.get(TEST_OWNER) ?? fail missing("fixture owner")
+    let _ = test_owner(s,.CreateTenant,parse(r#"{"slug":"north","display_name":"North"}"#)?)?
+    let requests: Vec<Doc> = []
+    for i in 0..42 {
+        let seed = 64500+i
+        let tenant = if i == 0 { "acme" } else { "site-$seed" }
+        if i != 0 {
+            let company = field("slug",tenant)
+            company.set("display_name","Site $seed")
+            let _ = test_owner(s,.CreateTenant,company)?
+        }
+        let input = disk_issue("sid:array-$seed","disk-$seed")
+        input.set("probable_cause",std.text.repeat("A",13000))
+        input.set("tenant_id",tenant)
+        let first = run_command(s.path,s.secret,admin,.IngestAlarm,input)?.child("alarm")
+        let hub = alarm_subscription()
+        hub.set("tenant_id",tenant)
+        let _ = run_command(s.path,s.secret,admin,.RegisterHubSubscription,hub)?
+        let q = alarm_ack(first.require("id")?,1,true)
+        q.set("tenant_id",tenant)
+        q.set("idempotency_key","claim-$seed")
+        requests.push(move q)
+    }
+    requests
+}
+
+priv fn update_reading(mut run: AlarmUpdates,call: TimedRecordCall) -> u64 {
+    if call.finished <= call.started || call.finished-call.started < 1000 {
+        run.failures += 1
+        return 0
+    }
+    let elapsed = (call.finished-call.started)/1000
+    if elapsed >= 30000000 { run.timeouts += 1 }
+    else if call.answer is .Err(e) {
+        if e.status >= 400 && e.status < 500 { run.refusals += 1 }
+        else { run.failures += 1 }
+    }
+    elapsed
+}
+
+priv fn score_update(mut run: AlarmUpdates,i: u64,first: TimedRecordCall,second: TimedRecordCall) {
+    let a = update_reading(mut run,first)
+    let b = update_reading(mut run,second)
+    let record_first = i%2 == 1
+    let record_us = if record_first { a } else { b }
+    let v25_us = if record_first { b } else { a }
+    run.pairs.push(AlarmUpdatePair { seed:64500+i,record_first,record_us,v25_us,
+        delta_us:record_us.to_i64()-v25_us.to_i64() })
+    if i < 6 { run.warmups += 1 } else { run.measured += 1 }
+    if a > 0 && b > 0 && a < 30000000 && b < 30000000 &&
+        first.answer is .Ok(x) && second.answer is .Ok(y) && x.ordered() != y.ordered() {
+        run.failures += 1
+    }
+}
+
+priv fn update_batch(stores: AlarmSessions,requests: Vec<Doc>,mut run: AlarmUpdates,until: u64)
+    -> Vec<Doc> needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Random } {
+    let results: Vec<Doc> = []
+    for i in run.pairs.len()..until {
+        let q = requests[i]
+        let who = update_actor(q)
+        let first = timed_record_call(stores,who,.AcknowledgeAlarm,q,i%2 == 1)
+        let second = timed_record_call(stores,who,.AcknowledgeAlarm,q,i%2 == 0)
+        score_update(mut run,i,first,second)
+        if first.answer is .Ok(result) { results.push(result.clone()) }
+    }
+    results
+}
+
+priv fn update_success(run: AlarmUpdates) -> bool {
+    run.refusals == 0 && run.timeouts == 0 && run.failures == 0
+}
+
+priv fn measure_updates(stores: AlarmSessions,requests: Vec<Doc>,mut run: AlarmUpdates)
+    -> Vec<Doc> needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let replies = update_batch(stores,requests,mut run,6)
+    if !update_success(run) { return replies }
+    let observer = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move observer)?
+    openmsp.postgres.start(mut observer,true)?
+    openmsp.postgres.check_qualification(mut observer,true)?
+    let control = update_sample(mut observer)?
+    let probe = openmsp.postgres.connect(stores.config)?
+    let identity = openmsp.postgres.session_work(probe)
+    assert identity.queries == 1 && identity.statements == 1 && identity.commits == 1 && identity.sessions == 1
+    openmsp.postgres.close(move probe)?
+    let a = update_sample(mut observer)?
+    assert update_delta(control.database,a.database,0)? == 1
+    assert update_delta(control.database,a.database,1)? == 2
+    assert update_delta(control.database,a.database,2)? == 0
+    let before = update_host()?
+    let measured = update_batch(stores,requests,mut run,42)
+    if !update_success(run) { return replies }
+    let after = update_host()?
+    let b = update_sample(mut observer)?
+    openmsp.postgres.commit(mut observer)?
+    let work = openmsp.postgres.session_work(observer)
+    assert work.sessions == 1 && work.transactions == 2 && work.commits == 2
+    assert work.queries == 12+3*(control.polls+a.polls+b.polls) && work.statements == work.queries+2
+    let (counters,statements) = update_totals(a,b,before,after)?
+    run.counters = move counters
+    run.statements = move statements
+    for result in measured { replies.push(result.clone()) }
+    replies
+}
+
+priv fn verify_updates(stores: AlarmSessions,requests: Vec<Doc>,replies: Vec<Doc>,mut run: AlarmUpdates)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = stores.local
+    let snapshot = inspect_store(s.path,s.secret,"")?
+    compare_alarm_readback(stores,snapshot.snapshot_id)?
+    assert requests.len() == 42 && replies.len() == 42
+    for i in 0..42 {
+        let q = requests[i]
+        let actor = update_actor(q)
+        let answer = replies[i]
+        let row = answer.child("alarm")
+        assert row.require("id")? == q.require("alarm_id")? && row.text("tenant_id") == actor.tenant
+        assert row.num("version") == 2 && row.text("ack_state") == "ACKNOWLEDGED"
+        assert row.text("ack_actor_pseudonym_id") == actor.actor && answer.has("audit_seal")
+        let replay = paired_alarm(stores,actor,.AcknowledgeAlarm,q)?
+        assert replay.ordered() == answer.ordered()
+        let admin = s.keys.get(TEST_OWNER) ?? fail missing("fixture owner")
+        let page = run_command(s.path,s.secret,admin,.ListWebhookDeliveries,q.only("tenant_id"))?
+        let pending = page.items("deliveries")
+        assert pending.len() == 1 && pending[0].read<DeliveryStatus>("status")? == .Pending
+        assert pending[0].num("jetstream_seq")+1 == answer.child("audit_seal").num("tenant_seq")
+        run.verified += 1
+    }
+    let q = requests[0]
+    let changed = q.clone()
+    changed.toggle("acknowledged",false)
+    rejected_alarm(stores,update_actor(q),.AcknowledgeAlarm,changed,409)?
+    rejected_alarm(stores,update_actor(requests[1]),.AcknowledgeAlarm,q,403)?
+    compare_alarm_readback(stores,snapshot.snapshot_id)?
+}
+
+priv fn update_selection() -> Option<AlarmTrial> needs { std.sys.Env } fails { Fault } {
+    let label = "OPENMSP_TEST_UPDATES"
+    let value = alarm_setting_text(read_alarm_setting(label),label)? ?? return .None
+    let trial = alarm_test_profile()? ?? fail invalid("Select the private updates trial.")
+    if value != "1" || trial.measure || !openmsp.postgres.control_profile(trial.config) ||
+        !incident_trial_directory(trial.config.directory) || !(read_alarm_setting("OPENMSP_TEST_INCIDENT") is .Absent) ||
+        !(read_alarm_setting("OPENMSP_TEST_DIRECTORY") is .Absent) {
+        fail invalid("Run alarm updates separately.")
+    }
+    .Some(move trial)
+}
+
+test "matched alarm updates retain receipts journal and pending work" {
+    provide { std.sys.Env.Test } {
+        assert update_selection()?.is_none()
+        std.sys.Env.Test.set("OPENMSP_TEST_UPDATES","1")
+        assert (try update_selection()).is_err()
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","/private/trial")
+        std.sys.Env.Test.set("OPENMSP_TEST_USER","runner")
+        assert (try update_selection()).is_err()
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","/tmp/.openmsp-pg.blood-tmp-123-456")
+        assert update_selection()? is .Some(trial) && !trial.reopen
+        for extra in ["OPENMSP_TEST_MEASURE","OPENMSP_TEST_DIRECTORY","OPENMSP_TEST_QUALIFICATION","OPENMSP_TEST_INCIDENT"] {
+            std.sys.Env.Test.set(extra,"1")
+            assert (try update_selection()).is_err()
+            std.sys.Env.Test.unset(extra)
+        }
+    }
+    provide { std.sys.Host } {
+        let .Some(trial) = update_selection()? else { return }
+        // Only a target branch excludes Linux libpq calls from native builds.
+        if std.os.target() is .Linux {
+            assert openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid())
+            let dir = std.r#test.TempDir.with_prefix("alarm-updates")?
+            defer dir.close_quiet()
+            provide { openmsp.postgres.Pg,std.sim.SimClockStore,std.sim.SimClock } {
+                std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+                let start = std.perf.now_ns()
+                assert openmsp.postgres.control_preflight(trial.config)?
+                let stores = AlarmSessions { local:transport_fixture(dir.join("baseline.db")?)?,config:trial.config.clone() }
+                let s = stores.local
+                let requests = update_requests(s)?
+                let run = AlarmUpdates {}
+                let replies: Vec<Doc> = []
+                if trial.reopen {
+                    for q in requests {
+                        replies.push(run_command(s.path,s.secret,update_actor(q),.AcknowledgeAlarm,q)?)
+                    }
+                } else {
+                    assert empty_directory_trial(trial.config)?
+                    let origin = inspect_store(s.path,s.secret,"")?
+                    assert seed_alarm_records(stores.config,s.path,s.secret,origin.snapshot_id)? == .Install
+                    compare_alarm_readback(stores,origin.snapshot_id,true)?
+                    run.setup_us = (std.perf.now_ns()-start)/1000
+                    {
+                        defer {
+                            // Outside the measured interval. A later readback failure
+                            // must retain the number of calls without a timing report.
+                            if update_success(run) {
+                                assert output("OPENMSP_MATCHED=${run.pairs.len()}") == 0
+                            } else {
+                                assert output("OPENMSP_REJECTED=${run.pairs.len()}:${run.refusals}:${run.timeouts}:${run.failures}") == 0
+                            }
+                        }
+                        replies = measure_updates(stores,requests,mut run)?
+                    }
+                    assert update_success(run)
+                }
+                verify_updates(stores,requests,replies,mut run)?
+                let line = if trial.reopen { "Recovered 42 alarm updates." } else { "OPENMSP_UPDATES=${std.json.encode(run)}" }
+                assert output(line) == 0
+            }
+        } else { fail invalid("the alarm update trial requires Linux") }
+    }
+}
