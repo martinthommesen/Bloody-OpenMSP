@@ -75,7 +75,7 @@ Copy the empty array outside the checkout. Add one object per attempt using this
 - **`correct_actor_action`**, **`correct_deadline`** and **`correct_outcomes`** record whether the final answer matched the key. **`separate_approval`** records whether the participant recognized that financial approval is separate.
 - **`timed_out`** is true only when the 600-second limit stopped the attempt before a complete answer. Record 600 seconds for the unfinished part and `false` for the correctness it did not reach.
 
-Keep the completed copy outside the checkout. Validate it with the native check, pointing the environment variable at that copy:
+Keep the completed copy outside the checkout. Point the following command at the copy (regular UTF-8 JSON, at most 1 MiB). The checked-in blank sheet exercises empty reporting:
 
 ```sh
 OPENMSP_TEST_DECISION_WALKTHROUGH="$PWD/evidence/decision-walkthrough/observations.json" \
