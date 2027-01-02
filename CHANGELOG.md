@@ -219,6 +219,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Fixed
 
+- **Pull request checks.** Pull requests now resolve their tested base from the checked-out merge commit, so advancing `main` after an event no longer fails title, subject, changelog or check-selection validation against a stale event base SHA.
 - **Private case replies.** Reporters can correct a missing or stale case revision and retry the same simulated delivery. Staff see a single review item for an ambiguous reply. ([#560](https://github.com/martinthommesen/Bloody-OpenMSP/issues/560))
 - **PostgreSQL test selection.** Contributors running the [incident failover drill](docs/verification/incident-failover.md) directly get an error before connecting if another fixture is selected or a worker requests a restart. ([#551](https://github.com/martinthommesen/Bloody-OpenMSP/issues/551))
 - **Service impact checks.** The stored evidence test now initializes the required file index, restoring the full build and test run after the attachment and service impact changes landed together.
