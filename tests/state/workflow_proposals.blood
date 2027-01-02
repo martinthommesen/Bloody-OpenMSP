@@ -1,0 +1,107 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ProposalModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ProposalState { Current, DifferentOwner, Demoted, CompanyEdited, PolicyReplaced, NewRevision, EditedDraft, Published }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ProposalCase {
+    priv state: ProposalState = .Current
+    priv reviewed: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ProposalAction { State(ProposalState), ToggleReview }
+
+/// Interleave a real policy, authority, source or content change either
+/// before review or between review and commit. Observe both partitions.
+priv fn proposal_holds(s: ProposalCase) -> bool fails { Fault } {
+    let t = workflow_author()?
+    let proposal = commit_test(mut t,.DraftBlueprintWorkflow,workflow_description()?)?
+    let review = workflow_review_input(proposal)
+    let q = if s.reviewed { workflow_save_input(mut t,review)? } else { review.clone() }
+    let status = 409u64
+    match s.state {
+        .Current => status = 0
+        .DifferentOwner => t.who.actor = "other"
+        .Demoted => {
+            t.who = trial_tx().who
+            status = 403
+        }
+        .CompanyEdited => {
+            let provider = directory_tx(t)
+            let _ = provider.save("tenant","acme",field("status","ACTIVE"))
+            t.directory = provider.data
+        }
+        .PolicyReplaced => {
+            t.who = trial_tx().who
+            let _ = commit_test(mut t,.SetLocalModelPolicy,disable_fixture())?
+            let _ = enable_fixture(mut t,fixture_selection(1,2,["workflow_request"]))?
+            t.who = catalog_provider().who
+        }
+        .NewRevision => {
+            let provider = directory_tx(t)
+            let next = q.child("manifest")
+            next.number("minor_version",1)
+            let _ = reviewed_release(mut provider,next,q.text("source_ref"))?
+            t.directory = provider.data
+        }
+        .EditedDraft => {
+            let m = q.child("manifest")
+            m.set("title","Edited proposal")
+            q.put("manifest",m)
+            if !s.reviewed { status = 0 }
+        }
+        .Published => {
+            let m = q.child("manifest")
+            m.set("status","PUBLISHED")
+            q.put("manifest",m)
+            status = 400
+        }
+    }
+    let method: Operation = if s.reviewed { .SaveBlueprintWorkflowDraft } else { .ReviewBlueprintWorkflow }
+    if status != 0 { return refused_command(mut t,method,q,status) }
+    let before = std.json.encode(t.directory)
+    let local = std.json.encode(t.data)
+    let result = commit_test(mut t,method,q)?
+    if result.flag("live_effects") || local_units_used(t) != 1 { return false }
+    if !s.reviewed {
+        return result.flag("can_save_draft") && !result.flag("can_publish") &&
+            before == std.json.encode(t.directory) && local == std.json.encode(t.data)
+    }
+    let saved = t.directory.get("blueprint",result.require("blueprint_id")?)?
+    saved.text("status") == "DRAFT" && saved.text("workflow_author") == t.who.actor &&
+        saved.text("owner_tenant_id") == "acme" && saved.text("max_autonomy_tier") == "DISABLED"
+}
+
+impl verify.Named<ProposalAction> for ProposalModel {
+    fn action_name(_m: Self,a: ProposalAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ProposalCase,ProposalAction> for ProposalModel {
+    fn init(_m: Self,mut out: Vec<ProposalCase>) { out.push(ProposalCase {}) }
+    fn actions(_m: Self,_s: ProposalCase,mut out: Vec<ProposalAction>) {
+        for state in ProposalState.values() { out.push(.State(state)) }
+        out.push(.ToggleReview)
+    }
+    fn step(_m: Self,s: ProposalCase,a: ProposalAction) -> Option<ProposalCase> {
+        let next = s
+        match a {
+            .State(state) => next.state = state
+            .ToggleReview => next.reviewed = !s.reviewed
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ProposalCase,mut errors: Vec<verify.FailureId>) {
+        if !(proposal_holds(s) ?? false) { errors.push(verify.FailureId.invariant("WorkflowProposal",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only a current, reviewed company proposal saves a draft and no proposal publishes" {
+    let spec = verify.spec<ProposalModel,ProposalCase,ProposalAction>(ProposalModel {})
+    let run = spec.try_explore(.{name:"WorkflowProposal",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 144
+}

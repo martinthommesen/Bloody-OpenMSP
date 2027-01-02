@@ -14,6 +14,12 @@ provider or falls back to a different model. There is no remote route. Any
 future remote integration requires separate approval and verified
 post-quantum transport with peer identity checks and refusal of downgrade.
 
+For workflow proposals, choose `workflow_request` on `local-quote` version `1` or `2`.
+This separate permission selects no articles.
+One complete [workflow proposal](service-workflows.md#describe-a-company-workflow)
+uses one unit. Review, save, discard and manual entry spend no additional
+units. Discarding a proposal leaves the charge in place.
+
 For report questions, choose `service_report` on `local-quote` version `1` or `2`.
 This separate permission selects no articles.
 One answered [service or margin question](service-reports.md) uses one unit.
@@ -76,6 +82,8 @@ history or command-line arguments.
    `local-passage`. Separately, `incident_recovery` allows a
    [cited incident draft](incident-drafts.md) on `local-quote` version `2` only.
    It selects no articles. Article kinds alone never permit incident drafts.
+   For workflow proposals alone, choose only `workflow_request`
+   on `local-quote` version `1` or `2`.
    For report questions alone, choose only `service_report`
    on `local-quote` version `1` or `2`.
    For service recurrence alone, choose only `service_recurrence`

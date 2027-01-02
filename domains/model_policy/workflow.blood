@@ -1,0 +1,123 @@
+namespace openmsp
+
+priv fn require_workflow_scope(grant: LocalModelGrant) fails { Fault } {
+    if grant.profile.model_id != "local-quote" || !grant.settings.evidence_types.contains(.WorkflowRequest) {
+        fail Fault { status:409,code:"workflow_scope_required",message:"Enable workflow requests with a supported local fixture for this company." }
+    }
+}
+
+/// Edits may change the text and typed graph. They cannot silently move a
+/// proposal to another owner, company, target, model policy or source state.
+priv fn proposal_guard(t: Tx,edition: PreparedEdition,plan: ReleaseDecision,usage: Doc) -> str fails { Fault } {
+    let basis = encode_parts([t.epoch(),std.json.encode(t.who),digest(t.settings()?.ordered()),
+        usage.ordered(),edition_id(edition.manifest),plan.label.clone(),std.json.encode(plan.source),plan.editions_digest.clone()])
+    t.sign("workflow-proposal-v1",basis)
+}
+
+priv fn workflow_consequences(row: Doc) -> Doc {
+    let result = Doc {}
+    if !row.has("workflow_graph") {
+        if row.has("id") {
+            result.set("operation","Existing ${row.text("kind")} definition. Check its fulfillment binding in the structured differences.")
+        }
+        return result
+    }
+    let steps = row.child("workflow_graph").items("steps")
+    if steps.len() < 5 { return result }
+    let check = steps[0].clone()
+    let approve = steps[1].clone()
+    let fulfill = steps[2].clone()
+    let recover = steps[3].clone()
+    // Stored revisions carry JSON text. A proposed manifest carries the schema object.
+    let schema = if row.has("json_schema") { parse(row.text("json_schema")) ?? Doc {} } else { row.child("schema") }
+    let key = check.text("field")
+    let kind = schema.child("properties").child(key).text("type")
+    let label = if kind.is_empty() { "type unavailable" }
+        else if !among(kind,"string integer number boolean") { "unsupported type" }
+        else { kind }
+    result.set("condition","$key ($label) equals ${check.value("equals").encode()}")
+    result.set("permission","Independent approval by ${approve.text("approver_team")} within ${approve.num("deadline_seconds")} seconds.")
+    result.set("operation","Simulate ${fulfill.text("operation")}. No permissions granted or external calls.")
+    result.set("failure_routes","No match → ${check.text("on_false")}. Refusal → ${approve.text("on_refused")}. Timeout → ${approve.text("on_timeout")}. Failure → ${fulfill.text("on_failed")}. After recovery → ${recover.text("on_recovered")}.")
+    result.set("recovery",recover.text("recovery_instruction"))
+    result
+}
+
+priv fn workflow_comparison(edition: PreparedEdition,plan: ReleaseDecision) -> Doc {
+    let result = field("current",workflow_consequences(plan.live))
+    result.put("proposed",workflow_consequences(edition.normalized))
+    if plan.target.has("id") && plan.target.text("id") != plan.live.text("id") {
+        result.put("target",workflow_consequences(plan.target))
+    }
+    result
+}
+
+priv fn draft_workflow(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"request key title source_ref major_version minor_version")?
+    let grant = local_model_grant(t)?
+    require_workflow_scope(grant)?
+    let input = interpreted_workflow(t.tenant,q)?
+    let edition = compiled_manifest(input)?
+    let provider = directory_tx(t)
+    defer std.text.zeroize(mut provider.secret)
+    let plan = decide_release(provider,edition,input)?
+    if !release_allowed(plan.action) { fail conflict("Choose a draft or a new version under the current source label.") }
+    let result = release_report(edition,plan)?
+    result.remove("plan_digest")
+    result.toggle("can_publish",false)
+    result.toggle("live_effects",false)
+    result.set("source_ref",plan.label)
+    result.put("comparison",workflow_comparison(edition,plan))
+    result.set("assumptions","Exact text match. Team names are examples. A mismatch or refusal ends at decline. Timeout or failure leads to recovery, then decline.")
+    let usage = record_local_model_usage(mut t,grant)?
+    result.merge(usage,"units simulated model_id model_version policy_version")
+    result.set("status","simulated")
+    result.set("usage_id",usage.require("id")?)
+    result.set("proposal_token",proposal_guard(t,edition,plan,usage)?)
+    result
+}
+
+priv fn local_workflow(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    if t.op == .DraftBlueprintWorkflow { return draft_workflow(mut t,q)? }
+    let fields = "manifest source_ref proposal_token usage_id"
+    let reviewing = t.op == .ReviewBlueprintWorkflow
+    if reviewing { declared_members(q,"tenant_id consistency $fields")? }
+    else { service_input(q,"$fields expected_plan_digest")? }
+    let grant = active_local_model(t)?
+    require_workflow_scope(grant)?
+    let usage = t.get("local_model_usage",service_id_field(q,"usage_id")?)?
+    let edition = compiled_manifest(q)?
+    let m = edition.manifest
+    if m.owner_tenant_id != t.tenant { fail denied() }
+    if m.status != .Draft || m.workflow_graph.is_none() { fail invalid("Only an offline workflow draft can be saved here.") }
+    let team = edition.normalized.child("workflow_graph").items("steps")[1].text("approver_team")
+    if !among(team,"service-managers change-board") {
+        fail workflow_question("Choose service-managers or change-board as the independent approval team.")
+    }
+    let provider = directory_tx(t)
+    defer std.text.zeroize(mut provider.secret)
+    let plan = decide_release(provider,edition,q)?
+    let token = proposal_guard(t,edition,plan,usage)?
+    if usage.num("policy_version") != grant.policy_version || !std.crypto.ct_eq(token,q.require("proposal_token")?) {
+        fail conflict("The source or authority changed. Start a new proposal or open the current revision.")
+    }
+    if !release_allowed(plan.action) { fail conflict("The source cannot accept this workflow draft.") }
+    let guard = t.sign("workflow-draft-review-v1",encode_parts([token,plan.token.clone()]))
+    if reviewing {
+        let result = release_report(edition,plan)?
+        result.set("plan_digest",guard)
+        result.toggle("can_publish",false)
+        result.toggle("can_save_draft",true)
+        result.toggle("live_effects",false)
+        result.put("comparison",workflow_comparison(edition,plan))
+        return result
+    }
+    if !std.crypto.ct_eq(guard,q.require("expected_plan_digest")?) { fail conflict("Workflow edited. Review and test the new draft.") }
+    let saved = apply_release(mut provider,edition,plan)?
+    t.directory = provider.data
+    let result = saved.only("action manifest_sha256")
+    result.set("blueprint_id",saved.child("blueprint").require("id")?)
+    result.set("status","DRAFT")
+    result.toggle("live_effects",false)
+    result
+}
