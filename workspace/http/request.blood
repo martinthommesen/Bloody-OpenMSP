@@ -1,0 +1,162 @@
+namespace openmsp
+
+priv struct WorkspaceSheet {
+    priv text: str
+    priv version: str
+}
+
+priv fn workspace_sheet() -> WorkspaceSheet {
+    let text = styles()
+    let version = "v=${digest(text)}"
+    WorkspaceSheet { text,version }
+}
+
+priv fn harden(move res: http.Response,cache: str = "no-store") -> http.Response {
+    let policy = "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    if res.header("X-Workspace-View") == .Some("live-triage") {
+        let hash = std.enc.base64_str(std.crypto.sha256(TRIAGE_SCRIPT),.Standard)
+        policy.push("; script-src 'sha256-$hash'; connect-src 'self'")
+    }
+    res.with_header("Cache-Control",cache)
+        .with_header("X-Content-Type-Options","nosniff")
+        .with_header("Content-Security-Policy",policy)
+        .with_header("Referrer-Policy","same-origin")
+        .with_header("Permissions-Policy","camera=(), microphone=(), geolocation=()")
+}
+
+priv fn end_company_session(sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,handle: str,version: str,problem: Fault)
+    -> http.Response fails { Fault } {
+    std.sync.Shared.with_mutex<SessionBook,()>(sessions, |mut book: SessionBook| { withdraw_session(mut book,handle) })
+    failure_page(problem,version).with_header("Set-Cookie",session_cookie("",0)?)
+}
+
+priv fn screen_parameters(endpoint: WebEndpoint,req: http.Request) -> Doc fails { Fault } {
+    if endpoint != .ShowScreen { return Doc {} }
+    query_params(std.text.from_utf8_slice(req.query()) ?? fail invalid("Invalid query."))?
+}
+
+priv fn ticket_request(who: Principal,endpoint: WebEndpoint,req: http.Request,query: Result<Doc,Fault>) -> bool {
+    endpoint == .ShowScreen && (req.param(0) ?? "") == destination(.Detail).path &&
+        query is .Ok(fields) && !visit_screen(endpoint,.Detail,fields) && (try workspace_scope(who,fields,.Detail)).is_ok()
+}
+
+priv fn company_access_response(s: Server,sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,row: Session,
+    endpoint: WebEndpoint,handle: str,version: str,ticket: bool) -> Option<http.Response>
+    needs { std.sys.Clock,std.sys.Random,std.sys.Fs } fails { Fault } {
+    if row.who.role != .Operator || endpoint == .SignOut || ticket { return .None }
+    let directory = sign_in_directory(s.path,s.secret)?
+    check_company_session(directory,row.who,row.company_session,wall_seconds()) catch {
+        problem => return .Some(end_company_session(sessions,handle,version,problem)?)
+    }
+    .None
+}
+
+priv struct RequestBinding {
+    priv endpoint: WebEndpoint
+    priv origin: str
+    priv handle: str
+    priv version: str
+    priv now: u64
+}
+
+priv enum RequestInput { Form(Doc), Early(http.Response) }
+
+priv fn request_input(sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,row: Session,
+    settings: WorkspaceSettings,binding: RequestBinding,req: http.Request,move query: Result<Doc,Fault>) -> RequestInput fails { Fault } {
+    if req.method() != .Post { return .Form(query?) }
+    let form = form_data(binding.endpoint,req)?
+    if !valid_submission(row,settings,binding.origin,form.text("csrf")) { fail denied() }
+    if binding.endpoint == .Preferences { return .Early(preference_submit(row.who,form)?) }
+    if binding.endpoint == .SignOut {
+        std.sync.Shared.with_mutex<SessionBook,()>(sessions, |mut book: SessionBook| { withdraw_session(mut book,binding.handle) })
+        return .Early(redirect("/").with_header("Set-Cookie",session_cookie("",0)?))
+    }
+    .Form(form)
+}
+
+priv fn request_context(s: Server,row: Session,settings: WorkspaceSettings,binding: RequestBinding,
+    req: http.Request,move input: Doc) -> ViewContext needs { std.sys.Random } fails { Fault } {
+    let file_form = binding.endpoint is .Upload | .Remove | .VisitPhoto
+    let page = choose_screen(if file_form { destination(.Detail).path } else { req.param(0) ?? "" },row.who)?
+    let tenant = workspace_scope(row.who,input,page)?
+    let appearance = read_preferences(req.header("cookie") ?? "")
+    let action_key = std.enc.hex_str(std.sys.Random.bytes(24) ?? fail conflict("form entropy unavailable"))
+    ViewContext {
+        person:row.who.clone(), company_session:row.company_session.clone(), local_identity:local_sign_in(s),
+        organization:tenant.clone(), tenant, appearance, now:binding.now, session_until:row.until,
+        renderer:workspace_renderer(settings.demo,binding.endpoint,row.who.role,page,input),
+        csrf:row.csrf.clone(), action_key, query:input, page,style_version:binding.version.clone()
+    }
+}
+
+priv fn screen_request(s: Server,sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,row: Session,
+    binding: RequestBinding,mut ctx: ViewContext) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    if visit_screen(binding.endpoint,ctx.page,ctx.query) {
+        provide { SessionQueries(s,row.who),SessionSeals(s.secret) } {
+            return visit_request(s,ctx,sessions,digest(binding.handle),row.until,binding.endpoint)?
+        }
+    }
+    let action = screen_action(binding.endpoint,ctx.page,ctx.query.has("download"))?
+    let response = if row.company_session is .Some(active) {
+        provide { CompanyQueries(s,active),SessionSeals(s.secret) } {
+            try session_screen(s,mut ctx,action)
+        }
+    } else {
+        provide { SessionQueries(s,row.who),SessionSeals(s.secret) } { try session_screen(s,mut ctx,action) }
+    }
+    if response is .Err(problem) && problem.code == "company_session_ended" {
+        return end_company_session(sessions,binding.handle,binding.version,problem)?
+    }
+    response?
+}
+
+priv fn workspace_request(s: Server, sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,
+    logins: std.sync.Shared<std.sync.Mutex<LoginBook>>,endpoint: WebEndpoint,req: http.Request,version: str) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Fault } {
+    let settings = s.workspace
+    if endpoint == .Icon { return http.Response.text(200, mark().as_str().to_owned()).with_content_type("image/svg+xml") }
+    let now = wall_seconds()
+    let handle = http.Cookie.get(req.header("cookie") ?? "", SESSION_NAME) ?? ""
+    let origin = req.header("origin") ?? ""
+    if req.method() == .Post && (origin.is_empty() || origin != settings.origin) { fail denied() }
+    if endpoint == .SignIn { return login_response(s,sessions,logins,req,handle,version)? }
+
+    let file_form = endpoint is .Upload | .Remove | .VisitPhoto
+    let row = std.sync.Shared.with_mutex<SessionBook,Option<Session>>(sessions, |mut book: SessionBook| {
+        find_session(book,handle,now)
+    }) ?? return if file_form || endpoint == .Download { http.Response.status(401) } else { login_prompt(s,logins,req,version)? }
+    // Only defer the grant check when the request can reach the ticket
+    // snapshot. A revoked session still ends before a query or scope error.
+    let query = try screen_parameters(endpoint,req)
+    let ticket = ticket_request(row.who,endpoint,req,query)
+    if company_access_response(s,sessions,row,endpoint,handle,version,ticket)? is .Some(denied) { return denied }
+    if endpoint == .Download { return object_request(s,row.who,req,row.company_session)? }
+    if endpoint == .Start { return redirect(address(home(row.who),row.who.tenant)) }
+    let binding = RequestBinding { endpoint, origin:origin.clone(), handle:handle.clone(), version:version.clone(), now }
+    let input = match request_input(sessions,row,settings,binding,req,move query)? {
+        .Form(value) => value,
+        .Early(response) => return response,
+    }
+    let ctx = request_context(s,row,settings,binding,req,move input)?
+    screen_request(s,sessions,row,binding,mut ctx)?
+}
+
+priv fn session_screen(s: Server,mut ctx: ViewContext,action: ScreenAction) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,WorkspaceQueries,ReviewSeals } fails { Fault } {
+    if ctx.page != .Detail || action != .Render { load_organization(mut ctx)? }
+    screen_response(s,ctx,action)?
+}
+
+priv fn workspace_http(s: Server, sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,
+    logins: std.sync.Shared<std.sync.Mutex<LoginBook>>,endpoint: WebEndpoint,req: http.Request,sheet: WorkspaceSheet) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if endpoint == .Styles {
+        let css = http.Response.text(200,sheet.text.clone()).with_content_type("text/css; charset=utf-8")
+        let version = std.text.from_utf8_slice(req.query()) ?? ""
+        if version == sheet.version { return harden(move css,"public, max-age=31536000, immutable") }
+        return harden(move css)
+    }
+    let response = workspace_request(s,sessions,logins,endpoint,req,sheet.version) catch {
+        problem => failure_page(problem,sheet.version)
+    }
+    harden(move response)
+}

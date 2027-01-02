@@ -63,7 +63,7 @@ For a browser check use a [disposable local store](../../README.md#try-a-private
 
 The HTTP exercise also uses the [isolated commit fault](command-commit.md#isolated-test-faults-and-unsupported-paths) after publication. It checks for a `503 commit_unknown` response, one persisted receipt and no additional write on exact replay. In the browser, the corresponding warning must pause assignment and posting until reconciliation. A `503 store_busy` refusal does not imply uncertain publication.
 
-Only the [triage document](../../workspace/components/triage.blood) allows the exact hash of its [fixed browser script](../../workspace/triage_script.blood) and same-origin connections. The [handler](../../workspace/triage.blood) uses `ListWorkItems` for the open priority page; the roster, pinned items, palette and latest five visible activity entries require additional authorized commands. The checks do not establish a single snapshot across these requests or a bound on the cost of opening the company, searching services or refreshing the view.
+Only the [triage document](../../workspace/components/triage/triage.blood) allows the exact hash of its [fixed browser script](../../workspace/components/triage/triage_script.blood) and same-origin connections. The [handler](../../workspace/triage/triage.blood) and [triage model](../../workspace/components/triage/triage_model.blood) use `ListWorkItems` for the open priority page; the roster, pinned items, palette and latest five visible activity entries require additional authorized commands. The checks do not establish a single snapshot across these requests or a bound on the cost of opening the company, searching services or refreshing the view.
 
 ## Guide a request through the workspace
 

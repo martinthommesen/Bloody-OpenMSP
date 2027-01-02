@@ -6,7 +6,7 @@ To register a location or limit a customer's access, see [Company sites and dele
 
 Run the [workspace demo](workspace.md) and sign in as Alex Kim. Open **Directory → Organization**, keep the organization name and set a portal name, **Indigo** and `help.northstar.example`. Save and sign out. As Casey Liu, open **My requests** and check the new header and link color. Open the account menu, choose **Dark** and **Compact**, save, then reload. Use **System** and **Comfortable** to restore the defaults.
 
-The [preference cookie](../workspace/preferences.blood) lasts up to one year. It stores just those two choices and applies to anyone using the same browser profile on that host, including other local ports. Signing out removes the session and leaves appearance preferences intact. Invalid values restore both defaults. See the [session limits](workspace.md#use-a-private-local-store) before using a private store.
+The [preference cookie](../workspace/core/preferences.blood) lasts up to one year. It stores just those two choices and applies to anyone using the same browser profile on that host, including other local ports. Signing out removes the session and leaves appearance preferences intact. Invalid values restore both defaults. See the [session limits](workspace.md#use-a-private-local-store) before using a private store.
 
 ## Choose the organization
 
@@ -43,10 +43,10 @@ Joining a company group, reorganizing a department or moving a team never create
 
 ## Configure branding and policy
 
-The [portal settings](../workspace/administration/branding.blood) and [automation policy](../workspace/administration/policy.blood) each submit a distinct, validated part of the same tenant revision. If another administrator saves first, reload and check the current values. Repeating an identical successful submission reuses its original receipt if the caller still has permission.
+The [portal settings](../workspace/administration/branding.blood) and [automation policy](../workspace/administration/policy_input.blood) each submit a distinct, validated part of the same tenant revision. If another administrator saves first, reload and check the current values. Repeating an identical successful submission reuses its original receipt if the caller still has permission.
 
 - Leave **Portal name** blank to inherit the provider name. The optional display domain uses at least two lowercase [DNS labels](../transport/policy/profile.blood) and cannot be a numeric address. It appears as text and does not configure a hostname, a link or a certificate.
-- Choose **Teal**, **Indigo**, **Plum** or **Forest**. The [stylesheet](../workspace/components/styles/token.blood) defines the palette. [Branding validation](../domains/directory/branding.blood) rejects additional properties such as styles and image URLs.
+- Choose **Teal**, **Indigo**, **Plum** or **Forest**. The [stylesheet](../workspace/components/styles/tokens.blood) defines the palette. [Branding validation](../domains/directory/branding.blood) rejects additional properties such as styles and image URLs.
 - Set autonomy, approval, access and spending rules under **Directory → Automation policy**. Choose an [incident recovery](recovery.md) mode. Disabled blocks recovery plans, supervised requires human review and automatic applies the tenant’s approval rules and spending limits. Time values are seconds. Use the exact [tool identifiers](../domains/actions/tools.blood) and one protected resource URI per line. Read the [action policy](actions.md) before changing automatic dispatch or temporary access. Requiring just-in-time access means owners and operators need a current grant for tenant work.
 
 ## Local model policy

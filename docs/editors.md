@@ -44,12 +44,12 @@ The [pinned Blood source](https://github.com/anomalyco/blood/tree/v0.0.30/editor
 
 ## Find a definition or caller
 
-Configure your editor to start `blood lsp` over standard input and output. Set its root to the directory with the nearest `package.blood`. Try **Go to Definition** on `field` in [billing_context](../workspace/finance.blood). It should take you to [the document helper](../kernel/document.blood). The same function declares `needs { WorkspaceQueries }`. Follow the [session query layer](../workspace/commands.blood) to see which actor can read a bill. The first request can take time while the compiler loads the package.
+Configure your editor to start `blood lsp` over standard input and output. Set its root to the directory with the nearest `package.blood`. Try **Go to Definition** on `field` in [billing_context](../workspace/components/finance_model.blood). It should take you to [the document helper](../kernel/document.blood). The same function declares `needs { WorkspaceQueries }`. Follow the [session query layer](../workspace/core/commands.blood) to see which actor can read a bill. The first request can take time while the compiler loads the package.
 
 Hover is unavailable for some local variables. To inspect a signature or trace calls from the application root, run these commands.
 
 ```sh
-blood map --outline --sig workspace/finance.blood
+blood map --outline --sig workspace/components/finance_model.blood
 blood show --sig openmsp.billing_context
 blood show --callers openmsp.billing_context
 ```

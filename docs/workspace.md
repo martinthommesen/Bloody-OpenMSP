@@ -179,7 +179,7 @@ If **Orders** shows **Offer changed**, open the original order and choose **Revi
 
 To send the new order for independent approval, check the confirmation and choose **Replace order**. Follow **Replaces** or **Replaced by** to see the request history. [Changed offers](site-orders.md#when-an-offer-changes-before-approval) explains the API sequence.
 
-Rates use the [displayed currency scale](../workspace/money.blood). Unrecognized scales stay in exact minor units. Monthly totals show a full month before proration, usage or corrections. Activation applies once at purchase.
+Rates use the [displayed currency scale](../workspace/core/money.blood). Unrecognized scales stay in exact minor units. Monthly totals show a full month before proration, usage or corrections. Activation applies once at purchase.
 
 A stale review fails without committing a change. Reopen the order or activation and compare the latest records before trying again. To recover a lost reply, repeat the original form submission without editing any field. Starting a new form creates a new request.
 
@@ -244,7 +244,7 @@ A restart clears retry records. Processes have independent limits and the demo h
 
 ## Manage an organization
 
-Open **Directory** to set the portal name and color, change approval rules, organize work by department or manage responders. Choose [Structure](administration.md#explore-a-reporting-line) to follow a reporting line, move a team or see the departments using a site. The account menu saves theme and density in this browser. When you save, the workspace returns to the current screen with its [selected fields](../workspace/navigation/context.blood). That includes the on-call preview time and asset purchase source or reference filters; it excludes CSRF tokens, action keys, review tokens, supplier details and unrelated screen fields. Unsent form details are discarded. In a target picker, changing the search resets the picker page and keeps the parent list in place. Owners use **Organizations** to select a tenant or restore access. Follow the [administration guide](administration.md) for the demo walkthrough and command contracts.
+Open **Directory** to set the portal name and color, change approval rules, organize work by department or manage responders. Choose [Structure](administration.md#explore-a-reporting-line) to follow a reporting line, move a team or see the departments using a site. The account menu saves theme and density in this browser. When you save, the workspace returns to the current screen with its [selected fields](../workspace/core/navigation_context.blood). That includes the on-call preview time and asset purchase source or reference filters; it excludes CSRF tokens, action keys, review tokens, supplier details and unrelated screen fields. Unsent form details are discarded. In a target picker, changing the search resets the picker page and keeps the parent list in place. Owners use **Organizations** to select a tenant or restore access. Follow the [administration guide](administration.md) for the demo walkthrough and command contracts.
 
 ## Trace one action
 
@@ -256,11 +256,11 @@ Open **Directory** to set the portal name and color, change approval rules, orga
 
 The [screen handler](../workspace/http/screens.blood) keeps submissions, attachments and report downloads separate from rendering. Only a page read can redirect a responder to **Support access** after the server confirms that the company requires a ticket. A failed download or update keeps its error.
 
-The [help workflow](../workspace/help/protocol.blood) submits questions by POST. It obtains a suggestion, then sends the chosen ID, revision digest and explicit field values for review. [Article links](../workspace/components/help/views.blood) carry the cited version. [Order review](../workspace/components/help/review.blood) sends the original strings to the catalog form. Tickets use the new-work form. The [HTTP scenarios](../tests/workspace/guided.blood) cover stale choices, draft edits and retries.
+The [help workflow](../workspace/components/help/protocol.blood) submits questions by POST. It obtains a suggestion, then sends the chosen ID, revision digest and explicit field values for review. [Article links](../workspace/components/help/views.blood) carry the cited version. [Order review](../workspace/components/help/review.blood) sends the original strings to the catalog form. Tickets use the new-work form. The [HTTP scenarios](../tests/workspace/guided.blood) cover stale choices, draft edits and retries.
 
 ## Operating limits
 
-Questions accept up to 1,024 UTF-8 bytes. Ordinary forms accept 128 controls. Guided and catalog forms allow the full 128-field schema, up to 128 undeclared extension fields and seven metadata fields. Service orders allow up to 128 items with 128 fields each, one marker per item and eight fields for the request. A replacement adds the updated offer version and the reason. For larger encoded forms use the [site order commands](reference/site-orders.md). Scheduling uses its own [row limits](../workspace/scheduling/values.blood). Use **Choose…** to leave a selection unset. **Empty string** is an explicit value when offered.
+Questions accept up to 1,024 UTF-8 bytes. Ordinary forms accept 128 controls. Guided and catalog forms allow the full 128-field schema, up to 128 undeclared extension fields and seven metadata fields. Service orders allow up to 128 items with 128 fields each, one marker per item and eight fields for the request. A replacement adds the updated offer version and the reason. For larger encoded forms use the [site order commands](reference/site-orders.md). Scheduling uses its own [row limits](../workspace/components/scheduling/values.blood). Use **Choose…** to leave a selection unset. **Empty string** is an explicit value when offered.
 
 The [URL-encoded body limit](../workspace/http/forms.blood) is 256 KiB by default, 1 MiB on **Inventory** and **Assets**, and 512 KiB on **Services**. The larger envelopes allow for encoding and review fields. They do not increase the 256 KiB limits for a [purchase CSV](assets.md#purchase-format) or a [service map](service-map-import.md#prepare-the-layout).
 

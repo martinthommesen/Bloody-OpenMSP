@@ -32,7 +32,7 @@ Check `status`, readiness and the full [closed-store restore](store-recovery.md)
 
 ### Caches
 
-There is no shared response cache. [Workspace responses](../workspace/http.blood) default to `no-store`; a session handle names process memory, not a reusable result. Keep private projections within the authorized request. The [session pool](../workspace/sessions.blood) defaults to 512 total and eight per principal. A full device allowance returns 429; global exhaustion returns 503. Sign out or wait for expiry; never evict another principal to make space. On loss, clear local pages, sign in again with fresh evidence and fetch from the source. Do not back up transient session state. A saved command receipt is **durable**, not an evictable cache entry.
+There is no shared response cache. [Workspace responses](../workspace/http/request.blood) default to `no-store`; a session handle names process memory, not a reusable result. Keep private projections within the authorized request. The [session pool](../workspace/core/sessions.blood) defaults to 512 total and eight per principal. A full device allowance returns 429; global exhaustion returns 503. Sign out or wait for expiry; never evict another principal to make space. On loss, clear local pages, sign in again with fresh evidence and fetch from the source. Do not back up transient session state. A saved command receipt is **durable**, not an evictable cache entry.
 
 ### Key custody
 

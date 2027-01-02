@@ -45,5 +45,5 @@ For example, a provider selling two paths may see one outage in the carrier comp
 ## Verify a change
 
 - [Command selection](../domains/service_map/) enforces access, filters and signal freshness. [Service queries](../domains/service_map/queries.blood) apply sharing eligibility before counts and paging.
-- [Workspace](../workspace/sharing.blood) routes the forms. [Two-company HTTP tests](../tests/workspace/sharing/) cover decisions, isolation and recovery.
+- [Workspace](../workspace/components/sharing/sharing_model.blood) routes the forms. [Two-company HTTP tests](../tests/workspace/sharing/) cover decisions, isolation and recovery.
 - Run `blood test tests/coordination tests/state/coordination tests/shared tests/state/shared tests/workspace/sharing tests/state/sharing_ui --engine native`. The [finite scopes](verification.md) cover command and form transitions with synthetic data. They do not certify a physical connection or a third party’s claims.
