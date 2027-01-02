@@ -1,7 +1,5 @@
 namespace openmsp
 
-priv const SESSION_NAME: str = "__Host-openmsp"
-
 priv struct WorkspaceSheet {
     priv text: str
     priv version: str
@@ -24,10 +22,6 @@ priv fn harden(move res: http.Response,cache: str = "no-store") -> http.Response
         .with_header("Content-Security-Policy",policy)
         .with_header("Referrer-Policy","same-origin")
         .with_header("Permissions-Policy","camera=(), microphone=(), geolocation=()")
-}
-
-priv fn session_cookie(handle: str, ttl: u64) -> str fails { Fault } {
-    http.Cookie.format(SESSION_NAME,handle,.{ same_site: .Strict, max_age: .Some(ttl) }) ?? fail conflict("session cookie unavailable")
 }
 
 priv fn end_company_session(sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,handle: str,version: str,problem: Fault)
@@ -57,44 +51,53 @@ priv fn company_access_response(s: Server,sessions: std.sync.Shared<std.sync.Mut
     .None
 }
 
-priv fn request_input(s: Server,sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,row: Session,
-    settings: WorkspaceSettings,endpoint: WebEndpoint,req: http.Request,origin: str,handle: str,
-    move query: Result<Doc,Fault>) -> (Doc,Option<http.Response>) fails { Fault } {
-    if req.method() != .Post { return (query?, .None) }
-    let form = form_data(endpoint,req)?
-    if !valid_submission(row,settings,origin,form.text("csrf")) { fail denied() }
-    if endpoint == .Preferences { return (form,.Some(preference_submit(row.who,form)?)) }
-    if endpoint == .SignOut {
-        std.sync.Shared.with_mutex<SessionBook,()>(sessions, |mut book: SessionBook| { withdraw_session(mut book,handle) })
-        return (form,.Some(redirect("/").with_header("Set-Cookie",session_cookie("",0)?)))
-    }
-    (form,.None)
+priv struct RequestBinding {
+    priv endpoint: WebEndpoint
+    priv origin: str
+    priv handle: str
+    priv version: str
+    priv now: u64
 }
 
-priv fn request_context(s: Server,row: Session,settings: WorkspaceSettings,endpoint: WebEndpoint,
-    move input: Doc,req: http.Request,version: str,now: u64) -> ViewContext needs { std.sys.Random } fails { Fault } {
-    let file_form = endpoint is .Upload | .Remove | .VisitPhoto
+priv enum RequestInput { Form(Doc), Early(http.Response) }
+
+priv fn request_input(sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,row: Session,
+    settings: WorkspaceSettings,binding: RequestBinding,req: http.Request,move query: Result<Doc,Fault>) -> RequestInput fails { Fault } {
+    if req.method() != .Post { return .Form(query?) }
+    let form = form_data(binding.endpoint,req)?
+    if !valid_submission(row,settings,binding.origin,form.text("csrf")) { fail denied() }
+    if binding.endpoint == .Preferences { return .Early(preference_submit(row.who,form)?) }
+    if binding.endpoint == .SignOut {
+        std.sync.Shared.with_mutex<SessionBook,()>(sessions, |mut book: SessionBook| { withdraw_session(mut book,binding.handle) })
+        return .Early(redirect("/").with_header("Set-Cookie",session_cookie("",0)?))
+    }
+    .Form(form)
+}
+
+priv fn request_context(s: Server,row: Session,settings: WorkspaceSettings,binding: RequestBinding,
+    req: http.Request,move input: Doc) -> ViewContext needs { std.sys.Random } fails { Fault } {
+    let file_form = binding.endpoint is .Upload | .Remove | .VisitPhoto
     let page = choose_screen(if file_form { destination(.Detail).path } else { req.param(0) ?? "" },row.who)?
     let tenant = workspace_scope(row.who,input,page)?
     let appearance = read_preferences(req.header("cookie") ?? "")
     let action_key = std.enc.hex_str(std.sys.Random.bytes(24) ?? fail conflict("form entropy unavailable"))
     ViewContext {
         person:row.who.clone(), company_session:row.company_session.clone(), local_identity:local_sign_in(s),
-        organization:tenant.clone(), tenant, appearance, now, session_until:row.until,
-        renderer:workspace_renderer(settings.demo,endpoint,row.who.role,page,input),
-        csrf:row.csrf.clone(), action_key, query:input, page,style_version:version.clone()
+        organization:tenant.clone(), tenant, appearance, now:binding.now, session_until:row.until,
+        renderer:workspace_renderer(settings.demo,binding.endpoint,row.who.role,page,input),
+        csrf:row.csrf.clone(), action_key, query:input, page,style_version:binding.version.clone()
     }
 }
 
 priv fn screen_request(s: Server,sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>,row: Session,
-    endpoint: WebEndpoint,mut ctx: ViewContext,handle: str,version: str) -> http.Response
+    binding: RequestBinding,mut ctx: ViewContext) -> http.Response
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
-    if visit_screen(endpoint,ctx.page,ctx.query) {
+    if visit_screen(binding.endpoint,ctx.page,ctx.query) {
         provide { SessionQueries(s,row.who),SessionSeals(s.secret) } {
-            return visit_request(s,ctx,sessions,digest(handle),row.until,endpoint)?
+            return visit_request(s,ctx,sessions,digest(binding.handle),row.until,binding.endpoint)?
         }
     }
-    let action = screen_action(endpoint,ctx.page,ctx.query.has("download"))?
+    let action = screen_action(binding.endpoint,ctx.page,ctx.query.has("download"))?
     let response = if row.company_session is .Some(active) {
         provide { CompanyQueries(s,active),SessionSeals(s.secret) } {
             try session_screen(s,mut ctx,action)
@@ -103,7 +106,7 @@ priv fn screen_request(s: Server,sessions: std.sync.Shared<std.sync.Mutex<Sessio
         provide { SessionQueries(s,row.who),SessionSeals(s.secret) } { try session_screen(s,mut ctx,action) }
     }
     if response is .Err(problem) && problem.code == "company_session_ended" {
-        return end_company_session(sessions,handle,version,problem)?
+        return end_company_session(sessions,binding.handle,binding.version,problem)?
     }
     response?
 }
@@ -129,10 +132,13 @@ priv fn workspace_request(s: Server, sessions: std.sync.Shared<std.sync.Mutex<Se
     if company_access_response(s,sessions,row,endpoint,handle,version,ticket)? is .Some(denied) { return denied }
     if endpoint == .Download { return object_request(s,row.who,req,row.company_session)? }
     if endpoint == .Start { return redirect(address(home(row.who),row.who.tenant)) }
-    let (input, early) = request_input(s,sessions,row,settings,endpoint,req,origin,handle,move query)?
-    if early is .Some(response) { return response }
-    let ctx = request_context(s,row,settings,endpoint,move input,req,version,now)?
-    screen_request(s,sessions,row,endpoint,mut ctx,handle,version)?
+    let binding = RequestBinding { endpoint, origin:origin.clone(), handle:handle.clone(), version:version.clone(), now }
+    let input = match request_input(sessions,row,settings,binding,req,move query)? {
+        .Form(value) => value,
+        .Early(response) => return response,
+    }
+    let ctx = request_context(s,row,settings,binding,req,move input)?
+    screen_request(s,sessions,row,binding,mut ctx)?
 }
 
 priv fn session_screen(s: Server,mut ctx: ViewContext,action: ScreenAction) -> http.Response

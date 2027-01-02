@@ -43,7 +43,7 @@ Joining a company group, reorganizing a department or moving a team never create
 
 ## Configure branding and policy
 
-The [portal settings](../workspace/administration/branding.blood) and [automation policy](../workspace/components/administration/policy.blood) each submit a distinct, validated part of the same tenant revision. If another administrator saves first, reload and check the current values. Repeating an identical successful submission reuses its original receipt if the caller still has permission.
+The [portal settings](../workspace/administration/branding.blood) and [automation policy](../workspace/administration/policy_input.blood) each submit a distinct, validated part of the same tenant revision. If another administrator saves first, reload and check the current values. Repeating an identical successful submission reuses its original receipt if the caller still has permission.
 
 - Leave **Portal name** blank to inherit the provider name. The optional display domain uses at least two lowercase [DNS labels](../transport/policy/profile.blood) and cannot be a numeric address. It appears as text and does not configure a hostname, a link or a certificate.
 - Choose **Teal**, **Indigo**, **Plum** or **Forest**. The [stylesheet](../workspace/components/styles/tokens.blood) defines the palette. [Branding validation](../domains/directory/branding.blood) rejects additional properties such as styles and image URLs.

@@ -260,7 +260,7 @@ The [help workflow](../workspace/components/help/protocol.blood) submits questio
 
 ## Operating limits
 
-Questions accept up to 1,024 UTF-8 bytes. Ordinary forms accept 128 controls. Guided and catalog forms allow the full 128-field schema, up to 128 undeclared extension fields and seven metadata fields. Service orders allow up to 128 items with 128 fields each, one marker per item and eight fields for the request. A replacement adds the updated offer version and the reason. For larger encoded forms use the [site order commands](reference/site-orders.md). Scheduling uses its own [row limits](../workspace/components/scheduling_values.blood). Use **Choose…** to leave a selection unset. **Empty string** is an explicit value when offered.
+Questions accept up to 1,024 UTF-8 bytes. Ordinary forms accept 128 controls. Guided and catalog forms allow the full 128-field schema, up to 128 undeclared extension fields and seven metadata fields. Service orders allow up to 128 items with 128 fields each, one marker per item and eight fields for the request. A replacement adds the updated offer version and the reason. For larger encoded forms use the [site order commands](reference/site-orders.md). Scheduling uses its own [row limits](../workspace/components/scheduling/values.blood). Use **Choose…** to leave a selection unset. **Empty string** is an explicit value when offered.
 
 The [URL-encoded body limit](../workspace/http/forms.blood) is 256 KiB by default, 1 MiB on **Inventory** and **Assets**, and 512 KiB on **Services**. The larger envelopes allow for encoding and review fields. They do not increase the 256 KiB limits for a [purchase CSV](assets.md#purchase-format) or a [service map](service-map-import.md#prepare-the-layout).
 
