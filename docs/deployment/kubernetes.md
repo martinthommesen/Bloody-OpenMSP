@@ -105,7 +105,7 @@ Confirm [server-side validation](https://kubernetes.io/docs/reference/kubectl/ge
 
 Save the [UID](https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#uids) from creation. A later Job with the same name has a different UID. If the create response is lost or the UID is missing, the Job might still be running. Stop and have the administrator match the original submission to the API audit and admission records. Do not resubmit or delete by name. Without a confirmed UID, leave the trial unresolved.
 
-Wait for completion and check **all** Pods in this dedicated namespace, including any without the Job label. Require the Job's start and completion, the Pod's start and the terminated container's start and finish. Compare each timestamp with the same field on the second read. The controller and node clocks may differ. A short check can start and finish in the same UTC second.
+Wait for completion and check **all** Pods in this dedicated namespace, including any without the Job label. Require the Job's start and completion. On the node, the Pod must start at or before the container starts, and the container must finish at or after it starts. All three events can occur in the same UTC second. The controller and node clocks may differ, so check the Job interval separately. Compare each timestamp with the same field on the second read.
 
 ```sh
 set -euo pipefail
@@ -146,7 +146,7 @@ observe_check() {
                 .apiVersion == "batch/v1" and .kind == "Job" and .name == $j.metadata.name and
                 .uid == $uid and .controller == true) and
             (.spec.nodeName | present) and (.spec | runtime($expected)) and
-            .status.phase == "Succeeded" and (.status.startTime | utc_second) and
+            .status.phase == "Succeeded" and interval(.status.startTime; $c.state.terminated.startedAt) and
             (.status.containerStatuses | length) == 1) |
         select($c | .name == "check" and .restartCount == 0 and (.lastState | length) == 0 and
             .state.terminated.exitCode == 0 and (.state.terminated.signal // 0) == 0 and
