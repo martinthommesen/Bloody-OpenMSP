@@ -169,6 +169,8 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 - **First implementation.** The Blood CLI and authenticated API introduced tenant transactions, work item lifecycles, a journal and audit proofs. The next commit added subject privacy, scoped access, schema checks and example blueprints. (2026-12-25: [6cd00cba](https://github.com/martinthommesen/Bloody-OpenMSP/commit/6cd00cba102138e885ae7f0b8ebd8e12f47838c6), [e3f4e452](https://github.com/martinthommesen/Bloody-OpenMSP/commit/e3f4e45253583216e0f577bd49289a0dd95db081))
 - **Linux key delivery.** Operators can supply the [store key](docs/runtime.md#select-the-store-key) through a private file and verify the same encrypted store after switching sources. Unset the inline key before selecting the file. [#649](https://github.com/martinthommesen/Bloody-OpenMSP/issues/649)
 
+- **Platform assessment.** Review the [repository-side assessment](docs/assessment.md) of main-branch outcomes, bounded evidence, open issues and the human and external checks that remain unverified. ([#640](https://github.com/martinthommesen/Bloody-OpenMSP/issues/640))
+
 ### Changed
 
 - **Private order trial.** Operators can check that [opening a site order](docs/verification/record-business.md#vary-the-number-of-stored-companies) reads a fixed-size source identity as other companies join. The [paired measurements](docs/verification/order-companies.md) include both PostgreSQL versions and the complete v25 read. Start a fresh disposable business trial for the new layout. Transfer and recovery still verify the complete owner list. ([#646](https://github.com/martinthommesen/Bloody-OpenMSP/issues/646), [#654](https://github.com/martinthommesen/Bloody-OpenMSP/issues/654))
