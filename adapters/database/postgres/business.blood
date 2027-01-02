@@ -34,7 +34,9 @@ priv fn save_business_effects(mut db: openmsp.postgres.Session,t: Tx,p: RecordPo
         fail conflict("unexpected business effects")
     }
     let next = p.clone()
-    next.business = .Some(next_business_selection(p.business ?? fail conflict("missing business index"),t)?)
+    let checkpoint = p.business.clone() ?? fail conflict("missing business index")
+    checkpoint.index = next_business_selection(checkpoint.index,t)?
+    next.business = .Some(move checkpoint)
     let replies = stage_record_reply(mut db,t,p,.Some(key.clone()))?
     let ordinal = p.rows
     for i in 0..expected.len() {
@@ -59,23 +61,56 @@ priv fn save_business_effects(mut db: openmsp.postgres.Session,t: Tx,p: RecordPo
     save_prefix(mut db,t.secret,t.tenant,next,t.data.journal,ordinal-p.rows,replies)?
 }
 
+@derive(Copy,Eq)
+priv struct BusinessReadWork {
+    priv source: RecordSourceWork = RecordSourceWork {}
+    priv settings_queries: u64 = 0
+    priv settings_bytes: u64 = 0
+}
+
+// Check the company in the provider directory before looking for its own
+// checkpoint. An unknown company returns 404. A lost checkpoint returns 409.
+priv fn business_entry(mut db: openmsp.postgres.Session,mut t: Tx,q: Doc,snapshot: str,mut work: BusinessReadWork,
+    locked: Option<RecordPosition> = .None) -> (RecordPosition,AuthorizedCommand)
+    needs { openmsp.postgres.Pg,std.sys.Clock } fails { Fault,openmsp.postgres.Error } {
+    t.now = wall_seconds()
+    let before = openmsp.postgres.session_work(db)
+    let (directory,settings) = read_directory_pair(mut db,t.secret,t.tenant)?
+    let after = openmsp.postgres.session_work(db)
+    work.settings_queries += after.queries-before.queries
+    work.settings_bytes += after.result_bytes-before.result_bytes
+    t.directory.archived = record_prefix(directory)
+    let row = settings ?? fail missing("tenant")
+    put_row(mut t.directory,"tenant",t.tenant,row)
+    let p = if locked is .Some(position) { position.clone() } else { record_position(mut db,t.secret,t.tenant,false)? }
+    check_business_directory(p,business_directory_pin(snapshot,directory,row)?)?
+    let plan = authorize_record_position(mut db,mut t,p,q)?
+    (move p,move plan)
+}
+
 priv fn process_business(mut db: openmsp.postgres.Session,secret: str,who: Principal,op: Operation,q: Doc,
     intent: IncidentIntent) -> Doc needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random }
     fails { Fault,openmsp.postgres.Error } {
+    let work = BusinessReadWork {}
+    process_counted_business(mut db,secret,who,op,q,intent,mut work)?
+}
+
+priv fn process_counted_business(mut db: openmsp.postgres.Session,secret: str,who: Principal,op: Operation,q: Doc,
+    intent: IncidentIntent,mut work: BusinessReadWork) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
     let tenant = business_scope(who,op,q)?
     let write = op.route().writes()
     let lock = write && intent != .Observe
-    select_record_company(mut db,secret,tenant,!lock,BUSINESS_SCHEMA)?
+    let snapshot = select_record_snapshot(mut db,secret,tenant,!lock,BUSINESS_SCHEMA,mut work.source,op == .GetSiteOrder)?
     let t = Tx { who:who.clone(),op,secret:secret.clone(),tenant:tenant.clone(),now:0 }
     defer std.text.zeroize(mut t.secret)
-    if lock {
+    let (p,plan) = if lock {
         let precheck = t.clone()
         defer std.text.zeroize(mut precheck.secret)
-        let before = record_position(mut db,secret,tenant,false)?
-        let _ = incident_authorization(mut db,mut precheck,before,q)?
-    }
-    let p = record_position(mut db,secret,tenant,lock)?
-    let plan = incident_authorization(mut db,mut t,p,q)?
+        let _ = business_entry(mut db,mut precheck,q,snapshot,mut work)?
+        let locked = record_position(mut db,secret,tenant,true)?
+        business_entry(mut db,mut t,q,snapshot,mut work,.Some(move locked))?
+    } else { business_entry(mut db,mut t,q,snapshot,mut work)? }
     load_business_rows(mut db,mut t,p,q)?
     if !write { return execute_authorized(mut t,q,move plan)? }
     let identity = plan.retry ?? fail invalid("a keyed business change is required")

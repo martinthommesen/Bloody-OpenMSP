@@ -84,8 +84,13 @@ priv fn save_incident_effects(mut db: openmsp.postgres.Session,t: Tx,p: RecordPo
 priv fn incident_authorization(mut db: openmsp.postgres.Session,mut t: Tx,p: RecordPosition,q: Doc)
     -> AuthorizedCommand needs { openmsp.postgres.Pg,std.sys.Clock } fails { Fault,openmsp.postgres.Error } {
     t.now = wall_seconds()
-    t.data.archived = record_prefix(p)
     read_alarm_directory(mut db,mut t)?
+    authorize_record_position(mut db,mut t,p,q)?
+}
+
+priv fn authorize_record_position(mut db: openmsp.postgres.Session,mut t: Tx,p: RecordPosition,q: Doc)
+    -> AuthorizedCommand needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    t.data.archived = record_prefix(p)
     read_alarm_authority(mut db,mut t)?
     authorize_command(t,q)?
 }
@@ -111,16 +116,64 @@ priv fn apply_incident_command(mut t: Tx,position: RecordPosition,q: Doc,move pl
     (execute_authorized(mut t,q,move plan)?,.Some(key))
 }
 
-priv fn select_record_company(mut db: openmsp.postgres.Session,secret: str,tenant: str,read_only: bool,profile: str)
+// Count the actual comparisons in the private qualification adapter. A
+// successful indexed SQL lookup can still leave a long owner list to scan.
+@derive(Copy,Eq)
+priv struct RecordSourceWork {
+    priv owners: u64 = 0
+    priv provider_visits: u64 = 0
+    priv company_visits: u64 = 0
+    priv header_queries: u64 = 0
+    priv header_bytes: u64 = 0
+}
+
+priv fn has_record_owner(owners: Vec<str>,id: str,mut visits: u64) -> bool {
+    for owner in owners {
+        visits += 1
+        if owner == id { return true }
+    }
+    false
+}
+
+// The sealed source lists physical v25 partitions. Incident and credit commands
+// require one. Business commands also check the directory and sealed checkpoint.
+priv fn matched_record_source(header: TransferHeader,tenant: str,profile: str,mut work: RecordSourceWork) -> bool {
+    work.owners = header.owners.len()
+    header.schema == profile && header.source.format == FORMAT && digest_text(header.source.snapshot_id) &&
+        header.source.partitions == work.owners && has_record_owner(header.owners,"_provider",mut work.provider_visits) &&
+        valid_slug(tenant) && (has_record_owner(header.owners,tenant,mut work.company_visits) || profile == BUSINESS_SCHEMA)
+}
+
+priv fn compatible_record_source(header: TransferHeader,tenant: str,profile: str) -> bool {
+    let work = RecordSourceWork {}
+    matched_record_source(header,tenant,profile,mut work)
+}
+
+priv fn select_record_snapshot(mut db: openmsp.postgres.Session,secret: str,tenant: str,read_only: bool,profile: str,
+    mut work: RecordSourceWork,order_detail: bool = false) -> str
     needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
     openmsp.postgres.check_qualification(mut db,read_only)?
     check_incident_layout(mut db,profile)?
-    let header = read_transfer(mut db,secret)? ?? fail conflict("missing incident source")
-    if header.schema != profile || header.source.format != FORMAT || !digest_text(header.source.snapshot_id) ||
-        header.source.partitions != header.owners.len() || !header.owners.contains(tenant) {
-        fail conflict("incompatible incident source")
+    let before = openmsp.postgres.session_work(db)
+    let snapshot = if order_detail {
+        if !read_only || profile != BUSINESS_SCHEMA { fail conflict("invalid order source") }
+        read_business_order_source(mut db,secret,tenant,mut work)?
+    } else {
+        let header = read_transfer(mut db,secret,profile == BUSINESS_SCHEMA)? ?? fail conflict("missing incident source")
+        if !matched_record_source(header,tenant,profile,mut work) { fail conflict("incompatible incident source") }
+        header.source.snapshot_id.clone()
     }
+    let after = openmsp.postgres.session_work(db)
+    work.header_queries = after.queries-before.queries
+    work.header_bytes = after.result_bytes-before.result_bytes
     selected_company(mut db,secret,tenant)?
+    snapshot
+}
+
+priv fn select_record_company(mut db: openmsp.postgres.Session,secret: str,tenant: str,read_only: bool,profile: str)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let work = RecordSourceWork {}
+    let _ = select_record_snapshot(mut db,secret,tenant,read_only,profile,mut work)?
 }
 
 priv fn process_record_incident(mut db: openmsp.postgres.Session,secret: str,who: Principal,op: Operation,q: Doc,
