@@ -1,16 +1,48 @@
 namespace openmsp
 
-/// Start the two independent database commands together. No scheduler order
-/// is presumed. Only a quota conflict counts as the losing writer.
-priv fn contend_for_file(s: Server,key: str,start: std.sync.Latch) -> u64
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
-    start.count_down()
-    if !start.wait_timeout(std.time.millis(8000)) { return 0 }
-    let result = try test_owner(s,.CreateAttachmentUploadUrl,projection_stage("INC-1",key))
-    match result {
-        .Ok(reply) => if reply.has("attachment_id") { 200 } else { 0 }
-        .Err(e) => if e.status == 409 && e.message == "Work item attachment count limit reached" { 409 } else { 0 }
+priv struct FileRace {
+    priv start: std.sync.Latch = std.sync.Latch.new(2)
+    priv acquired: std.sync.Latch = std.sync.Latch.new(1)
+    priv blocked: std.sync.Latch = std.sync.Latch.new(1)
+    priv closed: std.sync.Latch = std.sync.Latch.new(1)
+    priv timed_out: std.sync.Latch = std.sync.Latch.new(1)
+}
+
+priv fn file_race_failure(message: str) -> Fault needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    conflict(message)
+}
+
+priv layer FileRaceClock(race: FileRace): std.sys.Clock needs { std.sys.Clock } {
+    // Charge requested backoff, but don't charge time spent scheduling
+    // the other writer or waiting for it at the test barriers.
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp {
+        race.acquired.count_down()
+        if !race.blocked.wait_timeout(std.time.millis(8000)) { race.timed_out.count_down() }
+        std.sys.Clock.wall()
     }
+    fn sleep(d: std.time.Duration) {
+        if !race.timed_out.try_wait() && !race.blocked.try_wait() {
+            if race.acquired.wait_timeout(std.time.millis(8000)) {
+                race.blocked.count_down()
+                if !race.closed.wait_timeout(std.time.millis(8000)) { race.timed_out.count_down() }
+            } else { race.timed_out.count_down() }
+        }
+        std.sys.Clock.sleep(d)
+    }
+    ..
+}
+
+priv fn contend_for_file(s: Server,key: str,race: FileRace) -> Result<Doc,Fault>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    race.start.count_down()
+    if !race.start.wait_timeout(std.time.millis(8000)) { return .Err(conflict("writers did not start together")) }
+    let result = provide { FileRaceClock(race) } {
+        try test_owner(s,.CreateAttachmentUploadUrl,projection_stage("INC-1",key))
+    }
+    race.closed.count_down()
+    result
 }
 
 priv fn reopened_file_cost(s: Server,work: str) -> AttachmentAmount
@@ -36,25 +68,45 @@ test "two database writers race for the last file reservation and reuse it only 
         let low = AttachmentAmount { count:31,bytes:93 }
         let high = AttachmentAmount { count:32,bytes:96 }
         assert reopened_file_cost(s,work)? == low
-        let start = std.sync.Latch.new(2)
-        let (left,right) = scope {
-            let task = fork { contend_for_file(s,"left",start) }
-            let b = contend_for_file(s,"right",start)
-            let a = match std.tasks.Task.join<u64,std.tasks.NoError>(move task) {
-                .Ok(code) => code
-                .Err { .. } => 0u64
+        let before = inspect_store(s.path,s.secret,"")?
+        {
+            let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+            let writer = bsqlite.Database.open_rw_with_key(s.path,key)?
+            defer bsqlite.Database.close(move writer)
+            let _ = writer.exec("BEGIN IMMEDIATE")?
+            provide { std.sim.SimClockStore,std.sim.SimClock } {
+                let busy = try test_owner(s,.CreateAttachmentUploadUrl,projection_stage("INC-1","left"))
+                assert busy is .Err(e) && e.status == 503 && e.code == "store_busy"
+                assert std.sys.Clock.now() == 1000000000
             }
+            let _ = writer.exec("ROLLBACK")?
+        }
+        assert inspect_store(s.path,s.secret,"")? == before
+        let race = FileRace {}
+        let (left,right) = scope {
+            let task = fork { contend_for_file(s,"left",race) }
+            let b = contend_for_file(s,"right",race)
+            let a = std.tasks.Task.join_ok<Result<Doc,Fault>>(move task)
             (a,b)
         }
-        assert (left == 200 && right == 409) || (right == 200 && left == 409)
-        let first = if left == 200 { "left" } else { "right" }
-        let other = if left == 200 { "right" } else { "left" }
+        let (first,other,saved,refusal) = match (left,right) {
+            (.Ok(reply),.Err(e)) => ("left","right",reply,e)
+            (.Err(e),.Ok(reply)) => ("right","left",reply,e)
+            (.Err(a),.Err(b)) => fail file_race_failure("both writers failed: $a and $b")
+            (.Ok(_),.Ok(_)) => fail file_race_failure("both writers reserved the last slot")
+        }
+        if refusal.status != 409 || refusal.code != "aborted" || refusal.message != "Work item attachment count limit reached" {
+            fail file_race_failure("unexpected $other refusal: $refusal")
+        }
+        assert !race.timed_out.try_wait() && race.blocked.try_wait()
+        let id = saved.require("attachment_id")?
+        let expires = saved.time("upload_expires_at")?
         let peak = inspect_store(s.path,s.secret,"")?
+        assert peak.receipts == before.receipts+1 && peak.journal_entries == before.journal_entries+1
         assert reopened_file_cost(s,work)? == high
         let intent = test_owner(s,.CreateAttachmentUploadUrl,projection_stage("INC-1",first))?
-        assert inspect_store(s.path,s.secret,"")? == peak
-        let id = intent.require("attachment_id")?
-        let expires = intent.time("upload_expires_at")?
+        assert intent.require("attachment_id")? == id && intent.time("upload_expires_at")? == expires
+        assert inspect_store(s.path,s.secret,"")? == peak && reopened_file_cost(s,work)? == high
         provide { std.sim.SimClockStore,std.sim.SimClock } {
             std.sim.ClockCtrl.set_wall_base((expires*1000000000).to_i64())
             let cleanup = order_actor(s,.Worker,"timer",.Tick,Doc {})?

@@ -1,0 +1,265 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum IncidentCommandStep { Start, Decide, Request, Withdraw, Acknowledge, Send, Close }
+
+priv fn incident_members(t: Tx,id: str) -> Vec<Doc> fails { Fault } {
+    let members: Vec<Doc> = []
+    for link in t.all("swarm") {
+        if link.text("master_work_item_id") != id { continue }
+        if members.len() == 16 { fail conflict("Coordinate up to sixteen service incidents at a time.") }
+        members.push(link.only("id child_tenant_id child_work_item_id propagate_sanitized_updates"))
+    }
+    members
+}
+
+priv fn incident_company(t: Tx,member: Doc) -> Tx fails { Fault } {
+    let tenant = member.require("child_tenant_id")?
+    let data = if tenant == t.tenant { t.data.clone() } else { t.peers.get(tenant) ?? fail denied() }
+    Tx { tenant,who:t.who.clone(),secret:t.secret.clone(),now:t.now,op:t.op,
+        data,directory:t.directory.clone(),zones:t.zones.clone() }
+}
+
+priv fn incident_case(t: Tx,member: Doc) -> Doc fails { Fault } {
+    let work = retained_parent(t,member.require("child_work_item_id")?)?
+    if !work.has("service_case_id") { fail conflict("Link incidents opened by service monitoring.") }
+    let item = t.get("service_case",work.require("service_case_id")?)?
+    if item.read<ServiceCaseOrigin>("origin")? != .Monitoring || item.text("work_item_id") != work.text("id") ||
+        item.text("tenant_id") != t.tenant { fail conflict("Check the monitored service case.") }
+    let impact = t.get("service_impact",item.require("impact_id")?)?
+    if !within_notice_scope(item,impact) || t.get("service_action",impact.require("id")?)?.text("case_id") != item.text("id") {
+        fail conflict("Check this incident's service evidence.")
+    }
+    item.set("ticket",work.require("display_key")?)
+    item.set("lifecycle_state",work.require("lifecycle_state")?)
+    item
+}
+
+priv fn verified_incident_recovery(t: Tx,impact: Doc,map: ServiceAssessment) -> bool fails { Fault } {
+    if impact.read<ImpactStatus>("status")? != .Recovered { return false }
+    let service = impact.require("service_id")?
+    let proof = impact.read<ImpactProof>("proof")?
+    let at = impact.read<u64>("recovered_at")?
+    if at > t.now || proof.assessed_at != at || proof.topology != .Unaffected || proof.requires_rebind ||
+        proof.observations.is_empty() || live_impact(t,service)?.has("id") { return false }
+    let response = t.get("service_response",service)?
+    if !response.flag("enabled") || response.num("service_version") != proof.service_version { return false }
+    let changes = delivery_breaks(t,map,response)?
+    let current = impact_proof(map,service)?
+    current.topology == .Unaffected && current.service_version == proof.service_version && changes.unseen.is_empty() &&
+        current.valid_until > t.now && current.oldest_observed_at >= proof.oldest_observed_at
+}
+
+priv fn incident_service_view(t: Tx,member: Doc,item: Doc) -> Doc fails { Fault } {
+    let out = item.only("tenant_id site_id service_id service_name work_item_id ticket duty lifecycle_state impact_id")
+    out.set("membership_id",member.require("id")?)
+    out.set("case_id",item.require("id")?)
+    out.toggle("opted_in",member.flag("propagate_sanitized_updates"))
+    let impact = t.get("service_impact",item.require("impact_id")?)?
+    out.set("impact",impact.require("status")?)
+    let recovered = impact.read<ImpactStatus>("status")? == .Recovered
+    out.toggle("verified",recovered && verified_incident_recovery(t,impact,evaluate_service_map(t)?)?)
+    if out.flag("verified") {
+        out.set("recovered_at",stamp(impact.read<u64>("recovered_at")?))
+        out.number("impact_version",impact.read<u64>("version")?)
+        out.set("proof_hash",digest(impact.child("proof").ordered()))
+    }
+    let agreement = t.get("work_agreement",item.require("work_item_id")?)?
+    let duties: Vec<Doc> = []
+    for id in agreement.read<Vec<str>>("supplier_ids")? {
+        let (record,_) = read_work_duty(t,item.require("work_item_id")?,id,.Supplier)?
+        duties.push(record.only("id party_id agreement_id clause_id state"))
+    }
+    out.put("supplier_duties",duties)
+    out
+}
+
+priv fn live_incident_view(t: Tx,command: Doc,member: Doc) -> Doc fails { Fault } {
+    let item = incident_case(t,member)?
+    let out = incident_service_view(t,member,item)?
+    if !command.has("id") { return out }
+    let row = t.get("incident_update",member.require("id")?)?
+    update_status(t,row,mut out)?
+    let previews: Vec<Doc> = []
+    let d = update_delivery(t,row)?
+    let window = if stored_delivery_status(d) == .Some(.Delivered) { following_window(row,d)? } else { row.clone() }
+    for route in t.all("subscription") {
+        if !within_notice_scope(route,item) || !route.flag("active") { continue }
+        if (try update_preview(t,member,window,route)) is .Ok(preview) { previews.push(preview) }
+    }
+    out.put("previews",previews)
+    out
+}
+
+priv fn command_view(t: Tx,master: Doc,command: Doc,members: Vec<Doc>,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"master_work_item_id page")?
+    let id = master.require("id")?
+    let log = t.select("incident_decision") { entry => entry.text("master_work_item_id") == id }
+    log.reverse()
+    let result = page("decisions",log,q)?
+    let team = command.only("incident_lead technical_lead communications_lead incoming_lead requested_at handover_note version closed_at prevention summary")
+    team.set("master_work_item_id",id)
+    team.set("ticket",master.require("display_key")?)
+    result.put("command",team)
+    result.set("as_of",stamp(t.now))
+    if command.has("closed_at") {
+        result.put("audiences",command.read<Vec<Doc>>("audiences")?)
+        return result
+    }
+    let audiences: Vec<Doc> = []
+    for member in members {
+        let peer = incident_company(t,member)?
+        defer std.text.zeroize(mut peer.secret)
+        audiences.push(live_incident_view(peer,command,member)?)
+    }
+    result.put("audiences",audiences)
+    result
+}
+
+priv fn change_incident_member(mut t: Tx,member: Doc,command: Doc,step: IncidentCommandStep,q: Doc) -> Doc fails { Fault } {
+    let item = incident_case(t,member)?
+    let id = member.require("id")?
+    let lead = command.require("incident_lead")?
+    if step == .Start {
+        if terminal(item.text("lifecycle_state")) { fail conflict("Start with active incidents.") }
+        let row = incident_schedule(t,member,item,q.read<Vec<Doc>>("schedules")?,lead)?
+        let _ = t.save("incident_update",id,row)
+        return Doc {}
+    }
+    let row = t.get("incident_update",id)?
+    if row.has("closed_at") || row.text("impact_id") != item.text("impact_id") ||
+        row.text("work_item_id") != item.text("work_item_id") || row.time("updated_at")? > t.now {
+        fail conflict("Check the current schedule.")
+    }
+    let _ = settle_update(mut t,mut row)?
+    let result = Doc {}
+    if step == .Acknowledge { row.set("assigned_to",lead) }
+    if step == .Send { result = queue_incident_update(mut t,member,mut row,q)? }
+    if step == .Close {
+        result = incident_service_view(t,member,item)?
+        if !result.flag("verified") { fail conflict("Verify recovery independently for every affected service.") }
+        let d = update_delivery(t,row)?
+        if stored_delivery_status(d) is .Some(.Pending) | .Some(.Sending) {
+            fail conflict("Wait for pending updates or stop the destination.")
+        }
+        if stored_delivery_status(d) == .Some(.DeadLetter) { cancel_service_notice(mut t,d,.Superseded)? }
+        update_status(t,row,mut result)?
+        row.set("closed_at",stamp(t.now))
+    }
+    let _ = t.save("incident_update",id,row)
+    result
+}
+
+priv fn incident_participants(mut t: Tx,mut command: Doc,step: IncidentCommandStep,q: Doc,mut entry: Doc) fails { Fault } {
+    let summaries: Vec<Doc> = []
+    let target = if step == .Send { service_id_field(q,"membership_id")? } else { "" }
+    for member in command.read<Vec<Doc>>("members")? {
+        if step == .Send && member.text("id") != target { continue }
+        let peer = incident_company(t,member)?
+        defer std.text.zeroize(mut peer.secret)
+        let result = change_incident_member(mut peer,member,command,step,q)?
+        if step == .Close { summaries.push(result) }
+        else if step == .Send {
+            entry.set("membership_id",target)
+            entry.set("customer",peer.tenant)
+            entry.put("delivery",result)
+        }
+        if peer.tenant == t.tenant { t.data = peer.data }
+        else {
+            let _ = t.changed_peers.insert(peer.tenant.clone())
+            t.peers.insert(peer.tenant.clone(),peer.data)
+        }
+    }
+    if step == .Send && !entry.has("delivery") { fail missing("swarm member") }
+    if step == .Close { command.put("audiences",summaries) }
+}
+
+priv fn incident_actor(q: Doc,key: str) -> str fails { Fault } {
+    let name = decision_label(q.read<str>(key)?)?
+    if name != q.text(key) { fail invalid("Enter the exact actor ID.") }
+    name
+}
+
+priv fn incident_command(mut t: Tx,master: Doc,q: Doc) -> Doc fails { Fault } {
+    if t.who.role != .Owner { fail denied() }
+    let id = master.require("id")?
+    let command = t.get("incident_command",id) ?? Doc {}
+    let members = if command.has("id") { command.read<Vec<Doc>>("members")? } else { incident_members(t,id)? }
+    if t.op == .GetIncidentCommand { return command_view(t,master,command,members,q)? }
+    let step = q.read<IncidentCommandStep>("action")?
+    let common = "master_work_item_id action expected_version"
+    let fields = match step {
+        .Start => "technical_lead communications_lead schedules reason"
+        .Decide | .Withdraw | .Acknowledge => "reason"
+        .Request => "incoming_lead reason"
+        .Send => "membership_id route_id preview_token"
+        .Close => "prevention reason"
+    }
+    service_input(q,"$common $fields")?
+    if command.has("closed_at") || command.num("version") != q.read<u64>("expected_version")? ||
+        (step == .Start) == command.has("id") || command.time("updated_at")? > t.now {
+        fail conflict("Review the current incident command.")
+    }
+    let actor = t.who.actor
+    let lead = command.text("incident_lead")
+    let incoming = command.text("incoming_lead")
+    let entry = field("master_work_item_id",id)
+    entry.put("action",step)
+    entry.set("actor",actor)
+    if step != .Send { entry.set("reason",decision_reason(q)?) }
+    match step {
+        .Start => {
+            if master.has("service_case_id") || terminal(master.text("lifecycle_state")) || members.is_empty() ||
+                q.read<Vec<Doc>>("schedules")?.len() != members.len() { fail invalid("Use an open coordinating incident and schedule all linked service incidents.") }
+            command.set("incident_lead",actor)
+            command.set("technical_lead",incident_actor(q,"technical_lead")?)
+            command.set("communications_lead",incident_actor(q,"communications_lead")?)
+            command.put("members",members)
+            entry.merge(command,"technical_lead communications_lead")
+        }
+        .Request => {
+            if actor != lead { fail denied() }
+            let next = incident_actor(q,"incoming_lead")?
+            if !incoming.is_empty() || next == lead { fail conflict("Choose a different lead with no transfer pending.") }
+            command.set("incoming_lead",next)
+            command.set("requested_at",stamp(t.now))
+            command.set("handover_note",entry.require("reason")?)
+            entry.set("incoming_lead",next)
+        }
+        .Withdraw | .Acknowledge => {
+            if incoming.is_empty() { fail conflict("No pending transfer.") }
+            if actor != (if step == .Acknowledge { incoming } else { lead }) { fail denied() }
+            entry.set("previous_lead",lead)
+            entry.set("incoming_lead",incoming)
+            if step == .Acknowledge { command.set("incident_lead",actor) }
+            command.remove("incoming_lead")
+            command.remove("requested_at")
+            command.remove("handover_note")
+        }
+        .Decide | .Send => {
+            if actor != lead && actor != command.text("communications_lead") &&
+                !(step == .Decide && actor == command.text("technical_lead")) { fail denied() }
+        }
+        .Close => {
+            if actor != lead { fail denied() }
+            if !incoming.is_empty() { fail conflict("Complete or withdraw the handover first.") }
+            let actions = q.read<Vec<Doc>>("prevention")?
+            if actions.is_empty() || actions.len() > 16 { fail invalid("Assign one to sixteen prevention actions.") }
+            for action in actions {
+                declared_members(action,"owner task")?
+                let _ = incident_actor(action,"owner")?
+                let _ = decision_label(action.read<str>("task")?)?
+            }
+            command.put("prevention",actions)
+            command.set("summary",entry.require("reason")?)
+            command.set("closed_at",stamp(t.now))
+        }
+    }
+    if step is .Start | .Acknowledge | .Send | .Close { incident_participants(mut t,mut command,step,q,mut entry)? }
+    let saved = t.save("incident_command",id,command)
+    entry.set("incident_lead",saved.require("incident_lead")?)
+    entry.number("command_version",saved.num("version"))
+    let _ = t.add("incident_decision",entry)
+    saved.only("id version")
+}

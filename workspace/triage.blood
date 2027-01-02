@@ -1,0 +1,200 @@
+namespace openmsp
+
+priv const TRIAGE_LIMIT: u64 = 25
+
+priv fn triage_scope(c: ViewContext) -> str {
+    let parts: Vec<str> = ["triage-filter",std.json.encode(c.person),c.tenant.clone()]
+    if c.company_session is .Some(login) {
+        parts.push(login.evidence.issuer.clone())
+        parts.push(login.evidence.subject.clone())
+        parts.push(login.grant_id.clone())
+    }
+    digest(encode_parts(parts))
+}
+
+priv fn triage_queue(c: ViewContext) -> Doc needs { WorkspaceQueries } fails { Fault } {
+    let page = field("page_size",TRIAGE_LIMIT)
+    if c.query.has("offset") { page.number("offset",form_number(c.query.text("offset"),"offset")?) }
+    let q = field("page",page)
+    q.set("queue",param(c.query,"view","open"))
+    q.set("sort","priority")
+    q.put<Vec<str>>("kinds",["TROUBLE_TICKET"])
+    q.number("priority",form_number(param(c.query,"priority","0"),"priority")?)
+    WorkspaceQueries.get(c.tenant,.ListWorkItems,q)?
+}
+
+priv fn triage_proof(c: ViewContext,action: str,q: Doc) -> Doc needs { ReviewSeals } {
+    let signed = sign_form(c,.Triage,action,q)
+    let fields = field("action_key",signed.key)
+    fields.set("action",signed.name)
+    fields.set("review",signed.review)
+    fields.set("proof",signed.proof)
+    fields
+}
+
+priv fn triage_row(c: ViewContext,w: Doc) -> Doc needs { ReviewSeals } fails { Fault } {
+    let row = w.only("id display_key title priority assignee_pseudonym_id")
+    row.set("state",queue_state(w.text("lifecycle_state"),false).label)
+    row.set("deadline",queue_time(w,c.now)?.label)
+    let version = w.read<u64>("version")?
+    row.set("revision","$version")
+    if w.text("kind") == "TROUBLE_TICKET" && !terminal(w.text("lifecycle_state")) {
+        let change = field("work_item_id",w.require("id")?)
+        change.number("expected_version",version)
+        row.put("offer",triage_proof(c,"triage_select",change))
+    }
+    row
+}
+
+priv fn triage_detail(c: ViewContext,w: Doc) -> Doc needs { WorkspaceQueries } fails { Fault } {
+    let id = w.require("id")?
+    let item = w.only("description_tokenized_md primary_resource_uri impacted_cfs_uris")
+    item.toggle("provider_only",w.has("service_case_id"))
+    item.set("url",address(.Detail,c.tenant,id))
+    item.set("reply_key",form_action_key(c,"triage_reply",id))
+    let request = field("work_item_id",id)
+    request.put("page",field("page_size",5u64))
+    let entries: Vec<Doc> = []
+    for e in WorkspaceQueries.get(c.tenant,.ListTimelineEntries,request)?.items("entries") {
+        entries.push(e.only("id author_pseudonym_id body_tokenized_md to_lifecycle_state visibility"))
+    }
+    item.put("entries",entries)
+    item
+}
+
+priv fn triage_search(c: ViewContext) -> Vec<Doc> needs { WorkspaceQueries } fails { Fault } {
+    let term = c.query.text("find").trim()
+    let results: Vec<Doc> = []
+    if term.is_empty() { return results }
+    let q = field("search_query",directory_label(term)?)
+    q.put("page",field("page_size",10u64))
+    for w in WorkspaceQueries.get(c.tenant,.ListWorkItems,q)?.items("work_items") {
+        results.push(w.only("id display_key title"))
+    }
+    let sites: Vec<str> = []
+    if service_staff(c) { sites.push("") }
+    else {
+        for site in workspace_records(c,.ListSites,"sites",field("active_only",true))? {
+            sites.push(site.require("id")?)
+        }
+    }
+    let count = 0u64
+    for site in sites {
+        let query = field("search",term)
+        query.put("page",field("page_size",10-count))
+        if !site.is_empty() { query.set("site_id",site) }
+        for service in WorkspaceQueries.get(c.tenant,.ListServiceDeliveries,query)?.items("deliveries") {
+            let result = service.only("code name status")
+            result.set("url",service_url(c,service.require("site_id")?,service.require("id")?))
+            results.push(result)
+            count += 1
+        }
+        if count == 10 { break }
+    }
+    results
+}
+
+priv fn triage_responders(c: ViewContext) -> Vec<str> needs { WorkspaceQueries } fails { Fault } {
+    let names: Vec<str> = []
+    for row in workspace_records(c,.ListTeams,"responders",field("responders_only",true))? {
+        names.push(row.require("subject_pseudonym_id")?)
+    }
+    names
+}
+
+priv fn triage_poll(c: ViewContext) -> Doc needs { WorkspaceQueries,ReviewSeals } fails { Fault } {
+    let keep = decode_embedded_json_text<Vec<str>>(param(c.query,"keep","[]"),"Invalid selection.")?
+    if keep.len() > TRIAGE_LIMIT+2 { fail invalid("Select up to 25 incidents.") }
+    let page = triage_queue(c)?
+    let active = c.query.text("id")
+    let out = page.only("page totals")
+    let rows: Vec<Doc> = []
+    let seen = Set.new<str>()
+    for w in page.items("work_items") {
+        let id = w.require("id")?
+        let _ = seen.insert(id.clone())
+        rows.push(triage_row(c,w)?)
+        if active == id { out.put("detail",triage_detail(c,w)?) }
+    }
+    for id in keep {
+        if !seen.insert(id.clone()) { continue }
+        let item = WorkspaceQueries.get(c.tenant,.GetWorkItem,field("id_or_display_key",id)) catch {
+            error => {
+                if error.status == 404 { continue }
+                fail error
+            }
+        }
+        let w = item.child("work_item")
+        if w.text("id") != id { continue }
+        let row = triage_row(c,w)?
+        row.toggle("pinned",true)
+        rows.push(row)
+        if active == id { out.put("detail",triage_detail(c,w)?) }
+    }
+    out.put("rows",rows)
+    out.put("responders",triage_responders(c)?)
+    if c.query.has("find") { out.put("matches",triage_search(c)?) }
+    out
+}
+
+priv fn triage_prepare(c: ViewContext,offer: Doc,assignee: str,mut seen: Set<str>) -> Doc needs { ReviewSeals } fails { Fault } {
+    let selected = c.clone()
+    selected.query = offer.clone()
+    selected.action_key = offer.require("action_key")?
+    let q = reviewed_form(selected,.Triage,"triage_select","",false)?
+    if !seen.insert(q.require("work_item_id")?) { fail invalid("Select each incident only once.") }
+    q.set("assignee_pseudonym_id",assignee)
+    q.toggle("require_available_assignee",true)
+    triage_proof(selected,"triage_assign",q)
+}
+
+priv fn triage_preview(c: ViewContext) -> Doc needs { WorkspaceQueries,ReviewSeals } fails { Fault } {
+    let assignee = c.query.require("assignee")?
+    if !triage_responders(c)?.contains(assignee) { fail conflict("Choose a current responder.") }
+    let offers = decode_embedded_json_text<Vec<Doc>>(c.query.require("offers")?,"Invalid selection.")?
+    if offers.is_empty() || offers.len() > TRIAGE_LIMIT { fail invalid("Select 1 to 25 incidents.") }
+    let assignments: Vec<Doc> = []
+    let seen = Set.new<str>()
+    for offer in offers { assignments.push(triage_prepare(c,offer,assignee,mut seen)?) }
+    field("assignments",assignments)
+}
+
+priv fn triage_assign(c: ViewContext) -> Doc needs { ReviewSeals,FormActions } fails { Fault } {
+    let q = reviewed_form(c,.Triage,"triage_assign","",false)?
+    let _ = FormActions.commit(.UpdateWorkItem,q) catch {
+        error => {
+            if error.status == 404 || (error.status == 409 && error.message == "Responder unavailable.") {
+                return field("result","unavailable")
+            }
+            if error.status == 409 && error.message == "stale version" { return field("result","conflict") }
+            fail error
+        }
+    }
+    field("result","assigned")
+}
+
+priv fn triage_action(c: ViewContext) -> Doc needs { WorkspaceQueries,ReviewSeals,FormActions } fails { Fault } {
+    if !c.person.allows(.Staff) { fail denied() }
+    match c.query.text("action") {
+        "triage_poll" => triage_poll(c)?
+        "triage_preview" => triage_preview(c)?
+        "triage_assign" => triage_assign(c)?
+        "triage_reply" => {
+            let q = c.query.only("work_item_id body_md visibility")
+            let _ = FormActions.commit(.AppendTimelineEntry,q)?
+            field("result","posted")
+        }
+        _ => fail denied()
+    }
+}
+
+priv fn triage_submit(c: ViewContext) -> http.Response needs { WorkspaceQueries,ReviewSeals,FormActions } fails { Fault } {
+    let result = triage_action(c) catch {
+        error => {
+            if error.status == 401 || error.status == 403 { fail error }
+            let code = if error.code is "commit_unknown" | "store_busy" { error.code } else { "refused" }
+            return http.Response.json(error.status.to_u16(),field("code",code))
+        }
+    }
+    http.Response.json(200,result)
+}

@@ -44,6 +44,8 @@ blood test tests/state/subscription_lifecycle.blood --engine native
 
 ## Revise and fulfill purchases
 
+[Review identity](../../tests/review_identity.blood) checks shared offers, credit approvals and order and subscription rights after a role change. Actor IDs are exact strings: the original actor cannot review their own proposal under another role, and surrounding spaces are not stripped when deciding who acted. A saved response belongs to the original tenant, actor, role, operation and request key.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Bundle limits](../../tests/state/site_orders/size.blood) | Publication and standalone order admission for 0, 1, 128 and 129 items; reject cycles and preserve execution order of reverse chains. | Every possible graph and memory exhaustion |

@@ -2,7 +2,7 @@
 
 [Command reference](../reference.md) · [Finance workspace](../finance.md) · [Subscriptions and site billing](subscriptions.md)
 
-Use one active company and site per call. All writes require an `idempotency_key`. Retry the original request unchanged after a lost response. If the receipt has advanced, read its current state before acting. Use [standard pagination](../reference.md#common-fields) for history.
+Use one active company per call. Site billing selects one site; a [renewal review](#importrenewalreview) can cover two deliveries at different active sites in that company. All writes require an `idempotency_key`. Retry the original request unchanged after a lost response. If the receipt has advanced, read its current state before acting. Use [standard pagination](../reference.md#common-fields) for history.
 
 ## GetSiteBillingStatus
 
@@ -103,6 +103,50 @@ Record external evidence on an accepted negative bill. Supply `site_id`, `bill_i
 | `APPLIED` | Copy `target_bill_id`, `expected_target_version`, `expected_target_remaining_minor` and `expected_target_sha256` from the [selected target](#listsitecredittargets). |
 
 Returns the original immutable `event` on both the first success and exact retries. A different request must supply a new key and a receipt unique across imports and credit outcomes for the company and accounting system. Uniqueness ignores case and surrounding spaces. Read the current balance before recording another receipt. This command never initiates an external payment.
+
+## ImportRenewalReview
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Start a [private software renewal review](../finance.md#review-a-software-renewal) before the renewal date. The authenticated provider owner becomes `service_owner` for this review. Supply `tenant_id`, `idempotency_key` and three fields:
+
+| Field | Required evidence |
+| --- | --- |
+| `statement` | `vendor`, `product`, `statement_ref`, three uppercase letters in `currency`, `issued_at` no later than now, future `renewal_at`, integer `purchased_seats` (1–100), positive `seat_price_minor` and their exact product `seat_total_minor`. |
+| `cloud` | `charge_ref`, the same `currency`, nonnegative `amount_minor`, a `driver` such as `core-hours` and `deliveries`: two distinct `{service_id, units}` entries. Use an existing company delivery and 0–1,000,000,000 whole units for each. |
+| `seats` | One entry per purchased seat: unique `seat_id`, one of those `service_id` values, Boolean `exempt`, and `usage`. For `VACANT` omit `subject_pseudonym_id`; otherwise supply an existing, non-erased company subject. `LAST_USED` requires `last_used_at` at or before issue. `NEVER`, `UNKNOWN` and `VACANT` forbid that field. |
+
+Use whole-second RFC 3339 times, whole minor units within the signed 64-bit range and lowercase slugs (letters, digits and internal hyphens, 1–64 bytes) for vendor, product, references, driver and seat IDs. Statement references, cloud charge references and the vendor/product/renewal instant are each unique within company reviews. The import checks these against retained reviews. It does not post charges or allocate costs into another ledger.
+
+Every renewal write returns `review_id` and `version`. Exact retries return the original receipt after current owner and delivery access checks. Read the latest review before making another decision. All later writes require `review_id`, a current integer `expected_version` and a fresh key; stale versions conflict without changing the review.
+
+## GetRenewalReview
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Supply `review_id` to read `review` including `statement`, `service_owner`, `assigned_seats`, `vacant_seats`, `seats`, `cloud` and separate `estimated_savings_minor` and `confirmed_savings_minor`. The original seat classification prioritizes `EXEMPT`, `UNKNOWN`, `DUPLICATE` (a subject has more than one seat), `UNUSED` and `ACTIVE`, in that order. The independent `duplicate` and `unused` flags preserve overlaps. Vacant, never used and last used at least 30 days before issue count as unused. Later evidence is in `observation`; check the decision `status`, not just the initial flags.
+
+Each cloud share includes `floor_minor`, `remainder_numerator` over `total_units`, `rounding_minor` and `allocated_minor`. The larger fractional remainder gets the spare minor unit; the smaller service ID wins ties. For positive activity `unit_cost` is `whole_minor` plus `remainder_minor` divided by `units`. With zero total units the whole charge is `unallocated_minor`, not a zero price.
+
+## DecideRenewalSeat
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Supply the [review controls](#importrenewalreview), `seat_id` and `decision` before renewal. The importing owner may `RETAIN` a seat or `PROPOSE` an open, unused, non-exempt seat. A provider owner may `APPROVE` a proposed seat with a [later check](#recordrenewalusage) no more than 24 hours old. Approval records the actor, time and evidence. It does not execute a reclaim. Only proposed and approved seats contribute to the open estimate.
+
+## RecordRenewalUsage
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+For a proposed or approved `seat_id`, supply the [review controls](#importrenewalreview), `observed_at`, `usage` and, only for `LAST_USED`, `last_used_at` no later than observation. Observe strictly after proposal and any earlier check, not in the future. Prior known use cannot move backwards. A newer use, changed vacancy or unknown usage sets `BLOCKED` and removes the estimate, even after approval. Submit new evidence before comparing the next bill.
+
+## ReconcileRenewalStatement
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Submit the [review controls and statement fields](#importrenewalreview) with a fresh `statement_ref`, the same vendor, product, currency, rate and renewal instant, and `issued_at` between renewal and now. Supply `remaining_seat_ids`, a distinct subset of the original IDs matching the later `purchased_seats` (zero allowed). Repricing and replacement seats need separate investigation.
+
+The comparison closes the review. Each approved seat absent from the later bill contributes its price once to `confirmed_savings_minor`. Other reductions are `comparison.unattributed_reduction_minor`. The open estimate becomes zero; each original `proposal` keeps its estimate. The statement and cloud allocation stay intact. No subscription, agreement or account changes.
 
 ## PreviewMeterImport
 
