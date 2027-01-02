@@ -48,7 +48,7 @@ started. No commands target an existing service.
 | Copy | Interruption | Evidence required |
 | --- | --- | --- |
 | `pair` | After the primary accepts Ada’s edit, the driver kills that process and retries the same request on the second listener. | The entire saved result matches, including the consistency position and audit seal. River reads revision 3, and the receipt count increases by one. A fresh `after-edit` restore returns that same result without another change. |
-| `dependency` | While the only listener is idle, the driver moves this copy’s directory aside, checks health, then restores the directory. | Readiness goes from 200 to 503 and back to 200. Liveness stays at 200 during the outage. `status` reports `store_missing`, no replacement appears, and the original checkpoint still verifies. |
+| `dependency` | While the only listener is idle, the driver moves this copy’s directory aside, checks health, then restores the directory. | Readiness goes from 200 to 503 and back to 200. The liveness probe returns 200 once during the outage. `status` reports `store_missing`, no replacement appears, and the original checkpoint still verifies. |
 | `workers` | One worker completes one of three local inventory orders, then the driver kills it. Two new worker processes each have a one-order budget. | Each worker reports one change and no supplier handoff. Each order reaches revision 2 with a single published journal step, a matching local receipt and a different worker. A restarted worker changes nothing. |
 
 Require exit 0, the final `process_exercise` report and unchanged `live`,
