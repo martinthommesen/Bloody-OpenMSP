@@ -1,6 +1,6 @@
 # Install, upgrade and roll back one private server
 
-Use one unprivileged account on an isolated Linux host and synthetic data. River will submit `INC-1` to Acme. Ada will edit it. A successful return means **River can read the same ID and revision** through a restarted service. This exercise uses the local v25 store and `serve` on `127.0.0.1:3000`. The [optional process exercise](#optional-process-exercise) also uses port 3001 and local order workers. Keep demo, gateway, remote access and production data out of both exercises.
+Use one unprivileged account on an isolated Linux host and synthetic data. River will submit `INC-1` to Acme. Ada will edit it. A successful return means **River can read the same ID and revision** through a restarted service. This exercise uses the local v25 store and `serve` on `127.0.0.1:3000`. The [optional process exercise](#optional-process-exercise) also uses port 3001 and local order workers. Keep demo, gateway, remote access and production data out of both exercises. To size the host, repeat the matched queue workload and budget a trial, see [size and budget one private server](single-server-reference.md).
 
 **Have an existing installation?** Skip creation entirely. Preserve all its files, the matching executable and its separately protected key. Follow [store selection](../store-formats.md) and [recovery](../store-recovery.md). Never point the rehearsal at a live volume or initialize a missing or unreadable store.
 
@@ -21,7 +21,11 @@ For `OLD_REV` and `NEW_REV`, use the complete lowercase commit ID from each trus
 set +x
 set -euo pipefail
 umask 077
-lab=$(mktemp -d "${volume:?select the lab volume}/openmsp.XXXXXXXX")
+: "${volume:?select the lab volume}"
+volume=${volume%/}
+[[ $volume == /* && -d $volume && $(realpath -e -- "$volume") == "$volume" ]] ||
+  { echo "Select the canonical absolute path to the private lab volume." >&2; exit 1; }
+lab=$(mktemp -d "$volume/openmsp.XXXXXXXX")
 printf 'Private lab: %s\n' "$lab"
 python3 -I -B evidence/private-install/rehearse.py "$lab" --attended \
   --old "$OLD" "$OLD_REV" "$OLD_SHA" "$OLD_PIN" \
@@ -68,12 +72,29 @@ availability. Use local storage only. Never share v25 over a network filesystem.
 
 Only after success and reconciliation, stay in the same private account and clean shell. Retain the original build records, incident UUID and reported `snapshot_id` separately. Before retaining any work, secure the three original keys in approved private storage separate from the backups. For a retained backup also keep the checkpoint, time, path and release selection in a trusted off-host record.
 
-Repeat the original receiving checks. Set `ticket` and `checkpoint` from your independent record. In a shell with `lab`, `OLD` and `OLD_PIN` set as above:
+Repeat the original receiving checks. Set `ticket` and `checkpoint` from your independent record. Keep `lab`, `OLD` and `OLD_PIN` as above. Select **one** closed copy in this synthetic lab before running the block.
+
+- After a successful rehearsal, set `RESTORED_DB="$lab/restored/openmsp.db"`.
+- After a refusal, follow [the recovery steps](#if-a-check-fails) first. For a fresh copy in `restored-2`, set `RESTORED_DB="$lab/restored-2/openmsp.db"`.
+
+Use only a private restore directory directly under `lab`, named `restored` or `restored-` followed by letters or digits. Never select `live`, `backup`, `upgraded` or a production volume. Keep other processes off the copy throughout verification and startup.
 
 ```bash
 set +x
 set -euo pipefail
 umask 077
+: "${RESTORED_DB:?select a closed lab restore}"
+restore_dir=${RESTORED_DB%/*}
+[[ $lab == /* && ${restore_dir%/*} == "$lab" && ${restore_dir##*/} =~ ^restored(-[a-zA-Z0-9]+)?$ ]]
+[[ $RESTORED_DB == "$restore_dir/openmsp.db" && $(realpath -e -- "$RESTORED_DB") == "$RESTORED_DB" ]]
+[[ -O $restore_dir && $(stat -c %a -- "$restore_dir") == 700 ]]
+[[ -f $RESTORED_DB && -O $RESTORED_DB && $(stat -c %a:%h -- "$RESTORED_DB") == 600:1 ]]
+(
+  unset GLOBIGNORE
+  shopt -s dotglob nullglob
+  files=("$restore_dir"/*)
+  [[ ${#files[@]} == 1 && ${files[0]} == "$RESTORED_DB" ]]
+)
 cd -- "$OLD"
 env -i ./openmsp verify-release --expect "$OLD_PIN"
 keys=$(<"$lab/key-directory")
@@ -83,7 +104,7 @@ for name in database ada river; do
   [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h "$file") == 600:1 ]]
   [[ $(<"$file") =~ ^[0-9a-f]{64}$ ]]
 done
-export OPENMSP_DB="$lab/restored/openmsp.db"
+export OPENMSP_DB="$RESTORED_DB"
 owner() { OPENMSP_SECRET=$(<"$keys/database") ./openmsp "$@"; }
 owner verify-store --expect "${checkpoint:?use the original snapshot ID}"
 owner status | jq -e '.initialized and .ready'
@@ -113,4 +134,4 @@ To practice the decision, [rehearse an interrupted upgrade](../verification/inte
 | Incompatible v25, failed snapshot, wrong revision or changed bytes | Reject the candidate. Hold all copies. Verify the frozen original or another consistent copy against the independently retained checkpoint using its matching build and key. A shared format label does not establish compatibility. |
 | Extra file, uncertain shutdown or later writes | Preserve everything. Use a [consistent backup](../store-recovery.md#record-a-checkpoint). [Compare histories](../store-recovery.md#preserve-work-since-the-backup) and reconcile deliveries before choosing one writer. Never roll back over accepted work or replay a write to test it. |
 
-To resume after a refusal, use **only** a positively identified, verified copy. Close all connections. Check the [single-file rule](../private-install.md#restore-a-separate-copy) on the frozen source: a regular database file with a link count of one, no symlink or extra files. With the original keys and matching release, run `verify-store --expect` against that file using the pre-copy checkpoint. Copy the checked database to a fresh private restore directory and repeat step 3 with `OPENMSP_DB` set to that new absolute filename. Retain the whole matching release separately. If no such copy or checkpoint exists, keep the installation stopped for investigation.
+To resume after a refusal, use **only** a positively identified, verified copy. Close all connections. Check the [single-file rule](../private-install.md#restore-a-separate-copy) on the frozen source. Require a regular file with a link count of one, no symlink and no extra files. With the original keys and matching release, run `verify-store --expect` against that file using the pre-copy checkpoint. Copy the checked database as `openmsp.db` (0600) into a new private directory (0700) such as `$lab/restored-2`. Preserve the rejected copy. Set `RESTORED_DB` to the new absolute filename and repeat [step 3](#3-reopen-the-recovered-workspace). Retain the whole matching release separately. If no such copy or checkpoint exists, keep the installation stopped for investigation.
