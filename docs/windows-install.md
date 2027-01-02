@@ -11,6 +11,7 @@ Use a fresh PowerShell 7.4+ session. In this example the extracted directory is 
 ```powershell
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+$env:OPENMSP_SECRET_FILE = $null
 Set-Location -LiteralPath 'D:\OpenMSP\app'
 .\openmsp.exe methods --json | Out-Null
 ```
